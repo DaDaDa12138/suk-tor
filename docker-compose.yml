@@ -1,7 +1,7 @@
 services:
   suk:
     build: .
-    image: nick404/suk:2026-11-20d
+    image: nick404/suk:2026-11-21a
     container_name: suk
     restart: unless-stopped
     init: true                 # 让 tini 当 1 号进程，uvicorn 能正常收到 SIGTERM

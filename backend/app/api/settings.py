@@ -26,6 +26,8 @@ EDITABLE: dict[str, type] = {
     "qbit.max_active": int,
     "qbit.global_dl_limit": float,
     "db.retain_days": int,
+    "db.backup_keep": int,
+    "db.backup_hours": int,
     "auth.token": str,
     "auth.enabled": bool,
     "feed.interval_sec": int,
@@ -131,6 +133,16 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 0)
         if value < 0 or value > 3650:
             raise HTTPException(status_code=400, detail="保留天数应在 0..3650（0 = 永久保留）")
+        return value
+    if key == "db.backup_keep":
+        value = int(value or 0)
+        if value < 0 or value > 60:
+            raise HTTPException(status_code=400, detail="备份保留份数应在 0..60（0 = 关闭自动备份）")
+        return value
+    if key == "db.backup_hours":
+        value = int(value or 0)
+        if value < 0 or value > 720:
+            raise HTTPException(status_code=400, detail="备份间隔应在 0..720 小时（0 = 关闭自动备份）")
         return value
     if key == "qbit.small_video_mb":
         value = int(value or 0)

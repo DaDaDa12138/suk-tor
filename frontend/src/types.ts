@@ -41,6 +41,12 @@ export type Torrent = {
   code?: string | null;
   code_key?: string | null;
   variants?: number;
+  /** 同一份文件的去重键：番号（或 infohash）+ 体积桶 */
+  payload_key?: string | null;
+  /** 同尺寸（同一份文件）的种子条数，含自己；1 = 只有这一条 */
+  payload_count?: number;
+  /** 同尺寸的其它种子 infohash */
+  sibling_infohashes?: string[];
   trusted: boolean;
   cover: string | null;
   cover_status: "pending" | "ok" | "missing" | string;
@@ -365,4 +371,27 @@ export type IngestSkip = {
   infohash?: string | null;
   source_name?: string | null;
   seen_at: number;
+};
+
+/** 一个番号的多版本概况：payloads 是「真不同」的份数，rows 是种子行数。 */
+export type DuplicateCode = {
+  code_key: string;
+  code: string | null;
+  rows: number;
+  payloads: number;
+  bytes: number;
+  seeders: number;
+  last_at: number;
+};
+
+export type DuplicateSummary = {
+  codes: number;
+  rows: number;
+  payloads: number;
+  same_file_rows: number;
+};
+
+export type DuplicateList = {
+  summary: DuplicateSummary;
+  items: DuplicateCode[];
 };

@@ -26,6 +26,7 @@ from .api import javdb as javdb_api
 from .api import categories as categories_api
 from .api import codes as codes_api
 from .api import downloads as downloads_api
+from .api import duplicates as duplicates_api
 from .api import feed as feed_api
 from .api import maintenance as maintenance_api
 from .api import rules as rules_api
@@ -109,6 +110,7 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_supervise("javdb-auth", javdb_auth.loop), name="javdb-auth"),
             asyncio.create_task(_supervise("video-filter", videofilter.filter_loop), name="video-filter"),
             asyncio.create_task(_supervise("maintenance", maintenance.daily_loop), name="maintenance"),
+            asyncio.create_task(_supervise("backup", maintenance.backup_loop), name="backup"),
             asyncio.create_task(_supervise("translate-worker", translate_worker.worker_loop),
                                 name="translate-worker"),
         ]
@@ -168,6 +170,7 @@ app.include_router(javdb_api.router)
 app.include_router(auth_api.router)
 app.include_router(categories_api.router)
 app.include_router(codes_api.router)
+app.include_router(duplicates_api.router)
 app.include_router(feed_api.router)
 app.include_router(downloads_api.router)
 app.include_router(settings_api.router)

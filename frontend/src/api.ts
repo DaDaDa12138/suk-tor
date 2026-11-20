@@ -20,6 +20,7 @@ import type {
   TranslateInfo,
   DownloadedCodeList,
   IngestSkip,
+  DuplicateList,
 } from "./types";
 
 export class ApiError extends Error {
@@ -185,6 +186,11 @@ export const api = {
     const params = new URLSearchParams({ c, f });
     if (q.trim()) params.set("q", q.trim());
     return req<{ url: string }>(`/api/categories/rss?${params.toString()}`);
+  },
+  duplicates(limit = 20, q = "") {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (q.trim()) params.set("q", q.trim());
+    return req<DuplicateList>(`/api/duplicates/codes?${params.toString()}`);
   },
   codeVersions(codeKey: string) {
     return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}`);

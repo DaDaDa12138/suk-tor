@@ -311,7 +311,11 @@ suk/
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/feed` | 列表。参数 `page` `limit` `q` `sort`(`date|added|seeders|leechers|size`) `min_seeders` `min_size` `max_size` `cover_only` `code`；每条带 `code` `code_key` `variants`（同番号版本数） |
-| GET | `/api/codes/{code_key}` | 同番号的全部版本，按体积从大到小 |
+| GET | `/api/codes/{code_key}` | 同番号的全部版本，按体积从大到小；每条带 `payload_key` `payload_count` `sibling_infohashes`（同一份文件的兄弟行） |
+| GET | `/api/duplicates/codes` | 有多个版本的番号总览：`summary` 给 `codes/rows/payloads/same_file_rows`，`items` 按行数倒序，参数 `limit` `q` |
+| GET | `/api/backup` | 备份列表（文件名、大小、时间）与配置（保留份数 `db.backup_keep`、间隔小时 `db.backup_hours`、上次备份时间与结果） |
+| POST | `/api/backup` | 立刻打一个备份包；body 可带 `{keep}` 覆盖保留份数 |
+| POST | `/api/backup/verify` | 校验归档：body `{name}`，只接受备份目录里的文件名，返回解包后的 torrents/covers 条数 |
 | GET | `/api/torrents/{infohash}` | 单条（含详情缓存） |
 | POST | `/api/torrents/{infohash}/refresh` | 强制重抓详情页 |
 | POST | `/api/torrents/{infohash}/gallery` | 把描述里的图入队（`?refresh=true` 重抓）；抓完调 `GET /api/torrents/{infohash}` 拿 `images` / `gallery_status` |
@@ -1288,13 +1292,15 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 253 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 262 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
 #              规则匹配与配额、通知去重/通道失败不抛/完成判定/完成后仍算已下载/移除后仍算下载过/同番号版本也算下过/收养手动任务、
 #              已下载番号台账（累加/解除保留行/迁移回填/无番号不入账/JavDB 列表阶段跳过）、
 #              站点视图的时间口径（发售日取 site_codes.release_at / 位次只写 site_codes 不污染 nyaa 行）、
+#              同一份文件的识别（体积桶/无番号退回 infohash/upsert 写 payload_key/版本按 payload 分组/封面从兄弟行硬链接/译文只在标题字面相同时复用）、
+#              重复番号总览接口、
 #              图集链接抽取/两跳/坏图隔离/空描述/关闭开关、磁盘统计覆盖库+封面、
 #              列表页解析（含 base32 infohash）/回溯到目标条数/目标为 0 不发请求、
 #              同 host 双并发但起跑仍间隔、worker 数钳制、图集两跳间隔上限、
@@ -1337,7 +1343,10 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 | ![JAV 源](docs/screenshots/jav-source.png) | ![多站点](docs/screenshots/sources-multisite.png) |
 | ![最近24小时](docs/screenshots/fresh-24h.png) | ![JavDB 源](docs/screenshots/javdb.png) |
 | 最近 24 小时：一天 800 条新种 | JavDB 番号站：24 条全部带官方封面与磁力 |
-| ![JavDB 源卡片](docs/screenshots/javdb-source-card.png) | |
+| ![JavDB 源卡片](docs/screenshots/javdb-source-card.png) | ![重复番号](docs/screenshots/duplicates-panel.png) |
+| JavDB 源卡片：站点位次、发售日与磁力 | 重复番号：527 个番号有多个版本，392 行其实是同一份文件 |
+| ![版本分组](docs/screenshots/payload-versions.png) | |
+| 版本弹窗：同尺寸的并成一组，`同尺寸 ×3` 一点就展开 | |
 | ![JavDB 200 条](docs/screenshots/javdb-200.png) | |
 | ![真实做种数](docs/screenshots/javdb-seeds.png) | |
 | ![JavDB 分面](docs/screenshots/javdb-facets.png) | ![JavDB 标签筛选](docs/screenshots/javdb-tag.png) |
@@ -1936,3 +1945,71 @@ WHERE x._rn = 1
 
 ![列表按番号折叠](docs/screenshots/feed-dedupe.png)
 
+
+### 7.60 同一个文件被发了三遍：体积桶、payload_key、封面硬链接
+
+「一个番号一个种子」是理想情况。真实数据里，同一个番号既可能有 4K / 1080p / 中字几个
+**真不同**的版本，也可能被两个站把**同一个文件**各发一遍——后者番号一样、体积只差几十 MB，
+封面、简介、译文全都重复抓一遍，版本弹窗里还列成一堆看起来不同的选项。
+
+本地库实测：5521 行种子里 `527 个番号有 2–8 行`（共 1693 行），其中 **392 行**与同番号的
+别的行体积差不到 1%，就是同一份文件。
+
+**怎么判断「同一份文件」**（`backend/app/numbering.py`）：
+
+```python
+PAYLOAD_MIN_BUCKET = 64 * 1024 * 1024   # 小体积按 64MB 分桶，不然 700MB 会跟 760MB 混
+PAYLOAD_TOLERANCE  = 0.01               # 大体积按 1% 分桶
+
+def payload_bucket(size):
+    width = max(PAYLOAD_MIN_BUCKET, int(size * PAYLOAD_TOLERANCE))
+    return size // width
+
+def payload_key(code_key, infohash, size):
+    return f"{code_key or 'h:' + infohash}:{payload_bucket(size)}"
+```
+
+番号 + 桶号都相同才算同一份。用「桶」而不是「差值比较」是因为它能在 SQL 里直接 JOIN、
+能建索引，也不用两两比较（`O(n²)` 会随库变大爆炸）。12GB 的 4K 版本和 5GB 的 1080p
+落在不同的桶，不会被误合并。
+
+落地：
+
+- `torrents` 加列 `payload_key` + 索引 `idx_torrents_payload`；迁移 `migration.payload_key_v1`
+  一次性回填（本地 5521 行 → distinct 5129，即 345 组 737 行有兄弟）。
+- 抓取入库时写 `payload_key`（`repo.upsert_items`），老行由迁移补齐。
+- **版本弹窗按 payload 分组**：一组只显示一行（做种最多、其次体积最大的那条），
+  其余收进 `同尺寸 ×N`（其它来源），点开才展开。实测 `PRED-906` 8 条种子 → 5 份文件，
+  展开 7 行、收起 5 行、再点回 7 行。
+- **封面不重复抓**：`covers.process()` 第一步先问「同 payload 的兄弟行有没有现成封面」，
+  有就直接用（`covers._copy_from_sibling`）。优先 `os.link`（硬链接，磁盘上只有一份数据块，
+  但 `/covers/<infohash>.webp` 的 URL 全部照旧、前端一行不用改），跨文件系统才退回真复制。
+- **译文只在标题字面完全相同时才复用**（`payload_sibling_translation` 要求 `title_src_hash` 相同）。
+  这里别抱期望：392 个同尺寸兄弟里标题逐字相同只有 **13** 条，真正能省下翻译的只有 **5** 条——
+  标题不同就不能抄，抄过去等于把别人的描述安到这一条上。
+- 历史数据：`scripts/dedupe_payload.py`（默认只看，`--apply` 才动文件）把同组封面合成硬链接。
+  本地实测 345 组、392 个兄弟、建成 **343** 个硬链接、回收 **17.6 MB**（封面平均 54KB，
+  省的主要是重复抓取和重复文件，不是几百 MB 的盘）。
+
+接口与界面：
+
+- `GET /api/duplicates/codes?limit=&q=` → `{summary:{codes,rows,payloads,same_file_rows}, items:[…]}`；
+  `same_file_rows = rows - payloads`，就是「同尺寸重复」的行数。
+- 设置页新增「重复番号」面板：一句话总览 + 前 8 个番号（几条种子 / 几份文件 / 总体积 / 最多做种）。
+
+**顺手修的一个交互 bug**：封面图是 `position:absolute; z-index:1`，而右下角的番号角标
+`.cover-code`、左上角的清晰度角标 `.cover-res` 都没有 `z-index`——被图片盖住了，
+鼠标点上去命中的是 `<img>`，`×N` 角标根本点不开。两个角标都补 `z-index:2` 后恢复正常。
+
+**这一批的工程底座**（同一批做完，与去重无关但都属于「项目架构」）：
+
+- 仓库从「没有版本控制」变成 git：首个提交 `5ce42d5`、tag `v2026.11.20d`（对应线上那版镜像），
+  以后每批一个 tag，回滚有据可依。
+- `scripts/ci.sh`：一条命令跑 pytest + `tsc --noEmit`（`--fast`）或再加 `npm run build`，
+  免得「改了后端忘了前端类型」。
+- 备份从「手工跑脚本」变成定时：`backup_loop` 每 30 分钟看一次，距上次超过 `db.backup_hours`
+  就调 `backup.run()` 并保留 `db.backup_keep` 份；`GET/POST /api/backup`、
+  `POST /api/backup/verify` 可以在页面上看列表、立刻备份、校验归档（`verify` 只接受备份目录里的文件名）。
+- 删掉 `t_fts` 这张空表（代码早就不用了，只剩 `torrents_fts` 在提供服务）。
+
+截图：`docs/screenshots/payload-versions.png`（版本分组）、`docs/screenshots/duplicates-panel.png`（重复番号面板）。

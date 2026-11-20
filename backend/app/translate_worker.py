@@ -102,6 +102,21 @@ async def _translate_pairs(pairs: list[tuple[str, str]]) -> None:
     pairs = [(h, t) for h, t in pairs if translator.worth_translating(t)]
     if not pairs:
         return
+
+    # 同一份文件、标题字面完全相同的兄弟行：译文可以照抄，不用再问上游。
+    # （标题不同的不能抄——那不是同一条描述，抄过去安错了。）
+    left: list[tuple[str, str]] = []
+    for infohash, title in pairs:
+        src_hash = repo.title_hash(title)
+        mate = repo.payload_sibling_translation(repo.payload_key_of(infohash), infohash, src_hash)
+        if mate:
+            repo.set_translation(infohash, mate, status="ok", src_hash=src_hash)
+            SKIPPED += 1
+        else:
+            left.append((infohash, title))
+    pairs = left
+    if not pairs:
+        return
     RUNS += 1
     titles = [t for _h, t in pairs]
     try:

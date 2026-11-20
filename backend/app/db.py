@@ -246,6 +246,10 @@ DEFAULTS: dict[str, Any] = {
     "qbit.max_active": 0,
     "qbit.global_dl_limit": 0,
     "db.retain_days": 0,
+    # 每天自动打包一份数据库+封面+图集，保留最近 N 份（0 = 关掉自动备份）
+    "db.backup_keep": 7,
+    "db.backup_hours": 24,
+    "db.last_backup": 0,
     "feed.url": config.DEFAULT_RSS,
     "feed.interval_sec": 600,
     "feed.max_items": 300,
@@ -371,7 +375,7 @@ def _setup_fts(conn: sqlite3.Connection) -> None:
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """轻量迁移：老库缺列就地补，并把番号回填出来。"""
-    from .numbering import parse_code
+    from .numbering import parse_code, payload_key as make_payload_key
 
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(torrents)")}
     if "code" not in cols:
@@ -382,6 +386,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE torrents ADD COLUMN tags TEXT")
     if "maker" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN maker TEXT")
+    if "payload_key" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN payload_key TEXT")
+    # 同一份文件的去重键（番号 + 体积桶），见 numbering.payload_key
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_payload ON torrents(payload_key)")
     if "samples" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN samples TEXT")
     if "meta_at" not in cols:
@@ -606,6 +614,26 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
             ("migration.clean_nyaa_site_rank", "1", int(time.time())),
         )
+
+    # 同一份文件只算一份：payload_key = 番号（或 infohash）+ 体积桶。
+    # 加列在 init_db 里就地完成，这里只回填一次。
+    if not conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.payload_key_v1'"
+    ).fetchone():
+        rows = conn.execute("SELECT infohash, code_key, size_bytes FROM torrents").fetchall()
+        payload = [
+            (make_payload_key(row["code_key"], row["infohash"], row["size_bytes"] or 0), row["infohash"])
+            for row in rows
+        ]
+        if payload:
+            conn.executemany("UPDATE torrents SET payload_key=? WHERE infohash=?", payload)
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.payload_key_v1", "1", int(time.time())),
+        )
+
+    # 早期版本建过一张空的分词表 t_fts，代码从来不读它，白占 schema。
+    conn.execute("DROP TABLE IF EXISTS t_fts")
 
 
 def init_db() -> None:

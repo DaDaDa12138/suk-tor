@@ -20,12 +20,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import config, db, repo, settings_store
+from . import backup, config, db, repo, settings_store
 
 logger = logging.getLogger(__name__)
 
 LAST_RUN: float = 0.0
 LAST_RESULT: dict[str, Any] | None = None
+LAST_BACKUP: dict[str, Any] | None = None
 
 
 def _dir_bytes(path: Path) -> int:
@@ -214,4 +215,79 @@ def status() -> dict[str, Any]:
         "last_run": int(LAST_RUN) if LAST_RUN else None,
         "last_result": LAST_RESULT,
         "retain_days": int(settings_store.get("db.retain_days") or 0),
+        "backup_keep": int(settings_store.get("db.backup_keep") or 0),
+        "backup_hours": int(settings_store.get("db.backup_hours") or 0),
+        "last_backup": int(settings_store.get("db.last_backup") or 0) or None,
+        "last_backup_result": LAST_BACKUP,
     }
+
+
+# ---- 备份 ----
+
+def backup_dir() -> Path:
+    return Path(config.DATA_DIR) / "backups"
+
+
+def backup_list(limit: int = 20) -> dict[str, Any]:
+    """列出现有备份包。按文件名排序（时间是固定格式，字典序=时间序）。"""
+    folder = backup_dir()
+    entries: list[dict[str, Any]] = []
+    if folder.is_dir():
+        for path in sorted(folder.glob("suk-*.tar.gz")):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            entries.append({
+                "name": path.name,
+                "bytes": stat.st_size,
+                "at": int(stat.st_mtime),
+            })
+    entries = entries[-limit:]
+    total = sum(e["bytes"] for e in entries)
+    return {
+        "dir": str(folder),
+        "items": list(reversed(entries)),
+        "count": len(entries),
+        "bytes": total,
+        "keep": int(settings_store.get("db.backup_keep") or 0),
+        "hours": int(settings_store.get("db.backup_hours") or 0),
+        "last_backup": int(settings_store.get("db.last_backup") or 0) or None,
+    }
+
+
+def run_backup(keep: int | None = None) -> dict[str, Any]:
+    """立刻打一份备份（手动触发和定时任务共用）。"""
+    global LAST_BACKUP
+    keep = int(settings_store.get("db.backup_keep") or 7) if keep is None else int(keep)
+    result = backup.run(out_dir=backup_dir(), keep=keep)
+    LAST_BACKUP = result
+    settings_store.set_many({"db.last_backup": int(time.time())})
+    return result
+
+
+def verify_backup(name: str) -> dict[str, Any]:
+    """校验一份备份能否解开、里面有多少种子（防「备份了但解不开」）。"""
+    folder = backup_dir().resolve()
+    target = (folder / name).resolve()
+    # 只允许校验备份目录下的包，别让一个 ../ 去读别的文件
+    if target.parent != folder:
+        raise ValueError("只接受备份目录里的文件名")
+    return backup.verify(target)
+
+
+async def backup_loop(interval: int = 1800) -> None:
+    """每半小时看一次，到了间隔就打一份备份。"""
+    while True:
+        try:
+            keep = int(settings_store.get("db.backup_keep") or 0)
+            hours = int(settings_store.get("db.backup_hours") or 0)
+            last = int(settings_store.get("db.last_backup") or 0)
+            if keep > 0 and hours > 0 and time.time() - last >= hours * 3600:
+                result = await asyncio.to_thread(run_backup, keep)
+                logger.info("backup: %s (%.1f MB)", result.get("path"), (result.get("bytes") or 0) / 1e6)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("backup loop failed: %s", exc)
+        await asyncio.sleep(interval)

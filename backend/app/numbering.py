@@ -103,3 +103,33 @@ def normalize_query(text: str) -> str | None:
     if len(key) < 5 or not re.search(r"[A-Z]", key) or not re.search(r"\d", key):
         return None
     return key
+
+# ---------------------------------------------------------------------------
+# 同一份文件：番号 + 体积
+# ---------------------------------------------------------------------------
+# 一个番号常有 4K / 1080p / 中字 / 无码破解 好几个版本，那些是不同版本，
+# 该各占一行；但同一个片被两个站（或同站不同人）重发，体积几乎一模一样，
+# 那其实是同一份文件。用「番号 + 体积桶」把它们认出来，避免重复抓封面、
+# 重复翻译、在「版本」弹窗里列成一堆看起来不同的选择。
+#
+# 桶宽取 max(64MB, 1%)：1% 容得下不同打包方式（多一个字幕文件）的差异，
+# 又不会把 4K(12GB) 和 1080p(5GB) 混成一个；下限 64MB 保证几百 MB 的短片
+# 不会因为 1% 太小而被拆开。
+
+PAYLOAD_MIN_BUCKET = 64 * 1024 * 1024
+PAYLOAD_TOLERANCE = 0.01
+
+
+def payload_bucket(size_bytes: int) -> int:
+    """体积分桶：同一桶视为同一份文件（容差 1%，最小 64MB）。"""
+    size = max(0, int(size_bytes or 0))
+    if size == 0:
+        return 0
+    width = max(PAYLOAD_MIN_BUCKET, int(size * PAYLOAD_TOLERANCE))
+    return size // width
+
+
+def payload_key(code_key: str | None, infohash: str, size_bytes: int) -> str:
+    """同一份文件的去重键；没有番号时退回 infohash（同 hash 必然同一份）。"""
+    ident = code_key or f"h:{infohash}"
+    return f"{ident}:{payload_bucket(size_bytes)}"

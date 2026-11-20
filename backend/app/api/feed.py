@@ -45,6 +45,10 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "cover_status": row.get("cover_status") or "pending",
         "code": row.get("code"),
         "code_key": row.get("code_key"),
+        # 同一份文件（同番号 + 同体积桶）的其它种子：详情页把它们收成「同尺寸 ×N」
+        "payload_key": row.get("payload_key"),
+        "payload_count": int(row.get("payload_count") or 1),
+        "sibling_infohashes": row.get("sibling_infohashes") or [],
         "variants": int(row.get("variants") or 0),
         "downloaded": bool(row.get("downloaded")),
         # added / exists = 在 qBittorrent 里；completed = 下完了；removed = 加过但后来删了

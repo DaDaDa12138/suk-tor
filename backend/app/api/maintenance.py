@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from .. import maintenance
 
@@ -23,3 +23,33 @@ async def run_now(body: dict[str, Any] | None = None) -> dict[str, Any]:
         vacuum=bool(body.get("vacuum", True)),
         dry_run=bool(body.get("dry_run", False)),
     )
+
+
+@router.get("/api/backup")
+async def list_backups() -> dict[str, Any]:
+    return maintenance.backup_list()
+
+
+@router.post("/api/backup")
+async def create_backup(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    body = body or {}
+    keep = body.get("keep")
+    try:
+        return maintenance.run_backup(None if keep is None else int(keep))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"写备份失败：{exc}") from exc
+
+
+@router.post("/api/backup/verify")
+async def verify_backup(body: dict[str, Any]) -> dict[str, Any]:
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="缺少备份文件名")
+    try:
+        return maintenance.verify_backup(name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"找不到备份：{name}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

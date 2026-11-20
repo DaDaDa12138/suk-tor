@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import os
 import re
+import shutil
 import time
+from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urljoin, urlparse
 
@@ -304,6 +307,49 @@ async def _best_image(urls: list[str], infohash: str) -> tuple[int, bytes, str] 
     return best
 
 
+
+
+def _copy_from_sibling(row: dict[str, Any]) -> bool:
+    """把同 payload 兄弟行的封面文件复制过来。成功返回 True。"""
+    src = repo.payload_sibling_cover(row.get("payload_key"), row["infohash"])
+    if not src:
+        return False
+    src_name = str(src.get("cover_path") or "")
+    if not src_name:
+        return False
+    # 库里存的是文件名；历史数据有绝对路径，这里同样只认封面目录里的
+    cover_dir = config.COVER_DIR
+    src_path = cover_dir / Path(src_name).name
+    dst_path = cover_dir / f"{row['infohash']}.webp"
+    if not src_path.exists() or src_path == dst_path:
+        return False
+    # 同一个文件的两个番号视图指向同一张图：优先硬链接，磁盘上只留一份数据块
+    # （删掉其中一个名字不会影响另一个）；跨文件系统时退回真复制。
+    try:
+        tmp = dst_path.with_suffix(".link")
+        tmp.unlink(missing_ok=True)
+        try:
+            os.link(src_path, tmp)
+            os.replace(tmp, dst_path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            shutil.copyfile(src_path, dst_path)
+    except OSError as exc:
+        logger.warning("link cover %s -> %s failed: %s", src_path, dst_path, exc)
+        return False
+    repo.set_cover(
+        row["infohash"],
+        url=str(src.get("cover_url") or ""),
+        path=dst_path.name,
+        status="ok",
+        width=int(src.get("cover_w") or 0),
+        height=int(src.get("cover_h") or 0),
+    )
+    return True
+
+
+
+
 async def process(infohash: str) -> str:
     if not settings_store.get("cover.enabled", True):
         return "disabled"
@@ -311,6 +357,11 @@ async def process(infohash: str) -> str:
     if not row:
         return "missing"
     if row["cover_status"] == "ok":
+        return "ok"
+
+    # 0) 同一份文件的另一个种子已经抓好封面：直接复制文件，一次请求都不发。
+    #    同一份片被两个站重发时封面本来就是同一张图。
+    if _copy_from_sibling(row):
         return "ok"
 
     # 1) 番号能对上 DMM 就直接取官方封面：一次请求、不用抓详情页，比描述里的图还准

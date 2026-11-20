@@ -602,6 +602,7 @@ button {
 }
 
 .cover-res {
+  z-index: 2;
   position: absolute;
   left: 8px;
   bottom: 8px;
@@ -1446,6 +1447,8 @@ button {
 
 /* 番号角标 + 同番号版本弹层 */
 .cover-code {
+  /* 封面图是 z-index:1 的绝对定位，角标不抬高就会被图片盖住、点不动 */
+  z-index: 2;
   position: absolute;
   right: 8px;
   bottom: 8px;
@@ -1492,6 +1495,33 @@ button {
 .version.current {
   border-color: rgba(255, 61, 127, 0.45);
   background: rgba(255, 61, 127, 0.06);
+}
+
+/* 同尺寸（同一份文件）的一组：主行 + 可展开的其它来源 */
+.version-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.version-group .version.mate {
+  margin-left: 18px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.version-more {
+  align-self: flex-start;
+  margin-left: 2px;
+  padding: 3px 8px;
+  border: 1px dashed var(--line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.version-more:hover,
+.version-more.open {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.28);
 }
 .version-main {
   flex: 1;
@@ -2477,4 +2507,19 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
 .cat-chip.add:hover {
   color: var(--text);
   border-color: rgba(255, 61, 127, .45);
+}
+
+/* 设置页「重复番号」：一行一个番号，左边番号右边份数 */
+.rule.dup-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+}
+.dup-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
 }
