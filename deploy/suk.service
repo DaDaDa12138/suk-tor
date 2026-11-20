@@ -1,0 +1,39 @@
+[Unit]
+Description=Suk - sukebei 种子库 + qBittorrent 一键下载
+Documentation=file:///opt/projects/suk/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=suk
+Group=suk
+WorkingDirectory=/opt/projects/suk
+Environment=SUK_DATA_DIR=/opt/projects/suk/data
+Environment=SUK_HOST=0.0.0.0
+Environment=SUK_PORT=8787
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Shanghai
+# 前端静态文件不存在时接口仍可用，但页面会 503，所以构建一次就够
+ExecStartPre=/opt/projects/suk/.venv/bin/python -c "import pathlib,sys; sys.exit(0 if pathlib.Path('frontend/dist/index.html').exists() else 1)"
+ExecStart=/opt/projects/suk/.venv/bin/python -m uvicorn app.main:app --app-dir backend --host ${SUK_HOST} --port ${SUK_PORT}
+Restart=always
+RestartSec=3
+# 日志也写 data/logs/suk.log，这里只兜底
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=suk
+
+# 加固：只允许写自己的数据目录
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/projects/suk/data
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

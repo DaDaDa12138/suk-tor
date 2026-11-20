@@ -1,0 +1,31 @@
+services:
+  suk:
+    build: .
+    image: nick404/suk:2026-11-20d
+    container_name: suk
+    restart: unless-stopped
+    init: true                 # 让 tini 当 1 号进程，uvicorn 能正常收到 SIGTERM
+    stop_grace_period: 20s
+    ports:
+      - "8787:8787"
+    environment:
+      # qBittorrent 若跑在宿主机上，容器里用 host.docker.internal（Linux 需下面 extra_hosts）
+      SUK_DATA_DIR: /data
+      TZ: Asia/Shanghai
+      # 本机只做开发/测试：不跑 RSS 轮询、封面、翻译等后台循环，避免和远端生产重复抓取
+      SUK_WORKERS: "0"
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:                   # 不给日志设上限，长期跑会把宿主机磁盘写满
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

@@ -1,0 +1,368 @@
+export type SourceKind = "nyaa" | "knaben" | "apibay" | "javdb" | "rss";
+
+export type Source = {
+  id: number;
+  name: string;
+  url: string;
+  kind?: SourceKind;
+  params?: Record<string, unknown>;
+  enabled: boolean;
+  default_category: string | null;
+  last_run: number | null;
+  last_count: number | null;
+  last_error: string | null;
+  count?: number;
+};
+
+export type DownloadStatus = "added" | "exists" | "completed" | "removed";
+
+export type Torrent = {
+  infohash: string;
+  title: string;
+  /** 机器翻译的中文标题；null = 还没翻或不需要翻 */
+  title_zh?: string | null;
+  title_zh_status?: "pending" | "ok" | "skip" | "failed" | "giveup" | string;
+  view_url: string;
+  size_bytes: number;
+  seeders: number;
+  leechers: number;
+  completed: number;
+  published_at: number;
+  /** 我们第一次见到这条种子的时间（JavDB 会新收录很老的片，用它算「收录多久前」） */
+  first_seen?: number;
+  site_rank?: number | null;
+  site_rank_at?: number | null;
+  /** 站点列表上写的发售日（JavDB 只有日期）；nyaa 那边 published_at 是上传时刻 */
+  site_release_at?: number | null;
+  /** 来源类型：nyaa / knaben / apibay / javdb / rss */
+  source_kind?: string | null;
+  category_id: string | null;
+  category_name: string | null;
+  code?: string | null;
+  code_key?: string | null;
+  variants?: number;
+  trusted: boolean;
+  cover: string | null;
+  cover_status: "pending" | "ok" | "missing" | string;
+  downloaded: boolean;
+  /** added/exists = 在 qBittorrent 里；completed = 下完；removed = 加过但后来删了 */
+  download_status?: DownloadStatus | null;
+  download_finished_at?: number | null;
+  /** 同一番号的其它版本下过（4K 下过，720p 也算） */
+  code_downloaded?: boolean;
+  viewed?: boolean;
+  cover_w?: number | null;
+  cover_h?: number | null;
+  source_id?: number | null;
+};
+
+export type Category = {
+  id: string;
+  name: string;
+  parent: string | null;
+  depth: number;
+  label: string;
+  count: number;
+};
+
+export type FilterOption = { id: string; name: string };
+
+export type CategoryList = {
+  categories: Category[];
+  filters: FilterOption[];
+  base: string;
+  counts: Record<string, number>;
+};
+
+export type GalleryImage = { path: string; w: number; h: number };
+
+export type TorrentDetail = Torrent & {
+  desc_text: string;
+  files: { name: string; size: string }[];
+  magnet: string | null;
+  submitter: string | null;
+  torrent_url: string | null;
+  images?: GalleryImage[];
+  samples?: string[];
+  gallery_status?: "idle" | "pending" | "ok" | "empty" | "error" | "disabled";
+};
+
+export type CodeVersions = {
+  code: string;
+  code_key: string;
+  items: Torrent[];
+};
+
+export type FeedResponse = {
+  items: Torrent[];
+  total: number;
+  page: number;
+  pages: number;
+  /** 下一页的游标（无限滚动用）；空串表示到底了 */
+  next_cursor?: string;
+};
+
+export type DownloadItem = {
+  tracked?: boolean;
+  infohash: string;
+  name?: string;
+  state?: string;
+  progress?: number;
+  size?: number;
+  downloaded?: number;
+  dlspeed?: number;
+  upspeed?: number;
+  eta?: number;
+  num_seeds?: number;
+  num_leechs?: number;
+  save_path?: string;
+  category?: string;
+  dl_limit?: number;
+};
+
+export type DownloadsResponse = {
+  ok: boolean;
+  error?: string;
+  items: DownloadItem[];
+};
+
+export type Health = {
+  workers?: boolean;
+  ok: boolean;
+  db: { total: number; with_cover: number; pending_cover: number; newest: number };
+  feed: {
+    source: string;
+    last_run: number;
+    last_ok: number | null;
+    last_error: string | null;
+    item_count: number;
+  } | null;
+  worker?: {
+    feed: {
+      alive: boolean;
+      tick_age: number | null;
+      last_run: number | null;
+      runs: number;
+      fails: number;
+      error: string | null;
+    };
+    covers: { alive: boolean; tick_age: number | null; queued: number; done: number; failed: number };
+    interval_sec: number;
+  };
+};
+
+export type ProbeResult = {
+  auth?: "api_key" | "password";
+  ok: boolean;
+  version?: string;
+  webapi?: string;
+  free_space?: number | null;
+  latency_ms?: number;
+  url?: string;
+  categories?: string[];
+  save_path?: string | null;
+  error?: string;
+  categories_error?: string;
+};
+
+export type MaintenanceStats = {
+  rows: number;
+  with_cover: number;
+  oldest: number | null;
+  db_bytes: number;
+  cover_bytes: number;
+  cover_files: number;
+  gallery_bytes: number;
+  gallery_files: number;
+  log_bytes: number;
+  log_files: number;
+  data_bytes: number;
+  data_path: string;
+  retain_days: number;
+  last_run: number | null;
+  last_result: {
+    deleted?: number;
+    candidates?: number;
+    removed_files?: number;
+    freed_bytes?: number;
+    vacuumed?: boolean;
+    skipped?: string;
+    dry_run?: boolean;
+  } | null;
+};
+
+export type MaintenanceResult = {
+  ok: boolean;
+  dry_run?: boolean;
+  retain_days: number;
+  deleted: number;
+  candidates: number;
+  removed_files: number;
+  freed_bytes: number;
+  vacuumed: boolean;
+  db_bytes: number;
+  skipped?: string;
+};
+
+export type SettingsMap = Record<string, unknown>;
+
+export type Rule = {
+  id: number;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  pattern: string;
+  exclude: string;
+  min_size: number;
+  max_size: number;
+  min_seeders: number;
+  category: string;
+  savepath: string;
+  tags: string;
+  start_paused: boolean | null;
+  dry_run: boolean;
+  max_per_run: number;
+  created_at?: number;
+  last_match?: number | null;
+};
+
+export type RuleHit = {
+  id: number;
+  rule_id: number;
+  rule_name?: string | null;
+  infohash: string;
+  title: string;
+  action: string;
+  detail: string;
+  created_at: number;
+};
+
+export type RulePreview = {
+  matched: number;
+  scanned: number;
+  sample: {
+    infohash: string;
+    title: string;
+    size_bytes: number;
+    seeders: number;
+    code_key: string | null;
+  }[];
+};
+
+export type AuthStatus = {
+  required: boolean;
+  authenticated: boolean;
+  username: string;
+  user: string | null;
+  has_password: boolean;
+};
+
+export type SourcePreset = {
+  key: string;
+  name: string;
+  kind: SourceKind;
+  url: string;
+  params: Record<string, unknown>;
+  note: string;
+};
+
+export type SourcePresets = {
+  items: SourcePreset[];
+  kinds: { key: SourceKind; label: string }[];
+};
+
+export interface JavdbStatus {
+  username: string;
+  cookie_set: boolean;
+  cookie_at: number;
+  cookie_age: number | null;
+  ocr_ready: boolean;
+  banned?: boolean;
+  banned_at?: number;
+  last: { at: number; ok: boolean; error: string; attempts: number };
+}
+
+export type Facet = { tag?: string; key?: string; label?: string; maker?: string; count: number };
+export type JavdbFacets = { categories: Facet[]; tags: Facet[]; makers: Facet[] };
+
+export type TranslateStatus = {
+  enabled: boolean;
+  provider: "oneshot" | "deeplx" | "off" | string;
+  provider_label: string;
+  endpoint: string;
+  target: string;
+  batch: number;
+  delay: number;
+  done: number;
+  pending: number;
+  skip: number;
+  failed: number;
+  giveup: number;
+  fallback: string[];
+  fallback_label?: string[];
+  cooling?: { provider: string; seconds: number }[];
+  paused: boolean;
+  paused_until: number;
+  fails: number;
+  last: { at?: number; ok?: boolean; error?: string; count?: number; ms?: number };
+};
+
+export type TranslateWorker = {
+  alive: boolean;
+  tick_age: number | null;
+  queued: number;
+  runs: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  error: string;
+  paused: boolean;
+};
+
+export type TranslateRecent = {
+  infohash: string;
+  title: string;
+  title_zh: string | null;
+  title_zh_status: string;
+  title_zh_at: number;
+};
+
+export type TranslateInfo = {
+  status: TranslateStatus;
+  worker: TranslateWorker;
+  recent: TranslateRecent[];
+  sample: string;
+  providers: { key: string; label: string }[];
+  targets: { key: string; label: string }[];
+};
+
+export type DownloadedCode = {
+  code_key: string;
+  code: string;
+  title?: string | null;
+  infohash?: string | null;
+  status: string;
+  blocked: number;
+  times: number;
+  first_at?: number | null;
+  last_at?: number | null;
+  finished_at?: number | null;
+  note?: string | null;
+};
+
+export type DownloadedCodeList = {
+  items: DownloadedCode[];
+  total: number;
+  page: number;
+  pages: number;
+  blocked: number;
+};
+
+export type IngestSkip = {
+  code_key: string;
+  code?: string | null;
+  title?: string | null;
+  infohash?: string | null;
+  source_name?: string | null;
+  seen_at: number;
+};

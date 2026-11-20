@@ -1,0 +1,10 @@
+fastapi==0.162.0
+uvicorn==0.54.0
+httpx==0.28.1
+selectolax==1.0.2
+pillow==13.0.0
+cryptography==50.0.2
+# JavDB 登录要过 5 位字母的图形验证码：ddddocr 的 onnx 模型 + onnxruntime
+# ddddocr 本体在 Dockerfile 里用 --no-deps 装（它声明的 opencv 我们根本用不到，省 70MB）
+onnxruntime==1.31.1
+numpy==2.5.4

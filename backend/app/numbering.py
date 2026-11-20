@@ -1,0 +1,105 @@
+"""从标题里抽番号（作品编号）。
+
+sukebei 的标题是自由文本，同一部片可能写成 `FC2-PPV-5004007`、`FC2PPV 5004007`、
+`[FHD] SIRO-5715`、`300MIUM-1451`。这里统一抽出两类值：
+
+- ``code``     展示用，分隔符归一成 ``-``（`FC2-PPV-5004007` / `SIRO-5715`）
+- ``code_key`` 搜索/聚合用，只保留大写字母数字（`FC2PPV5004007` / `SIRO5715`）
+
+覆盖的常见形态（按优先级从高到低匹配，命中即返回）：
+
+1. FC2：``FC2-PPV-1234567`` / ``FC2PPV1234567`` / ``FC2 PPV 1234567``
+2. 数字+字母：``300MIUM-1451`` / ``300MIUM1451``（三位厂牌数字 + 字母 + 序号）
+3. 字母+数字：``SIRO-5715`` / ``IPX-123`` / ``SSIS-001``
+4. 日期式：``110726-001-CARIB``（6 位日期 + 序号 + 可选厂牌，Caribbeancom 一类）。
+   厂牌后缀必须一起进 key —— 同一天的 ``110726-001-CARIB`` 和 ``110726_001-1PON``
+   是两家厂牌的两部不同作品，只按日期聚合会把它们错并成「同番号多版本」。
+"""
+
+from __future__ import annotations
+
+import re
+
+_FC2 = re.compile(r"FC2[\s_-]*PPV[\s_-]*(\d{5,8})", re.I)
+# JavDB 的 FC2 页把番号写成 `FC2-5009781`（没有 PPV 三个字）。key 必须和
+# `normalize_query("FC2-5009781")` 一致（都是 FC25009781），否则站点的位次/分类
+# 写进 site_codes 后，跟 torrents.code_key 对不上，详情里就退回 nyaa 的分类。
+_FC2_SHORT = re.compile(r"(?<![A-Z0-9])FC2[\s_-]?(\d{6,8})(?![0-9])", re.I)
+# 厂牌字母必须大写（标题里的番号几乎都是大写），否则 `some video 60fps` 会被误判成 VIDEO-60
+_DIGIT_PREFIX = re.compile(r"(?<![0-9A-Z])(\d{3})[\s_-]*([A-Z]{2,6})[\s_-]*(\d{3,5})(?![0-9])")
+_LETTER_PREFIX = re.compile(r"(?<![A-Z0-9])([A-Z]{2,6})[-_](\d{2,5})(?![0-9])")
+_DATE_PREFIX = re.compile(
+    r"(?<!\d)(\d{6})[-_](\d{2,3})(?:[-_](?=[A-Z0-9]*[A-Z])([A-Z0-9]{2,7}))?(?!\d)"
+)
+# 日期式番号后面的「厂牌」也可能是画质标签（1080P / 4K），这类不算厂牌
+_QUALITY_SUFFIX = re.compile(r"^\d{3,4}[PIK]$")
+
+# 这些是标题里的画质/格式词，别被 `[A-Z]{2,6}-\d+` 误当成番号
+_BLOCKLIST = {
+    "FHD", "HD", "UHD", "SD", "MP4", "AVI", "MKV", "WMV", "HEVC", "H264", "H265",
+    "X264", "X265", "AVC", "AAC", "AC3", "WEB", "WEBRIP", "BLURAY", "DVD", "ISO",
+    "PART", "DISC", "CD", "VOL", "EP", "SP", "PV",
+}
+
+
+def _clean(text: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", text.upper())
+
+
+def parse_code(title: str) -> tuple[str, str] | None:
+    """返回 (展示用番号, 搜索用 key)；抽不到返回 None。"""
+    if not title:
+        return None
+
+    match = _FC2.search(title)
+    if match:
+        # key 统一成 FC2<数字>：站点的 FC2 页写作 `FC2-5009781`（没有 PPV），
+        # 同一个作品两种写法必须落到同一个 key，否则站点的位次/分类挂不上去，
+        # 首页折叠也会把同一部片算成两条
+        display = f"FC2-PPV-{match.group(1)}"
+        return display, f"FC2{match.group(1)}"
+
+    match = _FC2_SHORT.search(title)
+    if match:
+        display = f"FC2-{match.group(1)}"
+        return display, f"FC2{match.group(1)}"
+
+    match = _DIGIT_PREFIX.search(title)
+    if match:
+        display = f"{match.group(1)}{match.group(2).upper()}-{match.group(3)}"
+        return display, _clean(display)
+
+    for match in _LETTER_PREFIX.finditer(title):
+        prefix = match.group(1).upper()
+        if prefix in _BLOCKLIST:
+            continue
+        # `4K`/`8K` 之类不会走到这里（必须有短横线/下划线），但仍兜一层
+        display = f"{prefix}-{match.group(2)}"
+        return display, _clean(display)
+
+    match = _DATE_PREFIX.search(title)
+    if match:
+        studio = match.group(3)
+        if studio and (studio in _BLOCKLIST or _QUALITY_SUFFIX.match(studio)):
+            studio = None
+        display = f"{match.group(1)}-{match.group(2)}" + (f"-{studio}" if studio else "")
+        return display, _clean(display)
+
+    return None
+
+
+def normalize_query(text: str) -> str | None:
+    """把用户输入的番号归一成 code_key；不像番号就返回 None。"""
+    if not text:
+        return None
+    raw = text.strip()
+    if not re.fullmatch(r"[A-Za-z0-9 _-]{4,24}", raw):
+        return None
+    key = _clean(raw)
+    # FC2 有两种写法（FC2-PPV-5004007 / FC2-5004007），key 都归一成 FC2<数字>
+    if key.startswith("FC2PPV") and key[6:].isdigit():
+        key = "FC2" + key[6:]
+    # 至少同时含字母和数字，避免把普通英文单词当番号
+    if len(key) < 5 or not re.search(r"[A-Z]", key) or not re.search(r"\d", key):
+        return None
+    return key

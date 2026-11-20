@@ -1,0 +1,468 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, asset } from "../api";
+import { bytes, dateOnly, dateTime } from "../format";
+import type { GalleryImage, Torrent, TorrentDetail } from "../types";
+import { Modal, Spinner, useToast } from "../ui";
+
+export function DetailModal({
+  item,
+  blur,
+  busy,
+  onClose,
+  onDownload,
+  onPrev,
+  onNext,
+  index = 0,
+  total = 1,
+  onViewed,
+}: {
+  item: Torrent;
+  blur: boolean;
+  busy: boolean;
+  onClose: () => void;
+  onDownload: (item: Torrent) => void | Promise<unknown>;
+  onPrev?: () => void;
+  onNext?: () => void;
+  index?: number;
+  total?: number;
+  onViewed?: (infohash: string) => void;
+}) {
+  const toast = useToast();
+  const [detail, setDetail] = useState<TorrentDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [showCover, setShowCover] = useState(!blur);
+  const [images, setImages] = useState<GalleryImage[]>([]);
+  const [galleryStatus, setGalleryStatus] = useState<string>("idle");
+  const [galleryTries, setGalleryTries] = useState(0);
+  const [zoom, setZoom] = useState<number | null>(null);
+  // 弹窗里的按钮点完要立刻变「已添加」，不必等列表重新拉一遍
+  const [sent, setSent] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const galleryKicked = useRef(false);
+  const viewedCb = useRef(onViewed);
+  viewedCb.current = onViewed;
+
+  const titleZh = detail?.title_zh ?? item.title_zh ?? null;
+  const titleSrc = detail?.title ?? item.title;
+
+  const translateTitle = async () => {
+    setTranslating(true);
+    try {
+      const out = await api.translateOne(item.infohash);
+      if (out.ok && out.title_zh) {
+        setDetail((prev) => (prev ? { ...prev, title_zh: out.title_zh, title_zh_status: "ok" } : prev));
+        toast("ok", "标题已翻译");
+      } else {
+        toast("err", out.error ?? "这条标题不需要翻译");
+      }
+    } catch (err) {
+      toast("err", (err as Error).message);
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  // 点开即算「已浏览」，下次可以按这个隐藏
+  useEffect(() => {
+    api
+      .markViewed(item.infohash)
+      .then(() => viewedCb.current?.(item.infohash))
+      .catch(() => undefined);
+  }, [item.infohash]);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    api
+      .torrent(item.infohash)
+      .then((data) => {
+        if (!alive) return;
+        setDetail(data);
+        setImages(data.images ?? []);
+        setGalleryStatus(data.gallery_status ?? "idle");
+      })
+      .catch((err: Error) => {
+        if (alive) setError(err.message);
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [item.infohash]);
+
+  // 详情到齐后把图集入队；worker 抓完靠下面的轮询拿结果
+  useEffect(() => {
+    if (!detail || galleryKicked.current) return;
+    galleryKicked.current = true;
+    if ((detail.images?.length ?? 0) > 0) return;
+    api.buildGallery(item.infohash).catch(() => undefined);
+  }, [detail, item.infohash]);
+
+  useEffect(() => {
+    if (images.length > 0) return;
+    if (!["idle", "pending"].includes(galleryStatus)) return;
+    if (galleryTries >= 24) return;
+    const timer = window.setTimeout(() => {
+      api
+        .torrent(item.infohash)
+        .then((data) => {
+          setImages(data.images ?? []);
+          setGalleryStatus(data.gallery_status ?? "idle");
+          setGalleryTries((n) => n + 1);
+        })
+        .catch(() => setGalleryTries((n) => n + 1));
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [galleryStatus, galleryTries, images.length, item.infohash]);
+
+  const rebuild = useCallback(async () => {
+    setGalleryTries(0);
+    setGalleryStatus("pending");
+    try {
+      await api.buildGallery(item.infohash, true);
+    } catch {
+      setGalleryStatus("error");
+    }
+  }, [item.infohash]);
+
+  // 弹窗里左右键切换上一条/下一条（灯箱打开时由上面那段接管）
+  useEffect(() => {
+    if (zoom !== null || total <= 1) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "ArrowRight" && onNext) onNext();
+      else if (event.key === "ArrowLeft" && onPrev) onPrev();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [zoom, total, onPrev, onNext]);
+
+  // 灯箱打开时拦掉 Esc，避免连弹窗一起关掉
+  // 翻上/下一条后把内容滚回顶部：导航条位置不变，用户不用去找
+  useEffect(() => {
+    document.querySelector(".modal-fixed .modal-body")?.scrollTo({ top: 0 });
+  }, [item.infohash]);
+
+  // 手机上左右滑动翻上一条/下一条（灯箱打开时交给灯箱处理）
+  useEffect(() => {
+    if (zoom !== null || total <= 1) return;
+    let startX = 0;
+    let startY = 0;
+    let startAt = 0;
+    const onStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) return;
+      startX = event.touches[0].clientX;
+      startY = event.touches[0].clientY;
+      startAt = Date.now();
+    };
+    const onEnd = (event: TouchEvent) => {
+      if (!event.changedTouches.length) return;
+      if (Date.now() - startAt > 700) return; // 慢慢拖动是在滚页面，不算滑动
+      const dx = event.changedTouches[0].clientX - startX;
+      const dy = event.changedTouches[0].clientY - startY;
+      if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+      if (dx < 0) onNext?.();
+      else onPrev?.();
+    };
+    document.addEventListener("touchstart", onStart, { passive: true });
+    document.addEventListener("touchend", onEnd, { passive: true });
+    return () => {
+      document.removeEventListener("touchstart", onStart);
+      document.removeEventListener("touchend", onEnd);
+    };
+  }, [zoom, total, onPrev, onNext]);
+
+  useEffect(() => {
+    if (zoom === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setZoom(null);
+      } else if (event.key === "ArrowRight") {
+        setZoom((i) => (i === null ? i : (i + 1) % images.length));
+      } else if (event.key === "ArrowLeft") {
+        setZoom((i) => (i === null ? i : (i - 1 + images.length) % images.length));
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [zoom, images.length]);
+
+  const magnet = detail?.magnet ?? null;
+
+  const copy = async () => {
+    if (!magnet) return;
+    try {
+      await navigator.clipboard.writeText(magnet);
+      toast("ok", "磁力链接已复制");
+    } catch {
+      toast("err", "复制失败，请手动选择");
+    }
+  };
+
+  return (
+    <Modal
+      title={titleZh || titleSrc}
+      subtitle={titleZh ? titleSrc : item.category_name ?? ""}
+      onClose={onClose}
+      wide
+      fixed
+    >
+      <div className="detail">
+        {total > 1 ? (
+          <div className="detail-nav">
+            <button className="ghost-btn small" onClick={onPrev} disabled={!onPrev}>
+              ‹ 上一条
+            </button>
+            <span className="detail-nav-count">{index + 1} / {total}</span>
+            <button className="ghost-btn small" onClick={onNext} disabled={!onNext}>
+              下一条 ›
+            </button>
+          </div>
+        ) : null}
+        <div className="detail-cover">
+          {item.cover ? (
+            <div className="detail-cover-box" onClick={() => setShowCover((v) => !v)}>
+              <img
+                src={asset(item.cover)}
+                alt=""
+                className={blur && !showCover ? "blurred" : ""}
+              />
+              {blur ? (
+                <span className="reveal reveal-static">{showCover ? "隐藏" : "点击显示"}</span>
+              ) : null}
+            </div>
+          ) : (
+            <div className="cover-empty big">
+              {item.cover_status === "pending" ? "封面抓取中…" : "无封面"}
+            </div>
+          )}
+
+          {item.code_downloaded && !item.downloaded ? (
+            <p className="sibling-hint">
+              ⚠ 同番号 {item.code || ""} 的其它版本已经下载过，确认需要再下一份？
+            </p>
+          ) : null}
+
+          <div className="detail-actions">
+            <button className="ghost-btn" disabled={translating} onClick={() => void translateTitle()}>
+              {translating ? "翻译中…" : titleZh ? "重新翻译标题" : "翻译标题"}
+            </button>
+            <button
+              className={`primary-btn wide${item.downloaded ? " is-done" : ""}`}
+              disabled={busy}
+              onClick={() => {
+                void Promise.resolve(onDownload(detail ?? item)).then((out) => {
+                  if (out !== false) setSent(true);
+                });
+              }}
+            >
+              {busy
+                ? "添加中…"
+                : sent
+                  ? "✓ 已发送到 qBittorrent"
+                  : item.download_status === "completed"
+                  ? "✓ 已下载（点一下再发一次）"
+                  : item.download_status === "removed"
+                    ? "再次发送到 qBittorrent"
+                    : item.downloaded
+                      ? "✓ 已在 qBittorrent 里"
+                      : item.code_downloaded
+                        ? "仍要发送（同番号已下过）"
+                        : "发送到 qBittorrent"}
+            </button>
+            <button className="ghost-btn wide" onClick={copy} disabled={!magnet}>
+              复制磁力链接
+            </button>
+            <a className="ghost-btn wide center" href={item.view_url} target="_blank" rel="noreferrer">
+              打开原页面
+            </a>
+          </div>
+        </div>
+
+        <div className="detail-main">
+          <dl className="stats">
+            <div>
+              <dt>大小</dt>
+              <dd>{bytes(item.size_bytes)}</dd>
+            </div>
+            <div>
+              <dt>做种</dt>
+              <dd className="up">{item.seeders}</dd>
+            </div>
+            <div>
+              <dt>下载</dt>
+              <dd className="down">{item.leechers}</dd>
+            </div>
+            <div>
+              <dt>完成</dt>
+              <dd>{item.completed}</dd>
+            </div>
+            <div>
+              <dt>{item.site_release_at ? "发售" : "发布"}</dt>
+              <dd title={item.site_release_at ? "站点列表上写的发售日（只有日期）" : "种子发布时间"}>
+                {item.site_release_at ? dateOnly(item.site_release_at) : dateTime(item.published_at)}
+              </dd>
+            </div>
+            {item.site_release_at && Math.abs(item.site_release_at - item.published_at) > 3600 ? (
+              <div>
+                <dt>种子发布</dt>
+                <dd title="这条种子（nyaa 等）实际上传的时间，跟站点写的发售日不是一回事">
+                  {dateTime(item.published_at)}
+                </dd>
+              </div>
+            ) : null}
+            {(detail?.first_seen ?? item.first_seen ?? 0) - (detail?.published_at ?? item.published_at) > 86400 ? (
+              <div>
+                <dt>收录</dt>
+                <dd>{dateTime(detail?.first_seen ?? item.first_seen ?? 0)}</dd>
+              </div>
+            ) : null}
+            {item.site_rank_at ? (
+              <div>
+                <dt>站点</dt>
+                <dd>
+                  第 {(item.site_rank ?? 0) + 1} 位 · 更新 {dateTime(item.site_rank_at)}
+                </dd>
+              </div>
+            ) : null}
+            <div>
+              <dt>发布者</dt>
+              <dd>{detail?.submitter ?? "—"}</dd>
+            </div>
+            <div>
+              <dt>分类</dt>
+              <dd title={item.category_id ?? ""}>{item.category_name ?? "—"}</dd>
+            </div>
+          </dl>
+
+          <div className="hash-row">
+            <code>{item.infohash}</code>
+          </div>
+
+          {loading ? <Spinner label="读取详情…" /> : null}
+          {error ? <p className="error">{error}</p> : null}
+
+          {detail?.files?.length ? (
+            <section>
+              <h4>文件列表 · {detail.files.length}</h4>
+              <ul className="file-list">
+                {detail.files.map((file, index) => (
+                  <li key={`${file.name}-${index}`}>
+                    <span className="file-name">{file.name}</span>
+                    <span className="muted small">{file.size}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+
+          <section>
+            <h4>
+              图集
+              {images.length ? <span className="muted small"> · {images.length} 张</span> : null}
+              <button className="link-btn" onClick={rebuild} disabled={galleryStatus === "pending"}>
+                {galleryStatus === "pending" ? "抓取中…" : "重新抓取"}
+              </button>
+            </h4>
+            {images.length ? (
+              <div className="gallery">
+                {images.map((img, index) => (
+                  <button
+                    key={img.path}
+                    className="gallery-item"
+                    onClick={() => setZoom(index)}
+                    title={`查看第 ${index + 1} 张`}
+                  >
+                    <img src={asset(img.path)} alt="" loading="lazy" />
+                  </button>
+                ))}
+              </div>
+            ) : detail?.samples?.length ? (
+              <>
+                <div className="gallery">
+                  {detail.samples.map((src) => (
+                    <a
+                      key={src}
+                      className="gallery-item"
+                      href={src}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="查看原图"
+                    >
+                      <img src={src} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                    </a>
+                  ))}
+                </div>
+                <p className="muted small gallery-empty">剧照来自 JavDB，正在转存到本地…</p>
+              </>
+            ) : (
+              <p className="muted small gallery-empty">
+                {galleryTries >= 24 && (galleryStatus === "pending" || galleryStatus === "idle")
+                  ? "抓取超时了，可点「重新抓取」再试一次"
+                  : galleryStatus === "pending" || galleryStatus === "idle"
+                    ? "正在从描述里抓图…（每张图都要先解一次看图页，稍等几秒）"
+                    : galleryStatus === "disabled"
+                    ? "图集已在设置里关闭"
+                    : galleryStatus === "empty"
+                      ? "这个种子描述里没有图片"
+                      : galleryStatus === "error"
+                        ? "抓取失败，可点「重新抓取」"
+                        : "暂无图片"}
+              </p>
+            )}
+          </section>
+
+          {detail?.desc_text ? (
+            <section>
+              <h4>简介</h4>
+              <pre className="desc">{detail.desc_text}</pre>
+            </section>
+          ) : null}
+        </div>
+      </div>
+
+      {zoom !== null && images[zoom] ? (
+        <div className="lightbox" onMouseDown={() => setZoom(null)}>
+          <img
+            src={asset(images[zoom].path)}
+            alt=""
+            onMouseDown={(event) => event.stopPropagation()}
+          />
+          <button className="lightbox-close" onClick={() => setZoom(null)} aria-label="关闭">
+            ✕
+          </button>
+          {images.length > 1 ? (
+            <>
+              <button
+                className="lightbox-nav prev"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setZoom((i) => (i === null ? i : (i - 1 + images.length) % images.length));
+                }}
+                aria-label="上一张"
+              >
+                ‹
+              </button>
+              <button
+                className="lightbox-nav next"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setZoom((i) => (i === null ? i : (i + 1) % images.length));
+                }}
+                aria-label="下一张"
+              >
+                ›
+              </button>
+              <span className="lightbox-count">
+                {zoom + 1} / {images.length}
+              </span>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+    </Modal>
+  );
+}

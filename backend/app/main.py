@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+import logging.handlers
+from contextlib import asynccontextmanager
+from typing import Any, Awaitable, Callable
+
+from fastapi import FastAPI, Request
+from starlette.middleware.gzip import GZipMiddleware
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+)
+from fastapi.staticfiles import StaticFiles
+
+from . import (auth, config, covers, db, feed, gallery, javdb_auth, maintenance, metrics, net, notify,
+               observability, peers, qbit, repo, settings_store, sources, translate_worker, translator,
+               videofilter)
+from .api import auth as auth_api
+from .api import javdb as javdb_api
+from .api import categories as categories_api
+from .api import codes as codes_api
+from .api import downloads as downloads_api
+from .api import feed as feed_api
+from .api import maintenance as maintenance_api
+from .api import rules as rules_api
+from .api import settings as settings_api
+from .api import sources as sources_api
+from .api import translate as translate_api
+
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+logger = logging.getLogger("suk")
+
+
+def setup_logging() -> None:
+    """uvicorn 的 dictConfig 会 disable 已有 logger，所以在 lifespan 里重建一次。
+
+    同时落一份文件（data/logs/suk.log，2MB × 3 轮转），后台任务出问题时才有据可查。
+    """
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=True)
+    root = logging.getLogger()
+    target = str(config.LOG_DIR / "suk.log")
+    if not any(getattr(h, "baseFilename", "") == target for h in root.handlers):
+        handler = logging.handlers.RotatingFileHandler(
+            target, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        root.addHandler(handler)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    for name in ("suk", "app", "app.feed", "app.covers"):
+        logging.getLogger(name).disabled = False
+        logging.getLogger(name).propagate = True
+
+
+async def _supervise(
+    name: str, factory: Callable[[], Awaitable[None]], initial_backoff: float = 5.0
+) -> None:
+    """Restart a background loop if it ever exits or raises."""
+    backoff = initial_backoff
+    while True:
+        try:
+            await factory()
+            logger.warning("background task %s exited, restarting in %.0fs", name, backoff)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - supervisor must survive anything
+            logger.exception("background task %s crashed, restarting in %.0fs", name, backoff)
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 60.0)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    config.ensure_dirs()
+    setup_logging()
+    db.init_db()
+    auth.ensure_defaults()
+    sources.seed_default()
+    gallery.reset_pending()
+    # 站点视图的分类（有碼/無碼）在 site_codes 里；老行没写过的，启动时按来源 scope 补齐
+    try:
+        repo.sync_site_categories()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("site category sync skipped: %s", exc)
+    # 老版本把 JavDB Cookie 复制进源里；这份旧 Cookie 会盖住全局 Cookie，导致抓取 0 条
+    try:
+        javdb_auth.apply_to_sources("")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("javdb source cookie cleanup skipped: %s", exc)
+    tasks = []
+    if config.WORKERS:
+        covers.enqueue_many(repo.pending_covers(500))
+        # 重启后把待翻译的条目重新排一遍：队列是内存里的，重启就空了
+        try:
+            translate_worker.enqueue_all(5000)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("translate enqueue skipped: %s", exc)
+        tasks = [
+            asyncio.create_task(_supervise("feed-loop", feed.loop), name="feed-loop"),
+            asyncio.create_task(_supervise("cover-worker", covers.worker_loop), name="cover-worker"),
+            asyncio.create_task(_supervise("gallery-worker", gallery.worker_loop), name="gallery-worker"),
+            asyncio.create_task(_supervise("done-watcher", notify.watcher_loop), name="done-watcher"),
+            asyncio.create_task(_supervise("peers", peers.loop), name="peers"),
+            asyncio.create_task(_supervise("javdb-auth", javdb_auth.loop), name="javdb-auth"),
+            asyncio.create_task(_supervise("video-filter", videofilter.filter_loop), name="video-filter"),
+            asyncio.create_task(_supervise("maintenance", maintenance.daily_loop), name="maintenance"),
+            asyncio.create_task(_supervise("translate-worker", translate_worker.worker_loop),
+                                name="translate-worker"),
+        ]
+    else:
+        logger.warning("background workers disabled (SUK_WORKERS=0): 只提供页面与 API，不主动抓取")
+    app.state.tasks = tasks
+    for task in tasks:
+        task.add_done_callback(_task_done)
+    # 限速/并发数是 qBittorrent 侧的状态，进程重启后要重新推一遍
+    try:
+        await asyncio.wait_for(qbit.apply_global_limits(), timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("apply global qBittorrent limits failed: %s", exc)
+    logger.info("suk started on http://%s:%s", config.HOST, config.PORT)
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        await net.close()
+        downloads_api.reset_shared()
+        logger.info("suk stopped")
+
+
+app = FastAPI(
+    title="Suk",
+    version="1.0.0",
+    lifespan=lifespan,
+    root_path=config.ROOT_PATH,
+    docs_url="/api/docs" if config.ROOT_PATH == "" else None,
+    openapi_url="/api/openapi.json" if config.ROOT_PATH == "" else None,
+)
+
+
+@app.middleware("http")
+async def _timing_middleware(request, call_next):
+    # 最后注册的中间件在最外层：这里能统计到包含鉴权失败在内的所有请求
+    started = observability.now()
+    response = await call_next(request)
+    elapsed = observability.now() - started
+    observability.record(request.method, request.url.path, response.status_code, elapsed)
+    response.headers["X-Response-Time"] = f"{elapsed * 1000:.0f}ms"
+    return response
+
+
+@app.middleware("http")
+async def _auth_middleware(request, call_next):
+    return await auth.guard(request, call_next)
+
+# 30 KB 的列表 JSON gzip 后约 6 KB；静态 JS/CSS 也一并受益
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+app.include_router(javdb_api.router)
+app.include_router(auth_api.router)
+app.include_router(categories_api.router)
+app.include_router(codes_api.router)
+app.include_router(feed_api.router)
+app.include_router(downloads_api.router)
+app.include_router(settings_api.router)
+app.include_router(rules_api.router)
+app.include_router(sources_api.router)
+app.include_router(maintenance_api.router)
+app.include_router(translate_api.router)
+
+
+def _task_done(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("background task %s died: %r", task.get_name(), exc)
+
+
+@app.get("/api/health")
+async def health(probe_qbit: bool = False) -> dict[str, Any]:
+    source = str(settings_store.get("feed.url") or config.DEFAULT_RSS)
+    data: dict[str, Any] = {
+        "ok": True,
+        "timezone": config.TZ_NAME,
+        "server_time": int(time.time()),
+        "server_time_local": config.now_local().isoformat(timespec="seconds"),
+        "db": repo.stats(),
+        "feed": repo.feed_state(source),
+        "notify": notify.status(),
+        "peers": peers.status(),
+        "javdb": javdb_auth.status(),
+        "videofilter": videofilter.status(),
+        "gallery": gallery.status(),
+        "maintenance": maintenance.status(),
+        "translate": translate_worker.status(),
+        "workers": config.WORKERS,
+        "worker": {
+            "feed": feed.status(),
+            "covers": covers.status(),
+            "interval_sec": int(settings_store.get("feed.interval_sec") or 600),
+        },
+    }
+    if probe_qbit:
+        from . import qbit
+
+        data["qbit"] = await qbit.probe()
+    return data
+
+
+@app.get("/api/metrics", include_in_schema=False)
+async def prometheus_metrics():
+    """Prometheus 文本格式，给 scrape 用（受访问口令保护，可用 ?token=）。"""
+    return PlainTextResponse(metrics.render())
+
+
+@app.get("/api/config")
+async def ui_config() -> dict[str, Any]:
+    settings = settings_store.public_settings()
+    return {
+        "blur": bool(settings.get("ui.blur", True)),
+        "page_size": int(settings.get("ui.page_size", 48)),
+        "interval": int(settings.get("feed.interval_sec", 600)),
+    }
+
+
+config.ensure_dirs()
+app.mount("/covers", StaticFiles(directory=str(config.COVER_DIR)), name="covers")
+app.mount("/gallery", StaticFiles(directory=str(config.GALLERY_DIR)), name="gallery")
+
+dist = config.FRONTEND_DIST
+if (dist / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(dist / "assets")), name="assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def spa(request: Request, full_path: str):
+    if full_path.startswith("api/"):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    index = dist / "index.html"
+    if index.is_file():
+        html = index.read_text(encoding="utf-8")
+        root = (request.scope.get("root_path") or config.ROOT_PATH or "").rstrip("/")
+        if root:
+            # 子路径部署：<base> 让 ./assets 与 api/xxx 都解析到 /suk/ 下面
+            html = html.replace("<head>", f'<head>\n    <base href="{root}/" />', 1)
+        return HTMLResponse(html, headers={"cache-control": "no-store"})
+    return JSONResponse(
+        {
+            "detail": "前端尚未构建",
+            "hint": "cd frontend && pnpm install && pnpm build",
+            "dist": str(dist),
+        },
+        status_code=503,
+    )

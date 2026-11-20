@@ -1,0 +1,422 @@
+import type {
+  JavdbFacets,
+  SourcePresets,
+  DownloadItem,
+  DownloadsResponse,
+  CodeVersions,
+  Rule,
+  RuleHit,
+  RulePreview,
+  FeedResponse,
+  Health,
+  ProbeResult,
+  MaintenanceResult,
+  MaintenanceStats,
+  SettingsMap,
+  Source,
+  TorrentDetail,
+  CategoryList,
+  AuthStatus,
+  TranslateInfo,
+  DownloadedCodeList,
+  IngestSkip,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const TOKEN_KEY = "suk.token";
+
+export function getToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setToken(token: string): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* 隐私模式下 localStorage 会抛，忽略即可 */
+  }
+}
+
+// 子路径部署时页面会被注入 <base href="/suk/">，这里统一按 baseURI 解析，
+// 于是 "/api/feed" 会变成 "/suk/api/feed"，根路径部署则保持 "/api/feed"。
+/** 把后端给的相对资源路径（如 covers/xxx.webp）按 <base> 解析成可用地址。 */
+export function asset(path: string): string {
+  return new URL(path.replace(/^\//, ""), document.baseURI).toString();
+}
+
+function url(path: string): string {
+  return new URL(path.replace(/^\//, ""), document.baseURI).toString();
+}
+
+// GET 的 ETag 缓存：后端内容没变时回 304，这里直接把上次解析好的对象还回去，
+// 省掉一次 30 KB 的下载和一次 JSON.parse。
+const getCache = new Map<string, { etag: string; data: unknown }>();
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getToken();
+  const isGet = !init?.method || init.method.toUpperCase() === "GET";
+  const target = url(path);
+  const cached = isGet ? getCache.get(target) : undefined;
+  const res = await fetch(target, {
+    ...init,
+    credentials: "same-origin",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { "x-suk-token": token } : {}),
+      ...(cached ? { "if-none-match": cached.etag } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (res.status === 304 && cached) return cached.data as T;
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  if (!res.ok) {
+    const detail =
+      (data as { detail?: string } | null)?.detail ??
+      (typeof data === "string" ? data : `HTTP ${res.status}`);
+    throw new ApiError(detail, res.status);
+  }
+  const etag = res.headers.get("etag");
+  if (isGet && etag) getCache.set(target, { etag, data });
+  return data as T;
+}
+
+export type FeedQuery = {
+  page: number;
+  limit: number;
+  q: string;
+  sort: string;
+  min_seeders: number;
+  min_size?: number;
+  days?: number;
+  tag?: string;
+  cover: string;
+  source_id?: number;
+  category?: string;
+  filter?: string;
+  lang?: string;
+  include_downloaded?: boolean;
+  all_versions?: boolean;
+  min_year?: number;
+  /** 游标翻页：无限滚动用它替代 page/offset，抓取插入新条目也不会重复 */
+  cursor?: string;
+  /** 打开这一页的时间：只隐藏这之前下载过的番号，刚点的下载本次继续显示 */
+  hide_before?: number;
+  hide_viewed?: boolean;
+};
+
+export const api = {
+  translateStatus: () => req<TranslateInfo>("/api/translate"),
+  translateRun: () =>
+    req<{ ok: boolean; queued: number }>("/api/translate/run", { method: "POST", body: "{}" }),
+  translateTest: () =>
+    req<{ ok: boolean; source: string; result?: string; ms?: number; provider?: string; error?: string }>(
+      "/api/translate/test",
+      { method: "POST", body: "{}" },
+    ),
+  translateOne: (infohash: string) =>
+    req<{ ok: boolean; title?: string; title_zh?: string; error?: string }>(
+      `/api/torrents/${infohash}/translate`,
+      { method: "POST", body: "{}" },
+    ),
+  javdbFacets: (sourceId = 0) =>
+    req<JavdbFacets>(`/api/javdb/facets${sourceId ? `?source_id=${sourceId}` : ""}`),
+  javdbStatus: () => req<import("./types").JavdbStatus>("/api/javdb"),
+  javdbLogin: (username: string, password: string) =>
+    req<{ ok: boolean; sources_updated: number; attempts: number }>("/api/javdb/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  javdbCheck: () =>
+    req<{ ok: boolean; boxes: number; error?: string }>("/api/javdb/check", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  javdbClear: () => req<{ ok: boolean }>("/api/javdb", { method: "DELETE" }),
+  feed(query: FeedQuery) {
+    const params = new URLSearchParams();
+    params.set("page", String(query.page));
+    params.set("limit", String(query.limit));
+    if (query.q) params.set("q", query.q);
+    if (query.sort) params.set("sort", query.sort);
+    if (query.min_seeders) params.set("min_seeders", String(query.min_seeders));
+    if (query.min_size) params.set("min_size", String(query.min_size));
+    if (query.days) params.set("days", String(query.days));
+  if (query.tag) params.set("tag", query.tag);
+    if (query.include_downloaded) params.set("include_downloaded", "1");
+    if (query.all_versions) params.set("all_versions", "1");
+    if (query.min_year) params.set("min_year", String(query.min_year));
+    if (query.cursor) params.set("cursor", query.cursor);
+    if (query.hide_before) params.set("hide_before", String(query.hide_before));
+    if (query.hide_viewed) params.set("hide_viewed", "1");
+    if (query.cover && query.cover !== "any") params.set("cover", query.cover);
+    if (query.source_id) params.set("source_id", String(query.source_id));
+    if (query.category) params.set("category", query.category);
+    if (query.filter && query.filter !== "0") params.set("filter", query.filter);
+    return req<FeedResponse>(`/api/feed?${params.toString()}`);
+  },
+  categories() {
+    return req<CategoryList>("/api/categories");
+  },
+  fetchCategory(category: string, filter: string, query = "") {
+    return req<{ ok: boolean; created: boolean; source_id: number; items: number; new: number }>(
+      "/api/categories/fetch",
+      { method: "POST", body: JSON.stringify({ category, filter, query }) },
+    );
+  },
+  rssUrl(c: string, f: string, q = "") {
+    const params = new URLSearchParams({ c, f });
+    if (q.trim()) params.set("q", q.trim());
+    return req<{ url: string }>(`/api/categories/rss?${params.toString()}`);
+  },
+  codeVersions(codeKey: string) {
+    return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}`);
+  },
+  retryCovers() {
+    return req<{ ok: boolean; requeued: number }>("/api/covers/retry", { method: "POST" });
+  },
+
+  buildGallery(infohash: string, refresh = false) {
+    return req<{ ok: boolean; status: string }>(
+      `/api/torrents/${infohash}/gallery${refresh ? "?refresh=true" : ""}`,
+      { method: "POST" },
+    );
+  },
+  torrent(infohash: string, refresh = false) {
+    return req<TorrentDetail>(`/api/torrents/${infohash}${refresh ? "?refresh=true" : ""}`);
+  },
+  markViewed: (infohash: string) =>
+    req<{ ok: boolean }>(`/api/torrents/${infohash}/viewed`, { method: "POST", body: "{}" }),
+  readUpTo(hashes: string[], purgeCovers = true) {
+    return req<{ ok: boolean; viewed: number; purged: number; freed_bytes: number }>(
+      "/api/feed/read-upto",
+      { method: "POST", body: JSON.stringify({ hashes, purge_covers: purgeCovers }) },
+    );
+  },
+  rules() {
+    return req<{ items: Rule[]; hits: RuleHit[] }>("/api/rules");
+  },
+  createRule(body: Partial<Rule>) {
+    return req<{ ok: boolean; rule: Rule }>("/api/rules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+  updateRule(id: number, body: Partial<Rule>) {
+    return req<{ ok: boolean; rule: Rule }>(`/api/rules/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  },
+  deleteRule(id: number) {
+    return req<{ ok: boolean }>(`/api/rules/${id}`, { method: "DELETE" });
+  },
+  previewRule(body: Partial<Rule>) {
+    return req<RulePreview>("/api/rules/preview", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+  scanRules(limit = 30, ruleId?: number) {
+    return req<{ ok: boolean; scanned: number; results: { infohash: string; rule: string; action: string }[] }>(
+      "/api/rules/scan",
+      { method: "POST", body: JSON.stringify({ limit, rule_id: ruleId ?? null }) },
+    );
+  },
+  refresh() {
+    return req<{ ok: boolean; new: number; skipped?: number; results: unknown[] }>("/api/refresh", {
+      method: "POST",
+    });
+  },
+  download(infohash: string) {
+    return req<{ ok: boolean; name: string; already?: boolean }>("/api/downloads", {
+      method: "POST",
+      body: JSON.stringify({ infohash }),
+    });
+  },
+  downloads() {
+    return req<DownloadsResponse>("/api/downloads");
+  },
+  stop(infohash: string) {
+    return req<{ ok: boolean }>(`/api/downloads/${infohash}/stop`, { method: "POST" });
+  },
+  start(infohash: string) {
+    return req<{ ok: boolean }>(`/api/downloads/${infohash}/start`, { method: "POST" });
+  },
+  remove(infohash: string, deleteFiles = false) {
+    return req<{ ok: boolean }>(
+      `/api/downloads/${infohash}?delete_files=${deleteFiles ? "true" : "false"}`,
+      { method: "DELETE" },
+    );
+  },
+  downloadedCodes(query = "", page = 1, limit = 50) {
+    const params = new URLSearchParams({ page: String(page), limit: String(limit) });
+    if (query) params.set("q", query);
+    return req<DownloadedCodeList>(`/api/downloaded-codes?${params.toString()}`);
+  },
+  addDownloadedCode(code: string, note = "") {
+    return req<{ ok: boolean; code: string; code_key: string }>("/api/downloaded-codes", {
+      method: "POST",
+      body: JSON.stringify({ code, note }),
+    });
+  },
+  removeDownloadedCode(key: string) {
+    return req<{ ok: boolean }>(`/api/downloaded-codes/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    });
+  },
+  unblockAllCodes() {
+    return req<{ ok: boolean; unblocked: number }>("/api/downloaded-codes/unblock-all", {
+      method: "POST",
+      body: "{}",
+    });
+  },
+  downloadedSkips(limit = 20) {
+    return req<{ items: IngestSkip[] }>(`/api/downloaded-codes/skips?limit=${limit}`);
+  },
+  settings() {
+    return req<{ settings: SettingsMap; editable: string[] }>("/api/settings");
+  },
+  saveSettings(patch: SettingsMap) {
+    return req<{ ok: boolean; settings: SettingsMap }>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    });
+  },
+  testQbit(payload: { url?: string; username?: string; password?: string }) {
+    return req<ProbeResult>("/api/settings/test-qbit", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  sources() {
+    return req<{ items: Source[]; count: number }>("/api/sources");
+  },
+  sourcePresets() {
+    return req<SourcePresets>("/api/sources/presets");
+  },
+  addPreset(key: string) {
+    return req<{ source: Source; created: boolean }>(`/api/sources/presets/${encodeURIComponent(key)}`, {
+      method: "POST",
+    });
+  },
+  createSource(payload: Partial<Source>) {
+    return req<{ source: Source }>("/api/sources", { method: "POST", body: JSON.stringify(payload) });
+  },
+  updateSource(id: number, payload: Partial<Source>) {
+    return req<{ source: Source }>(`/api/sources/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteSource(id: number) {
+    return req<{ ok: boolean }>(`/api/sources/${id}`, { method: "DELETE" });
+  },
+  testSource(id: number) {
+    return req<{
+      ok: boolean;
+      count?: number;
+      error?: string;
+      sample?: { title: string; size: number; seeders: number }[];
+    }>(`/api/sources/${id}/test`, { method: "POST" });
+  },
+  setLimit(infohash: string, bps: number) {
+    return req<{ ok: boolean; bps: number }>(`/api/downloads/${infohash}/limit`, {
+      method: "POST",
+      body: JSON.stringify({ bps }),
+    });
+  },
+  filterAll() {
+    return req<{ ok: boolean; requeued: number }>("/api/downloads/filter-all", { method: "POST" });
+  },
+  filterTask(infohash: string) {
+    return req<{ ok: boolean; result: string }>(`/api/downloads/${infohash}/filter`, {
+      method: "POST",
+    });
+  },
+  maintenance() {
+    return req<MaintenanceStats>("/api/maintenance");
+  },
+  runMaintenance(body: { retain_days?: number; vacuum?: boolean; dry_run?: boolean }) {
+    return req<MaintenanceResult>("/api/maintenance/run", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+  testNotify() {
+    return req<{
+      ok: boolean;
+      skipped?: string;
+      error?: string;
+      channels?: Record<string, { ok: boolean; detail: string }>;
+    }>("/api/settings/test-notify", { method: "POST" });
+  },
+  testFeed(url: string) {
+    return req<{ ok: boolean; count?: number; sample?: string[]; error?: string }>(
+      "/api/settings/test-feed",
+      { method: "POST", body: JSON.stringify({ url }) },
+    );
+  },
+  health() {
+    return req<Health>("/api/health");
+  },
+  authStatus() {
+    return req<AuthStatus>("/api/auth");
+  },
+  login(username: string, password: string) {
+    return req<{ ok: boolean; username: string }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+  },
+  logout() {
+    return req<null>("/api/auth/logout", { method: "POST" });
+  },
+  changePassword(current: string, next: string, username?: string) {
+    return req<{ ok: boolean; username: string; relogin: boolean }>("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: current,
+        new_password: next,
+        username: username ?? null,
+      }),
+    });
+  },
+  downloadItem: (items: DownloadItem[], infohash: string) =>
+    items.find((item) => item.infohash === infohash),
+};
+
+/** 导出 CSV：走原生 fetch，因为 req() 只会解析 JSON。 */
+export async function downloadCodesCsv(): Promise<void> {
+  const token = getToken();
+  const res = await fetch(url("/api/downloaded-codes/export"), {
+    credentials: "same-origin",
+    headers: token ? { "x-suk-token": token } : {},
+  });
+  if (!res.ok) throw new Error(`导出失败（${res.status}）`);
+  const blob = await res.blob();
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "downloaded-codes.csv";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(link.href);
+}

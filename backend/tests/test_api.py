@@ -1,0 +1,688 @@
+"""路由层测试：直接打 ASGI app，不启真实端口、不碰网络。
+
+覆盖分页/排序/筛选、番号搜索与版本聚合、404 语义、设置白名单与越界钳制。
+数据目录由 conftest.py 指到临时目录，真实库不受影响。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+import httpx
+import pytest
+
+from app import db, repo
+from app.main import app
+
+NOW = int(time.time())
+
+
+def _item(
+    infohash: str,
+    title: str,
+    *,
+    size: int,
+    seeders: int,
+    leechers: int = 0,
+    age: int = 0,
+) -> dict[str, Any]:
+    return {
+        "infohash": infohash,
+        "title": title,
+        "view_url": f"https://sukebei.nyaa.si/view/{infohash}",
+        "torrent_url": None,
+        "magnet": f"magnet:?xt=urn:btih:{infohash}",
+        "category_id": "2_2",
+        "category_name": "Real Life - Videos",
+        "size_bytes": size,
+        "seeders": seeders,
+        "leechers": leechers,
+        "completed": 3,
+        "published_at": NOW - age,
+        "trusted": True,
+    }
+
+
+SEED = [
+    _item("a" * 40, "+++ FC2-PPV-5004007 地方出身 4K", size=12 * 1024**3, seeders=41),
+    _item("b" * 40, "+++ FC2-PPV-5004007 轻量 720p", size=900 * 1024**2, seeders=88, age=600),
+    _item("c" * 40, "[FHD] SIRO-5715 大学生", size=3 * 1024**3, seeders=5, age=1200),
+    _item("d" * 40, "+++ 110726-001-CARIB カリビアンコム", size=2 * 1024**3, seeders=0, age=1800),
+    _item("e" * 40, "+++ 110726_001-1PON 一本道", size=1 * 1024**3, seeders=12, age=2400),
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def seeded() -> None:
+    db.init_db()
+    with db.session() as conn:
+        conn.execute("DELETE FROM torrents")
+    repo.upsert_items(SEED)
+
+
+def call(method: str, path: str, **kwargs: Any) -> httpx.Response:
+    async def run() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://suk.test") as client:
+            return await client.request(method, path, **kwargs)
+
+    return asyncio.run(run())
+
+
+def test_feed_lists_and_sorts_by_date() -> None:
+    body = call("GET", "/api/feed?all_versions=1").json()
+    assert body["total"] == len(SEED)
+    assert [i["infohash"] for i in body["items"]][0] == "a" * 40
+    assert body["items"][0]["code"] == "FC2-PPV-5004007"
+    assert body["items"][0]["variants"] == 2
+
+
+def test_feed_collapses_same_code_by_default() -> None:
+    """同一个番号默认只占一张卡（做种最多的那条），否则翻页时同一部片会反复出现。"""
+    body = call("GET", "/api/feed?limit=50").json()
+    hashes = {i["infohash"] for i in body["items"]}
+    assert "a" * 40 not in hashes and "b" * 40 in hashes
+    assert body["total"] == len(SEED) - 1
+    assert next(i for i in body["items"] if i["infohash"] == "b" * 40)["variants"] == 2
+
+    # 折叠在过滤之后做：只看 ≥5GB 时留下 12GB 的那条，而不是整部片被筛掉
+    big = call("GET", "/api/feed?min_size=%d&limit=50" % (5 * 1024**3)).json()
+    assert [i["infohash"] for i in big["items"]] == ["a" * 40]
+
+    # 勾「所有版本」就逐条显示
+    every = call("GET", "/api/feed?all_versions=1&limit=50").json()
+    assert "a" * 40 in {i["infohash"] for i in every["items"]}
+    assert every["total"] == len(SEED)
+
+
+def test_feed_pagination() -> None:
+    first = call("GET", "/api/feed?all_versions=1&limit=2&page=1").json()
+    second = call("GET", "/api/feed?all_versions=1&limit=2&page=2").json()
+    assert len(first["items"]) == 2 and len(second["items"]) == 2
+    assert first["pages"] == 3
+    assert {i["infohash"] for i in first["items"]}.isdisjoint(
+        {i["infohash"] for i in second["items"]}
+    )
+
+
+def test_feed_sort_by_size() -> None:
+    items = call("GET", "/api/feed?sort=size&limit=10").json()["items"]
+    sizes = [i["size_bytes"] for i in items]
+    assert sizes == sorted(sizes, reverse=True)
+
+
+def test_feed_min_size_and_min_seeders() -> None:
+    big = call("GET", "/api/feed?min_size=%d" % (5 * 1024**3)).json()
+    assert [i["infohash"] for i in big["items"]] == ["a" * 40]
+
+    seeded = call("GET", "/api/feed?min_seeders=50").json()
+    assert [i["infohash"] for i in seeded["items"]] == ["b" * 40]
+
+
+def test_feed_search_by_title_and_by_code() -> None:
+    by_title = call("GET", "/api/feed?q=SIRO").json()
+    assert by_title["total"] == 1
+
+    # 不带短横线的番号也要能命中（normalize_query → code_key）
+    by_code = call("GET", "/api/feed?q=siro5715").json()
+    assert [i["infohash"] for i in by_code["items"]] == ["c" * 40]
+
+    # 只有标点/普通单词时不能把整表搜空或全命中
+    plain = call("GET", "/api/feed?q=%21%21%21").json()
+    assert plain["total"] <= len(SEED)
+
+
+def test_feed_search_does_not_match_other_codes() -> None:
+    body = call("GET", "/api/feed?q=110726").json()
+    hashes = {i["infohash"] for i in body["items"]}
+    assert hashes == {"d" * 40, "e" * 40}
+
+
+def test_torrent_detail_404() -> None:
+    assert call("GET", "/api/torrents/%s" % ("f" * 40)).status_code == 404
+
+
+def test_codes_endpoint_groups_versions_by_size() -> None:
+    body = call("GET", "/api/codes/FC25004007").json()
+    assert body["code"] == "FC2-PPV-5004007"
+    assert [i["size_bytes"] for i in body["items"]] == [12 * 1024**3, 900 * 1024**2]
+
+
+def test_codes_endpoint_404() -> None:
+    assert call("GET", "/api/codes/NOPE123").status_code == 404
+
+
+def test_settings_hides_password_and_rejects_unknown_key() -> None:
+    body = call("GET", "/api/settings").json()
+    assert "qbit.password_enc" not in body["settings"]
+    assert "qbit.password_set" in body["settings"]
+
+    bad = call("PUT", "/api/settings", json={"qbit.password_enc": "x"})
+    assert bad.status_code == 400
+
+
+def test_settings_clamps_out_of_range_values() -> None:
+    body = call(
+        "PUT",
+        "/api/settings",
+        json={"feed.interval_sec": 5, "cover.delay_sec": 999, "ui.page_size": 1},
+    ).json()
+    settings = body["settings"]
+    assert settings["feed.interval_sec"] == 60
+    assert settings["cover.delay_sec"] == 30
+    assert settings["ui.page_size"] == 12
+
+
+def test_settings_validates_qbit_url() -> None:
+    bad = call("PUT", "/api/settings", json={"qbit.url": "not-a-url"})
+    assert bad.status_code == 400
+    good = call("PUT", "/api/settings", json={"qbit.url": "https://qb.example.com/sub/"}).json()
+    assert good["settings"]["qbit.url"] == "https://qb.example.com/sub"
+
+
+def test_download_unknown_hash_is_404() -> None:
+    response = call("POST", "/api/downloads", json={"infohash": "f" * 40})
+    assert response.status_code == 404
+
+
+def test_health_reports_workers_and_timezone() -> None:
+    body = call("GET", "/api/health").json()
+    assert body["timezone"] == "Asia/Shanghai"
+    assert body["workers"] is True
+    assert body["server_time_local"].endswith("+08:00")
+    assert set(body["worker"]) == {"feed", "covers", "interval_sec"}
+    assert body["db"]["total"] >= len(SEED)
+
+
+def test_search_uses_fts_and_still_matches_codes() -> None:
+    from app import db
+
+    assert db.FTS_ENABLED is True  # SQLite 3.46 自带 FTS5 trigram
+    body = call("GET", "/api/feed?q=siro5715").json()
+    assert body["total"] == 1
+    assert body["items"][0]["code"] == "SIRO-5715"
+
+    # 2 个字符走不了 trigram，必须自动退回 LIKE
+    short = call("GET", "/api/feed?q=si").json()
+    assert short["total"] == 1
+
+    # 番号前缀（不带分隔符）也要命中
+    assert call("GET", "/api/feed?all_versions=1&q=FC2-PPV").json()["total"] == 2
+
+
+def test_feed_filter_switches_trusted_and_remake() -> None:
+    """/api/feed?filter=2 只看可信；filter=1 排除重制；0/空 不过滤。"""
+    with db.session() as conn:
+        conn.execute("UPDATE torrents SET trusted=0, remake=0")
+        conn.execute("UPDATE torrents SET trusted=1 WHERE infohash=?", ("a" * 40,))
+        conn.execute("UPDATE torrents SET remake=1 WHERE infohash=?", ("b" * 40,))
+    try:
+        trusted = call("GET", "/api/feed?all_versions=1&filter=2&limit=50").json()
+        assert trusted["total"] == 1
+        assert trusted["items"][0]["infohash"] == "a" * 40
+        assert trusted["items"][0]["trusted"] is True
+
+        no_remake = call("GET", "/api/feed?all_versions=1&filter=1&limit=50").json()
+        assert no_remake["total"] == len(SEED) - 1
+        assert all(not item["remake"] for item in no_remake["items"])
+
+        everything = call("GET", "/api/feed?all_versions=1&filter=0&limit=50").json()
+        assert everything["total"] == len(SEED)
+    finally:
+        with db.session() as conn:
+            conn.execute("UPDATE torrents SET trusted=1, remake=0")
+
+
+def test_downloaded_badge_survives_completion_and_removal() -> None:
+    """下完、乃至从 qBittorrent 里删掉之后，卡片都要继续显示「已下载」。"""
+    infohash = "c" * 40
+    db.init_db()
+    with db.session() as conn:
+        conn.execute("DELETE FROM download_log WHERE infohash=?", (infohash,))
+
+    repo.log_download(
+        infohash,
+        qbit_hash=infohash,
+        savepath="/downloads",
+        category="suk",
+        status="added",
+    )
+    repo.record_code_for(infohash, status="added")
+    item = next(i for i in call("GET", "/api/feed?include_downloaded=1&limit=50").json()["items"] if i["infohash"] == infohash)
+    assert item["downloaded"] is True
+    assert item["download_status"] == "added"
+
+    # 下载完成
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE download_log SET status='completed', finished_at=? WHERE infohash=?",
+            (int(time.time()), infohash),
+        )
+    item = next(i for i in call("GET", "/api/feed?include_downloaded=1&limit=50").json()["items"] if i["infohash"] == infohash)
+    assert item["downloaded"] is True
+    assert item["download_status"] == "completed"
+    assert item["download_finished_at"]
+
+    # 用户把任务从 qBittorrent 删掉（本地记录标成 removed）
+    repo.mark_removed(infohash)
+    item = next(i for i in call("GET", "/api/feed?include_downloaded=1&limit=50").json()["items"] if i["infohash"] == infohash)
+    assert item["downloaded"] is True, "removed 之后不能掉「已添加」标识"
+    assert item["download_status"] == "removed"
+    assert item["download_finished_at"], "完成时间要保留，前端才能显示「已下载过」"
+
+    # 详情接口同理
+    detail = call("GET", f"/api/torrents/{infohash}").json()
+    assert detail["downloaded"] is True
+    assert detail["download_status"] == "removed"
+
+    with db.session() as conn:
+        conn.execute("DELETE FROM download_log WHERE infohash=?", (infohash,))
+        conn.execute("DELETE FROM downloaded_codes")
+
+
+def test_sibling_version_marks_code_downloaded() -> None:
+    """同一番号下过 4K，720p 那个版本也要能看出「这个番号下过」。"""
+    db.init_db()
+    with db.session() as conn:
+        conn.execute("DELETE FROM download_log")
+    repo.log_download(
+        "a" * 40, qbit_hash="a" * 40, savepath="/downloads", category="suk", status="added"
+    )
+    repo.record_code_for("a" * 40, status="added")
+    items = {
+        i["infohash"]: i
+        for i in call("GET", "/api/feed?include_downloaded=1&all_versions=1&limit=50").json()["items"]
+    }
+    assert items["a" * 40]["downloaded"] is True
+    assert items["a" * 40]["code_downloaded"] is True
+    # 同番号的轻量版：自己没下过，但番号下过
+    assert items["b" * 40]["downloaded"] is False
+    assert items["b" * 40]["code_downloaded"] is True
+    # 别的番号不受影响
+    assert items["c" * 40]["code_downloaded"] is False
+    with db.session() as conn:
+        conn.execute("DELETE FROM download_log")
+        conn.execute("DELETE FROM downloaded_codes")
+
+
+def test_days_filter_keeps_only_recent_items():
+    now = int(time.time())
+    with db.session() as conn:
+        # days 现在按 first_seen（第一次收录）算，published_at 已经不作数
+        conn.execute(
+            "UPDATE torrents SET first_seen=?, published_at=? WHERE infohash=?",
+            (now - 3600, now - 3600, "a" * 40),
+        )
+        conn.execute(
+            "UPDATE torrents SET first_seen=?, published_at=? WHERE infohash=?",
+            (now - 40 * 86400, now - 40 * 86400, "b" * 40),
+        )
+    try:
+        fresh = call("GET", "/api/feed?days=1")
+        hashes = {item["infohash"] for item in fresh.json()["items"]}
+        assert "a" * 40 in hashes
+        assert "b" * 40 not in hashes
+        week = call("GET", "/api/feed?days=7")
+        week_hashes = {item["infohash"] for item in week.json()["items"]}
+        assert "a" * 40 in week_hashes and "b" * 40 not in week_hashes
+        bad = call("GET", "/api/feed?days=999")
+        assert bad.status_code == 422
+    finally:
+        with db.session() as conn:
+            conn.execute("UPDATE torrents SET published_at=1790000000")
+
+
+def test_tag_filter_and_javdb_facets():
+    from app import db, repo
+
+    with db.session() as conn:
+        conn.execute("UPDATE torrents SET tags = ?, maker = ? WHERE infohash = ?", ("|高清|巨乳|", "DAHLIA", "a" * 40))
+        conn.execute("UPDATE torrents SET tags = ?, maker = ? WHERE infohash = ?", ("|字幕|", "MOODYZ", "b" * 40))
+        conn.execute(
+            "INSERT OR REPLACE INTO sources (id, name, url, enabled, kind, params) VALUES (?, ?, ?, 1, 'javdb', '{}')",
+            (950, "t-javdb", "javdb://t"),
+        )
+        conn.execute("UPDATE torrents SET source_id = ? WHERE infohash IN (?, ?)", (950, "a" * 40, "b" * 40))
+
+    hits = call("GET", "/api/feed?tag=巨乳").json()
+    assert hits["total"] == 1
+    assert hits["items"][0]["infohash"] == "a" * 40
+    assert "高清" in hits["items"][0]["tags"]
+
+    assert call("GET", "/api/feed?tag=巨").json()["total"] == 0  # 整词匹配，不能被「巨乳」带出来
+
+    facets = call("GET", "/api/javdb/facets").json()
+    tags = {row["tag"]: row["count"] for row in facets["tags"]}
+    assert tags["高清"] == 1 and tags["字幕"] == 1
+    makers = {row["maker"]: row["count"] for row in facets["makers"]}
+    assert makers["DAHLIA"] == 1
+
+def test_downloaded_codes_hide_self_and_sibling_by_default() -> None:
+    """台账里有的番号默认不显示；include_downloaded=1 才看得到，解除后又回来。"""
+    with db.session() as conn:
+        conn.execute("DELETE FROM download_log")
+        conn.execute("DELETE FROM downloaded_codes")
+    repo.log_download("a" * 40, qbit_hash="a" * 40, savepath="/downloads", category="suk", status="added")
+    repo.record_code_for("a" * 40, status="added")
+    try:
+        body = call("GET", "/api/feed?limit=50").json()
+        hashes = {item["infohash"] for item in body["items"]}
+        # a 自己下过，b 是同番号的另一个版本：这个番号默认整个消失（列表按番号折叠成一张卡）
+        assert "a" * 40 not in hashes
+        assert "b" * 40 not in hashes
+        assert body["total"] == len(SEED) - 2
+
+        shown = call("GET", "/api/feed?include_downloaded=1&all_versions=1&limit=50").json()
+        assert shown["total"] == len(SEED)
+        assert {"a" * 40, "b" * 40} <= {i["infohash"] for i in shown["items"]}
+        # 折叠后默认只留做种更多的 b
+        collapsed = call("GET", "/api/feed?include_downloaded=1&limit=50").json()
+        assert [i["infohash"] for i in collapsed["items"] if i["code_key"] == "FC25004007"] == ["b" * 40]
+
+        # 解除拦截（行保留），默认视图又能看到
+        key = repo.get("a" * 40)["code_key"]
+        assert call("DELETE", f"/api/downloaded-codes/{key}").status_code == 200
+        assert call("GET", "/api/feed?limit=50").json()["total"] == len(SEED) - 1
+    finally:
+        with db.session() as conn:
+            conn.execute("DELETE FROM download_log")
+            conn.execute("DELETE FROM downloaded_codes")
+
+def test_javdb_source_shows_only_its_own_torrents():
+    """JavDB 分类里不能冒出 nyaa 的种子：别的源先收录的番号，要等本源抓到详情页才出现。"""
+    import time as _time
+
+    from app import db, repo, sources
+
+    src = sources.save_source({"name": "JD 测试源", "kind": "javdb", "params": {"scope": "censored"}})
+    sid = src["id"]
+    try:
+        # c 是 nyaa 入库的，位次也记了——但它不属于这个源
+        repo.touch_site_ranks([("SIRO-5715", 0)], at=int(_time.time()), source_id=sid)
+        body = call("GET", f"/api/feed?source_id={sid}&sort=added&all_versions=1&limit=5").json()
+        assert body["total"] == 0
+        # 按源判重：nyaa 有这条不算本源已有
+        assert repo.has_code_in_source("SIRO-5715", sid) is False
+
+        # 本源自己抓到同番号的种子后才出现，分类按源口径显示
+        repo.upsert_items(
+            [_item("f" * 40, "[FHD] SIRO-5715 大学生 中字", size=3 * 1024**3, seeders=9)],
+            source_id=sid,
+        )
+        body = call("GET", f"/api/feed?source_id={sid}&sort=added&all_versions=1&limit=5").json()
+        assert [i["infohash"] for i in body["items"]] == ["f" * 40]
+        assert body["items"][0]["category_name"] == "有碼"
+        assert call("GET", f"/api/feed?source_id={sid}&category=censored").json()["total"] == 1
+        assert call("GET", f"/api/feed?source_id={sid}&category=2_2").json()["total"] == 0
+        assert repo.has_code_in_source("SIRO-5715", sid) is True
+    finally:
+        sources.delete_source(sid)
+        with db.session() as conn:
+            conn.execute("DELETE FROM site_codes")
+            conn.execute("DELETE FROM torrents WHERE infohash=?", ("f" * 40,))
+            conn.execute(
+                "UPDATE torrents SET site_rank=NULL, site_rank_at=NULL WHERE infohash=?",
+                ("c" * 40,),
+            )
+
+
+def test_added_sort_follows_site_rank():
+    """站点会把老条目重新顶到第一页：同一次抓取里位次小的排前面，新抓的整批排旧批前面。"""
+    import time as _time
+
+    from app import db
+
+    now = int(_time.time())
+    with db.session() as conn:
+        # b 在站点第 1 条（rank 0），a 在第 6 条；a 的 first_seen 更晚也不能排前面
+        conn.execute(
+            "UPDATE torrents SET first_seen=?, site_rank=?, site_rank_at=? WHERE infohash=?",
+            (now, 5, now, "a" * 40),
+        )
+        conn.execute(
+            "UPDATE torrents SET first_seen=?, site_rank=?, site_rank_at=? WHERE infohash=?",
+            (now - 3600, 0, now, "b" * 40),
+        )
+    try:
+        body = call("GET", "/api/feed?sort=added&all_versions=1&limit=5").json()
+        assert [item["infohash"] for item in body["items"]][:2] == ["b" * 40, "a" * 40]
+        # 上一轮抓到的条目（rank_at 更旧）整批排在后面，哪怕位次是 0
+        with db.session() as conn:
+            conn.execute(
+                "UPDATE torrents SET site_rank=0, site_rank_at=? WHERE infohash=?",
+                (now - 600, "a" * 40),
+            )
+        body = call("GET", "/api/feed?sort=added&all_versions=1&limit=5").json()
+        assert [item["infohash"] for item in body["items"]][0] == "b" * 40
+    finally:
+        with db.session() as conn:
+            conn.execute(
+                "UPDATE torrents SET first_seen=?, site_rank=NULL, site_rank_at=NULL WHERE infohash=?",
+                (now, "a" * 40),
+            )
+            conn.execute(
+                "UPDATE torrents SET first_seen=?, site_rank=NULL, site_rank_at=NULL WHERE infohash=?",
+                (now, "b" * 40),
+            )
+
+
+def test_mark_viewed_and_hide_viewed() -> None:
+    with db.session() as conn:
+        conn.execute("DELETE FROM download_log")
+        conn.execute("UPDATE torrents SET viewed_at = NULL")
+    assert call("POST", "/api/torrents/" + "a" * 40 + "/viewed").status_code == 200
+    body = call("GET", "/api/feed?hide_viewed=1&limit=50").json()
+    hashes = {item["infohash"] for item in body["items"]}
+    assert "a" * 40 not in hashes
+    assert body["total"] == len(SEED) - 1
+    first = call("GET", "/api/torrents/" + "a" * 40).json()
+    assert first["viewed"] is True
+    with db.session() as conn:
+        conn.execute("UPDATE torrents SET viewed_at = NULL")
+
+def test_added_sort_and_days_use_first_seen():
+    """番号站会新收录很老的片：排序与「最近 N 天」都要看 first_seen，而不是发行日期。"""
+    import time as _time
+
+    from app import db
+
+    now = int(_time.time())
+    with db.session() as conn:
+        # a：刚收录，但发行日期很久以前；b：发行日期是今天，但 40 天前就收录过
+        conn.execute(
+            "UPDATE torrents SET first_seen=?, published_at=? WHERE infohash=?",
+            (now, now - 4000 * 86400, "a" * 40),
+        )
+        conn.execute(
+            "UPDATE torrents SET first_seen=?, published_at=? WHERE infohash=?",
+            (now - 40 * 86400, now, "b" * 40),
+        )
+    try:
+        body = call("GET", "/api/feed?sort=added&all_versions=1&limit=5").json()
+        assert [item["infohash"] for item in body["items"]][0] == "a" * 40
+        body = call("GET", "/api/feed?days=1&all_versions=1&limit=5").json()
+        hashes = {item["infohash"] for item in body["items"]}
+        assert "a" * 40 in hashes and "b" * 40 not in hashes
+    finally:
+        with db.session() as conn:
+            conn.execute(
+                "UPDATE torrents SET first_seen=?, published_at=? WHERE infohash=?",
+                (now, now - 3600, "a" * 40),
+            )
+            conn.execute(
+                "UPDATE torrents SET first_seen=?, published_at=? WHERE infohash=?",
+                (now, now - 7200, "b" * 40),
+            )
+
+
+def test_feed_min_year_filters_old_releases() -> None:
+    """「只看 2020 年后的」：JavDB 的站点最新里混着 2015 年的补种老片，要能筛掉。"""
+    old = int(time.mktime((2015, 5, 1, 0, 0, 0, 0, 0, -1)))
+    with db.session() as conn:
+        conn.execute("UPDATE torrents SET published_at=? WHERE infohash=?", (old, "c" * 40))
+    try:
+        body = call("GET", "/api/feed?min_year=2020&limit=50").json()
+        assert "c" * 40 not in {i["infohash"] for i in body["items"]}
+        # 不过滤时还在
+        assert "c" * 40 in {i["infohash"] for i in call("GET", "/api/feed?limit=50").json()["items"]}
+    finally:
+        with db.session() as conn:
+            conn.execute(
+                "UPDATE torrents SET published_at=? WHERE infohash=?",
+                (NOW - 1200, "c" * 40),
+            )
+
+
+def test_feed_cursor_pagination_survives_new_inserts() -> None:
+    """滚动时抓取插了新种子，游标翻页不能把上一页的条目再发一遍。"""
+    from urllib.parse import quote
+
+    from app import repo
+
+    first = call("GET", "/api/feed?limit=2&sort=date&all_versions=1").json()
+    assert first["next_cursor"]
+    seen = {i["infohash"] for i in first["items"]}
+    repo.upsert_items([_item("9" * 40, "+++ NEW-999 刚抓到的", size=1024**3, seeders=1, age=-30)])
+    second = call(
+        "GET",
+        f"/api/feed?limit=2&sort=date&all_versions=1&cursor={quote(first['next_cursor'])}",
+    ).json()
+    assert not seen & {i["infohash"] for i in second["items"]}
+    # 清理
+    with db.session() as conn:
+        conn.execute("DELETE FROM torrents WHERE infohash=?", ("9" * 40,))
+
+
+def test_feed_defers_hiding_fresh_downloads() -> None:
+    """刚点的下载在本次浏览里继续显示，刷新页面（新的 hide_before）后才隐藏。"""
+    from app import repo
+
+    repo.record_code_for("c" * 40, status="added")
+    fresh = call("GET", f"/api/feed?limit=50&hide_before={int(time.time()) - 60}").json()
+    assert "c" * 40 in {i["infohash"] for i in fresh["items"]}
+    reloaded = call("GET", "/api/feed?limit=50").json()
+    assert "c" * 40 not in {i["infohash"] for i in reloaded["items"]}
+
+
+def test_read_upto_marks_viewed_and_purges_covers(monkeypatch, tmp_path) -> None:
+    """「已读至此」：一次把上面几百条标成已浏览，并删掉本地封面腾空间。"""
+    from app import config, covers
+
+    hashes = ["d" * 40, "e" * 40]
+    repo.mark_viewed_many([])
+    with db.session() as conn:
+        conn.execute("DELETE FROM torrents WHERE infohash IN (?, ?)", tuple(hashes))
+    repo.upsert_items(
+        [
+            _item(hashes[0], "D-001 alpha", size=1024**3, seeders=5, age=10),
+            _item(hashes[1], "D-002 beta", size=1024**3, seeders=4, age=20),
+        ]
+    )
+    monkeypatch.setattr(config, "COVER_DIR", tmp_path)
+    for h in hashes:
+        (tmp_path / f"{h}.webp").write_bytes(b"x" * 2048)
+        repo.set_cover(h, url="https://example.com/a.jpg", path=f"{h}.webp", status="ok")
+
+    body = call("POST", "/api/feed/read-upto", json={"hashes": hashes}).json()
+    assert body["ok"] is True
+    assert body["viewed"] == 2
+    assert body["purged"] == 2
+    assert body["freed_bytes"] == 4096
+    assert not list(tmp_path.glob("*.webp"))
+    # 封面文件没了要回退到「无封面」，否则前端会去取一个 404 的图
+    row = call("GET", f"/api/torrents/{hashes[0]}").json()
+    assert row["cover"] is None
+    assert row["cover_status"] == "none"
+    assert row["viewed"] is True
+    # 打开「隐藏已浏览」后这一批不再出现
+    assert hashes[0] not in {i["infohash"] for i in call("GET", "/api/feed?hide_viewed=1&limit=50").json()["items"]}
+    # 再点一次不会刷新时间、也不会重复计数
+    again = call("POST", "/api/feed/read-upto", json={"hashes": hashes}).json()
+    assert again["viewed"] == 0
+
+
+def test_site_view_uses_site_release_date_not_upload_time():
+    """同一个种子先在 nyaa 入库时，published_at 是上传时刻；站点视图的「发行」要用站点的发售日。
+
+    JavDB 只给日期（当地 0 点），nyaa 给的是精确上传时刻。两者差着几十天时，
+    卡片上写哪个就是「跟源站对不对得上」的分水岭。
+    """
+    import time as _time
+
+    from app import db, repo, sources
+
+    upload = 1794892800  # nyaa 上传时刻（2026-11-17 04:00 左右）
+    release = 1796947200  # 站点写的发售日（2026-12-11 当地 0 点）
+    src = sources.save_source({"name": "JD 日期源", "kind": "javdb", "params": {"scope": "censored"}})
+    sid = src["id"]
+    h = "9" * 40  # 不能借用 SEED 里已有的 hash：UPDATE 路径不会改 published_at
+    try:
+        item = _item(h, "[FHD] SIRO-5715 大学生 中字", size=4 * 1024**3, seeders=3)
+        item["published_at"] = upload
+        repo.upsert_items([item])
+        # 站点这一轮只记了位次和发售日（番号已有种子，详情页被跳过）
+        repo.touch_site_ranks([("SIRO-5715", 0, release)], at=int(_time.time()), source_id=sid)
+        with db.session() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at) VALUES(?,?,?)",
+                (sid, h, int(_time.time())),
+            )
+        body = call("GET", f"/api/feed?source_id={sid}&all_versions=1&limit=5").json()
+        row = next(i for i in body["items"] if i["infohash"] == h)
+        # 上传时刻没被站点日期覆盖
+        assert row["published_at"] == upload
+        # 站点视图能拿到发售日
+        assert row["site_release_at"] == release
+        # 不带源筛选时不硬塞站点日期（nyaa 视图仍是上传时刻）
+        plain = call("GET", "/api/feed?all_versions=1&limit=50").json()
+        assert next(i for i in plain["items"] if i["infohash"] == h)["site_release_at"] is None
+    finally:
+        sources.delete_source(sid)
+        with db.session() as conn:
+            conn.execute("DELETE FROM site_codes WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM source_items WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM torrents WHERE infohash=?", (h,))
+
+
+def test_site_view_reads_rank_from_site_codes_only():
+    """位次只写 site_codes：nyaa 那行不能被 JavDB 的位次和「刚刚更新」污染。"""
+    import time as _time
+
+    from app import db, repo, sources
+
+    src = sources.save_source({"name": "JD 位次源", "kind": "javdb", "params": {"scope": "censored"}})
+    sid = src["id"]
+    h = "8" * 40
+    now = int(_time.time())
+    old = now - 9000
+    try:
+        item = _item(h, "[FHD] SIRO-5716 大学生 中字", size=4 * 1024**3, seeders=3)
+        repo.upsert_items([item])
+        with db.session() as conn:
+            conn.execute(
+                "UPDATE torrents SET site_rank=7, site_rank_at=? WHERE infohash=?", (old, h)
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at) VALUES(?,?,?)",
+                (sid, h, now),
+            )
+        repo.touch_site_ranks([("SIRO-5716", 1)], at=now, source_id=sid)
+        # 行上的位次没被改（否则 nyaa 视图的卡片会显示「更新 刚刚」）
+        assert repo.get(h)["site_rank"] == 7
+        assert repo.get(h)["site_rank_at"] == old
+        body = call("GET", f"/api/feed?source_id={sid}&all_versions=1&limit=5").json()
+        row = next(i for i in body["items"] if i["infohash"] == h)
+        # 站点视图用 site_codes 的位次与快照时间
+        assert row["site_rank"] == 1
+        assert row["site_rank_at"] == now
+        # nyaa 视图（不带源）仍是行自己的值，不会冒出一个「站点第 N 位」
+        plain = call("GET", "/api/feed?all_versions=1&limit=50").json()
+        assert next(i for i in plain["items"] if i["infohash"] == h)["site_rank"] == 7
+    finally:
+        sources.delete_source(sid)
+        with db.session() as conn:
+            conn.execute("DELETE FROM site_codes WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM source_items WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM torrents WHERE infohash=?", (h,))

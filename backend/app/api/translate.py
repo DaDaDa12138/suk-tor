@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter
+
+from .. import repo, translate_worker, translator
+
+router = APIRouter()
+
+
+@router.get("/api/translate")
+async def get_translate() -> dict[str, Any]:
+    return {
+        "status": translator.status(),
+        "worker": translate_worker.status(),
+        "recent": repo.recent_translations(8),
+        "sample": translator.SAMPLE,
+        "providers": [
+            {"key": "oneshot", "label": "DeepL 免密钥（直连）"},
+            {"key": "deeplx", "label": "自建 DLX 兼容端点"},
+            {"key": "off", "label": "关闭"},
+        ],
+        "targets": [{"key": k, "label": v} for k, v in translator.TARGETS.items()],
+    }
+
+
+@router.post("/api/translate/run")
+async def run_translate() -> dict[str, Any]:
+    queued = translate_worker.enqueue_all()
+    return {"ok": True, "queued": queued, "status": translator.status()}
+
+
+@router.post("/api/translate/test")
+async def test_translate() -> dict[str, Any]:
+    import time
+
+    started = time.perf_counter()
+    try:
+        out = (await translator.translate_batch([translator.SAMPLE]))[0]
+    except translator.TranslateError as exc:
+        translator.note_failure(str(exc), status=exc.status)
+        return {"ok": False, "error": str(exc), "source": translator.SAMPLE}
+    translator.note_success()
+    return {
+        "ok": True,
+        "source": translator.SAMPLE,
+        "result": out,
+        "ms": int((time.perf_counter() - started) * 1000),
+        "provider": translator.LAST.get("provider") or translator.settings()["provider"],
+    }
+
+
+@router.post("/api/torrents/{infohash}/translate")
+async def translate_torrent(infohash: str) -> dict[str, Any]:
+    return await translate_worker.translate_one(infohash.lower())

@@ -1,0 +1,150 @@
+"""订阅源：多分类 / 多关键词的 RSS 列表。
+
+原来只有一个 `feed.url`，实际用起来不够：Real Life - Videos 之外还想跟
+「同人 - 视频」「Anime - English-translated」，或者只跟某个关键词。
+这里把源做成表，每条独立开关、独立名字、独立默认分类（方便自动下载规则
+按源落到不同 qBittorrent 分类），轮询间隔仍是全局一个——站点 Crawl-delay
+是 5 秒，多个源串行抓更礼貌，也不需要每源一个定时器。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from fastapi import HTTPException
+
+import json
+
+from . import categories, config, db, repo, settings_store, sites
+
+DEFAULT_NAME = "Real Life - Videos"
+
+
+def _row(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    data["enabled"] = bool(data.get("enabled"))
+    data["kind"] = data.get("kind") or "nyaa"
+    try:
+        data["params"] = json.loads(data.get("params") or "{}")
+    except (TypeError, ValueError):
+        data["params"] = {}
+    return data
+
+
+def list_sources(only_enabled: bool = False) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM sources"
+    if only_enabled:
+        sql += " WHERE enabled=1"
+    sql += " ORDER BY id"
+    counts = repo.source_counts()
+    with db.session() as conn:
+        rows = [_row(r) for r in conn.execute(sql)]
+    for row in rows:
+        row["count"] = counts.get(int(row["id"]), 0)
+    return rows
+
+
+def get_source(source_id: int) -> dict[str, Any] | None:
+    with db.session() as conn:
+        row = conn.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+    return _row(row) if row else None
+
+
+def _clean_url(url: str) -> str:
+    value = (url or "").strip()
+    if not value.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="订阅源地址必须以 http:// 或 https:// 开头")
+    return value
+
+
+def save_source(payload: dict[str, Any], source_id: int | None = None) -> dict[str, Any]:
+    kind = str(payload.get("kind") or "nyaa").strip()
+    if kind not in sites.KINDS:
+        raise HTTPException(status_code=400, detail=f"不支持的源类型：{kind}")
+    params = payload.get("params") or {}
+    if not isinstance(params, dict):
+        raise HTTPException(status_code=400, detail="params 必须是对象")
+    if kind in ("nyaa", "rss"):
+        url = _clean_url(str(payload.get("url") or ""))
+    else:
+        # knaben / apibay 用的是固定接口，url 允许留空；给了就校验一下
+        url = str(payload.get("url") or "").strip() or f"{kind}://default"
+        if url.startswith("http"):
+            url = _clean_url(url)
+    name = str(payload.get("name") or "").strip() or url
+    enabled = 1 if payload.get("enabled", True) else 0
+    category = str(payload.get("default_category") or "").strip() or None
+    parsed = categories.parse_rss_url(url) or {}
+    site_category = parsed.get("category")
+    site_filter = parsed.get("filter")
+    params_json = json.dumps(params, ensure_ascii=False, sort_keys=True)
+
+    with db.session() as conn:
+        # 同一个接口可以挂多条源（Knaben 一条「素人」、一条「無修正」），
+        # 所以去重要连 params 一起比；RSS 这类 params 恒为空的仍然按地址去重。
+        clash = None
+        for row in conn.execute(
+            "SELECT id, url, kind, params FROM sources WHERE id IS NOT ?", (source_id,)
+        ):
+            if row["url"] != url or row["kind"] != kind:
+                continue
+            if kind in ("knaben", "apibay", "javdb") and row["params"] != params_json:
+                continue
+            clash = row
+            break
+        if clash:
+            raise HTTPException(status_code=400, detail="这个地址已经加过了")
+        if source_id is None:
+            cursor = conn.execute(
+                """INSERT INTO sources(name, url, enabled, default_category, category, filter, kind, params, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (name, url, enabled, category, site_category, site_filter, kind, params_json, int(time.time())),
+            )
+            source_id = int(cursor.lastrowid)
+        else:
+            if not conn.execute("SELECT 1 FROM sources WHERE id=?", (source_id,)).fetchone():
+                raise HTTPException(status_code=404, detail="source not found")
+            conn.execute(
+                """UPDATE sources SET name=?, url=?, enabled=?, default_category=?,
+                          category=?, filter=?, kind=?, params=? WHERE id=?""",
+                (name, url, enabled, category, site_category, site_filter, kind, params_json, source_id),
+            )
+    result = get_source(int(source_id))
+    assert result is not None
+    return result
+
+
+def delete_source(source_id: int) -> None:
+    with db.session() as conn:
+        cur = conn.execute("DELETE FROM sources WHERE id=?", (source_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="source not found")
+
+
+def mark_run(source_id: int | None, count: int = 0, error: str | None = None) -> None:
+    if source_id is None:
+        return
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE sources SET last_run=?, last_count=?, last_error=? WHERE id=?",
+            (int(time.time()), count, error, source_id),
+        )
+
+
+def seed_default() -> None:
+    """老库升级：把原来的单条 `feed.url` 变成一条订阅源，幂等。"""
+    with db.session() as conn:
+        exists = conn.execute("SELECT 1 FROM sources LIMIT 1").fetchone()
+        if exists:
+            return
+        url = str(settings_store.get("feed.url") or config.DEFAULT_RSS)
+        cursor = conn.execute(
+            """INSERT INTO sources(name, url, enabled, default_category, created_at)
+               VALUES(?,?,?,?,?)""",
+            (DEFAULT_NAME, url, 1, None, int(time.time())),
+        )
+        # 单源时代入库的种子都属于这一条，顺手回填，否则按源筛选会把老数据漏掉
+        conn.execute(
+            "UPDATE torrents SET source_id=? WHERE source_id IS NULL", (int(cursor.lastrowid),)
+        )

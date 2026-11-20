@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from . import config, db
+
+
+def _fernet() -> Fernet:
+    path = config.SECRET_PATH
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(Fernet.generate_key())
+        os.chmod(path, 0o600)
+    key = path.read_bytes().strip()
+    return Fernet(key)
+
+
+def encrypt(plain: str) -> str:
+    if not plain:
+        return ""
+    return _fernet().encrypt(plain.encode("utf-8")).decode("ascii")
+
+
+def decrypt(token: str) -> str:
+    if not token:
+        return ""
+    try:
+        return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError):
+        return ""
+
+
+def get_all() -> dict[str, Any]:
+    with db.session() as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    out: dict[str, Any] = {}
+    for row in rows:
+        try:
+            out[row["key"]] = json.loads(row["value"])
+        except json.JSONDecodeError:
+            out[row["key"]] = row["value"]
+    return out
+
+
+def get(key: str, default: Any = None) -> Any:
+    return get_all().get(key, default)
+
+
+def set_many(values: dict[str, Any]) -> None:
+    now = int(time.time())
+    with db.session() as conn:
+        for key, value in values.items():
+            conn.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, json.dumps(value, ensure_ascii=False), now),
+            )
+
+
+def public_settings() -> dict[str, Any]:
+    """Settings safe to hand to the browser (never a password / hash / key)."""
+    data = get_all()
+    password_enc = data.pop("qbit.password_enc", None)
+    api_key_enc = data.pop("qbit.api_key_enc", None)
+    password_hash = data.pop("auth.password_hash", None)
+    javdb_password = data.pop("javdb.password_enc", None)
+    javdb_cookie = data.pop("javdb.cookie_enc", None)
+    token = str(data.pop("auth.token", "") or "")
+    data["qbit.password_set"] = bool(password_enc)
+    data["qbit.api_key_set"] = bool(api_key_enc)
+    # 访问口令本身不回给浏览器，只回「有没有设」
+    data["auth.token_set"] = bool(token)
+    # 登录密码只回「有没有设过」
+    data["auth.password_set"] = bool(password_hash)
+    data["auth.username"] = str(data.get("auth.username") or "admin")
+    # JavDB：密码与 Cookie 都不回显，只回状态
+    data["javdb.password_set"] = bool(javdb_password)
+    data["javdb.cookie_set"] = bool(javdb_cookie)
+    data["javdb.cookie_at"] = int(data.get("javdb.cookie_at") or 0)
+    return data
+
+
+def qbit_api_key() -> str:
+    """qBittorrent API key（>=5.2 在 WebUI 里生成，形如 qbt_xxx）。"""
+    data = get_all()
+    return decrypt(str(data.get("qbit.api_key_enc") or ""))
+
+
+def qbit_credentials() -> tuple[str, str, str]:
+    data = get_all()
+    return (
+        str(data.get("qbit.url") or "http://127.0.0.1:8080"),
+        str(data.get("qbit.username") or "admin"),
+        decrypt(str(data.get("qbit.password_enc") or "")),
+    )

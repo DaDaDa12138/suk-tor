@@ -1,0 +1,587 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import email.utils
+import logging
+import re
+import time
+from datetime import timezone
+import xml.etree.ElementTree as ET
+from typing import Any
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
+
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
+
+from . import config, net, repo, settings_store, sources
+
+logger = logging.getLogger(__name__)
+
+NS = {"nyaa": "https://sukebei.nyaa.si/xmlns/nyaa"}
+TRACKERS = [
+    "http://sukebei.tracker.wf:8888/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+]
+_SIZE_RE = re.compile(r"([\d.]+)\s*([KMGT]?i?B)", re.I)
+_UNITS = {
+    "B": 1,
+    "KB": 1000, "KIB": 1024,
+    "MB": 1000**2, "MIB": 1024**2,
+    "GB": 1000**3, "GIB": 1024**3,
+    "TB": 1000**4, "TIB": 1024**4,
+}
+
+_refresh_lock = asyncio.Lock()
+
+
+def parse_size(text: str | None) -> int:
+    if not text:
+        return 0
+    match = _SIZE_RE.search(text.replace(",", ""))
+    if not match:
+        return 0
+    value = float(match.group(1))
+    unit = match.group(2).upper()
+    return int(value * _UNITS.get(unit, 1))
+
+
+def extra_trackers() -> list[str]:
+    """设置页里手动追加的 tracker（每行一个），用来补私有/小众 tracker。"""
+    try:
+        from . import settings_store
+
+        raw = str(settings_store.get("qbit.trackers") or "")
+    except Exception:
+        return []
+    out: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if line and (line.startswith("udp://") or line.startswith("http://") or line.startswith("https://")):
+            out.append(line)
+    return out[:40]
+
+
+def build_magnet(infohash: str, title: str, trackers: list[str] | None = None) -> str:
+    trs = list(trackers or TRACKERS)
+    for extra in extra_trackers():
+        if extra not in trs:
+            trs.append(extra)
+    parts = [f"magnet:?xt=urn:btih:{infohash}", f"dn={quote(title, safe='')}"]
+    parts += [f"tr={quote(t, safe='')}" for t in trs]
+    return "&".join(parts)
+
+
+def parse_rss(xml_text: str) -> list[dict[str, Any]]:
+    root = ET.fromstring(xml_text)
+    items: list[dict[str, Any]] = []
+    for node in root.iter("item"):
+        title = (node.findtext("title") or "").strip()
+        link = (node.findtext("link") or "").strip()
+        guid = (node.findtext("guid") or "").strip()
+        pub = node.findtext("pubDate") or ""
+        infohash = (node.findtext("nyaa:infoHash", namespaces=NS) or "").strip().lower()
+        if not infohash or not title:
+            continue
+        try:
+            dt = email.utils.parsedate_to_datetime(pub)
+            if dt.tzinfo is None:
+                # RSS 写的是 "-0000"（RFC 2822 里表示"时区未知"），sukebei 实际就是 UTC。
+                # 不补 tzinfo 的话 .timestamp() 会按本机时区解释，整批时间会偏一个 UTC 偏移量。
+                dt = dt.replace(tzinfo=timezone.utc)
+            published = int(dt.timestamp())
+        except (TypeError, ValueError):
+            published = int(time.time())
+        size = parse_size(node.findtext("nyaa:size", namespaces=NS))
+        seeders = int(node.findtext("nyaa:seeders", namespaces=NS) or 0)
+        leechers = int(node.findtext("nyaa:leechers", namespaces=NS) or 0)
+        completed = int(node.findtext("nyaa:downloads", namespaces=NS) or 0)
+        trusted = (node.findtext("nyaa:trusted", namespaces=NS) or "").lower() == "yes"
+        remake = (node.findtext("nyaa:remake", namespaces=NS) or "").lower() == "yes"
+        items.append(
+            {
+                "infohash": infohash,
+                "title": title,
+                "view_url": guid or f"{config.SITE}/view/{infohash}",
+                "torrent_url": link or None,
+                "magnet": build_magnet(infohash, title),
+                "category_id": node.findtext("nyaa:categoryId", namespaces=NS),
+                "category_name": node.findtext("nyaa:category", namespaces=NS),
+                "size_bytes": size,
+                "seeders": seeders,
+                "leechers": leechers,
+                "completed": completed,
+                "published_at": published,
+                "trusted": trusted,
+                "remake": remake,
+            }
+        )
+    return items
+
+
+_BTIH_RE = re.compile(r"urn:btih:([0-9a-zA-Z]{32,40})", re.I)
+
+
+def _btih(magnet: str | None) -> str:
+    """从磁力链接取 infohash；base32 形式的 32 位要转成 40 位 hex，否则去重会错。"""
+    if not magnet:
+        return ""
+    match = _BTIH_RE.search(magnet)
+    if not match:
+        return ""
+    raw = match.group(1)
+    if len(raw) == 32:
+        try:
+            return base64.b32decode(raw.upper()).hex()
+        except Exception:  # noqa: BLE001
+            return ""
+    return raw.lower()
+
+
+def parse_listing(html: str) -> list[dict[str, Any]]:
+    """解析列表页（?f=2&c=2_2&p=N），字段对齐 RSS，供回溯历史用。
+
+    RSS 只给最新 75 条，翻页才是补历史的唯一入口。列顺序固定为
+    分类 / 标题(colspan=2) / 链接 / 大小 / 日期 / 做种 / 下载 / 完成。
+    """
+    tree = HTMLParser(html)
+    items: list[dict[str, Any]] = []
+    for tr in tree.css("table.torrent-list tbody tr"):
+        cells = tr.css("td")
+        if len(cells) < 8:
+            continue
+        link = cells[1].css_first('a[href^="/view/"]')
+        if link is None:
+            continue
+        title = (link.attributes.get("title") or link.text(strip=True) or "").strip()
+        infohash = _btih(tr.css_first('a[href^="magnet:"]').attributes.get("href")
+                         if tr.css_first('a[href^="magnet:"]') else None)
+        if not title or not infohash:
+            continue
+        icon = cells[0].css_first("img")
+        category_id = ""
+        if icon is not None:
+            src = (icon.attributes.get("src") or "").rsplit("/", 1)[-1]
+            category_id = src[:-4] if src.endswith(".png") else ""
+        try:
+            published = int(cells[4].attributes.get("data-timestamp") or 0)
+        except (TypeError, ValueError):
+            published = 0
+        try:
+            seeders = int(cells[5].text(strip=True) or 0)
+            leechers = int(cells[6].text(strip=True) or 0)
+            completed = int(cells[7].text(strip=True) or 0)
+        except ValueError:
+            seeders = leechers = completed = 0
+        items.append(
+            {
+                "infohash": infohash,
+                "title": title,
+                "view_url": f"{config.SITE}{link.attributes.get('href') or ''}",
+                "torrent_url": None,
+                "magnet": build_magnet(infohash, title),
+                "category_id": category_id,
+                "category_name": icon.attributes.get("alt") if icon is not None else None,
+                "size_bytes": parse_size(cells[3].text(strip=True)),
+                "seeders": seeders,
+                "leechers": leechers,
+                "completed": completed,
+                "published_at": published or int(time.time()),
+                "trusted": "success" in (tr.attributes.get("class") or ""),
+                "remake": False,
+            }
+        )
+    return items
+
+
+def listing_url(rss_url: str, page: int) -> str | None:
+    """把 RSS 地址换成列表页地址（保留 c / f 过滤条件）。没有 c 参数就无法回溯。"""
+    try:
+        parts = urlsplit(rss_url)
+    except ValueError:
+        return None
+    query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+    if not query.get("c"):
+        return None
+    query.pop("page", None)
+    query["p"] = str(page)
+    return urlunsplit((parts.scheme or "https", parts.netloc or urlsplit(config.SITE).netloc,
+                       parts.path or "/", urlencode(query), ""))
+
+
+def _target_items() -> int:
+    try:
+        return max(0, int(settings_store.get("feed.max_items") or 0))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+MAX_BACKFILL_PAGES = 12
+
+
+async def backfill(source: dict[str, Any], target: int | None = None) -> dict[str, Any]:
+    """按目标条数往回翻列表页补历史。只在库存不足时动作，且每次最多翻 12 页。"""
+    target = _target_items() if target is None else target
+    if target <= 0:
+        return {"ok": True, "skipped": "disabled", "pages": 0, "new": 0}
+    url = source.get("url") or ""
+    if listing_url(url, 1) is None:
+        return {"ok": True, "skipped": "no category", "pages": 0, "new": 0}
+
+    def total() -> int:
+        _rows, count = repo.list_torrents(page=1, limit=1, source_id=source.get("id") or 0)
+        return int(count)
+
+    current = total()
+    if current >= target:
+        return {"ok": True, "skipped": "enough", "pages": 0, "new": 0, "total": current}
+
+    pages = 0
+    added = 0
+    new_hashes: list[str] = []
+    while current < target and pages < MAX_BACKFILL_PAGES:
+        pages += 1
+        page_url = listing_url(url, pages)
+        try:
+            body, _ctype, _final = await asyncio.wait_for(
+                net.get(page_url, delay=3.0), timeout=config.HTTP_TIMEOUT * 2 + 10
+            )
+        except Exception as exc:  # noqa: BLE001 - 单页失败不废掉整次回溯
+            logger.warning("backfill %s page %d failed: %s", source.get("name"), pages, exc)
+            break
+        items = parse_listing(body.decode("utf-8", errors="replace"))
+        if not items:
+            break
+        fresh = repo.upsert_items(items, source_id=source.get("id"))
+        added += len(fresh)
+        new_hashes.extend(fresh)
+        current = total()
+        if len(items) < 20:  # 末页
+            break
+    if new_hashes:
+        from . import covers, translate_worker
+
+        covers.enqueue_many(new_hashes)
+        try:
+            translate_worker.enqueue_many(new_hashes)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("translate enqueue failed: %s", exc)
+    logger.info("backfill %s: %d pages, %d new, total %d/%d",
+                source.get("name"), pages, added, current, target)
+    return {"ok": True, "pages": pages, "new": added, "total": current}
+
+
+def item_code_key(item: dict[str, Any]) -> str | None:
+    """种子的归一化番号；标题解析不出来时退回列表页给的 code（JavDB）。"""
+    from .numbering import normalize_query, parse_code
+
+    parsed = parse_code(item.get("title") or "")
+    if parsed:
+        return parsed[1]
+    return normalize_query(str(item.get("code") or ""))
+
+
+async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
+    url = source.get("url") or config.DEFAULT_RSS
+    name = source.get("name") or url
+    kind = source.get("kind") or "nyaa"
+    # 已下载番号：抓取前一次性取出（约 2k 行），命中的直接不抓、不入库
+    blocked = repo.code_blocked_set() if settings_store.get("feed.skip_downloaded") else set()
+    try:
+        if kind == "nyaa":
+            # 硬超时：httpx 的 timeout 管不到 getaddrinfo（本机是 fake-IP 代理，DNS 偶尔会卡住），
+            # 没有这层保护的话一次卡住的解析会把整个轮询循环永久挂死。
+            body, _ctype, _final = await asyncio.wait_for(
+                net.get(url, delay=1.0), timeout=config.HTTP_TIMEOUT * 2 + 10
+            )
+            items = parse_rss(body.decode("utf-8", errors="replace"))
+        else:
+            from . import sites
+
+            # 番号站要逐条进详情页拿磁力，200 条的量级需要几分钟，单独给一笔预算
+            budget = 900 if kind == "javdb" else config.HTTP_TIMEOUT * 2 + 20
+            from . import javdb_auth
+
+            scope = str((source.get("params") or {}).get("scope") or "censored")
+            # 老片过滤：源上可单独设 min_year，没设就用全局设置（0 = 不过滤）
+            min_year = int((source.get("params") or {}).get("min_year")
+                           or settings_store.get("feed.javdb_min_year") or 0)
+            cat_id, cat_name = (scope, sites.JD_SCOPE_LABEL.get(scope, "JavDB")) if kind == "javdb" else ("", "")
+            try:
+                items = await asyncio.wait_for(
+                    sites.fetch(
+                        kind, source, limit=200,
+                        cookie=javdb_auth.stored_cookie() if kind == "javdb" else "",
+                        skip_codes=blocked, min_year=min_year,
+                        has_code=lambda code, sid=source.get("id"): repo.has_code_in_source(code, sid),
+                        rank_cb=(
+                            lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
+                                pairs, at, sid, cat_id, cat_name
+                            )
+                        ) if kind == "javdb" else None,
+                    ),
+                    timeout=budget,
+                )
+            except RuntimeError as exc:
+                # 列表页 0 条基本就是登录态失效：重登一次再试，成功就不用等 6 小时的后台巡检
+                if kind != "javdb" or "一条都没解析到" not in str(exc):
+                    raise
+                if javdb_auth.is_banned():
+                    raise RuntimeError(
+                        "JavDB 帳號已被禁用，抓取暂停（设置页可换账号；24 小时内不再自动登录）"
+                    ) from exc
+                logger.warning("javdb list looked empty, forcing relogin: %s", exc)
+                out = await javdb_auth.ensure(force=True)
+                if not out.get("ok"):
+                    raise
+                items = await asyncio.wait_for(
+                    sites.fetch(
+                        kind, source, limit=200,
+                        cookie=javdb_auth.stored_cookie(), skip_codes=blocked, min_year=min_year,
+                        has_code=lambda code, sid=source.get("id"): repo.has_code_in_source(code, sid),
+                        rank_cb=lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
+                            pairs, at, sid, cat_id, cat_name
+                        ),
+                    ),
+                    timeout=budget,
+                )
+        skipped = 0
+        if blocked:
+            kept: list[dict[str, Any]] = []
+            for item in items:
+                key = item_code_key(item)
+                if key and key in blocked:
+                    skipped += 1
+                    repo.record_skip(
+                        key,
+                        code=str(item.get("code") or ""),
+                        title=str(item.get("title") or ""),
+                        infohash=str(item.get("infohash") or ""),
+                        source_id=source.get("id"),
+                        source_name=name,
+                    )
+                    continue
+                kept.append(item)
+            items = kept
+        new_hashes = repo.upsert_items(items, source_id=source.get("id"))
+        if kind == "javdb":
+            # 老条目还没标签的话，顺手补一批（详情页顺带就把「類別 / 片商」带回来了）
+            from . import sites
+
+            try:
+                await sites.backfill_meta(12)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("javdb meta backfill skipped: %s", exc)
+        # 封面必须在这里入队：手动「抓一轮」走的就是这个函数，只在 refresh_all 里入队的话，
+        # 这些条目会永远停在 pending（attempts=0），既不重试也不报错。
+        if new_hashes:
+            from . import covers, numbering, translate_worker
+
+            if kind == "nyaa":
+                covers.enqueue_many(new_hashes)
+            else:
+                # 外站没有详情页可抓，但有两类线索能补封面：
+                #   1) 番号能对上 DMM 官方封面（Knaben 的 JAV 条目基本都行）
+                #   2) 描述里有截图站链接（TPB 的 trafficimage 等）
+                # 两条都没有的直接标 none，别让队列白跑。
+                by_hash = {item.get("infohash"): item for item in items}
+                hinted: list[str] = []
+                blank: list[str] = []
+                for infohash in new_hashes:
+                    item = by_hash.get(infohash) or {}
+                    code = (numbering.parse_code(item.get("title") or "") or (None, None))[0]
+                    if covers.has_cover_hint(code, item.get("desc_text")):
+                        hinted.append(infohash)
+                    else:
+                        blank.append(infohash)
+                if hinted:
+                    covers.enqueue_many(hinted)
+                if blank:
+                    repo.skip_covers(blank)
+            try:
+                translate_worker.enqueue_many(new_hashes)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("translate enqueue failed: %s", exc)
+        repo.save_feed_state(url, error=None, count=len(items))
+        sources.mark_run(source.get("id"), count=len(items))
+        logger.info("feed %s: %d items, %d new, %d skipped", name, len(items),
+                    len(new_hashes), skipped)
+        return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
+                "skipped": skipped, "hashes": new_hashes}
+    except Exception as exc:  # noqa: BLE001 - reported through feed_state
+        logger.warning("feed %s failed: %s", name, exc)
+        repo.save_feed_state(url, error=str(exc)[:300], count=0)
+        sources.mark_run(source.get("id"), count=0, error=str(exc)[:300])
+        return {"source": name, "ok": False, "error": str(exc), "items": 0, "new": 0, "hashes": []}
+
+
+def _javdb_interval() -> int:
+    try:
+        return max(1800, min(86400, int(settings_store.get("feed.javdb_interval_sec") or 10800)))
+    except (TypeError, ValueError):
+        return 10800
+
+
+async def refresh_all() -> dict[str, Any]:
+    if _refresh_lock.locked():
+        return {"ok": False, "error": "refresh already running", "results": []}
+    async with _refresh_lock:
+        active = sources.list_sources(only_enabled=True)
+        if not active:  # 全被关掉时退回设置里的那条，避免整个轮询空转
+            url = str(settings_store.get("feed.url") or config.DEFAULT_RSS)
+            active = [{"name": "Real Life - Videos", "url": url, "id": None}]
+        results = []
+        for source in active:
+            # 番号站按自己的节奏刷新（默认 3 小时）：JavDB 翻页 + 详情很重，
+            # 跟着 10 分钟的 RSS 轮询跑等于持续高频抓取，容易被风控。
+            if (source.get("kind") or "nyaa") == "javdb":
+                gap = _javdb_interval()
+                last = int(source.get("last_run") or 0)
+                if last and time.time() - last < gap:
+                    results.append(
+                        {
+                            "ok": True,
+                            "name": source.get("name") or "JavDB",
+                            "source_id": source.get("id"),
+                            "items": 0,
+                            "new": 0,
+                            "hashes": [],
+                            "skipped": "interval",
+                        }
+                    )
+                    continue
+            results.append(await refresh_source(source))
+        backfills = []
+        for source in active:
+            if (source.get("kind") or "nyaa") != "nyaa":
+                continue
+            try:
+                backfills.append(await backfill(source))
+            except Exception as exc:  # noqa: BLE001 - 回溯失败不能影响轮询
+                logger.warning("backfill failed: %s", exc)
+        new_hashes = [h for r in results for h in r.get("hashes", [])]
+        if new_hashes:
+            from . import covers, rules, translate_worker
+
+            covers.enqueue_many(new_hashes)
+            try:
+                translate_worker.enqueue_many(new_hashes)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("translate enqueue failed: %s", exc)
+            # 规则失败不能影响轮询本身，单独兜住
+            try:
+                await rules.apply_new(new_hashes)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("auto-download rules failed: %s", exc)
+        return {"ok": all(r["ok"] for r in results) if results else False,
+                "results": results, "new": len(new_hashes), "backfill": backfills}
+
+
+_wake = asyncio.Event()
+
+# ---- heartbeat / observability -------------------------------------------
+# /api/health 用它判断后台轮询是不是还活着：task 死了或卡住时 tick_age 会一直涨。
+LAST_TICK: float = 0.0
+LAST_RUN: float = 0.0
+RUNS = 0
+FAILS = 0
+LOOP_ERROR: str | None = None
+
+
+def _tick() -> None:
+    global LAST_TICK
+    LAST_TICK = time.time()
+
+
+def status() -> dict[str, Any]:
+    now = time.time()
+    return {
+        "alive": bool(LAST_TICK) and (now - LAST_TICK) < 120,
+        "tick_age": round(now - LAST_TICK, 1) if LAST_TICK else None,
+        "last_run": int(LAST_RUN) if LAST_RUN else None,
+        "runs": RUNS,
+        "fails": FAILS,
+        "error": LOOP_ERROR,
+    }
+
+
+def wake() -> None:
+    """Interrupt the poll sleep so a new interval takes effect immediately."""
+    _wake.set()
+
+
+async def _sleep(seconds: float) -> bool:
+    try:
+        await asyncio.wait_for(_wake.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        return False
+    _wake.clear()
+    return True
+
+
+def next_delay() -> int:
+    """下一次轮询间隔（含失败退避），供测试与 /api/health 展示。"""
+    base = _interval()
+    if FAILS <= 0:
+        return base
+    return min(base * (2 ** min(FAILS, 5)), 3600)
+
+
+def _interval() -> int:
+    try:
+        return max(60, int(settings_store.get("feed.interval_sec") or 600))
+    except Exception:  # noqa: BLE001 - settings read must never kill the loop
+        logger.warning("read feed.interval_sec failed, fallback 600s", exc_info=True)
+        return 600
+
+
+async def loop() -> None:
+    """Forever: refresh → sleep(interval) in 5s slices.
+
+    每次迭代都写 heartbeat，任何异常都在这里吞掉并记日志——后台任务静默死掉
+    是这类项目最典型的问题（页面看起来正常，数据却停在几小时前）。
+    """
+    global LAST_RUN, RUNS, FAILS, LOOP_ERROR
+    _tick()
+    await asyncio.sleep(1.0)
+    while True:
+        try:
+            _tick()
+            result = await refresh_all()
+            LAST_RUN = time.time()
+            RUNS += 1
+            if not result.get("ok"):
+                FAILS += 1
+                LOOP_ERROR = "; ".join(
+                    str(r.get("error")) for r in result.get("results", []) if r.get("error")
+                )[:300] or "refresh failed"
+            else:
+                LOOP_ERROR = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            FAILS += 1
+            LOOP_ERROR = f"{type(exc).__name__}: {exc}"
+            logger.exception("feed loop iteration failed")
+
+        # 连续失败就退避：30 分钟里站点挂掉时别每 10 分钟硬打一次
+        delay = _interval()
+        if FAILS > 0:
+            delay = min(_interval() * (2 ** min(FAILS, 5)), 3600)
+            logger.info("feed backoff: %ds after %d consecutive failures", delay, FAILS)
+        deadline = time.monotonic() + delay
+        while True:
+            _tick()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if await _sleep(min(5.0, remaining)):
+                break
+        _tick()

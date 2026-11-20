@@ -1,0 +1,418 @@
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { api } from "./api";
+import type { AuthStatus } from "./types";
+import { clock } from "./format";
+import type { Health, SettingsMap, Torrent } from "./types";
+import { DownloadsPage } from "./components/DownloadsPage";
+import { FeedPage } from "./components/FeedPage";
+import { LoginPage } from "./components/LoginPage";
+
+// 详情弹窗、自动下载、设置页只在用到时才下载对应 chunk：
+// 首屏只留种子库需要的代码，弱网下能早一点看到列表。
+const DetailModal = lazy(() =>
+  import("./components/DetailModal").then((mod) => ({ default: mod.DetailModal })),
+);
+const RulesPage = lazy(() =>
+  import("./components/RulesPage").then((mod) => ({ default: mod.RulesPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./components/SettingsPage").then((mod) => ({ default: mod.SettingsPage })),
+);
+import { ToastHost, useToast } from "./ui";
+
+type Tab = "feed" | "downloads" | "rules" | "settings";
+
+/** 下载成功后对列表做的就地补丁：只改这一张卡，不重拉列表（否则滚动位置会被重置）。 */
+export type DownloadPatch = {
+  infohash: string;
+  status: string;
+  code_key?: string | null;
+  at: number;
+};
+
+function Shell() {
+  const toast = useToast();
+  const [tab, setTab] = useState<Tab>(() => {
+    const value = new URLSearchParams(window.location.search).get("tab");
+    return value === "downloads" || value === "rules" || value === "settings"
+      ? value
+      : "feed";
+  });
+  const [blur, setBlur] = useState(true);
+  const [pageSize, setPageSize] = useState(48);
+  const [settings, setSettings] = useState<SettingsMap>({});
+  const [health, setHealth] = useState<Health | null>(null);
+  const [selected, setSelected] = useState<Torrent | null>(null);
+  // 详情弹窗里的「上一条/下一条」需要知道当前列表顺序
+  const [navList, setNavList] = useState<Torrent[]>([]);
+  // FeedPage 把「当前列表 / 续页能力」挂上来，详情翻到末尾时自动接下一页
+  const feedApi = useRef<{ list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean } | null>(null);
+  const [busy, setBusy] = useState<Set<string>>(new Set());
+  const [refreshToken, setRefreshToken] = useState(0);
+  const [justAdded, setJustAdded] = useState<string | null>(null);
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  // 记住每个 tab 的滚动位置：切回来还在原处，不会跳回顶部
+  const scrollMem = useRef<Record<string, number>>({});
+
+  const go = useCallback(
+    (next: Tab) => {
+      if (next === tab) return;
+      scrollMem.current[tab] = window.scrollY;
+      setTab(next);
+      requestAnimationFrame(() => window.scrollTo(0, scrollMem.current[next] ?? 0));
+    },
+    [tab],
+  );
+
+  // 当前 tab 也写进 URL，刷新后不会跳回种子库
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (tab === "feed") params.delete("tab");
+    else params.set("tab", tab);
+    const query = params.toString();
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`,
+    );
+  }, [tab]);
+  const [total, setTotal] = useState(0);
+
+  useEffect(() => {
+    // 没登录时别去拉设置，否则控制台会多出一串 401
+    if (!auth || (auth.required && !auth.authenticated)) return;
+    api
+      .settings()
+      .then(({ settings: values }) => {
+        setSettings(values);
+        if (typeof values["ui.blur"] === "boolean") setBlur(values["ui.blur"]);
+        if (typeof values["ui.page_size"] === "number") setPageSize(values["ui.page_size"]);
+      })
+      .catch(() => undefined);
+  }, [auth]);
+
+  useEffect(() => {
+    const load = () =>
+      api
+        .health()
+        .then(setHealth)
+        .catch(() => undefined);
+    void load();
+    // 标签页在后台时不轮询，切回来立刻补一次
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 30000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
+
+  useEffect(() => {
+    // 问一次「要不要登录、现在登没登」，登录页和业务页面据此切换
+    api
+      .authStatus()
+      .then(setAuth)
+      .catch(() =>
+        setAuth({
+          required: true,
+          authenticated: false,
+          username: "admin",
+          user: null,
+          has_password: true,
+        }),
+      );
+  }, []);
+
+  const [patch, setPatch] = useState<DownloadPatch | null>(null);
+
+  const download = useCallback(
+    async (item: Torrent): Promise<boolean> => {
+      if (item.code_downloaded && !item.downloaded) {
+        const code = item.code || "这个番号";
+        const ok = window.confirm(
+          `${code} 已经下载过（同番号的其它版本）。\n\n再发一次会把「${item.title.slice(0, 60)}」重新加到 qBittorrent。\n确定要重复下载吗？`,
+        );
+        if (!ok) return false;
+      }
+      setBusy((prev) => new Set(prev).add(item.infohash));
+      try {
+        const result = await api.download(item.infohash);
+        const label = result.name?.slice(0, 40) ?? item.title.slice(0, 40);
+        toast("ok", result.already ? `已在 qBittorrent 中：${label}` : `已发送到 qBittorrent：${label}`);
+        // 只给这张卡打补丁：以前这里 bump refreshToken，会触发 loadFirst()，
+        // 列表被截回第一页、页面高度骤降，浏览器把滚动位置钳回去——就是"点下载页面跳一下"。
+        setPatch({
+          infohash: item.infohash,
+          status: "added",
+          code_key: item.code_key ?? null,
+          at: Date.now(),
+        });
+        // 加完立刻高亮这张卡，让"到底加没加进去"一眼可见
+        setJustAdded(item.infohash);
+        window.setTimeout(() => setJustAdded(null), 2400);
+        return true;
+      } catch (err) {
+        toast("err", (err as Error).message);
+        return false;
+      } finally {
+        setBusy((prev) => {
+          const next = new Set(prev);
+          next.delete(item.infohash);
+          return next;
+        });
+      }
+    },
+    [toast],
+  );
+
+  const applySettings = (values: SettingsMap) => {
+    setSettings(values);
+    if (typeof values["ui.blur"] === "boolean") setBlur(values["ui.blur"]);
+    if (typeof values["ui.page_size"] === "number") setPageSize(values["ui.page_size"]);
+    setRefreshToken((value) => value + 1);
+  };
+
+  const feedOk = health?.feed?.last_ok ?? null;
+  const feedError = health?.feed?.last_error ?? null;
+  const intervalSec = health?.worker?.interval_sec ?? 600;
+  const workerAlive = health?.worker?.feed?.alive;
+  // SUK_WORKERS=0 的开发实例本来就不抓取，别一直挂「同步已停摆」的黄条
+  const devMode = health?.workers === false;
+  const ageSec = feedOk ? Math.max(0, Math.round(Date.now() / 1000 - feedOk)) : null;
+  const stale =
+    Boolean(feedOk) && !devMode && (workerAlive === false || (ageSec ?? 0) > intervalSec * 2.5);
+
+  const syncNow = async () => {
+    try {
+      const result = await api.refresh();
+      toast(result.ok ? "ok" : "err", result.ok ? `已同步，新增 ${result.new} 条` : "同步失败");
+      setRefreshToken((value) => value + 1);
+      api.health().then(setHealth).catch(() => undefined);
+    } catch (err) {
+      toast("err", (err as Error).message);
+    }
+  };
+
+  if (!auth) {
+    // 还不知道要不要登录，先别挂载业务页面，否则会先打一串 401
+    return (
+      <div className="lock">
+        <div className="lock-card">
+          <span className="logo">S</span>
+          <p className="muted small">正在连接…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (auth.required && !auth.authenticated) {
+    return (
+      <LoginPage
+        onDone={async (username) => {
+          setAuth({ ...auth, authenticated: true, user: username });
+          setRefreshToken((value) => value + 1);
+          api.health().then(setHealth).catch(() => undefined);
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand" onClick={() => go("feed")}>
+          <span className="logo">S</span>
+          <div>
+            <strong>Suk</strong>
+            <span className="muted small">视频种子索引</span>
+          </div>
+        </div>
+
+        <nav className="tabs">
+          <button className={tab === "feed" ? "active" : ""} onClick={() => go("feed")}>
+            种子库
+            <span className="count">{total || health?.db.total || 0}</span>
+          </button>
+          <button className={tab === "downloads" ? "active" : ""} onClick={() => go("downloads")}>
+            下载任务
+          </button>
+          <button className={tab === "rules" ? "active" : ""} onClick={() => go("rules")}>
+            自动下载
+          </button>
+          <button className={tab === "settings" ? "active" : ""} onClick={() => go("settings")}>
+            设置
+          </button>
+        </nav>
+
+        <div className="topbar-right">
+          <span className={`status-dot ${feedError || stale ? "bad" : feedOk ? "ok" : ""}`} />
+          <span className="muted small">
+            {feedError
+              ? "订阅异常"
+              : devMode
+                ? "开发模式 · 不抓取"
+                : stale
+                  ? `同步已停 ${Math.round((ageSec ?? 0) / 60)} 分钟`
+                  : feedOk
+                    ? `同步于 ${clock(feedOk)}`
+                    : "等待同步"}
+          </span>
+          <button
+            className="ghost-btn"
+            onClick={() => setBlur((value) => !value)}
+            title="切换封面遮罩"
+          >
+            {blur ? "已遮罩" : "未遮罩"}
+          </button>
+          {auth.required ? (
+            <button
+              className="ghost-btn"
+              title={`已登录：${auth.user ?? auth.username}`}
+              onClick={async () => {
+                await api.logout().catch(() => undefined);
+                setAuth({ ...auth, authenticated: false, user: null });
+              }}
+            >
+              退出
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {stale ? (
+        <div className="banner">
+          <span>
+            后台轮询已停摆（上次成功同步 {Math.round((ageSec ?? 0) / 60)} 分钟前，间隔 {intervalSec}s）。
+            新种子不会自己进来，点右侧手动拉一次，或看后端日志 <code>data/logs/suk.log</code>。
+          </span>
+          <button className="ghost-btn" onClick={syncNow}>
+            立即同步
+          </button>
+        </div>
+      ) : null}
+
+      <main>
+        {/* 常驻挂载：切走再回来时列表、已加载页数和滚动位置都还在，不用重新拉一遍 */}
+        <div className={tab === "feed" ? "" : "pane-hidden"}>
+          <FeedPage
+            justAdded={justAdded}
+            patch={patch}
+            blur={blur}
+            pageSize={pageSize}
+            onFeedApi={(api) => {
+              feedApi.current = api;
+            }}
+            onOpen={(item, list) => {
+              setNavList(list && list.length > 1 ? list : [item]);
+              setSelected(item);
+            }}
+            onDownload={download}
+            busy={busy}
+            refreshToken={refreshToken}
+            onStats={setTotal}
+            active={tab === "feed"}
+          />
+        </div>
+
+        {tab === "downloads" ? <DownloadsPage active={tab === "downloads"} blur={blur} /> : null}
+
+        {tab === "rules" ? (
+          <Suspense fallback={<div className="page"><p className="muted">加载自动下载…</p></div>}>
+            <RulesPage />
+          </Suspense>
+        ) : null}
+        {tab === "settings" ? (
+          <Suspense fallback={<div className="page"><p className="muted">加载设置…</p></div>}>
+            <SettingsPage onSaved={applySettings} />
+          </Suspense>
+        ) : null}
+      </main>
+
+      {/* 手机上顶部标签栏换成底部固定导航，拇指够得着 */}
+      <nav className="bottom-nav">
+        <button className={tab === "feed" ? "active" : ""} onClick={() => go("feed")}>
+          <span className="bn-icon">▦</span>
+          种子库
+        </button>
+        <button className={tab === "downloads" ? "active" : ""} onClick={() => go("downloads")}>
+          <span className="bn-icon">↓</span>
+          下载
+        </button>
+        <button className={tab === "rules" ? "active" : ""} onClick={() => go("rules")}>
+          <span className="bn-icon">⚡</span>
+          自动下载
+        </button>
+        <button className={tab === "settings" ? "active" : ""} onClick={() => go("settings")}>
+          <span className="bn-icon">⚙</span>
+          设置
+        </button>
+      </nav>
+
+      {selected ? (
+        <Suspense fallback={null}>
+        <DetailModal
+          item={selected}
+          blur={blur}
+          busy={busy.has(selected.infohash)}
+          onClose={() => setSelected(null)}
+          onDownload={download}
+          index={Math.max(0, navList.findIndex((x) => x.infohash === selected.infohash))}
+          total={navList.length}
+          onPrev={
+            navList.findIndex((x) => x.infohash === selected.infohash) > 0
+              ? () => {
+                  const i = navList.findIndex((x) => x.infohash === selected.infohash);
+                  setSelected(navList[i - 1]);
+                }
+              : undefined
+          }
+          onNext={() => {
+            const i = navList.findIndex((x) => x.infohash === selected.infohash);
+            if (i >= 0 && i < navList.length - 1) {
+              setSelected(navList[i + 1]);
+              return;
+            }
+            // 已经翻到已加载的最后一条：先把下一页拉进来，再继续
+            const api = feedApi.current;
+            if (!api || !api.hasMore()) return;
+            void api.loadMore().then(async () => {
+              // 等 React 把新一页渲染出来，itemsRef 才是新列表
+              await new Promise((resolve) =>
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+              );
+              const list = api.list();
+              setNavList(list);
+              const j = list.findIndex((x) => x.infohash === selected.infohash);
+              if (j >= 0 && j + 1 < list.length) setSelected(list[j + 1]);
+            });
+          }}
+          onViewed={(infohash) => {
+            setNavList((list) =>
+              list.map((x) => (x.infohash === infohash ? { ...x, viewed: true } : x)),
+            );
+          }}
+        />
+        </Suspense>
+      ) : null}
+
+      <footer className="foot">
+        <span>
+          数据来自 sukebei.nyaa.si · 仅索引 RSS 元数据 · {String(settings["qbit.url"] ?? "")}
+        </span>
+      </footer>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastHost>
+      <Shell />
+    </ToastHost>
+  );
+}

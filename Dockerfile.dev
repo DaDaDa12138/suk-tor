@@ -1,0 +1,18 @@
+# 开发用镜像：只装后端依赖，代码用 volume 挂进来，uvicorn --reload 热重载。
+FROM python:3.13-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Shanghai \
+    SUK_DATA_DIR=/data
+
+WORKDIR /app
+COPY backend/requirements.txt /app/backend/requirements.txt
+RUN pip install --no-cache-dir -r /app/backend/requirements.txt "uvicorn[standard]==0.54.0"
+
+COPY backend/ /app/backend/
+COPY scripts/ /app/scripts/
+
+EXPOSE 8787
+CMD ["python", "-m", "uvicorn", "app.main:app", "--app-dir", "/app/backend", \
+     "--host", "0.0.0.0", "--port", "8787", "--reload", "--reload-dir", "/app/backend"]

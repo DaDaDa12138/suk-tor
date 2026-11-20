@@ -1,0 +1,310 @@
+# 远程主机部署（Docker Hub + OpenResty 反代）
+
+本文记录 `suk.example.com` 这套实例的实际部署方式，照抄即可复现。
+
+| 项 | 值 |
+| --- | --- |
+| 主机 | `203.0.113.10`，SSH 端口 `22`，Debian 13 / x86_64 / Docker 26.1.5 |
+| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-08`） |
+| 容器 | `suk`，只监听 `127.0.0.1:18787`，不直接暴露公网 |
+| 数据 | 宿主机 `/opt/suk/data`（bind mount 到容器 `/data`） |
+| 反代 | 1Panel 的 OpenResty 容器（`1Panel-openresty`），配置在 `/opt/1panel/www/conf.d/suk.example.com.conf` |
+| 证书 | Let's Encrypt（certbot webroot），续期钩子自动同步到站点目录并 reload |
+
+## 1. 构建与推送
+
+```bash
+cd /opt/projects/suk
+docker build -t nick404/suk:latest -t nick404/suk:$(date +%F) .
+docker push nick404/suk:latest
+docker push nick404/suk:$(date +%F)
+```
+
+镜像内是**前端已构建好的 dist + FastAPI**，跑起来不需要 Node。构建产物 185 MB，运行用户 `uid 10001`（entrypoint 会先把 `/data` chown 给它）。
+
+## 2. 远端拉起容器
+
+`/opt/suk/docker-compose.yml`：
+
+```yaml
+name: suk
+
+services:
+  suk:
+    image: nick404/suk:latest
+    container_name: suk
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    ports:
+      - "127.0.0.1:18787:8787"   # 只给本机反代用，公网走 443
+    environment:
+      SUK_DATA_DIR: /data
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+```
+
+```bash
+mkdir -p /opt/suk/data
+cd /opt/suk && docker compose up -d
+curl -s localhost:18787/api/health
+```
+
+## 3. 反向代理（1Panel OpenResty）
+
+1Panel 的站点配置目录是 `/opt/1panel/www/conf.d`，证书目录是 `/opt/1panel/www/sites/<域名>/ssl`（容器内分别挂到 `/usr/local/openresty/nginx/conf/conf.d` 与 `/www`）。
+
+```bash
+mkdir -p /opt/1panel/www/sites/suk.example.com/{index,log,ssl}
+```
+
+先放一份**只监听 80** 的临时配置，把 ACME 校验目录指到站点目录，reload 之后签发证书：
+
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name suk.example.com;
+
+    location ^~ /.well-known/acme-challenge {
+        allow all;
+        root /www/sites/suk.example.com/index;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+```
+
+```bash
+docker exec 1Panel-openresty openresty -t && docker exec 1Panel-openresty openresty -s reload
+
+certbot certonly --webroot -w /opt/1panel/www/sites/suk.example.com/index \
+  -d suk.example.com --non-interactive --agree-tos --register-unsafely-without-email
+
+cp /etc/letsencrypt/live/suk.example.com/fullchain.pem /opt/1panel/www/sites/suk.example.com/ssl/
+cp /etc/letsencrypt/live/suk.example.com/privkey.pem  /opt/1panel/www/sites/suk.example.com/ssl/
+chmod 600 /opt/1panel/www/sites/suk.example.com/ssl/privkey.pem
+```
+
+然后换成正式的 443 配置（80 只留 ACME + 跳转）：
+
+```nginx
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name suk.example.com;
+
+    access_log /www/sites/suk.example.com/log/access.log main;
+    error_log /www/sites/suk.example.com/log/error.log;
+
+    ssl_certificate     /www/sites/suk.example.com/ssl/fullchain.pem;
+    ssl_certificate_key /www/sites/suk.example.com/ssl/privkey.pem;
+    ssl_protocols TLSv1.3 TLSv1.2;
+    ssl_session_cache shared:SSL:10m;
+    add_header Strict-Transport-Security "max-age=31536000";
+
+    client_max_body_size 20m;
+
+    location / {
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_http_version 1.1;
+        proxy_read_timeout 300s;
+        proxy_pass http://127.0.0.1:18787;
+    }
+}
+```
+
+续期钩子（certbot 自动续期后把证书同步进站点目录并 reload）：
+
+```bash
+mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+cat > /etc/letsencrypt/renewal-hooks/deploy/suk-tor.sh <<'EOF'
+#!/bin/sh
+cp /etc/letsencrypt/live/suk.example.com/fullchain.pem /opt/1panel/www/sites/suk.example.com/ssl/fullchain.pem
+cp /etc/letsencrypt/live/suk.example.com/privkey.pem  /opt/1panel/www/sites/suk.example.com/ssl/privkey.pem
+chmod 600 /opt/1panel/www/sites/suk.example.com/ssl/privkey.pem
+docker exec 1Panel-openresty openresty -s reload
+EOF
+chmod +x /etc/letsencrypt/renewal-hooks/deploy/suk-tor.sh
+```
+
+## 4. 实测结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `http://suk.example.com/` | `301` → `https://suk.example.com/` |
+| `https://suk.example.com/` | `200`，`server: openresty`，`x-response-time: 1ms`，HSTS 头在位 |
+| `/api/health` | `ok: true`，`timezone: Asia/Shanghai`，`db.total: 300` |
+| 浏览器 | 48 张卡片全部带封面，分类条 `全部 300 / Real Life 300 / Videos 300`，0 console error |
+| `docker compose restart` | 10 秒内 healthy，数据仍在（300 条） |
+| `certbot renew --dry-run` | 全部模拟续期成功 |
+
+## 5. 已知问题
+
+- **qBittorrent 登录被拒**：远端实例填了 `https://qb.example.com` + `admin`，登录返回 `401 Unauthorized`（同一凭据在本地实例早些时候是通的），说明密码被改过或该账号被限。到设置页改一下密码即可，与本项目无关。
+- 远端容器只监听 `127.0.0.1:18787`，任何外部访问都必须经过 OpenResty；如果要在别的机器上直连，把端口改成 `0.0.0.0:18787` 并在防火墙放行。
+- 1Panel 面板重启会重载 `conf.d`，本文件是标准 server 块，不会被清理；但如果在面板里给同域名再建一个站点，会生成同名 conf 覆盖它。
+
+## 6. 登录
+
+首次启动会自动创建默认账号：
+
+| 项 | 值 |
+| --- | --- |
+| 用户名 | `admin` |
+| 密码 | `adminadmin` |
+
+打开 https://suk.example.com 会先看到登录页；登录后到「设置 → 账号安全」把用户名和密码改掉（改完会自动退出，用新密码重新登录）。
+
+忘记密码时可以在容器里直接重置：
+
+```bash
+docker exec -it suk python -c "
+import sys; sys.path.insert(0, '/app/backend')
+from app import auth, settings_store
+settings_store.set_many({'auth.password_hash': auth.hash_password('newpassword')})
+print('ok')
+"
+```
+
+## 7. 运维备注（2026-11 实测）
+
+- **本机 IP 被 fail2ban 封掉时**：`ssh 203.0.113.10` 会直接 `kex_exchange_identification: Connection closed by remote host`
+  （TCP 能连上，但握手前就被断开）。此时可走跳板机 `uhi`（`~/.ssh/config` 里已配）：
+
+  ```bash
+  ssh -J jump "sshpass -p '<密码>' ssh -p 22 root@203.0.113.10 'cd /opt/suk && docker compose up -d --force-recreate'"
+  ```
+
+  跳板机上没有 sshpass 时先 `apt-get install -y sshpass`。等封禁过期（或让用户在面板里解封）再直连。
+
+- **`docker compose pull` 可能拿到旧 manifest**：远端拉 `latest` 时曾一直返回上一个 digest（Docker Hub 侧缓存/镜像源所致），
+  表现为「pull 成功但前端 bundle 没变」。可靠的写法是**推一个日期 tag 并显式拉它**：
+
+  ```bash
+  docker push nick404/suk:2026-11-12i
+  ssh ... 'docker pull nick404/suk:2026-11-12i && docker tag nick404/suk:2026-11-12i nick404/suk:latest && cd /opt/suk && docker compose up -d --force-recreate'
+  ```
+
+  验证方式：`curl -s https://suk.example.com/ | grep -o 'assets/index-[^"]*\.js'` 与本地容器对比，
+  bundle 名一致才算真的更新了。
+
+---
+
+## 8. 远端自建的 oneshot 代理（标题翻译出口）
+
+远端比本地多一个容器 `suk-oneshot`（镜像 `nick404/suk-oneshot:latest`，代码在 `sidecar/`）。
+它把 DeepL 的 oneshot 请求收成一个本机服务，Suk 通过 compose 网络里的服务名访问：
+
+```text
+Suk 容器  ──POST http://oneshot:6119/translate──▶  suk-oneshot  ──▶  oneshot-free.www.deepl.com
+```
+
+`/opt/suk/docker-compose.yml` 里的片段：
+
+```yaml
+  oneshot:
+    image: nick404/suk-oneshot:latest
+    container_name: suk-oneshot
+    restart: unless-stopped
+    init: true
+    environment:
+      ONESHOT_CONCURRENCY: "2"
+      ONESHOT_CACHE: "5000"
+    expose:
+      - "6119"
+```
+
+Suk 侧的设置（设置页「标题翻译」面板，或直接 PUT）：
+
+```bash
+curl -b /tmp/rc -X PUT http://127.0.0.1:18787/api/settings \
+  -H 'content-type: application/json' \
+  -d '{"translate.provider":"deeplx","translate.endpoint":"http://oneshot:6119","translate.fallback":""}'
+```
+
+`translate.fallback` 置空表示只用这一条链路（不需要 MyMemory / Google 兜底）。
+
+排障：
+
+```bash
+docker exec suk python -c 'import httpx;print(httpx.get("http://oneshot:6119/health",timeout=10).json())'
+docker logs --tail 20 suk-oneshot
+```
+
+`/health` 里的 `upstream_calls` 与 `cache_hits` 能直接看出请求有没有真的打到 DeepL。
+更新代理时：`docker build -t nick404/suk-oneshot:latest sidecar && docker push …`，
+远端 `docker compose pull oneshot && docker compose up -d`，Suk 不用重启。
+
+---
+
+## 9. 角色分工：远端生产、本地只开发
+
+远端是唯一的生产实例，`SUK_WORKERS: "1"`（compose 里显式写着），后台循环全开。
+
+本地开发机（`/opt/projects/suk`）设 `SUK_WORKERS: "0"`：只跑 FastAPI + 静态页面，
+不轮询 RSS、不抓封面、不翻译、不查 tracker、不自动登录 JavDB。启动日志会出现
+`background workers disabled (SUK_WORKERS=0)`，`/api/health` 的 `workers` 为 `false`。
+
+这样做的原因：两边同时抓同一批站点等于把请求量翻倍，同一个 JavDB 账号从两个 IP 登录
+也容易触发风控（2026-11-12 就是这样被封的）。本地要临时验证抓取时，手动
+`POST /api/refresh` 或点页面上的「抓取最新」，只发一轮，不影响远端节奏。
+
+## 10. 更新镜像时的一个坑：`latest` 可能是旧的
+
+远端这台机器的 Docker 配了镜像加速器，`docker pull nick404/suk:latest` 有时会拿回**上一次的 manifest**
+（本地 `docker images --digests` 显示的 digest 与远端不一致，容器里跑的还是旧前端）。
+
+稳妥的更新顺序：
+
+```bash
+docker pull nick404/suk:2026-11-16c     # 用具体 tag，绕开 latest 缓存
+docker tag  nick404/suk:2026-11-16c nick404/suk:latest
+cd /opt/suk && docker compose up -d --force-recreate
+docker inspect suk --format '{{.Image}}' # 与本地 docker inspect 的 Id 对齐才算成功
+```
+
+判断「前端到底有没有更新」不要看 `docker compose build` 的最后一行，
+要看 `curl -s https://suk.example.com/ | grep -o 'assets/index-[^"]*'` 的哈希。
+
+## 11. JavDB 账号的更换与续期
+
+站点登录靠「账号密码 + 图形验证码（ddddocr 识别）」，Cookie 存在 `settings` 表里（`javdb.cookie_enc`，Fernet 加密），
+密码同样加密保存，**接口不会回显明文**。
+
+换账号的两条路：
+
+```bash
+# 1) 页面上换（推荐）：设置 → JavDB 账号 → 账号 / 密码 → 重新登录
+# 2) 命令行换（容器内，等价于页面操作）
+docker exec -i -w /app/backend suk python -c "
+import asyncio, sys; sys.path.insert(0, '/app/backend')
+from app import db, javdb_auth
+async def main():
+    db.init_db()
+    print(await javdb_auth.login('USER', 'PASS'))
+    javdb_auth.save_login('USER', 'PASS')
+asyncio.run(main())"
+```
+
+- 成功后 `GET /api/javdb` 会返回 `cookie_set: true`、`banned: false`、`last.attempts`（试了几次验证码）；
+- `POST /api/javdb/check` 打 `/uncensored`，返回 `boxes: 40` 左右才算登录态有效（匿名是 30 KB 登录页）；
+- 后台每 6 小时 `check` 一次，失效就用保存的账号密码重登；被站点封号时 `banned: true` 会停止重试，换号后自动恢复；
+- 设置页的 JavDB 面板要等 `/api/javdb` 回来才显示「已保存」，远端跨洋时大约 5~8 秒，**别看到「未保存」就以为丢了**。
+
+2026-11-16 实测：旧账号 `fearshameful7` 已被封（`banned: true`），换 `kamidaking00` 后 2 次过码、5 秒拿到 Cookie，
+`/api/javdb/check` 返回 `boxes 40 / 59 KB`；「JavDB · 无码」源从 30 条涨到 44 条（把 pages 调到 3），封面 44/44 全部抓到。

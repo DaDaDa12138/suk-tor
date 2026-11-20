@@ -1,0 +1,156 @@
+/**
+ * 首页筛选条件 ⇄ URL / localStorage 双向同步。
+ *
+ * 目标：
+ * - 刷新页面、切走再回来，筛选还在（localStorage）；
+ * - 复制地址栏发给别人，对方打开看到同一视图（URL query）；
+ * - 首页已改为无限滚动，页码不再进 URL（旧链接里的 p 参数会被忽略）。
+ * - URL 优先于 localStorage，默认值不写进 URL，保持链接干净。
+ */
+
+export type FeedState = {
+  q: string;
+  sort: string;
+  seeders: number;
+  size: number;
+  cover: boolean;
+  src: number;
+  cat: string;
+  flt: string;
+  days: number;
+  tag: string;
+  /** 隐藏已下载（含同番号下过）的种子 */
+  showDl: boolean;
+  /** 隐藏点开过详情页的种子 */
+  viewed: boolean;
+  /** 桌面列数：0 = 自适应，4/5/6 = 固定列 */
+  cols: number;
+  /** zh = 标题显示中文（有译文时）；src = 只看原文 */
+  lang: string;
+  /** 显示所有版本：同一个番号的 4K/中字/720p 各占一张卡（默认合并成一张） */
+  allVer: boolean;
+  /** 只看这年（含）以后发售的片；0 = 不限 */
+  minYear: number;
+};
+
+export const FEED_DEFAULTS: FeedState = {
+  q: "",
+  sort: "date",
+  seeders: 0,
+  size: 0,
+  cover: false,
+  src: 0,
+  cat: "",
+  flt: "",
+  days: 0,
+  tag: "",
+  showDl: false,
+  viewed: false,
+  cols: 0,
+  lang: "zh",
+  allVer: false,
+  minYear: 0,
+};
+
+const STORAGE_KEY = "suk.feed.filters";
+const SORTS = new Set(["date", "added", "seeders", "leechers", "size"]);
+const SIZES = new Set([0, 1024 ** 3, 3 * 1024 ** 3, 5 * 1024 ** 3, 10 * 1024 ** 3]);
+
+function num(value: string | null, fallback: number): number {
+  if (value === null || value === "") return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+export function readFeedState(): FeedState {
+  let stored: Partial<FeedState> = {};
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) stored = JSON.parse(raw) as Partial<FeedState>;
+  } catch {
+    /* 隐私模式 / 坏数据都用默认值 */
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const sort = params.get("sort") ?? stored.sort ?? FEED_DEFAULTS.sort;
+  const seeders = num(params.get("seeders"), stored.seeders ?? 0);
+  const size = num(params.get("size"), stored.size ?? 0);
+
+  return {
+    q: params.get("q") ?? stored.q ?? FEED_DEFAULTS.q,
+    sort: SORTS.has(sort) ? sort : FEED_DEFAULTS.sort,
+    seeders: Math.max(0, Math.floor(seeders)),
+    size: SIZES.has(size) ? size : FEED_DEFAULTS.size,
+    cover: params.has("cover") ? params.get("cover") === "1" : Boolean(stored.cover),
+    src: Math.floor(num(params.get("src"), stored.src ?? 0)),
+    cat: params.get("cat") ?? stored.cat ?? FEED_DEFAULTS.cat,
+    tag: params.get("tag") ?? stored.tag ?? FEED_DEFAULTS.tag,
+    flt: params.get("flt") ?? stored.flt ?? FEED_DEFAULTS.flt,
+    days: Math.floor(num(params.get("days"), stored.days ?? 0)),
+    showDl: params.has("showdl") ? params.get("showdl") === "1" : Boolean(stored.showDl),
+    allVer: params.has("allver") ? params.get("allver") === "1" : Boolean(stored.allVer),
+    minYear: params.has("year") ? Number(params.get("year")) || 0 : Number(stored.minYear) || 0,
+    viewed: params.has("hideviewed") ? params.get("hideviewed") === "1" : Boolean(stored.viewed),
+    cols: [1, 2, 3, 4, 5, 6].includes(Number(params.get("cols") ?? stored.cols))
+      ? Number(params.get("cols") ?? stored.cols)
+      : 0,
+    lang: params.get("lang") === "src" || stored.lang === "src" ? "src" : "zh",
+  };
+}
+
+export function writeFeedState(state: FeedState, mode: "replace" | "push" = "replace"): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    /* 忽略写入失败 */
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  // 清掉旧参数再按需写回，避免 URL 里残留默认值
+  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "hideviewed", "cols", "lang", "allver", "year"]) params.delete(key);
+  if (state.q.trim()) params.set("q", state.q.trim());
+  if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
+  if (state.seeders > 0) params.set("seeders", String(state.seeders));
+  if (state.size > 0) params.set("size", String(state.size));
+  if (state.cover) params.set("cover", "1");
+  if (state.src > 0) params.set("src", String(state.src));
+  if (state.cat) params.set("cat", state.cat);
+  if (state.flt && state.flt !== "0") params.set("flt", state.flt);
+  if (state.days > 0) params.set("days", String(state.days));
+  if (state.tag) params.set("tag", state.tag);
+  if (state.showDl) params.set("showdl", "1");
+  if (state.allVer) params.set("allver", "1");
+  if (state.minYear) params.set("year", String(state.minYear));
+  if (state.viewed) params.set("hideviewed", "1");
+  if (state.cols) params.set("cols", String(state.cols));
+  if (state.lang === "src") params.set("lang", "src");
+  // 保持 tab 等其他参数不动
+  const query = params.toString();
+  const url = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+  if (window.location.href.endsWith(url)) return;
+  if (mode === "push") window.history.pushState(null, "", url);
+  else window.history.replaceState(null, "", url);
+}
+
+/** 把当前筛选拼成可分享的绝对链接（用于「复制链接」按钮）。 */
+export function feedShareUrl(state: FeedState): string {
+  const params = new URLSearchParams();
+  if (state.q.trim()) params.set("q", state.q.trim());
+  if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
+  if (state.seeders > 0) params.set("seeders", String(state.seeders));
+  if (state.size > 0) params.set("size", String(state.size));
+  if (state.cover) params.set("cover", "1");
+  if (state.src > 0) params.set("src", String(state.src));
+  if (state.cat) params.set("cat", state.cat);
+  if (state.flt && state.flt !== "0") params.set("flt", state.flt);
+  if (state.days > 0) params.set("days", String(state.days));
+  if (state.tag) params.set("tag", state.tag);
+  if (state.showDl) params.set("showdl", "1");
+  if (state.allVer) params.set("allver", "1");
+  if (state.minYear) params.set("year", String(state.minYear));
+  if (state.viewed) params.set("hideviewed", "1");
+  if (state.cols) params.set("cols", String(state.cols));
+  if (state.lang === "src") params.set("lang", "src");
+  const query = params.toString();
+  return `${window.location.origin}${window.location.pathname}${query ? `?${query}` : ""}`;
+}
