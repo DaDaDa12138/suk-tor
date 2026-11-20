@@ -59,6 +59,28 @@ class DownloadRequest(BaseModel):
     only_video: bool | None = None
 
 
+async def _find_duplicate(
+    client: qbit.QbitClient, row: dict[str, Any]
+) -> tuple[str, dict[str, Any] | None] | None:
+    """这个种子（或同一份文件的兄弟行）是不是已经在 qBittorrent 里了。
+
+    qBittorrent 连不上时返回 None（照常添加）——排查连接问题不该顺带堵住下载。
+    """
+    try:
+        rows = await client.info()
+    except qbit.QbitError:
+        return None
+    existing = {(item.get("hash") or "").lower() for item in rows}
+    me = (row.get("infohash") or "").lower()
+    if me in existing:
+        return ("已在 qBittorrent 任务列表里", None)
+    for mate in repo.payload_siblings(row.get("payload_key"), me):
+        if (mate.get("infohash") or "").lower() in existing:
+            label = mate.get("code") or (mate.get("title") or "")[:40]
+            return (f"同一份文件已在下载列表（{label}，体积几乎一样）", mate)
+    return None
+
+
 @router.post("/api/downloads")
 async def add_download(body: DownloadRequest) -> dict[str, Any]:
     row = repo.get(body.infohash.lower())
@@ -83,6 +105,28 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
 
     magnet = row.get("magnet") or feed.build_magnet(row["infohash"], row["title"])
     client = shared_client()
+
+    # 发送前先去重：qBittorrent 收下重复的种子不会报错，但会把同一份数据再下一遍。
+    # 两种情况都算重复——① 这个 hash 已经在任务列表里；② 番号相同、体积几乎相同
+    # （同一个文件被两个站各发一遍，payload_key 相同）的兄弟行已经在列表里。
+    duplicate = await _find_duplicate(client, row)
+    if duplicate is not None:
+        reason, mate = duplicate
+        repo.log_download(
+            row["infohash"], qbit_hash=row["infohash"], savepath=savepath,
+            category=category, status="exists", error=reason[:300],
+        )
+        # 台账照样记一笔：用户确实要过这个番号，只是这份文件已经有了
+        repo.record_code_for(row["infohash"], status="exists")
+        return {
+            "ok": True,
+            "infohash": row["infohash"],
+            "name": row["title"],
+            "already": True,
+            "reason": reason,
+            "duplicate_of": (mate or {}).get("infohash"),
+        }
+
     try:
         await client.ensure_category(category, savepath)
         added = await client.add(

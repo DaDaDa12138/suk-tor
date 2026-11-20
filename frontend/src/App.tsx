@@ -143,7 +143,12 @@ function Shell() {
       try {
         const result = await api.download(item.infohash);
         const label = result.name?.slice(0, 40) ?? item.title.slice(0, 40);
-        toast("ok", result.already ? `已在 qBittorrent 中：${label}` : `已发送到 qBittorrent：${label}`);
+        toast(
+          "ok",
+          result.already
+            ? result.reason ?? `已在 qBittorrent 中：${label}`
+            : `已发送到 qBittorrent：${label}`,
+        );
         // 只给这张卡打补丁：以前这里 bump refreshToken，会触发 loadFirst()，
         // 列表被截回第一页、页面高度骤降，浏览器把滚动位置钳回去——就是"点下载页面跳一下"。
         setPatch({

@@ -268,6 +268,7 @@ suk/
 │   │   ├── settings_store.py  Fernet 加密读写配置
 │   │   ├── security.py        URL 归一化、封面 SSRF 白名单校验
 │   │   ├── repo.py            torrents / download_log / feed_state 数据访问
+│   │   ├── repo_payload.py    番号重复度查询（payload_key / 版本 / 兄弟封面译文）
 │   │   ├── net.py             共享 httpx 客户端 + 按 host 串行限速
 │   │   ├── feed.py            RSS 解析、磁力拼接、轮询循环
 │   │   ├── detail.py          详情页解析（简介/文件表/磁力/发布者）
@@ -298,10 +299,11 @@ suk/
 ├── frontend/
 │   └── src/
 │       ├── components/        TorrentCard / FeedPage / DetailModal / DownloadsPage / SettingsPage
-│       ├── api.ts types.ts format.ts ui.tsx
+│       ├── settings/          设置页拆出来的 13 个面板 + 分节目录 + 共享类型
+│       ├── api.ts types.ts format.ts ui.tsx feedQuery.ts urlState.ts
 │       └── styles.css
 ├── data/                      运行时生成：suk.db、covers/、gallery/、secret.key、logs/
-└── scripts/                   dev.sh / run.sh / backup.sh / backup.py / fix_published_tz.py
+└── scripts/                   dev.sh / run.sh / ci.sh / dedupe_payload.py / backup.py / fix_published_tz.py
 ```
 
 ---
@@ -1292,10 +1294,11 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 262 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 265 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
+#              发送前判重（同 hash / 同一份文件已在下载）、
 #              规则匹配与配额、通知去重/通道失败不抛/完成判定/完成后仍算已下载/移除后仍算下载过/同番号版本也算下过/收养手动任务、
 #              已下载番号台账（累加/解除保留行/迁移回填/无番号不入账/JavDB 列表阶段跳过）、
 #              站点视图的时间口径（发售日取 site_codes.release_at / 位次只写 site_codes 不污染 nyaa 行）、
@@ -1344,6 +1347,8 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 | ![最近24小时](docs/screenshots/fresh-24h.png) | ![JavDB 源](docs/screenshots/javdb.png) |
 | 最近 24 小时：一天 800 条新种 | JavDB 番号站：24 条全部带官方封面与磁力 |
 | ![JavDB 源卡片](docs/screenshots/javdb-source-card.png) | ![重复番号](docs/screenshots/duplicates-panel.png) |
+| ![JavDB 视图（站点收成下拉）](docs/screenshots/feed-javdb-compact.png) | ![设置页目录](docs/screenshots/settings-nav.png) |
+| ![手机上的 JavDB 视图](docs/screenshots/feed-javdb-compact-mobile.png) | ![版本分组](docs/screenshots/payload-versions.png) |
 | JavDB 源卡片：站点位次、发售日与磁力 | 重复番号：527 个番号有多个版本，392 行其实是同一份文件 |
 | ![版本分组](docs/screenshots/payload-versions.png) | |
 | 版本弹窗：同尺寸的并成一组，`同尺寸 ×3` 一点就展开 | |
@@ -2013,3 +2018,118 @@ def payload_key(code_key, infohash, size):
 - 删掉 `t_fts` 这张空表（代码早就不用了，只剩 `torrents_fts` 在提供服务）。
 
 截图：`docs/screenshots/payload-versions.png`（版本分组）、`docs/screenshots/duplicates-panel.png`（重复番号面板）。
+
+### 7.61 点了「下载」之后才发现它已经在下载了：发送前的两道判重
+
+同一个番号有 5 条种子（见 7.60），用户在列表里换个来源再点一次「下载」，qBittorrent
+不会报错——它只是老老实实把同一份数据再下一遍。历史上 `download_log` 里就有 8 个
+infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽都白花过一遍。
+
+修法是在**发给 qBittorrent 之前**先问两句（`backend/app/api/downloads.py::_find_duplicate`）：
+
+1. **这颗种子是不是已经在任务列表里**——`client.info()` 拉一次现有任务，按 `hash` 比对
+   （不区分大小写）。命中就返回「已在 qBittorrent 任务列表里」。
+2. **同一份文件是不是已经在下载**——用 7.60 的 `payload_key` 找兄弟行
+   （`repo.payload_siblings`），兄弟的 infohash 在任务列表里就返回
+   「同一份文件已在下载列表（<番号>，体积几乎一样）」。
+
+命中时**不调用 `add`**，但仍然记一笔账：`repo.log_download(..., status="exists")` +
+`repo.record_code_for(..., status="exists")`——用户确实要过这个番号，只是这次没重复下。
+接口返回 `{ok:true, already:true, reason, duplicate_of}`，前端 `App.tsx` 直接把这个 `reason`
+当 toast 文案（原来是笼统的「已在 qBittorrent 中：<番号>」，现在能说清是撞了哪一条）。
+
+`client.info()` 抛 `QbitError` 时**不拦**（qBittorrent 暂时连不上就照常提交，让下游去报错），
+否则一次网络抖动会让用户明明能下却下不了。
+
+测试：`backend/tests/test_downloads_dedupe.py` 三条（同 hash 拦截、同 payload 兄弟拦截且
+`duplicate_of` 指向兄弟、无命中时正常 `add` 一次），`FakeQbit` 只实现 `info/ensure_category/add`，
+用 `monkeypatch.setattr(downloads, "shared_client", lambda: fake)` 换掉真客户端。
+
+### 7.62 首屏被筛选条顶下去：站点收成下拉、设置页加目录
+
+用 Playwright 量出来的两个具体毛病（1440×1000 / 390×844）：
+
+| 视图 | 改前首卡 y | 改后 | 手机（390×844）改前 → 改后 |
+| --- | --- | --- | --- |
+| 全部源 | 230 | 230 | 196 → 196 |
+| JavDB 某站点 | **324** | **290** | **290（占屏高 34%）→ 256（30%）** |
+
+原因是 JavDB 视图有三条横向 chip 条：**源 / 站点 / 分类**。其中「站点」那 8 个
+（最新、每日高分、分类榜、有码标签、无码标签、欧美标签、FC2 标签…）纯粹是「源」的细分，
+单占一行不划算。
+
+- 把「站点」收成「源」条尾部的 `<select>`（`frontend/src/components/FeedPage.tsx` 的
+  `.site-select`）：选项还是那 8 个站点 + 各自条数，未订阅的放在 `还没订阅` 分组里，
+  选中即 `pickSource(id)`；选未订阅项（值形如 `new:javdb_daily`）则触发 `addJdPreset`，
+  与默认预设卡片走同一条路。手机上用 `order:-1` 把它提到「源」标签后面，
+  否则横向滚动条里要划两屏才够得到。
+- 设置页 11 个面板、`scrollHeight 12076px`、没有任何页内导航——想改「通知」得滚一万像素。
+  加了 `SettingsNav`（`frontend/src/settings/nav.tsx`）：挂载后扫一遍 `section.panel`，
+  取每个面板的 `h2/h3` 当目录项，粘在顶栏下面（`top:56px`），点击
+  `scrollIntoView({behavior:"smooth"})`；滚动时把「最后一个 `top <= 200` 的面板」标为当前项
+  （阈值取 200 而不是 120：目录本身 46px 高，判定线太靠上会导致刚跳过去高亮还停在上一个）。
+  面板加 `scroll-margin-top:112px`，跳过去标题不会被目录压住。实测点「重复番号」落位
+  `panelTop 112`、`navTop 56`、高亮正确。
+
+截图：`docs/screenshots/feed-javdb-compact.png`（桌面）、`feed-javdb-compact-mobile.png`（手机）、
+`settings-nav.png`（设置页目录）。
+
+### 7.63 把 2000 行的文件拆开：设置页 / 筛选参数 / 重复查询
+
+这一轮没有加功能，只是把「改一个地方要翻三个文件」的结构理顺。四个动作，每个都用
+`tsc` + 265 条后端测试卡住行为：
+
+**① 设置页 2259 行 → 170 行**（`frontend/src/components/SettingsPage.tsx`）
+原来 11 个面板全是同一文件里的函数组件，想改「通知」要在一屏 2000 行里找。现在：
+
+| 面板 | 文件 | 行数 |
+| --- | --- | --- |
+| 磁盘占用 | `settings/panels/DiskPanel.tsx` | 73 |
+| qBittorrent | `settings/panels/QbitPanel.tsx` | 239 |
+| 数据维护 | `settings/panels/MaintenancePanel.tsx` | 135 |
+| 订阅源 | `settings/panels/SourcesPanel.tsx` | 737 |
+| 已下载番号 | `settings/panels/DownloadedCodesPanel.tsx` | 186 |
+| 重复番号 | `settings/panels/DuplicatesPanel.tsx` | 77 |
+| JavDB 账号 | `settings/panels/JavdbPanel.tsx` | 126 |
+| 标题翻译 | `settings/panels/TranslatePanel.tsx` | 205 |
+| 账号安全 | `settings/panels/SecurityPanel.tsx` | 116 |
+| 界面 | `settings/panels/UiPanel.tsx` | 43 |
+| 通知 | `settings/panels/NotifyPanel.tsx` | 108 |
+| 分节目录 | `settings/nav.tsx` | 46 |
+| 共享类型/纯函数 | `settings/types.ts` | 124 |
+
+`SettingsPage.tsx` 只留表单状态、`save()` 与拼装顺序。props 全部显式传（`form`/`set`/`toast`），
+没有引入 context。`probe`/`testing` 跟着 qBittorrent 面板走，`notifyProbe` 跟着通知面板走——
+状态搬到真正用它的人身上，父组件不再替它们保管。
+
+搬运时做了两道校验：字符串字面量的多重集对比（除了被类型替换掉的 `"ok"|"err"|"info"` 与
+搬走的 `"../format"` import，一条文案都没少）、非空代码行多重集对比（缺的只有 import、
+类型声明、函数签名行——**零条正文/JSX 行丢失**）。拆分后设置页在浏览器里仍是 11 个
+`section.panel`、`scrollHeight 12076`、目录跳转正常、0 console error。
+
+**② 筛选参数只翻译一次**（`frontend/src/feedQuery.ts`）
+以前「加一个筛选」要改三处：`FeedState` 的类型与默认值、`FeedPage` 里手写的
+`api.feed({...})` 参数、URL 读写的字段列表。漏一处就是「勾了没生效」或「刷新后筛选没了」。
+现在 `FeedPage` 用一个 `useMemo` 把 16 个 `useState` 收成一个 `FeedState` 对象：
+
+- 接口参数：`feedQueryFrom(filters, {page, limit, cursor, hideBefore})`
+- URL / localStorage：`writeFeedState(filters)`
+- 浏览器后退：`feedStateToInputs(readFeedState())` 摊回各受控组件
+
+实测（Playwright 抓请求）：勾「只看有封面」→ `cover=yes`；点「無碼」→ `category=uncensored`；
+「站点」下拉换到欧美 → `source_id=11`；点标签 → `tag=高清`；URL 同步成
+`?viewed=0&sort=added&src=11&tag=高清&showdl=1`；刷新后筛选还在；0 console error。
+
+**③ `repo.py` 里的重复查询搬到 `repo_payload.py`**
+`duplicate_codes` / `duplicate_summary` / `versions` / `payload_key_of` /
+`payload_sibling_cover` / `payload_sibling_translation` / `payload_siblings` 七条查询都围绕
+`payload_key` 一个概念，与「写种子、抓封面」是两件事。搬走后 `repo.py` 从 1330 行降到
+1100 行上下，`repo_payload.py` 130 行。`repo.py` 顶部再导出一次同名函数，
+所以 `api/feed.py`、`covers.py`、`translate_worker.py` 和测试里的 `repo.versions(...)`
+一行都不用改（265 条测试全部照原样通过）。
+
+**④ 仍然欠着的**：`repo.py` 里 `list_torrents` 那 300 行（where / order / count / facet 四段
+SQL 各写一遍）还没抽成 builder，`sites.py`（796 行）里抓取与站点预置还混在一起，
+`FeedPage.tsx`（1075 行）的工具栏与分面条也还没独立成组件，`styles.css` 2403 行起的
+「版面整理」覆盖层该合并进上面的规则里。这几块改动面大、收益是「以后好改」而不是
+「现在更快」，留到需要动它们的时候一起做——有 git 和 `scripts/ci.sh` 兜着，下次动手不怕。

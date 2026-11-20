@@ -1,0 +1,59 @@
+/**
+ * 界面筛选状态 ⇄ 接口参数，只在这一处翻译。
+ *
+ * 之前「加一个筛选」要改三个地方：`FeedState` 类型与默认值、`FeedPage` 里手写的
+ * `api.feed({...})` 参数、URL 读写的字段列表——漏一处就是「勾了没生效」或者
+ * 「刷新后筛选丢了」。现在 `FeedPage` 只维护一个 `FeedState` 对象，接口参数由
+ * `feedQueryFrom()` 生成，URL 由 `writeFeedState()` 生成。
+ */
+
+import type { FeedQuery } from "./api";
+import type { FeedState } from "./urlState";
+
+export function feedQueryFrom(
+  state: FeedState,
+  opts: { page: number; limit: number; cursor?: string; hideBefore?: number },
+): FeedQuery {
+  return {
+    page: opts.page,
+    limit: opts.limit,
+    cursor: opts.cursor || undefined,
+    hide_before: opts.hideBefore,
+    q: state.q,
+    sort: state.sort,
+    min_seeders: state.seeders,
+    min_size: state.size,
+    days: state.days,
+    cover: state.cover ? "yes" : "any",
+    include_downloaded: state.showDl,
+    all_versions: state.allVer,
+    min_year: state.minYear,
+    hide_viewed: state.viewed,
+    source_id: state.src,
+    category: state.cat,
+    filter: state.flt,
+    tag: state.tag,
+  };
+}
+
+/** 反向：把 `readFeedState()` 的结果摊回各个受控组件。 */
+export function feedStateToInputs(state: FeedState) {
+  return {
+    query: state.q,
+    sort: state.sort,
+    minSeeders: state.seeders,
+    minSize: state.size,
+    coverOnly: state.cover,
+    showDownloaded: state.showDl,
+    allVersions: state.allVer,
+    minYear: state.minYear,
+    hideViewed: state.viewed,
+    cols: state.cols,
+    sourceId: state.src,
+    cat: state.cat,
+    tag: state.tag,
+    lang: (state.lang === "src" ? "src" : "zh") as "src" | "zh",
+    catFilter: state.flt || "0",
+    days: state.days,
+  };
+}

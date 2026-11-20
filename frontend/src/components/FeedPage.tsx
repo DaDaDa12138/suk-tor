@@ -5,7 +5,8 @@ import { TorrentCard } from "./TorrentCard";
 import { VersionsModal } from "./VersionsModal";
 import { useToast } from "../ui";
 import { bytes } from "../format";
-import { feedShareUrl, readFeedState, writeFeedState } from "../urlState";
+import { feedShareUrl, readFeedState, writeFeedState, type FeedState } from "../urlState";
+import { feedQueryFrom, feedStateToInputs } from "../feedQuery";
 
 const DAYS = [
   { value: 0, label: "全部时间" },
@@ -189,39 +190,61 @@ export function FeedPage({
     return () => window.clearTimeout(timer);
   }, [query]);
 
+  // 所有筛选收成一个对象：URL、localStorage、接口参数都从它出发
+  const feedFilters = useMemo<FeedState>(
+    () => ({
+      q: query,
+      sort,
+      seeders: minSeeders,
+      size: minSize,
+      cover: coverOnly,
+      src: sourceId,
+      cat,
+      flt: catFilter,
+      days,
+      tag,
+      showDl: showDownloaded,
+      viewed: hideViewed,
+      cols,
+      lang,
+      allVer: allVersions,
+      minYear,
+    }),
+    [
+      query, sort, minSeeders, minSize, coverOnly, sourceId, cat, catFilter,
+      days, tag, showDownloaded, hideViewed, cols, lang, allVersions, minYear,
+    ],
+  );
+
   // 筛选 → URL + localStorage（输入时防抖，避免每个字符都改历史记录）
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      writeFeedState({
-        q: query, sort, seeders: minSeeders, size: minSize,
-        cover: coverOnly, src: sourceId, cat, flt: catFilter, days, tag,
-        showDl: showDownloaded, viewed: hideViewed, cols, lang, allVer: allVersions, minYear,
-      });
+      writeFeedState(feedFilters);
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [query, sort, minSeeders, minSize, coverOnly, showDownloaded, hideViewed, cols, sourceId, cat, catFilter, days, tag, lang, allVersions]);
+  }, [feedFilters]);
 
   // 浏览器前进/后退时把筛选同步回来
   useEffect(() => {
     const onPop = () => {
-      const state = readFeedState();
-      setQuery(state.q);
-      setDebounced(state.q.trim());
-      setSort(state.sort);
-      setMinSeeders(state.seeders);
-      setMinSize(state.size);
-      setCoverOnly(state.cover);
-      setShowDownloaded(state.showDl);
-      setAllVersions(state.allVer);
-      setMinYear(state.minYear);
-      setHideViewed(state.viewed);
-      setCols(state.cols);
-      setSourceId(state.src);
-      setCat(state.cat);
-      setTag(state.tag);
-      setLang(state.lang === "src" ? "src" : "zh");
-      setCatFilter(state.flt || "0");
-      setDays(state.days);
+      const next = feedStateToInputs(readFeedState());
+      setQuery(next.query);
+      setDebounced(next.query.trim());
+      setSort(next.sort);
+      setMinSeeders(next.minSeeders);
+      setMinSize(next.minSize);
+      setCoverOnly(next.coverOnly);
+      setShowDownloaded(next.showDownloaded);
+      setAllVersions(next.allVersions);
+      setMinYear(next.minYear);
+      setHideViewed(next.hideViewed);
+      setCols(next.cols);
+      setSourceId(next.sourceId);
+      setCat(next.cat);
+      setTag(next.tag);
+      setLang(next.lang);
+      setCatFilter(next.catFilter);
+      setDays(next.days);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -229,27 +252,13 @@ export function FeedPage({
 
   const fetchPage = useCallback(
     (page: number, cursor = "") =>
-      api.feed({
-        page,
-        cursor: cursor || undefined,
-        hide_before: hideBeforeRef.current,
-        limit: pageSize,
-        q: debounced,
-        sort,
-        min_seeders: minSeeders,
-        min_size: minSize,
-        days,
-        cover: coverOnly ? "yes" : "any",
-        include_downloaded: showDownloaded,
-        all_versions: allVersions,
-        min_year: minYear,
-        hide_viewed: hideViewed,
-        source_id: sourceId,
-        category: cat,
-        filter: catFilter,
-        tag,
-      }),
-    [pageSize, debounced, sort, minSeeders, minSize, days, coverOnly, showDownloaded, hideViewed, sourceId, cat, catFilter, tag, allVersions, minYear],
+      api.feed(
+        feedQueryFrom(
+          { ...feedFilters, q: debounced },
+          { page, limit: pageSize, cursor, hideBefore: hideBeforeRef.current },
+        ),
+      ),
+    [pageSize, debounced, feedFilters],
   );
 
   // 第一页：筛选变化、手动刷新、外部 refreshToken 都会走这里，整列表重置
@@ -847,35 +856,41 @@ export function FeedPage({
               JavDB
             </button>
           ) : null}
-        </div>
-      ) : null}
-
-      {isJavdb && (jdSources.length > 1 || jdMissing.length) ? (
-        <div className="src-bar src-sub" role="tablist" aria-label="JavDB 站点">
-          <span className="src-label">站点</span>
-          {jdSources.map((item) => (
-            <button
-              key={item.id}
-              className={`cat-chip${item.id === sourceId ? " active" : ""}`}
-              onClick={() => pickSource(item.id)}
-              role="tab"
-              aria-selected={item.id === sourceId}
-              title={item.name}
-            >
-              {item.name.replace(/^JavDB\s*·\s*/, "")}
-              {item.count ? <span className="cat-count">{item.count}</span> : null}
-            </button>
-          ))}
-          {jdMissing.map((preset) => (
-            <button
-              key={preset.key}
-              className="cat-chip add"
-              onClick={() => void addJdPreset(preset)}
-              title={preset.note}
-            >
-              ＋ {preset.name.replace(/^JavDB\s*·\s*/, "")}
-            </button>
-          ))}
+          {isJavdb && (jdSources.length > 1 || jdMissing.length) ? (
+            // 站点（最新 / 榜单 / 标签页）是「源」的细分，塞成一个下拉：
+            // 八个站点点成一排会把首屏种子顶下去一百多像素
+            <label className="site-select" title="JavDB 站点">
+              <span className="src-label">站点</span>
+              <select
+                value={String(sourceId)}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (value.startsWith("new:")) {
+                    const preset = jdMissing.find((item) => item.key === value.slice(4));
+                    if (preset) void addJdPreset(preset);
+                    return;
+                  }
+                  pickSource(Number(value));
+                }}
+              >
+                {jdSources.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name.replace(/^JavDB\s*·\s*/, "")}
+                    {item.count ? ` · ${item.count}` : ""}
+                  </option>
+                ))}
+                {jdMissing.length ? (
+                  <optgroup label="还没订阅">
+                    {jdMissing.map((preset) => (
+                      <option key={preset.key} value={`new:${preset.key}`}>
+                        ＋ {preset.name.replace(/^JavDB\s*·\s*/, "")}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null}
+              </select>
+            </label>
+          ) : null}
         </div>
       ) : null}
 

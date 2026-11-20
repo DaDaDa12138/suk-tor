@@ -2523,3 +2523,65 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   align-items: baseline;
   gap: 8px;
 }
+
+/* 「源」条里的 JavDB 站点下拉：和胶囊同高，不换行、不占第二行 */
+.site-select {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.site-select select {
+  height: 30px;
+  max-width: 200px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+.site-select select:focus-visible {
+  outline: 2px solid rgba(255, 61, 127, 0.5);
+  outline-offset: 1px;
+}
+@media (max-width: 640px) {
+  /* 手机上「源」那排要横向滚才能看见站点下拉，把它提到最前面（跟随「源」标签） */
+  .src-bar > .src-label {
+    order: -2;
+  }
+  .site-select {
+    order: -1;
+  }
+  .site-select select {
+    max-width: 46vw;
+  }
+}
+
+/* 设置页目录：贴在顶栏下面，横向滚动，当前所在块高亮 */
+.settings-nav {
+  position: sticky;
+  top: 56px;
+  z-index: 20;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 8px 0 10px;
+  margin-bottom: 6px;
+  background: linear-gradient(var(--bg) 82%, rgba(8, 8, 10, 0));
+}
+.settings-nav::-webkit-scrollbar {
+  display: none;
+}
+.settings-nav .cat-chip {
+  flex: 0 0 auto;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+section.panel {
+  scroll-margin-top: 112px;
+}

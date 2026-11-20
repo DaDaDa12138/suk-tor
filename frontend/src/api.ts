@@ -252,7 +252,14 @@ export const api = {
     });
   },
   download(infohash: string) {
-    return req<{ ok: boolean; name: string; already?: boolean }>("/api/downloads", {
+    return req<{
+      ok: boolean;
+      name: string;
+      already?: boolean;
+      /** 没加进去时给用户看的原因（已在任务列表 / 同一份文件已在下载） */
+      reason?: string;
+      duplicate_of?: string | null;
+    }>("/api/downloads", {
       method: "POST",
       body: JSON.stringify({ infohash }),
     });

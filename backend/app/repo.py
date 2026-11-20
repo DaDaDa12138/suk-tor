@@ -9,6 +9,16 @@ from typing import Any, Iterable
 
 from . import db
 from .numbering import normalize_query, parse_code, payload_key as make_payload_key
+# 这几条查询搬到了 repo_payload.py，这里再导出一次：`repo.versions(...)` 之类的
+# 调用点（api/feed.py、covers.py、translate_worker.py、测试）一行都不用改。
+from .repo_payload import (  # noqa: E402  （放在这里是为了让 import 顺序与旧文件一致）
+    duplicate_codes,
+    duplicate_summary,
+    payload_key_of,
+    payload_sibling_cover,
+    payload_sibling_translation,
+    payload_siblings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -542,62 +552,6 @@ def category_counts() -> dict[str, int]:
     return {r["category_id"]: int(r["c"]) for r in rows}
 
 
-def duplicate_codes(limit: int = 50, query: str = "") -> list[dict[str, Any]]:
-    """有多个版本的番号：`payloads` 是「真不同」的份数，`rows` 是种子行数。
-
-    rows > payloads 说明同一个文件被两个站各发了一遍（已被 payload_key 认出来）。
-    """
-    sql = """
-        SELECT code_key,
-               MAX(code) AS code,
-               COUNT(*) AS rows,
-               COUNT(DISTINCT payload_key) AS payloads,
-               SUM(size_bytes) AS bytes,
-               MAX(seeders) AS seeders,
-               MAX(published_at) AS last_at
-        FROM torrents
-        WHERE code_key IS NOT NULL AND payload_key IS NOT NULL
-    """
-    params: list[Any] = []
-    if query:
-        sql += " AND (code_key LIKE ? OR COALESCE(code,'') LIKE ?)"
-        like = f"%{query.strip().upper()}%"
-        params += [like, like]
-    sql += " GROUP BY code_key HAVING COUNT(*) > 1 ORDER BY rows DESC, bytes DESC LIMIT ?"
-    params.append(max(1, min(500, int(limit))))
-    with db.session() as conn:
-        return [dict(row) for row in conn.execute(sql, params).fetchall()]
-
-
-def duplicate_summary() -> dict[str, int]:
-    """重复情况总览：多少个番号有多个版本、其中有多少行其实是同一份文件。"""
-    with db.session() as conn:
-        row = conn.execute(
-            """
-            SELECT COUNT(*) AS codes,
-                   COALESCE(SUM(rows), 0) AS rows,
-                   COALESCE(SUM(payloads), 0) AS payloads
-            FROM (
-                SELECT code_key, COUNT(*) AS rows, COUNT(DISTINCT payload_key) AS payloads
-                FROM torrents
-                WHERE code_key IS NOT NULL AND payload_key IS NOT NULL
-                GROUP BY code_key
-                HAVING COUNT(*) > 1
-            )
-            """
-        ).fetchone()
-    codes = int(row["codes"] or 0)
-    rows = int(row["rows"] or 0)
-    payloads = int(row["payloads"] or 0)
-    return {
-        "codes": codes,
-        "rows": rows,
-        "payloads": payloads,
-        # 同一份文件被发了多遍的那部分行：这些封面/译文理想上只需要一份
-        "same_file_rows": rows - payloads,
-    }
-
-
 def versions(code_key: str) -> list[dict[str, Any]]:
     """同一番号的所有版本，按体积从大到小。"""
     with db.session() as conn:
@@ -631,55 +585,6 @@ def versions(code_key: str) -> list[dict[str, Any]]:
         row["sibling_infohashes"] = mates
         row["payload_count"] = len(mates) + 1 if key else 1
     return items
-
-
-def payload_sibling_cover(payload_key: str | None, infohash: str) -> dict[str, Any] | None:
-    """同一份文件（同 payload_key）里已经抓好封面的那一行。
-
-    同一份片被两个站各发一遍时，封面图其实一模一样；直接复制本地文件，
-    比再走一次「番号→DMM / 描述页取图」省一次请求，也少一张重复图。
-    """
-    if not payload_key:
-        return None
-    with db.session() as conn:
-        row = conn.execute(
-            """SELECT infohash, cover_path, cover_url, cover_w, cover_h FROM torrents
-                WHERE payload_key = ? AND infohash != ? AND cover_status = 'ok'
-                  AND cover_path IS NOT NULL AND cover_path != ''
-                ORDER BY seeders DESC, size_bytes DESC LIMIT 1""",
-            (payload_key, infohash),
-        ).fetchone()
-    return dict(row) if row else None
-
-
-def payload_key_of(infohash: str) -> str | None:
-    """轻量查一行的 payload_key（翻译/封面判断用，不拉整行）。"""
-    with db.session() as conn:
-        row = conn.execute(
-            "SELECT payload_key FROM torrents WHERE infohash = ?", (infohash,)
-        ).fetchone()
-    return (row["payload_key"] if row else None) or None
-
-
-def payload_sibling_translation(
-    payload_key: str | None, infohash: str, src_hash: str
-) -> str | None:
-    """同标题（同一个 title_src_hash）的译文。
-
-    注意：只有标题字面完全相同时才能复用——标题变了译文就未必对应，
-    宁可自己翻一次，也不要把别的版本的描述安到这一条上。
-    """
-    if not payload_key or not src_hash:
-        return None
-    with db.session() as conn:
-        row = conn.execute(
-            """SELECT title_zh FROM torrents
-                WHERE payload_key = ? AND infohash != ? AND title_src_hash = ?
-                  AND title_zh_status = 'ok' AND COALESCE(title_zh, '') != ''
-                LIMIT 1""",
-            (payload_key, infohash, src_hash),
-        ).fetchone()
-    return (row["title_zh"] if row else None) or None
 
 
 def get(infohash: str) -> dict[str, Any] | None:
