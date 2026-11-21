@@ -1381,8 +1381,9 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 | ![版本分组](docs/screenshots/payload-versions.png) | |
 | 版本弹窗：同尺寸的并成一组，`同尺寸 ×3` 一点就展开 | |
 | ![代理池面板](docs/screenshots/proxy-pool.png) | ![代理槽位](docs/screenshots/proxy-slots.png) |
-| ![节点测活](docs/screenshots/proxy-sweep.png) | |
 | 代理池：订阅、内核状态、槽位表与四个动作按钮 | 测出口后每个槽位各自的出口 IP 与耗时 |
+| ![节点测活](docs/screenshots/proxy-sweep.png) | |
+| 节点测活：不通或超过 3000 ms 的节点直接进拉黑名单，可单个「解封」 | |
 | ![JavDB 200 条](docs/screenshots/javdb-200.png) | |
 | ![真实做种数](docs/screenshots/javdb-seeds.png) | |
 | ![JavDB 分面](docs/screenshots/javdb-facets.png) | ![JavDB 标签筛选](docs/screenshots/javdb-tag.png) |
@@ -2520,6 +2521,7 @@ async def client(proxy: str | None = None) -> httpx.AsyncClient:
 | 远端（美国机房，2864 个） | 内核体检 6 分钟后已测 636 个：`活 140 / 太慢 2 / 黑名单 496` |
 | 换节点是否避开黑名单 | 「全部换节点」8 个槽位选中的节点全部不在黑名单里 |
 | 面板 | 「订阅节点 2864 个 · 已测 636（活 140 / 太慢 2 / 黑名单 496）」+ 黑名单表可单个「解封」 |
+| 补评分（修完下面三个坑之后） | 一批 16 个：**成功 15 / 无分 1 / 失败 0**，4 分钟 `rated 2388 → 2412` |
 | console | 0 error |
 
 ![节点测活与黑名单](docs/screenshots/proxy-sweep.png)
@@ -2532,3 +2534,22 @@ async def client(proxy: str | None = None) -> httpx.AsyncClient:
   想宽松就把它调成 2~3，代价是要多测两轮才收敛；
 - 黑名单只增不减需要人工「解封」——订阅每天更新，节点名可能重复出现，所以解封是手动的；
 - `net.max_delay_ms` 是**全局**界线，不按地区分开：欧洲节点天然比亚洲慢，3000 ms 对它们偏严。
+
+**⑦ 三个只在「真去抓站」时才暴露的坑**
+
+测活本身好写，难的是让「换节点」真的换来一个能用的 IP。三个坑都是远端实测出来的：
+
+1. **`delay_ms = 0` 被当成「最快」**。排序 key 里 `delay_ms` 直接参与升序比较，而 0 是最小值——
+   于是所有「没测过 / 已经死了」的节点排在最前面，`rotate` 每次都换来一个死节点，然后 403、再换、
+   再 403。改成 `delay if delay > 0 else 99999`：已知活的（延迟越小越好）优先，没测过的次之，
+   已知死的垫底。
+2. **8 个槽位全在冷却时 `pick()` 返回 None**。原设计是「都凉了就直连」，但直连用的正是那台
+   已经被 javdb 记过的机器出口，结果只能是继续 403。改成退回「最早解冻」的那个槽位——换个节点
+   就是一份新额度，比直连强。
+3. **搜索被限流时不该直接放弃**。`fetch_one` 一开始写的是「`exc.search` 就不重试」（当时的想法是
+   「同一个 IP 刚被打过，换节点也没用」），但 `on_block` 换的是 mihomo 组里的**节点**，端口不变、
+   出口 IP 变——恰恰是有用的。改成：先 `on_block` 换节点；换不到（每分钟换节点的额度用完）就
+   `pick` 换一个还活着的槽位再试。
+
+修完之后同一批任务从「几乎全挂」变成 15/16。配合 `net.proxy_cooldown_sec` 调小到 300 秒
+（默认 1800 太长，8 个 slot 撑不到一轮），补评分才能持续跑下去。

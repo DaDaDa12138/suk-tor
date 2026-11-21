@@ -82,12 +82,15 @@ def test_pick_skips_cooling_slot_and_reports_failure():
     assert healed["ip"] == "1.2.3.4" and healed["last_ms"] == 120
 
 
-def test_all_slots_cooling_falls_back_to_direct():
+def test_all_slots_cooling_reuses_the_earliest_ready_one():
+    """全在冷却时不能直接放弃：直连的出口早就被封了，换个节点才是新的额度。"""
     settings_store.set_many({"net.proxy_enabled": True})
     proxy_pool.sync_slots()
     for name in ("suk-01", "suk-02", "suk-03"):
         proxy_pool.report(name, ok=False)
-    assert proxy_pool.pick("javdb.com") is None  # 全凉了就走直连，而不是让抓取失败
+    picked = proxy_pool.pick("javdb.com")
+    assert picked is not None
+    assert picked[0].startswith("suk-") and picked[1].startswith("http://")
 
 
 def test_extra_proxies_become_slots():
