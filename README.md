@@ -1352,9 +1352,11 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 | ![最近24小时](docs/screenshots/fresh-24h.png) | ![JavDB 源](docs/screenshots/javdb.png) |
 | 最近 24 小时：一天 800 条新种 | JavDB 番号站：24 条全部带官方封面与磁力 |
 | ![封面上的评分角标](docs/screenshots/rating-cards.png) | ![详情里的评分](docs/screenshots/rating-detail.png) |
-| 按「评分最高」排序：封面右下角 `★ 4.7 60`（金色 = 4.4 分以上） | 详情弹窗的「评分」一行：4.67 分、60 人评价；没抓到时是「现在取分」按钮 |
-| ![评分设置面板](docs/screenshots/rating-panel.png) | ![重复番号](docs/screenshots/duplicates-panel.png) |
-| 评分面板：覆盖度、补抓节奏、每日预算、待抓番号与最高分 | 重复番号面板 |
+| 按「评分最高」排序：封面右下角 `★ 5.0 23`（金色 = 4.4 分以上） | 详情弹窗的「评分」一行：5.0 分、23 人评价；没抓到时是「现在取分」按钮 |
+| ![手机上的评分角标](docs/screenshots/rating-cards-mobile.png) | ![评分设置面板](docs/screenshots/rating-panel.png) |
+| 手机上 `★ 5.0 23` 压在番号角标上方，两行都不糊 | 评分面板：覆盖度、补抓节奏、每日预算、待抓番号与最高分 |
+| ![重复番号](docs/screenshots/duplicates-panel.png) | ![版本分组](docs/screenshots/payload-versions.png) |
+| 重复番号：527 个番号有多个版本 | 版本弹窗：同尺寸的并成一组 |
 | ![JavDB 视图（站点收成下拉）](docs/screenshots/feed-javdb-compact.png) | ![设置页目录](docs/screenshots/settings-nav.png) |
 | ![手机上的 JavDB 视图](docs/screenshots/feed-javdb-compact-mobile.png) | ![版本分组](docs/screenshots/payload-versions.png) |
 | JavDB 源卡片：站点位次、发售日与磁力 | 重复番号：527 个番号有多个版本，392 行其实是同一份文件 |
@@ -2269,7 +2271,8 @@ CREATE TABLE code_ratings (
 600 次请求预算的来源。想快就分几天跑 `scripts/backfill_ratings.py --limit 200`。
 
 截图：`docs/screenshots/rating-cards.png`（按评分排序的封面角标）、
-`rating-detail.png`（详情里的评分行）、`rating-panel.png`（设置面板）。
+`rating-cards-mobile.png`（手机上 390 宽）、`rating-detail.png`（详情里的评分行）、
+`rating-panel.png`（设置面板）。
 铺量用 `scripts/backfill_ratings.py`（`--limit` / `--all` / `--delay` / `--dry-run`）。
 
 **⑦ 配置项**
