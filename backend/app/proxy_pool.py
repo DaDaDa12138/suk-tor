@@ -224,6 +224,22 @@ async def on_block(slot: str, code: int | None = None) -> str | None:
     return node
 
 
+async def rotate_slot(slot: str) -> str | None:
+    """主动换一个节点（成功了也换）：javdb 的搜索对一个 IP 只给一两次机会。"""
+    if not proxycore.running():
+        return None
+    if not mihomo.alive():
+        return None
+    if not _rotate_budget():
+        return None
+    node = await mihomo.rotate(slot, exclude=used_nodes(slot))
+    if node:
+        _rotations.append(time.time())
+        with db.session() as conn:
+            conn.execute("UPDATE proxy_slot SET node=? WHERE slot=?", (node, slot))
+    return node
+
+
 async def warm() -> int:
     """给还没选节点的槽位各挑一个。
 

@@ -319,6 +319,10 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
         try:
             data = await fetch_one(code_key, row.get("url"), proxy=proxy, slot=slot,
                                    retries=3 if slot else 1)
+            # 抓成功了也换一个出口：javdb 对同一个 IP 只给一两次搜索机会，
+            # 等它 403 再换等于白扔一次请求。rotate_slot 自带每分钟配额。
+            if slot:
+                await proxy_pool.rotate_slot(slot)
             return ("ok", data, code_key)
         except Blocked as exc:
             return ("blocked", exc, code_key)
