@@ -177,21 +177,32 @@ async def _search_urls(code_key: str, *, proxy: str | None = None, slot: str | N
 
 async def fetch_one(code_key: str, url: str | None = None, *,
                      proxy: str | None = None, slot: str | None = None,
-                     retries: int = 3) -> dict[str, Any]:
-    """带换节点的单条抓取：被 403/429 挡住就换一个出口再试，最多 retries 次。"""
+                     retries: int = 4) -> dict[str, Any]:
+    """带换节点的单条抓取：被 403/429 挡住就换一个出口再试，最多 retries 次。
+
+    搜索被限流时**尤其**要换节点：javdb 的搜索一个 IP 打一两次就 403，但
+    `on_block` 换的是组里的节点（端口不变、出口 IP 变），换完就能继续搜。
+    """
     last: Exception | None = None
     for attempt in range(max(1, retries)):
         try:
             return await _fetch_once(code_key, url, proxy=proxy, slot=slot)
         except Blocked as exc:
             last = exc
-            # 搜索被限流：换出口也没用（同一个 IP 刚被打过），交给上层决策
-            if exc.search or not slot:
+            if not slot:
                 raise
             if attempt + 1 >= retries:
                 raise
             node = await proxy_pool.on_block(slot, code=403)
-            logger.info("换出口重试 %s（第 %d 次）：%s", code_key, attempt + 1, node or "无可用节点")
+            if node:
+                logger.info("换出口重试 %s（第 %d 次）：%s", code_key, attempt + 1, node)
+                continue
+            # 换不到节点（每分钟换节点的额度用完 / 组里没别的了）→ 换一个还活着的槽位
+            picked = proxy_pool.pick("javdb.com") if slot else None
+            if not picked:
+                raise
+            slot, proxy = picked
+            logger.info("换槽位重试 %s（第 %d 次）：%s", code_key, attempt + 1, slot)
     raise last if last else RuntimeError("fetch failed")
 
 
@@ -293,6 +304,8 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
     lanes: list[tuple[str | None, str | None]] = [(None, None)]
     if proxy_pool.enabled():
         free = [row for row in proxy_pool.snapshot() if row["url"] and row["cooldown"] == 0]
+        # 先把失败少、最近成功过的槽位排前面，别把烂出口放进 lanes
+        free.sort(key=lambda row: (int(row.get("fails") or 0), -int(row.get("ok_at") or 0)))
         width = min(proxy_pool.parallel(), len(free))
         if width > 1:
             lanes = [(free[i]["slot"], free[i]["url"]) for i in range(width)]

@@ -139,13 +139,16 @@ def _order(candidates: list[str]) -> list[str]:
     def key(name: str) -> tuple[int, int, int, int]:
         row = rows.get(name)
         if not row:
-            return (0, 0, 0, 0)
+            # 没测过的节点排在「已知活的」后面，但还在「已知死的」前面
+            return (0, 0, 0, 10000)
         cooled = 1 if int(row["cooldown_until"] or 0) > now else 0
+        delay = int(row["delay_ms"] or 0)
         return (
             cooled,
             int(row["fails"] or 0),
             int(row["ok_at"] or 0),
-            int(row["delay_ms"] or 0),
+            # 0 表示「没测过 / 挂了」，不能因为数字小就排到最前面
+            delay if delay > 0 else 99999,
         )
 
     return sorted(pool, key=key)
