@@ -5,7 +5,7 @@
 | 项 | 值 |
 | --- | --- |
 | 主机 | `203.0.113.10`，SSH 端口 `22`，Debian 13 / x86_64 / Docker 26.1.5 |
-| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-22a`） |
+| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-22d`） |
 | 容器 | `suk`，只监听 `127.0.0.1:18787`，不直接暴露公网 |
 | 数据 | 宿主机 `/opt/suk/data`（bind mount 到容器 `/data`） |
 | 反代 | 1Panel 的 OpenResty 容器（`1Panel-openresty`），配置在 `/opt/1panel/www/conf.d/suk.example.com.conf` |

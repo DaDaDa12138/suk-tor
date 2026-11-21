@@ -22,13 +22,14 @@ def _make(proxy: str | None) -> httpx.AsyncClient:
         kwargs["proxy"] = proxy
         kwargs["trust_env"] = False
     return httpx.AsyncClient(
-        timeout=httpx.Timeout(config.HTTP_TIMEOUT, connect=8.0),
+        timeout=httpx.Timeout(config.HTTP_TIMEOUT, connect=8.0, pool=30.0),
         follow_redirects=True,
         headers={
             "User-Agent": config.USER_AGENT,
             "Accept-Language": "en-US,en;q=0.8,ja;q=0.6",
         },
-        limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+        # 每条出口的连接池给宽一点：8 条并发时 8 个连接会被占满，调大以后不会再 PoolTimeout
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=8),
         **kwargs,
     )
 
@@ -155,5 +156,10 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
             from . import proxy_pool
 
             proxy_pool.report(slot, ok=False)
+            # 顺手把「这个节点连不上」记到节点账上：下次排到它就去后面待着
+            for row in proxy_pool.snapshot():
+                if row["slot"] == slot and row.get("node"):
+                    proxy_pool.note_node(str(row["node"]), ok=False)
+                    break
         _log.warning("代理 %s 不可用（%s），本次改走直连", proxy, exc.__class__.__name__)
         return await attempt(None)
