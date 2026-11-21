@@ -1299,7 +1299,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 281 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 282 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -2087,7 +2087,7 @@ infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽�
 ### 7.63 把 2000 行的文件拆开：设置页 / 筛选参数 / 重复查询
 
 这一轮没有加功能，只是把「改一个地方要翻三个文件」的结构理顺。四个动作，每个都用
-`tsc` + 281 条后端测试卡住行为：
+`tsc` + 282 条后端测试卡住行为：
 
 **① 设置页 2259 行 → 170 行**（`frontend/src/components/SettingsPage.tsx`）
 原来 11 个面板全是同一文件里的函数组件，想改「通知」要在一屏 2000 行里找。现在：
@@ -2136,7 +2136,7 @@ infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽�
 `payload_key` 一个概念，与「写种子、抓封面」是两件事。搬走后 `repo.py` 从 1330 行降到
 1100 行上下，`repo_payload.py` 130 行。`repo.py` 顶部再导出一次同名函数，
 所以 `api/feed.py`、`covers.py`、`translate_worker.py` 和测试里的 `repo.versions(...)`
-一行都不用改（281 条测试全部照原样通过）。
+一行都不用改（282 条测试全部照原样通过）。
 
 **④ 仍然欠着的**：`repo.py` 里 `list_torrents` 那 300 行（where / order / count / facet 四段
 SQL 各写一遍）还没抽成 builder，`sites.py`（796 行）里抓取与站点预置还混在一起，
