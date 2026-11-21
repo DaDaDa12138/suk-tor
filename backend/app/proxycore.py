@@ -41,6 +41,20 @@ MAX_SLOTS = 8
 DEFAULT_PORT_BASE = 17901
 DEFAULT_CONTROLLER_PORT = 19090
 HEALTH_URL = "https://www.gstatic.com/generate_204"
+
+
+def health_url() -> str:
+    """体检目标：默认拿 javdb 的 robots.txt（小、同域，能反映「能不能抓站」）。"""
+    value = str(settings_store.get("net.sweep_url", "") or "").strip()
+    return value or HEALTH_URL
+
+
+def sweep_hours() -> int:
+    try:
+        hours = int(settings_store.get("net.sweep_hours", 2) or 2)
+    except (TypeError, ValueError):
+        hours = 2
+    return max(1, min(168, hours))
 SUBSCRIPTION_INTERVAL_MIN = 3600
 
 _proc: subprocess.Popen | None = None
@@ -161,8 +175,8 @@ def build_config() -> str:
         "    health-check:",
         "      enable: true",
         "      lazy: true",
-        f"      url: {_q(HEALTH_URL)}",
-        "      interval: 600",
+        f"      url: {_q(health_url())}",
+        f"      interval: {max(300, sweep_hours() * 3600)}",
     ]
     if node_filter:
         lines.append(f"    filter: {_q(node_filter)}")
@@ -289,14 +303,19 @@ async def core_loop(interval: float = 10.0) -> None:
     import asyncio
 
     await asyncio.sleep(3)
+    # 延迟导入：proxy_pool 顶部会 import proxycore，模块级导入会成环
+    from . import proxy_pool
+
     warmed = False
     while True:
         try:
             supervise_tick()
-            if not warmed and running():
-                from . import proxy_pool
-
-                warmed = bool(await proxy_pool.warm())
+            if running():
+                if not warmed:
+                    warmed = bool(await proxy_pool.warm())
+                if proxy_pool.sweep_due():
+                    result = await proxy_pool.sweep()
+                    log.info("自动测活：%s", result)
         except Exception as exc:  # noqa: BLE001 - 守护线程不能因为一次异常就退出
             log.warning("代理内核守护异常：%s", exc)
         await asyncio.sleep(interval)

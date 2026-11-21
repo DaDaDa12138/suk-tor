@@ -89,6 +89,13 @@ def _state() -> dict[str, Any]:
             "extra_proxies": settings_store.get("net.extra_proxies", ""),
             "slot_port_base": settings_store.get("net.slot_port_base", proxycore.DEFAULT_PORT_BASE),
             "core_port": settings_store.get("net.core_port", proxycore.DEFAULT_CONTROLLER_PORT),
+            "max_delay_ms": settings_store.get("net.max_delay_ms", 3000),
+            "sweep_limit": settings_store.get("net.sweep_limit", 150),
+            "sweep_parallel": settings_store.get("net.sweep_parallel", 16),
+            "sweep_hours": settings_store.get("net.sweep_hours", 2),
+            "sweep_auto": settings_store.get("net.sweep_auto", True),
+            "sweep_url": settings_store.get("net.sweep_url", ""),
+            "block_after_fails": settings_store.get("net.block_after_fails", 1),
         },
         "log": proxycore.log_tail(20),
     }
@@ -176,3 +183,48 @@ async def post_restart() -> dict[str, Any]:
     started = proxycore.restart()
     await asyncio.sleep(1.5)
     return {"ok": started, **_state()}
+
+
+class SweepBody(BaseModel):
+    limit: int | None = None
+    max_delay: int | None = None
+    force: bool = False
+
+
+class NodesBody(BaseModel):
+    nodes: list[str] = Field(default_factory=list)
+    limit: int = 200
+    only: str = ""
+
+
+@router.get("/nodes")
+async def get_nodes(limit: int = 200, only: str = "") -> dict[str, Any]:
+    """订阅节点的体检结果（按先黑名单、后最近测过排序）。"""
+    return {
+        "stats": proxy_pool.node_stats(),
+        "items": proxy_pool.node_list(limit=limit, only=only),
+        "max_delay": settings_store.get("net.max_delay_ms", 3000),
+        "last_sweep": settings_store.get("net.last_sweep", 0),
+    }
+
+
+@router.post("/sweep")
+async def post_sweep(body: SweepBody) -> dict[str, Any]:
+    """给订阅节点测活：慢的、死的直接拉黑，之后选路不再考虑。"""
+    result = await proxy_pool.sweep(limit=body.limit, max_delay=body.max_delay, force=body.force)
+    return {**result, "slots": proxy_pool.snapshot()}
+
+
+@router.post("/nodes/block")
+async def post_block_nodes(body: NodesBody) -> dict[str, Any]:
+    if not body.nodes:
+        raise HTTPException(status_code=400, detail="缺少节点名")
+    count = proxy_pool.block_nodes(body.nodes)
+    return {"ok": True, "blocked": count, "stats": proxy_pool.node_stats()}
+
+
+@router.post("/nodes/unblock")
+async def post_unblock_nodes(body: NodesBody) -> dict[str, Any]:
+    """不给 nodes 就是全部解封；给了就只解封这几个。"""
+    count = proxy_pool.unblock_nodes(body.nodes or None)
+    return {"ok": True, "unblocked": count, "stats": proxy_pool.node_stats()}

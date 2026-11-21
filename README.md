@@ -327,6 +327,10 @@ suk/
 | POST | `/api/net/rotate` | 让槽位切到新节点（出口 IP 会变）；body 可带 `{slots: [...]}` 只换指定槽位 |
 | POST | `/api/net/reset` | 清空所有槽位的失败计数与冷却 |
 | POST | `/api/net/restart` | 重启内核（改端口 / 换订阅后手动来一下） |
+| GET | `/api/net/nodes` | 节点测活明细与统计（总数/活/太慢/黑名单）；`?only=blocked&limit=200` 只看黑名单 |
+| POST | `/api/net/sweep` | 按内核体检结果给节点分流：太慢/不通的进黑名单；body `{limit?, max_delay?, force?}`，`force` 会让内核立刻重测一遍 |
+| POST | `/api/net/nodes/block` | 手动拉黑；body `{nodes: [...]}`，空列表返回 400「缺少节点名」 |
+| POST | `/api/net/nodes/unblock` | 解封；body `{nodes: [...]}`，空或不带 `nodes` 表示全部解封 |
 | GET | `/api/ratings` | 评分覆盖度：`summary`（codes/rated/missing/login/error/pending/avg_score、补抓参数与今日预算）+ `pending`（接下来要抓的）+ `top`（最高分） |
 | POST | `/api/ratings/backfill` | 立刻补一批；body `{limit}`，受每日预算与全局退避约束，被限流回 `blocked: true` + 理由 |
 | POST | `/api/ratings/{code_key}` | 现取一个番号（详情弹窗「现在取分」）；`?url=` 可给已知详情页；被限流 429，搜不到 404 |
@@ -1310,7 +1314,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 308 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 327 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -1325,6 +1329,9 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 #              同 host 双并发但起跑仍间隔、worker 数钳制、图集两跳间隔上限、
 #              备份往返（tar 内含库/密钥/封面）、保留策略、坏备份拒绝、
 #              多站点适配器（Knaben JSON / apibay JSON / 通用 RSS 的 base32 磁力与体积解析）、
+#              代理池选路/冷却/拉黑（白名单、LRU 槽位、撞 403 换节点、全黑回退、ext 外部代理）、
+#              内核配置生成（槽位端口/订阅转义/体检目标与间隔/密钥只生成一次）、
+#              节点测活（读内核体检成绩分活/慢/死、没测过的不算死、全灭护栏不写库、手动拉黑与解封、force 触发重测）、
 #              非 Sukebei 源不排封面队列、源类型校验与推荐源目录、
 #              JavDB 全局 Cookie 优先于源上旧副本 / 列表页 0 条必须报错 / 番号站不参与按发售日清理、
 #              JavDB 剧照抽取（a.tile-item 原图）/ 有剧照但无描述也能建图集、
@@ -1374,6 +1381,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 | ![版本分组](docs/screenshots/payload-versions.png) | |
 | 版本弹窗：同尺寸的并成一组，`同尺寸 ×3` 一点就展开 | |
 | ![代理池面板](docs/screenshots/proxy-pool.png) | ![代理槽位](docs/screenshots/proxy-slots.png) |
+| ![节点测活](docs/screenshots/proxy-sweep.png) | |
 | 代理池：订阅、内核状态、槽位表与四个动作按钮 | 测出口后每个槽位各自的出口 IP 与耗时 |
 | ![JavDB 200 条](docs/screenshots/javdb-200.png) | |
 | ![真实做种数](docs/screenshots/javdb-seeds.png) | |
@@ -2445,3 +2453,82 @@ async def client(proxy: str | None = None) -> httpx.AsyncClient:
 - 节点质量由订阅决定，面板只负责「哪个出口还能用」，不评判速度；
 - 每条出口的连接池给了 `max_connections=32` / `pool=30s`：默认的 8 个连接在 4 条并发时会被占满，
   表现出来就是间歇性的 `PoolTimeout`，调大以后不再出现。
+
+### 7.66 节点测活：内核自己体检，死的和慢的进黑名单
+
+订阅里的 2800 多个节点不是每个都能用。更麻烦的是「能连上」和「能抓 JavDB」是两件事：
+一个节点可能握手成功、但访问 javdb 时被它自己的上游挡了。所以测活的目标就是
+**要抓的那个站**——默认 `https://javdb.com/robots.txt`（同域名、几 KB，比首页 82 KB 省得多）。
+
+**① 不要自己发请求去测**
+
+第一版是逐个节点打 `GET /proxies/<name>/delay?url=…`，在远端实测 **2807 个全部失败，2.4 秒就结束**。
+原因是：订阅节点挂在 `proxy-providers` 下，**不在 `/proxies` 列表里**，这个端点对它们一律
+`404 {"message":"Resource not found"}`。`/group/suk-01/delay` 也不行——只返回 75 条（5.1 秒），
+是「当前有位次的那一小撮」。
+
+真正可用的成绩来自内核自己：mihomo 会按配置里的 `health-check` 定时把每个节点测一遍，结果挂在
+`GET /providers/proxies/sub` 的每个节点上：
+
+```json
+{"name": "香港HK1-A1-HTTPS-D1",
+ "history": [{"time": "2026-11-21T21:14:54+08:00", "delay": 313}],
+ "extra": {"https://javdb.com/robots.txt": {"alive": true, "history": [{"time": "…", "delay": 502}]}}}
+```
+
+`extra` 是按测活目标分组的，所以 `node_history(url)` 只认 `extra[url]`；没有这个目标的记录时
+才退回 `history`。**没有 history 的节点不进结果**——内核还没测到它，不能当成「死」。
+
+于是 `sweep()` 变成纯读库动作：一次 `GET /providers/proxies/sub` 拿到全订阅延迟（远端 2864 条，
+一次请求），然后按三档判：
+
+| 情况 | 处理 |
+| --- | --- |
+| `0 < delay ≤ net.max_delay_ms`（默认 3000） | 通过，清掉 `blocked`/`fails` |
+| `delay > net.max_delay_ms` | 立即拉黑，原因写「延迟 8123ms 超过 3000ms」 |
+| `delay == 0` | `fails += 1`，到 `net.block_after_fails`（默认 1）就拉黑，原因写「测活无响应」 |
+
+**② 「一个都不通」不等于「全是死节点」**
+
+如果测活目标自己不可达（站点挂了、DNS 挂了、公司网络封了），上面那套会把整份订阅一发清空。
+所以有一道护栏：**本轮 `history` 里节点 ≥ 8 个、而通的一个都没有 → 判定目标不可用，一个都不写库**，
+返回 `reason: "内核测了 2864 个节点一个都不通，检查测活目标 …"`。宁可少拉黑，不能误杀。
+
+**③ 什么时候测**
+
+- 内核侧：`proxy-providers.sub.health-check` 的 `url` 就是 `net.sweep_url`，`interval` 取
+  `net.sweep_hours`（默认 2 小时），`lazy: true` 表示只有被点到的节点才测——但首次加载会把全量跑一遍；
+- 应用侧：`proxycore.core_loop` 每轮检查 `sweep_due()`（`net.sweep_auto` 且距 `net.last_sweep`
+  超过 `sweep_hours`），到了就 `await proxy_pool.sweep()`，日志写一行「节点测活：判了 N 个…」；
+- 手动侧：面板「测活节点」→ `POST /api/net/sweep`，秒级返回；带了 `force: true` 时另外
+  `create_task` 让内核立刻重测一遍（同步接口，节点多时要几分钟，不能把 HTTP 请求挂住）。
+
+**④ 拉黑之后怎么生效**
+
+`mihomo._order()` 在候选集上先读 `proxy_node.blocked`，**过滤掉黑名单**，再按
+`(冷却中, 失败次数, 最近成功时间, 延迟)` 四元组排序。所以拉黑不用改内核配置、不用重启：
+下一次「换节点」「测出口」「撞 403 换出口」都不会再选中它们。
+
+万一订阅里 2800 个全被拉黑，`_order` 会退回未过滤的列表并写一行
+`订阅里 N 个节点全在拉黑名单里，本轮不过滤`——总比完全没出口强。
+
+**⑤ 实测**
+
+| 项目 | 结果 |
+| --- | --- |
+| 本地（家宽，`SUK_WORKERS=1` + 真订阅 2807 个） | `{tested:312, ok:65, slow:2, dead:245, blocked:250}`，0.3 秒 |
+| 远端（美国机房，2864 个） | 内核体检 6 分钟后已测 636 个：`活 140 / 太慢 2 / 黑名单 496` |
+| 换节点是否避开黑名单 | 「全部换节点」8 个槽位选中的节点全部不在黑名单里 |
+| 面板 | 「订阅节点 2864 个 · 已测 636（活 140 / 太慢 2 / 黑名单 496）」+ 黑名单表可单个「解封」 |
+| console | 0 error |
+
+![节点测活与黑名单](docs/screenshots/proxy-sweep.png)
+
+**⑥ 已知取舍**
+
+- 测活质量取决于内核什么时候测过：刚贴订阅的头几分钟 `history` 是空的，`sweep()` 会返回
+  「内核还没有体检记录（订阅刚拉下来时会空一会儿）」，等一会儿再点；
+- 一个节点一次失败就进黑名单（`block_after_fails=1`）比较激进：好节点偶尔抖一下也会被误判。
+  想宽松就把它调成 2~3，代价是要多测两轮才收敛；
+- 黑名单只增不减需要人工「解封」——订阅每天更新，节点名可能重复出现，所以解封是手动的；
+- `net.max_delay_ms` 是**全局**界线，不按地区分开：欧洲节点天然比亚洲慢，3000 ms 对它们偏严。

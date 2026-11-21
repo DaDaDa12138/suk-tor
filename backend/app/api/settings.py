@@ -41,6 +41,13 @@ EDITABLE: dict[str, type] = {
     "net.extra_proxies": str,
     "net.slot_port_base": int,
     "net.core_port": int,
+    "net.max_delay_ms": int,
+    "net.sweep_limit": int,
+    "net.sweep_parallel": int,
+    "net.sweep_hours": int,
+    "net.sweep_auto": bool,
+    "net.sweep_url": str,
+    "net.block_after_fails": int,
     "rating.enabled": bool,
     "rating.interval_sec": int,
     "rating.batch": int,
@@ -211,6 +218,36 @@ def _validate(key: str, value: Any) -> Any:
         if value < 1024 or value > 65000:
             raise HTTPException(status_code=400, detail="控制面端口应在 1024..65000")
         return value
+    if key == "net.max_delay_ms":
+        value = int(value or 3000)
+        if value < 200 or value > 60000:
+            raise HTTPException(status_code=400, detail="「太慢」的界线应在 200..60000 毫秒")
+        return value
+    if key == "net.sweep_limit":
+        value = int(value or 150)
+        if value < 1 or value > 2000:
+            raise HTTPException(status_code=400, detail="每轮测活节点数应在 1..2000")
+        return value
+    if key == "net.sweep_parallel":
+        value = int(value or 16)
+        if value < 1 or value > 64:
+            raise HTTPException(status_code=400, detail="测活并发应在 1..64")
+        return value
+    if key == "net.sweep_hours":
+        value = int(value or 2)
+        if value < 1 or value > 168:
+            raise HTTPException(status_code=400, detail="自动测活间隔应在 1..168 小时")
+        return value
+    if key == "net.block_after_fails":
+        value = int(value or 1)
+        if value < 1 or value > 10:
+            raise HTTPException(status_code=400, detail="连续失败几次才拉黑应在 1..10")
+        return value
+    if key == "net.sweep_url":
+        url = str(value or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="测活目标要以 http:// 或 https:// 开头")
+        return url
     if key == "rating.interval_sec":
         value = int(value or 600)
         if value < 60 or value > 86400:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime
+from urllib.parse import quote
 
 import httpx
 
@@ -28,9 +29,9 @@ def _headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {proxycore.secret()}"}
 
 
-async def _get(path: str) -> dict | list | None:
+async def _get(path: str, timeout: float | None = None) -> dict | list | None:
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=timeout or TIMEOUT, trust_env=False) as client:
             resp = await client.get(f"{_base()}{path}", headers=_headers())
             if resp.status_code != 200:
                 return None
@@ -112,25 +113,42 @@ async def group(slot: str) -> dict:
 
 
 def _order(candidates: list[str]) -> list[str]:
-    """最少失败、最久没用的节点优先：把订阅当成一个 LRU 队列来消耗。"""
+    """没被拉黑 → 不在冷却 → 失败少 → 最久没用 → 延迟小的先上。
+
+    把订阅当成一个 LRU 队列来消耗；测活判定为「死」或「太慢」的节点
+    （``proxy_node.blocked = 1``）直接跳过，不参与排序。
+    """
     if not candidates:
         return []
     with db.session() as conn:
         rows = {
             row["node"]: row
-            for row in conn.execute("SELECT node, fails, ok_at, cooldown_until FROM proxy_node")
+            for row in conn.execute(
+                "SELECT node, fails, ok_at, cooldown_until, blocked, delay_ms FROM proxy_node"
+            )
             if row["node"]
         }
     now = int(time.time())
+    blocked = {name for name, row in rows.items() if int(row["blocked"] or 0)}
+    pool = [name for name in candidates if name not in blocked]
+    if not pool:
+        # 全被拉黑了：宁可慢也别没得选，退回原列表并留一条日志
+        log.warning("订阅里 %d 个节点全在拉黑名单里，本轮不过滤", len(candidates))
+        pool = list(candidates)
 
-    def key(name: str) -> tuple[int, int, int]:
+    def key(name: str) -> tuple[int, int, int, int]:
         row = rows.get(name)
         if not row:
-            return (0, 0, 0)
+            return (0, 0, 0, 0)
         cooled = 1 if int(row["cooldown_until"] or 0) > now else 0
-        return (cooled, int(row["fails"] or 0), int(row["ok_at"] or 0))
+        return (
+            cooled,
+            int(row["fails"] or 0),
+            int(row["ok_at"] or 0),
+            int(row["delay_ms"] or 0),
+        )
 
-    return sorted(candidates, key=key)
+    return sorted(pool, key=key)
 
 
 async def rotate(slot: str, *, exclude: set[str] | None = None) -> str | None:
@@ -159,8 +177,15 @@ async def rotate(slot: str, *, exclude: set[str] | None = None) -> str | None:
     return None
 
 
-async def delay(slot: str, url: str = "https://www.gstatic.com/generate_204", timeout_ms: int = 5000) -> int:
-    data = await _get(f"/proxies/{slot}/delay?url={url}&timeout={timeout_ms}")
+async def delay(name: str, url: str = "https://www.gstatic.com/generate_204", timeout_ms: int = 5000) -> int:
+    """测一个节点（或一个组）的延迟，单位毫秒；0 表示不通。
+
+    节点名里常有中文、空格、`@`、`|`，必须整段百分号编码，否则 URL 会被
+    httpx 拆坏（实测 `关注@flymaf TG频道` 这类名字不编码直接 400）。
+    """
+    path = f"/proxies/{quote(str(name), safe='')}/delay?url={quote(url, safe='')}&timeout={int(timeout_ms)}"
+    # httpx 自己的等待时间要长于内核给我的超时，否则慢节点会被本地先掐断、误判成「死」
+    data = await _get(path, timeout=max(TIMEOUT, timeout_ms / 1000 + 3.0))
     if isinstance(data, dict):
         try:
             return int(data.get("delay") or 0)
@@ -171,3 +196,50 @@ async def delay(slot: str, url: str = "https://www.gstatic.com/generate_204", ti
 
 async def reload(path: str) -> bool:
     return await _put("/configs", {"path": path})
+
+async def node_history(url: str = "") -> dict[str, int]:
+    """读内核给每个节点打的体检成绩：``{节点名: 延迟毫秒}``（0 = 不通）。
+
+    mihomo 会把健康检查结果挂在 `/providers/proxies/<provider>` 的每个节点上，
+    结构是 ``history: [{time, delay}]``；指定了 ``url`` 时优先读 ``extra[url]``，
+    因为同一份订阅可能被不同目标测过（gstatic 的 204 和 javdb 的 robots.txt
+    成绩不能混为一谈）。
+    """
+    data = await _get(f"/providers/proxies/{PROVIDER}", timeout=25.0)
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, int] = {}
+    for item in data.get("proxies") or []:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not name:
+            continue
+        delay = 0
+        found = False
+        extra = item.get("extra")
+        if url and isinstance(extra, dict):
+            entry = extra.get(url)
+            history = entry.get("history") if isinstance(entry, dict) else None
+            if history:
+                delay = int(history[-1].get("delay") or 0)
+                found = True
+        if not found:
+            history = item.get("history") or []
+            if history:
+                delay = int(history[-1].get("delay") or 0)
+                found = True
+        # 没测过的节点不进结果：内核还没给它打分，不能当成「死」
+        if found:
+            out[str(name)] = delay
+    return out
+
+
+async def healthcheck(url: str, timeout: float = 300.0) -> bool:
+    """让内核把整份订阅重新体检一遍（同步接口，节点多时要几分钟）。"""
+    path = f"/providers/proxies/{PROVIDER}/healthcheck?url={quote(url, safe='')}"
+    try:
+        ok = await _get(path, timeout=timeout)
+    except Exception:  # noqa: BLE001 - 体检失败不该冒泡到调用方
+        return False
+    return ok is not None

@@ -5,7 +5,7 @@
 | 项 | 值 |
 | --- | --- |
 | 主机 | `203.0.113.10`，SSH 端口 `22`，Debian 13 / x86_64 / Docker 26.1.5 |
-| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-22d`） |
+| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-22h`） |
 | 容器 | `suk`，只监听 `127.0.0.1:18787`，不直接暴露公网 |
 | 数据 | 宿主机 `/opt/suk/data`（bind mount 到容器 `/data`） |
 | 反代 | 1Panel 的 OpenResty 容器（`1Panel-openresty`），配置在 `/opt/1panel/www/conf.d/suk.example.com.conf` |
@@ -359,3 +359,40 @@ curl -s -X POST https://suk.example.com/api/net/test -H 'content-type: applicati
 - 偶尔会看到 `代理 http://127.0.0.1:179xx 不可用（ConnectError），本次改走直连`——那是内核
   刚重启、监听器还没起来的几百毫秒，`net.get` 会自动直连重试一次，那一条不会失败；
 - 槽位连续失败 5 次会吃到 6 小时冷却（`min(6h, 1800 × 2^(n-1))`）。点一下「测出口」成功就会清零。
+
+### 12.1 节点测活与黑名单（2026-11-22h 起）
+
+订阅里 2800 多个节点有一半连不上，远端实测能用的只有一百多个。测活的成绩**不额外发请求**，
+而是直接读内核自己的健康检查结果：
+
+```bash
+# 内核把结果挂在 provider 的每个节点上（history / extra[url].history）
+docker exec -e PYTHONPATH=/app/backend suk python -c "
+import asyncio; from app import mihomo
+async def main():
+    h = await mihomo.node_history('https://javdb.com/robots.txt')
+    print(len(h), sum(1 for v in h.values() if v > 0))
+asyncio.run(main())"
+
+# 让应用按这份成绩判黑（秒级返回）
+docker exec suk sh -c 'curl -s -X POST -H "content-type: application/json" \
+  -d "{\"limit\":300}" http://127.0.0.1:8787/api/net/sweep'
+```
+
+远端 2026-11-22 实测：内核体检 6 分钟后已测 636 个，`POST /api/net/sweep` 一次判 300 个
+→ `{tested:300, ok:59, dead:241, blocked:496}`，面板显示
+「订阅节点 2864 个 · 已测 636（活 140 / 太慢 2 / 黑名单 496）」。
+
+注意事项：
+
+- **体检目标**：`net.sweep_url` 默认 `https://javdb.com/robots.txt`。改它以后要
+  `POST /api/net/restart` 让内核重新生成配置，否则内核还在用旧目标测；
+- **别指望立刻有成绩**：刚贴订阅 / 刚重启内核时 `history` 是空的，`sweep()` 会返回
+  「内核还没有体检记录」。2800 个节点一轮大约几分钟，等一会再点「测活节点」；
+- **一键误杀护栏**：如果本轮 `history` 里 ≥8 个节点而一个都不通，`sweep()` 判定「测活目标
+  不可达」，**一个都不写库**并在 `reason` 里报出来。看到这个提示先查站点/网络，别急着解封；
+- **拉黑立刻生效**：`mihomo._order()` 直接过滤 `proxy_node.blocked=1`，不用重启内核。
+  验证办法：「全部换节点」后对比 `GET /api/net/nodes?only=blocked` 里的名字；
+- **解封**：面板每行有「解封」，底部「全部解封」清空整张表；SQL 也行——
+  `UPDATE proxy_node SET blocked=0, fails=0, blocked_reason=NULL, blocked_at=0`；
+- 黑名单在 `proxy_node` 表里，跟着 `/data/suk.db` 一起备份，容器重建不会丢。

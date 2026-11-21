@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import { dateTime } from "../../format";
-import type { NetStatus } from "../../types";
+import type { NetNode, NetNodeList, NetStatus } from "../../types";
 import { Spinner } from "../../ui";
 import type { ToastFn } from "../types";
 
@@ -20,6 +20,8 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
   const [url, setUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
   const [probes, setProbes] = useState<Record<string, string>>({});
+  const [nodes, setNodes] = useState<NetNodeList | null>(null);
+  const [nodeBusy, setNodeBusy] = useState("");
   const timer = useRef<number | null>(null);
 
   const load = useCallback(
@@ -36,13 +38,24 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
     [],
   );
 
+  const loadNodes = useCallback(() => {
+    api
+      .netNodes("blocked", 60)
+      .then(setNodes)
+      .catch(() => undefined);
+  }, []);
+
   useEffect(() => {
     load();
-    timer.current = window.setInterval(() => load(true), 8000);
+    loadNodes();
+    timer.current = window.setInterval(() => {
+      load(true);
+      loadNodes();
+    }, 8000);
     return () => {
       if (timer.current) window.clearInterval(timer.current);
     };
-  }, [load]);
+  }, [load, loadNodes]);
 
   const settings = data?.settings;
   const core = data?.core;
@@ -102,6 +115,41 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
 
   const restart = () => run("restart", () => api.restartNet(), "代理内核已重启");
 
+  const sweep = async () => {
+    setNodeBusy("sweep");
+    try {
+      const out = await api.sweepNet();
+      if (!out.ok) {
+        toast("err", out.reason || "测活没跑起来");
+      } else {
+        toast(
+          out.slow + out.dead > 0 ? "err" : "ok",
+          `测了 ${out.tested} 个节点：通 ${out.ok_count}、太慢 ${out.slow}、不通 ${out.dead}；黑名单累计 ${out.blocked}`,
+        );
+      }
+      load(true);
+      loadNodes();
+    } catch (err) {
+      toast("err", (err as Error).message);
+    } finally {
+      setNodeBusy("");
+    }
+  };
+
+  const unblock = async (nodes: string[], label: string) => {
+    setNodeBusy(label);
+    try {
+      const out = await api.unblockNodes(nodes);
+      toast("ok", `解封 ${out.unblocked} 个节点`);
+      load(true);
+      loadNodes();
+    } catch (err) {
+      toast("err", (err as Error).message);
+    } finally {
+      setNodeBusy("");
+    }
+  };
+
   return (
     <section className="panel">
       <h3>代理池</h3>
@@ -109,6 +157,7 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
         镜像里自带 mihomo 内核。贴一条 Clash 订阅链接，它会被展开成若干个本地 HTTP 端口，
         抓 JavDB 时轮流用不同出口 IP；某个 IP 被 403/429 就记账、冷却、换节点。
         不需要宿主机装任何东西，也不依赖外部代理池——换一台机器部署照样能用。
+        订阅里的节点会定期测活，连不上或太慢的直接进拉黑名单，之后不再选到它们。
       </p>
 
       {error ? <p className="error">{error}</p> : null}
@@ -131,6 +180,7 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
             </div>
             <div className="muted small">
               订阅节点 <b>{data.provider.nodes || 0}</b> 个
+              {nodes ? ` · 已测 ${nodes.stats.total}（活 ${nodes.stats.alive} / 太慢 ${nodes.stats.slow} / 黑名单 ${nodes.stats.blocked}）` : ""}
               {data.provider.updated_at ? ` · 更新于 ${dateTime(data.provider.updated_at)}` : ""}
               {` · 槽位 ${data.pool.slots} 个（冷却 ${data.pool.cooling}）· 并发 ${data.pool.parallel}`}
               {data.settings.enabled ? "" : " · 开关是关的，抓取仍走直连"}
@@ -232,6 +282,61 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
           </div>
 
           <div className="rating-form">
+            <label>
+              太慢的界线
+              <input
+                type="number"
+                min={200}
+                max={60000}
+                step={100}
+                defaultValue={settings.max_delay_ms}
+                onBlur={(event) => saveNumbers({ "net.max_delay_ms": Number(event.target.value) })}
+              />
+              毫秒
+            </label>
+            <label>
+              每轮测活
+              <input
+                type="number"
+                min={1}
+                max={2000}
+                defaultValue={settings.sweep_limit}
+                onBlur={(event) => saveNumbers({ "net.sweep_limit": Number(event.target.value) })}
+              />
+              个节点
+            </label>
+            <label>
+              测活并发
+              <input
+                type="number"
+                min={1}
+                max={64}
+                defaultValue={settings.sweep_parallel}
+                onBlur={(event) => saveNumbers({ "net.sweep_parallel": Number(event.target.value) })}
+              />
+            </label>
+            <label>
+              自动测活间隔
+              <input
+                type="number"
+                min={1}
+                max={168}
+                defaultValue={settings.sweep_hours}
+                onBlur={(event) => saveNumbers({ "net.sweep_hours": Number(event.target.value) })}
+              />
+              小时
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                defaultChecked={settings.sweep_auto}
+                onChange={(event) => saveNumbers({ "net.sweep_auto": event.target.checked })}
+              />
+              后台自动测活
+            </label>
+          </div>
+
+          <div className="rating-form">
             <label className="grow">
               走代理的域名（逗号分隔，* 表示全部）
               <input
@@ -312,8 +417,66 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
               <button className="ghost-btn" onClick={rotateAll} disabled={busy === "rotate"}>
                 {busy === "rotate" ? "换节点中…" : "全部换节点"}
               </button>
+              <button className="ghost-btn" onClick={sweep} disabled={nodeBusy === "sweep"}>
+                {nodeBusy === "sweep" ? "测活中…" : "测活节点"}
+              </button>
               <button className="ghost-btn" onClick={resetAll} disabled={busy === "reset"}>
                 清冷却
+              </button>
+            </div>
+          </div>
+
+          <div className="rules">
+            <div className="muted small">
+              拉黑名单（测活不通或超过 <b>{nodes?.max_delay ?? settings.max_delay_ms}</b> ms 的节点会被跳过，
+              不再参与选路）：
+              {nodes && nodes.stats.blocked > 0 ? ` 共 ${nodes.stats.blocked} 个` : ""}
+            </div>
+            {nodes && nodes.items.length > 0 ? (
+              <table className="net-table">
+                <thead>
+                  <tr>
+                    <th>节点</th>
+                    <th>延迟</th>
+                    <th>原因</th>
+                    <th>测于</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {nodes.items.map((row: NetNode) => (
+                    <tr key={row.node}>
+                      <td className="ellipsis" title={row.node}>
+                        {row.node}
+                      </td>
+                      <td>{row.delay_ms ? `${row.delay_ms}ms` : "—"}</td>
+                      <td className="ellipsis" title={row.blocked_reason}>
+                        {row.blocked_reason || "—"}
+                      </td>
+                      <td className="muted small">{row.tested_at ? dateTime(row.tested_at) : "—"}</td>
+                      <td>
+                        <button
+                          className="ghost-btn tiny"
+                          onClick={() => unblock([row.node], row.node)}
+                          disabled={nodeBusy === row.node}
+                        >
+                          解封
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <div className="muted small">还没有被拉黑的节点。</div>
+            )}
+            <div className="rating-form">
+              <button
+                className="ghost-btn"
+                onClick={() => unblock([], "all")}
+                disabled={nodeBusy === "all" || !nodes || nodes.stats.blocked === 0}
+              >
+                {nodeBusy === "all" ? "解封中…" : "全部解封"}
               </button>
             </div>
           </div>

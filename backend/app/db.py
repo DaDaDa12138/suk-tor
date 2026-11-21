@@ -242,7 +242,12 @@ CREATE TABLE IF NOT EXISTS proxy_node (
     cooldown_until INTEGER NOT NULL DEFAULT 0,
     ip             TEXT,
     ok_at          INTEGER,
-    note           TEXT
+    note           TEXT,
+    delay_ms       INTEGER NOT NULL DEFAULT 0,
+    tested_at      INTEGER NOT NULL DEFAULT 0,
+    blocked        INTEGER NOT NULL DEFAULT 0,
+    blocked_at     INTEGER NOT NULL DEFAULT 0,
+    blocked_reason TEXT
 );
 """
 
@@ -317,6 +322,17 @@ DEFAULTS: dict[str, Any] = {
     "net.core_secret": "",
     "net.core_port": 19090,
     "net.slot_port_base": 17901,
+    # 节点测活：定时用 mihomo 的 delay 接口给每个节点打分，死掉或太慢的直接拉黑，
+    # 选路时跳过。max_delay_ms 是「响应慢」的界线，sweep_limit 是每轮测多少个
+    # （2864 个节点全测要十几分钟，所以一轮只测最久没测的那批）。
+    "net.max_delay_ms": 3000,
+    "net.sweep_limit": 150,
+    "net.sweep_parallel": 16,
+    "net.sweep_hours": 2,
+    "net.sweep_auto": True,
+    "net.sweep_url": "https://javdb.com/robots.txt",
+    "net.block_after_fails": 1,
+    "net.last_sweep": 0,
     "feed.url": config.DEFAULT_RSS,
     "feed.interval_sec": 600,
     "feed.max_items": 300,
@@ -488,6 +504,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE site_codes ADD COLUMN category_id TEXT")
     if "category_name" not in sc_cols:
         conn.execute("ALTER TABLE site_codes ADD COLUMN category_name TEXT")
+    pn_cols = {r["name"] for r in conn.execute("PRAGMA table_info(proxy_node)")}
+    for name, ddl in (
+        ("delay_ms", "ALTER TABLE proxy_node ADD COLUMN delay_ms INTEGER NOT NULL DEFAULT 0"),
+        ("tested_at", "ALTER TABLE proxy_node ADD COLUMN tested_at INTEGER NOT NULL DEFAULT 0"),
+        ("blocked", "ALTER TABLE proxy_node ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0"),
+        ("blocked_at", "ALTER TABLE proxy_node ADD COLUMN blocked_at INTEGER NOT NULL DEFAULT 0"),
+        ("blocked_reason", "ALTER TABLE proxy_node ADD COLUMN blocked_reason TEXT"),
+    ):
+        if name not in pn_cols:
+            conn.execute(ddl)
     if "release_at" not in sc_cols:
         conn.execute("ALTER TABLE site_codes ADD COLUMN release_at INTEGER")
     if "title_zh" not in cols:

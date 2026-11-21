@@ -499,7 +499,18 @@ export type NetCore = {
 export type NetStatus = {
   core: NetCore;
   provider: { nodes: number; updated_at: number; vehicle: string };
-  pool: { slots: number; cooling: number; fails: number; parallel: number };
+  pool: {
+    slots: number;
+    cooling: number;
+    fails: number;
+    parallel: number;
+    nodes: number;
+    blocked: number;
+    slow: number;
+    alive: number;
+    untested: number;
+    last_sweep: number;
+  };
   slots: NetSlot[];
   settings: {
     enabled: boolean;
@@ -515,8 +526,42 @@ export type NetStatus = {
     extra_proxies: string;
     slot_port_base: number;
     core_port: number;
+    max_delay_ms: number;
+    sweep_limit: number;
+    sweep_parallel: number;
+    sweep_hours: number;
+    sweep_auto: boolean;
+    sweep_url: string;
+    block_after_fails: number;
   };
   log: string[];
+};
+
+export type NetNode = {
+  node: string;
+  delay_ms: number;
+  tested_at: number;
+  blocked: boolean;
+  blocked_reason: string;
+  fails: number;
+  ip: string;
+};
+
+export type NetNodeList = {
+  stats: { total: number; blocked: number; slow: number; alive: number; untested: number };
+  items: NetNode[];
+  max_delay: number;
+  last_sweep: number;
+};
+
+export type NetSweep = {
+  ok: boolean;
+  tested: number;
+  ok_count: number;
+  slow: number;
+  dead: number;
+  blocked: number;
+  reason: string;
 };
 
 export type NetProbe = {
@@ -534,7 +579,18 @@ export type NetTest = {
   passed: number;
   unique_ips: number;
   items: NetProbe[];
-  pool: { slots: number; cooling: number; fails: number; parallel: number };
+  pool: {
+    slots: number;
+    cooling: number;
+    fails: number;
+    parallel: number;
+    nodes: number;
+    blocked: number;
+    slow: number;
+    alive: number;
+    untested: number;
+    last_sweep: number;
+  };
 };
 
 export type NetRotated = {

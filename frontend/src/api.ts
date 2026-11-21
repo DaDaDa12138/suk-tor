@@ -27,6 +27,9 @@ import type {
   NetStatus,
   NetTest,
   NetRotated,
+  NetNodeList,
+  NetSweep,
+  NetSlot,
 } from "./types";
 
 export class ApiError extends Error {
@@ -240,6 +243,27 @@ export const api = {
   },
   restartNet() {
     return req<NetStatus & { ok: boolean }>("/api/net/restart", { method: "POST", body: "{}" });
+  },
+  netNodes(only = "", limit = 200) {
+    return req<NetNodeList>(`/api/net/nodes?limit=${limit}${only ? `&only=${only}` : ""}`);
+  },
+  sweepNet(limit?: number) {
+    return req<NetSweep & { slots: NetSlot[] }>("/api/net/sweep", {
+      method: "POST",
+      body: JSON.stringify(limit ? { limit } : {}),
+    });
+  },
+  blockNodes(nodes: string[]) {
+    return req<{ ok: boolean; blocked: number }>("/api/net/nodes/block", {
+      method: "POST",
+      body: JSON.stringify({ nodes }),
+    });
+  },
+  unblockNodes(nodes: string[] = []) {
+    return req<{ ok: boolean; unblocked: number }>("/api/net/nodes/unblock", {
+      method: "POST",
+      body: JSON.stringify({ nodes }),
+    });
   },
   codeVersions(codeKey: string) {
     return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}`);

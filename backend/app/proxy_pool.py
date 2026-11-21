@@ -10,6 +10,7 @@ HTTP 代理（``net.extra_proxies``，一行一条）。两者在 ``proxy_slot``
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -271,9 +272,262 @@ def stats() -> dict:
     rows = _all_slots()
     now = int(time.time())
     cooling = sum(1 for row in rows if int(row.get("cooldown_until") or 0) > now)
+    nodes = node_stats()
     return {
         "slots": len(rows),
         "cooling": cooling,
         "fails": sum(int(row.get("fails") or 0) for row in rows),
         "parallel": parallel(),
+        "nodes": nodes["total"],
+        "blocked": nodes["blocked"],
+        "slow": nodes["slow"],
+        "alive": nodes["alive"],
+        "untested": nodes["untested"],
+        "last_sweep": _last_sweep(),
     }
+
+
+def _int_setting(key: str, default: int, lo: int, hi: int) -> int:
+    try:
+        value = int(settings_store.get(key, default) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(lo, min(hi, value))
+
+
+def _last_sweep() -> int:
+    return _int_setting("net.last_sweep", 0, 0, 2**40)
+
+
+def _node_rows() -> dict[str, dict]:
+    with db.session() as conn:
+        return {
+            row["node"]: dict(row)
+            for row in conn.execute(
+                "SELECT node, fails, delay_ms, tested_at, blocked, blocked_at, "
+                "blocked_reason, ok_at, ip FROM proxy_node"
+            )
+            if row["node"]
+        }
+
+
+def node_stats() -> dict:
+    """订阅节点的体检结果：库里有多少条、多少被拉黑、多少还没测过。"""
+    rows = _node_rows()
+    blocked = [row for row in rows.values() if int(row["blocked"] or 0)]
+    slow = sum(1 for row in blocked if "延迟" in str(row.get("blocked_reason") or ""))
+    tested = sum(1 for row in rows.values() if int(row["tested_at"] or 0))
+    return {
+        "total": len(rows),
+        "blocked": len(blocked),
+        "slow": slow,
+        "alive": len(rows) - len(blocked),
+        "untested": len(rows) - tested,
+    }
+
+
+def node_list(limit: int = 200, only: str = "") -> list[dict]:
+    rows = sorted(
+        _node_rows().values(),
+        key=lambda row: (int(row["blocked"] or 0), int(row["tested_at"] or 0), -int(row["delay_ms"] or 0)),
+        reverse=True,
+    )
+    only = (only or "").strip().lower()
+    if only == "blocked":
+        rows = [row for row in rows if int(row["blocked"] or 0)]
+    elif only == "alive":
+        rows = [row for row in rows if not int(row["blocked"] or 0) and int(row["tested_at"] or 0)]
+    elif only == "untested":
+        rows = [row for row in rows if not int(row["tested_at"] or 0)]
+    out = []
+    for row in rows[: max(1, min(3000, int(limit)))]:
+        out.append(
+            {
+                "node": row["node"],
+                "delay_ms": int(row["delay_ms"] or 0),
+                "tested_at": int(row["tested_at"] or 0),
+                "blocked": bool(int(row["blocked"] or 0)),
+                "blocked_reason": row.get("blocked_reason") or "",
+                "fails": int(row["fails"] or 0),
+                "ip": row.get("ip") or "",
+            }
+        )
+    return out
+
+
+def note_test(node: str, delay_ms: int, *, error: str = "") -> str:
+    """记一次测活结果，返回 ``ok`` / ``slow`` / ``dead``。
+
+    测活是「判官」：慢（超过 ``net.max_delay_ms``）和死（拿不到延迟）都直接进
+    黑名单，之后选路不再考虑它；只有抓取过程中的偶发失败才走「冷却」那种温和
+    的处理。手动在面板上点「解封」可以把节点捞回来。
+    """
+    max_delay = _int_setting("net.max_delay_ms", 3000, 200, 60000)
+    block_fails = _int_setting("net.block_after_fails", 1, 1, 10)
+    now = int(time.time())
+    with db.session() as conn:
+        row = conn.execute("SELECT fails FROM proxy_node WHERE node = ?", (node,)).fetchone()
+        fails = int(row["fails"] or 0) if row else 0
+        if delay_ms > 0 and delay_ms <= max_delay:
+            conn.execute(
+                "INSERT INTO proxy_node(node, delay_ms, tested_at, fails, ok_at, blocked, blocked_at, blocked_reason) "
+                "VALUES(?,?,?,0,?,0,0,NULL) "
+                "ON CONFLICT(node) DO UPDATE SET delay_ms=excluded.delay_ms, "
+                "tested_at=excluded.tested_at, fails=0, ok_at=excluded.ok_at, "
+                "blocked=0, blocked_at=0, blocked_reason=NULL",
+                (node, int(delay_ms), now, now),
+            )
+            return "ok"
+        slow = delay_ms > max_delay
+        fails += 1
+        blocked = slow or fails >= block_fails
+        reason = f"延迟 {int(delay_ms)}ms 超过 {max_delay}ms" if slow else (error or "测活无响应")
+        conn.execute(
+            "INSERT INTO proxy_node(node, delay_ms, tested_at, fails, blocked, blocked_at, blocked_reason) "
+            "VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(node) DO UPDATE SET delay_ms=excluded.delay_ms, "
+            "tested_at=excluded.tested_at, fails=excluded.fails, blocked=excluded.blocked, "
+            "blocked_at=CASE WHEN excluded.blocked=1 AND proxy_node.blocked=0 "
+            "THEN excluded.blocked_at ELSE proxy_node.blocked_at END, "
+            "blocked_reason=CASE WHEN excluded.blocked=1 THEN excluded.blocked_reason "
+            "ELSE proxy_node.blocked_reason END",
+            (
+                node,
+                int(delay_ms),
+                now,
+                fails,
+                1 if blocked else 0,
+                now if blocked else 0,
+                reason if blocked else None,
+            ),
+        )
+        return "slow" if slow else "dead"
+
+
+def block_nodes(nodes: list[str], reason: str = "手动拉黑") -> int:
+    now = int(time.time())
+    count = 0
+    with db.session() as conn:
+        for name in nodes:
+            name = str(name or "").strip()
+            if not name:
+                continue
+            conn.execute(
+                "INSERT INTO proxy_node(node, blocked, blocked_at, blocked_reason) VALUES(?,1,?,?) "
+                "ON CONFLICT(node) DO UPDATE SET blocked=1, "
+                "blocked_at=excluded.blocked_at, blocked_reason=excluded.blocked_reason",
+                (name, now, reason),
+            )
+            count += 1
+    return count
+
+
+def unblock_nodes(nodes: list[str] | None = None) -> int:
+    with db.session() as conn:
+        if nodes:
+            count = 0
+            for name in nodes:
+                count += conn.execute(
+                    "UPDATE proxy_node SET blocked=0, blocked_at=0, blocked_reason=NULL, fails=0 "
+                    "WHERE node = ?",
+                    (str(name or "").strip(),),
+                ).rowcount
+            return count
+        return conn.execute(
+            "UPDATE proxy_node SET blocked=0, blocked_at=0, blocked_reason=NULL, fails=0 WHERE blocked=1"
+        ).rowcount
+
+
+async def sweep(limit: int | None = None, *, max_delay: int | None = None,
+                parallel: int | None = None, url: str | None = None,
+                force: bool = False) -> dict:
+    """按内核的体检结果给订阅节点分流：太慢的、连不上的直接拉黑。
+
+    成绩来自 mihomo 自己每 `net.sweep_hours` 小时跑一遍的健康检查（配置里的
+    ``proxy-providers.sub.health-check``），所以这个函数本身只是「读结果 + 判黑」，
+    不额外发请求；``force=True`` 时另外让内核立刻重测一遍（后台跑，不阻塞）。
+    """
+    max_delay = max(200, min(60000, int(max_delay or _int_setting("net.max_delay_ms", 3000, 200, 60000))))
+    target = str(url or settings_store.get("net.sweep_url", "") or "https://javdb.com/robots.txt")
+    result: dict = {
+        "ok": False,
+        "tested": 0,
+        "ok_count": 0,
+        "slow": 0,
+        "dead": 0,
+        "blocked": node_stats()["blocked"],
+        "reason": "",
+        "refreshing": False,
+        "target": target,
+    }
+    if not enabled():
+        result["reason"] = "代理池没开"
+        return result
+    if not proxycore.running():
+        result["reason"] = "代理内核没在跑"
+        return result
+
+    if force:
+        # 内核体检是同步接口，节点多时要几分钟，丢到后台去，别把这次请求挂住
+        asyncio.create_task(_refresh(target))
+        result["refreshing"] = True
+
+    history = await mihomo.node_history(target)
+    if not history:
+        result["reason"] = "内核还没有体检记录（订阅刚拉下来时会空一会儿）"
+        return result
+
+    total = len(history)
+    alive_all = sum(1 for ms in history.values() if 0 < ms <= max_delay)
+    if total >= 8 and alive_all == 0:
+        # 一个都不通：多半是测活目标自己不可达，别把整份订阅误杀
+        log.warning("整份订阅 %d 个节点全不通，判定测活目标 %s 不可用，本轮不写库", total, target)
+        result["reason"] = f"内核测了 {total} 个节点一个都不通，检查测活目标 {target}"
+        return result
+
+    rows = _node_rows()
+    limit = max(1, min(3000, int(limit or _int_setting("net.sweep_limit", 150, 1, 2000))))
+    pending = [name for name in history if not int((rows.get(name) or {}).get("blocked") or 0)]
+    pending.sort(key=lambda name: int((rows.get(name) or {}).get("tested_at") or 0))
+    batch = pending[:limit]
+    if not batch:
+        result.update({"ok": True, "reason": "没有可测的节点（全在拉黑名单里）"})
+        return result
+
+    tally = {"ok": 0, "slow": 0, "dead": 0}
+    for name in batch:
+        tally[note_test(name, history[name])] += 1
+
+    settings_store.set_many({"net.last_sweep": int(time.time())})
+    log.info(
+        "节点测活：判了 %d 个（内核共测 %d 个，通 %d），本轮 通 %d / 慢 %d / 死 %d，黑名单累计 %d",
+        len(batch), total, alive_all, tally["ok"], tally["slow"], tally["dead"], node_stats()["blocked"],
+    )
+    result.update(
+        {
+            "ok": True,
+            "tested": len(batch),
+            "ok_count": tally["ok"],
+            "slow": tally["slow"],
+            "dead": tally["dead"],
+            "blocked": node_stats()["blocked"],
+        }
+    )
+    return result
+
+
+async def _refresh(url: str) -> None:
+    """让内核把整份订阅重新体检一遍（几分钟，后台跑）。"""
+    try:
+        ok = await mihomo.healthcheck(url)
+        log.info("内核重新体检%s（目标 %s）", "完成" if ok else "失败", url)
+    except Exception as exc:  # noqa: BLE001 - 后台任务不能把异常抛给事件循环
+        log.warning("内核重新体检异常：%s", exc)
+
+
+def sweep_due() -> bool:
+    """后台是否该跑一轮测活（`net.sweep_auto` + `net.sweep_hours`）。"""
+    if not bool(settings_store.get("net.sweep_auto", True)):
+        return False
+    hours = _int_setting("net.sweep_hours", 2, 1, 168)
+    return time.time() - _last_sweep() >= hours * 3600
