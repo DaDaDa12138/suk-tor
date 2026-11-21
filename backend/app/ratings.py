@@ -1,0 +1,329 @@
+"""JavDB 观众评分：把「番号 → 4.53 分 / 620 人评价」抓进 `code_ratings`。
+
+两条入口，成本差很多：
+
+1. **免费**：抓 JavDB 详情页时顺带解析（`sites._detail` / `sites.backfill_meta`），
+   页面本来就要下载，评分只是同一棵树上的另一个节点，零额外请求。
+2. **补抓**（本模块）：番号在库里、但详情页从没抓过（多半是 nyaa 先收录的片）。
+   这时要 `/search?q=CODE&f=all` 先换出 `/v/xxxx` 再进详情页，一个番号两次请求。
+
+第 2 条路要克制：实测搜索端点连打五次左右就返回 **403**（同一时刻详情页还是 200），
+所以这里串行、限速（默认 4 秒/请求）、带指数退避与每日预算。宁可一周慢慢补完，
+也不要把出口 IP 打进黑名单——那会连累列表页抓取，得不偿失。
+
+不会用登录 Cookie：库里那份 `javdb.cookie_enc` 已经过期，带上它反而会被 302 到
+`/login`（页面 33 KB、没有磁力块）；匿名访问**有码**条目是够用的。无码 / FC2 的详情页
+匿名会直接跳登录页 —— 那种记成 ``login`` 状态，不再重试，配好 JavDB 账号后删掉记录即可重来。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import re
+import time
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
+
+from . import config, net, repo, settings_store
+from .numbering import normalize_query, parse_code
+from .sites import _JD_BASE, _JD_HEADERS, _parse_rating
+
+logger = logging.getLogger("app.ratings")
+
+#: 被搜索端点挡下来之后最多退避到多久（秒）
+MAX_BACKOFF = 6 * 3600
+#: 搜索结果里最多翻几条详情页去核对番号（第一条经常是「合集」，不是目标）
+MAX_CANDIDATES = 3
+#: 单次请求的网络超时
+TIMEOUT = 30.0
+
+
+class Blocked(Exception):
+    """搜索/详情被限流（403/429）。
+
+    ``search=True`` 表示撞的是 ``/search``：详情页还能用，所以只要还有「已知链接」的
+    番号可抓，就不该让一次搜索限流把整轮停下来。``search=False`` 才是真该全局退避的情况。
+    """
+
+    def __init__(self, message: str = "", *, search: bool = False) -> None:
+        super().__init__(message)
+        self.search = search
+
+
+def _setting(key: str, default: Any = None) -> Any:
+    value = settings_store.get(key, default)
+    return default if value is None else value
+
+
+def _delay() -> float:
+    """请求间隔（秒）+ 一点抖动：固定节奏比随机节奏更容易被风控认出来。"""
+    base = max(2.0, float(_setting("rating.delay_ms", 4000)) / 1000)
+    return base + random.uniform(0.2, 1.2)
+
+
+def _today() -> int:
+    return int(time.time()) // 86400
+
+
+def _budget_left() -> int:
+    budget = int(_setting("rating.daily_budget", 600) or 0)
+    if budget <= 0:
+        return 0
+    used = int(_setting("rating.used_today", 0) or 0) if int(_setting("rating.used_day", 0) or 0) == _today() else 0
+    return max(0, budget - used)
+
+
+def _spend(count: int = 1) -> None:
+    day = _today()
+    used = int(_setting("rating.used_today", 0) or 0) if int(_setting("rating.used_day", 0) or 0) == day else 0
+    settings_store.set_many({"rating.used_day": day, "rating.used_today": used + count})
+
+
+def _backoff_until() -> int:
+    return int(_setting("rating.backoff_until", 0) or 0)
+
+
+def _set_backoff(hits: int) -> int:
+    """第 n 次撞墙：300 * 2^(n-1) 秒，最长 6 小时。"""
+    until = int(time.time()) + min(MAX_BACKOFF, 300 * (2 ** max(0, min(6, hits - 1))))
+    settings_store.set_many({"rating.backoff_until": until, "rating.backoff_hits": hits})
+    logger.warning("javdb rate limited, backing off %ds (hit #%d)", until - int(time.time()), hits)
+    return until
+
+
+def format_code(code_key: str) -> str:
+    """库里的 key 是连写的（`REAL906` / `FC24920518`），站点上带分隔符。
+
+    `REAL906` → `REAL-906`；`FC24920518` → `FC2-PPV-4920518`（FC2 在 JavDB 上按
+    PPV 编号收录，`FC2-4920518` 这种写法搜不到）。
+    """
+    key = (code_key or "").strip().upper()
+    if not key:
+        return ""
+    fc2 = re.fullmatch(r"FC2(\d{6,8})", key)
+    if fc2:
+        return f"FC2-PPV-{fc2.group(1)}"
+    m = re.fullmatch(r"([0-9]*[A-Z]+)(\d+)", key)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return key
+
+
+async def _get(url: str) -> str:
+    """带节奏的一次请求；403/429 抛 Blocked，其它错误也往上抛给调用方计数。"""
+    try:
+        raw, _ctype, _final = await net.get(
+            url, delay=_delay(), headers=dict(_JD_HEADERS), timeout=TIMEOUT
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code in (403, 429):
+            raise Blocked(str(exc.response.status_code)) from exc
+        raise
+    finally:
+        _spend(1)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _detail_code(tree: Any) -> str:
+    """详情页「番號: MIGD-625」里的番号，用来防止「搜错片」。"""
+    for block in tree.css("div.panel-block"):
+        label = block.css_first("strong")
+        if label is None or not label.text(strip=True).startswith("番號"):
+            continue
+        value = block.css_first("span.value")
+        if value is not None:
+            return value.text(strip=True)
+    return ""
+
+
+def _same_code(expected: str, found: str) -> bool:
+    if not expected or not found:
+        return False
+    return normalize_query(expected) == normalize_query(found)
+
+
+async def _search_urls(code_key: str) -> list[str]:
+    """搜索结果里「标题确实以这个番号开头」的详情页链接。"""
+    query = quote(format_code(code_key) or code_key)
+    try:
+        html = await _get(f"{_JD_BASE}/search?q={query}&f=all")
+    except Blocked as exc:
+        raise Blocked(str(exc), search=True) from exc
+    tree = HTMLParser(html)
+    wanted = format_code(code_key).upper()
+    loose = re.sub(r"[^A-Z0-9]", "", wanted)
+    out: list[str] = []
+    for box in tree.css("div.movie-list a.box"):
+        href = (box.attributes.get("href") or "").strip()
+        title = box.css_first("div.video-title")
+        text = re.sub(r"[^A-Z0-9]", "", (title.text(strip=True) if title else "").upper())
+        if not href.startswith("/v/"):
+            continue
+        if loose and text.startswith(loose):
+            out.append(f"{_JD_BASE}{href}")
+        if len(out) >= MAX_CANDIDATES:
+            break
+    return out
+
+
+async def fetch_one(code_key: str, url: str | None = None) -> dict[str, Any]:
+    """抓一个番号。``url`` 给了就直接进详情页，否则先搜索换链接。
+
+    返回 ``{"code_key", "status", "score", "votes", "url", "error"}``，
+    同时把结果写进 `code_ratings`（ok / missing / error 三态）。
+    """
+    tried: list[str] = []
+    candidates = [url] if url else []
+    if not candidates:
+        candidates = await _search_urls(code_key)
+        if not candidates:
+            repo.set_rating(code_key, None, 0, status="missing", error="搜索没有匹配结果")
+            return {"code_key": code_key, "status": "missing", "score": None,
+                    "votes": 0, "url": None, "error": "no match"}
+
+    last_error = ""
+    for candidate in candidates[:MAX_CANDIDATES]:
+        tried.append(candidate)
+        try:
+            html = await _get(candidate)
+        except Blocked:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"{type(exc).__name__}: {exc}"[:200]
+            continue
+        tree = HTMLParser(html)
+        # 登录页也有几个 div.panel-block，但里面既没有 strong 也没有 value；
+        # 真正的详情页每一块都是「<strong>番號:</strong><span class="value">…」。
+        # 所以判据是「有没有带 strong 标签的块」，而不是「有没有 panel-block」。
+        if not any(b.css_first("strong") is not None for b in tree.css("div.panel-block")):
+            # 整页没有一块「番號 / 評分」信息，基本就是被 302 到 /login 的登录页。
+            # 这种条目（无码、FC2）匿名看不到，重试只会白烧预算，记成 login 停下。
+            repo.set_rating(code_key, None, 0, url=candidate, status="login",
+                            error="需要登录：这一页匿名看不到")
+            return {"code_key": code_key, "status": "login", "score": None,
+                    "votes": 0, "url": candidate, "error": "需要登录"}
+        found = _detail_code(tree)
+        if not _same_code(code_key, found):
+            last_error = f"番号不符：页面是 {found or '空'}"
+            continue
+        score, votes = _parse_rating(tree)
+        if not score:
+            repo.set_rating(code_key, None, votes, url=candidate, status="missing",
+                            error="页面没有评分")
+            return {"code_key": code_key, "status": "missing", "score": None,
+                    "votes": votes, "url": candidate, "error": "no score"}
+        repo.set_rating(code_key, score, votes, url=candidate)
+        return {"code_key": code_key, "status": "ok", "score": score,
+                "votes": votes, "url": candidate, "error": ""}
+
+    repo.set_rating(code_key, None, 0, url=tried[-1] if tried else None,
+                    status="error", error=last_error or "解析失败")
+    return {"code_key": code_key, "status": "error", "score": None, "votes": 0,
+            "url": tried[-1] if tried else None, "error": last_error}
+
+
+async def backfill(limit: int | None = None) -> dict[str, Any]:
+    """补一批。返回 ``{tried, ok, missing, error, blocked, reason, budget_left}``。
+
+    ``blocked=True`` 表示撞上限流并已经写好退避；调用方（loop / 手动按钮）据此提示。
+    """
+    result: dict[str, Any] = {"tried": 0, "ok": 0, "missing": 0, "error": 0, "login": 0,
+                              "blocked": False, "search_blocked": False,
+                              "reason": "", "budget_left": 0}
+    if not bool(_setting("rating.enabled", True)):
+        result["reason"] = "评分抓取已关闭"
+        return result
+    now = int(time.time())
+    if _backoff_until() > now:
+        result["reason"] = f"被限流，{_backoff_until() - now} 秒后再试"
+        result["blocked"] = True
+        return result
+    left = _budget_left()
+    result["budget_left"] = left
+    if left <= 0:
+        result["reason"] = "今日预算已用完"
+        return result
+
+    batch = int(limit or _setting("rating.batch", 15) or 15)
+    batch = max(1, min(batch, left, 200))
+    ttl = int(_setting("rating.ttl_days", 30) or 0)
+    # 先只挑「已经有详情页链接」的：一个番号 1 次请求，完全不碰 /search。
+    # 搜索端点比详情页敏感得多（实测详情页 200 的同时 /search 已经在 403），
+    # 所以只要有免搜索的活儿，就不去敲那个门。
+    known = repo.codes_needing_rating(batch, ttl_days=ttl, only_known_url=True)
+    rows = known or repo.codes_needing_rating(batch, ttl_days=ttl)
+    if not rows:
+        result["reason"] = "没有待抓的番号"
+        return result
+
+    hits = int(_setting("rating.backoff_hits", 0) or 0)
+    for row in rows:
+        code_key = row["code_key"]
+        try:
+            one = await fetch_one(code_key, row.get("url"))
+        except Blocked as exc:
+            if exc.search and known:
+                # 搜索被限流，但手上还有「不用搜索」的番号：跳过这条接着抓，
+                # 既不清退避也不记 error（下次还能再搜）。
+                result["search_blocked"] = True
+                continue
+            result["blocked"] = True
+            result["reason"] = "搜索被限流" if exc.search else "被限流"
+            _set_backoff(hits + 1)
+            break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("rating fetch failed %s: %s", code_key, exc)
+            repo.set_rating(code_key, None, 0, status="error", error=str(exc))
+            result["error"] += 1
+            result["tried"] += 1
+            continue
+        hits = 0
+        result["tried"] += 1
+        result[one["status"]] = result.get(one["status"], 0) + 1
+        if _budget_left() <= 0:
+            result["reason"] = "今日预算已用完"
+            break
+
+    if hits == 0 and not result["blocked"] and _backoff_until():
+        # 成功跑完一批就把退避清掉，别让一次历史限流永远挂着
+        settings_store.set_many({"rating.backoff_until": 0, "rating.backoff_hits": 0})
+    result["budget_left"] = _budget_left()
+    logger.info("rating backfill: %s", {k: v for k, v in result.items() if k != "budget_left"})
+    return result
+
+
+async def loop(interval: int = 600) -> None:
+    """后台循环：每 interval 秒补一批。任何异常都不能把循环打死。"""
+    await asyncio.sleep(45)  # 启动时先让列表页/封面这些正事跑起来
+    while True:
+        try:
+            if config.DB_PATH.exists():
+                await backfill()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("rating loop error: %s", exc)
+        await asyncio.sleep(max(60, int(_setting("rating.interval_sec", interval) or interval)))
+
+
+def status() -> dict[str, Any]:
+    """给 /api/ratings 与设置面板用：统计 + 队列状态。"""
+    stats = repo.rating_stats()
+    stats.update({
+        "enabled": bool(_setting("rating.enabled", True)),
+        "interval_sec": int(_setting("rating.interval_sec", 600) or 600),
+        "batch": int(_setting("rating.batch", 15) or 15),
+        "delay_ms": int(_setting("rating.delay_ms", 4000) or 4000),
+        "daily_budget": int(_setting("rating.daily_budget", 600) or 0),
+        "ttl_days": int(_setting("rating.ttl_days", 30) or 0),
+        "used_today": int(_setting("rating.used_today", 0) or 0)
+        if int(_setting("rating.used_day", 0) or 0) == _today() else 0,
+        "budget_left": _budget_left(),
+        "backoff_until": _backoff_until(),
+    })
+    return stats

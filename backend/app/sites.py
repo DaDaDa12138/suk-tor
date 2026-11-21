@@ -370,6 +370,45 @@ _JD_HEADERS = {
 }
 
 
+def _parse_rating(detail: Any) -> tuple[float | None, int]:
+    """详情页「評分:」那一行的分数与人次。
+
+    结构（中英两种文案，同一节点）：:
+
+        <div class="panel-block"><strong>評分:</strong>
+          <span class="value"><span class="score-stars"><i class="icon-star"></i>…</span>
+            &nbsp;4.53分, 由620人評價</span></div>
+
+    英文界面同样的位置是 ``4.4, by 143 users``。所以文本取 ``span.score-stars`` 的
+    父节点整段，分数取第一个浮点，人次取「由 N 人」或「by N users」。
+
+    「0分, 由0人評價」等于还没有人评分，返回 ``(None, 0)`` —— 写成 0.0 会让
+    「按评分排序」把没人看的片顶到最前面。
+    """
+    node = detail.css_first("span.score-stars")
+    if node is None or node.parent is None:
+        return None, 0
+    text = node.parent.text(strip=True)
+    # 星星本身也带文字（「×4」），粘在分数前面会变成 44.53：按它的原文前缀切掉
+    stars_text = node.text(strip=True) or ""
+    if stars_text and text.startswith(stars_text):
+        text = text[len(stars_text):].lstrip()
+    elif stars_text:
+        text = text.replace(stars_text, " ", 1)
+    match = re.search(r"(\d+(?:\.\d+)?)", text)
+    if not match:
+        return None, 0
+    try:
+        score = float(match.group(1))
+    except ValueError:
+        return None, 0
+    votes = re.search(r"(?:由|by)\s*(\d+)\s*(?:人|users?)", text, re.I)
+    count = int(votes.group(1)) if votes else 0
+    if score <= 0:
+        return None, count
+    return round(score, 2), count
+
+
 def _parse_samples(detail: Any, limit: int = 20) -> list[str]:
     """详情页顶部的「剧照」：`div.preview-images a.tile-item` 的 href 就是原图直链
     （`https://c0.jdbstatic.com/samples/xx/ID_l_0.jpg`），img 是同一张的 `_s_` 小图。
@@ -403,12 +442,16 @@ def _parse_meta(detail: Any, *, scope: str = "") -> dict[str, Any]:
             break
     magnet_tags = [t.text(strip=True) for t in detail.css("div.magnet-name span.tag") if t.text(strip=True)]
     tags = list(dict.fromkeys(magnet_tags + genres))
+    rating, rating_votes = _parse_rating(detail)
     return {
         "tags": tags,
         "maker": maker or None,
         "samples": _parse_samples(detail),
         "category_id": scope or None,
         "category_name": JD_SCOPE_LABEL.get(scope) if scope else None,
+        # 评分不是 torrents 的列，调用方（backfill_meta）会先 pop 掉再写台账
+        "rating": rating,
+        "rating_votes": rating_votes,
     }
 
 
@@ -441,7 +484,11 @@ async def backfill_meta(limit: int = 40) -> int:
             # 详情页啥都没解析到（页面删了/结构变了）：打个已扫描标记，别每轮重试同一批
             repo.mark_meta_scanned(row["infohash"])
             return 0
+        score = meta.pop("rating", None)
+        votes = meta.pop("rating_votes", 0)
         repo.set_meta(row["infohash"], **meta)
+        if score and row.get("code_key"):
+            repo.set_rating(row["code_key"], score, votes, url=row.get("view_url"))
         return 1
 
     # 逐条抓，别并发：补数据不值得把账号搭进去
@@ -690,6 +737,19 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 break
         tags = list(dict.fromkeys(magnet_tags + genres))
         samples = _parse_samples(detail)
+        rating, rating_votes = _parse_rating(detail)
+        if rating:
+            # 详情页已经在手上，评分是一分钱不用多花的副产品：顺手存进台账，
+            # 同一番号的其它种子（4K / 中字 / 720p）立刻共享这一个分。
+            try:
+                from .numbering import normalize_query, parse_code
+
+                parsed = parse_code(code) if code else None
+                key = parsed[1] if parsed else normalize_query(code)
+                if key:
+                    repo.set_rating(key, rating, rating_votes, url=cand["view_url"])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("save rating failed for %s: %s", code, exc)
 
         return {
             "infohash": infohash,

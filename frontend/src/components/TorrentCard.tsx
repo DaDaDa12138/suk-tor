@@ -132,6 +132,17 @@ export function TorrentCard({
 
         {res ? <span className="cover-res">{res}</span> : null}
 
+        {item.rating ? (
+          <span
+            className={`cover-score${item.rating >= 4.4 ? " high" : item.rating < 3.8 ? " low" : ""}`}
+            title={`JavDB 观众评分 ${item.rating.toFixed(2)} 分（${item.rating_votes ?? 0} 人评价）`}
+          >
+            <b>★</b>
+            {item.rating.toFixed(1)}
+            {item.rating_votes ? <em>{item.rating_votes}</em> : null}
+          </span>
+        ) : null}
+
         {codeLabel(item) ? (
           <button
             className={`cover-code${(item.variants ?? 0) > 1 ? " multi" : ""}`}

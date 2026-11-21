@@ -39,6 +39,33 @@ export function DetailModal({
   // 弹窗里的按钮点完要立刻变「已添加」，不必等列表重新拉一遍
   const [sent, setSent] = useState(false);
   const [translating, setTranslating] = useState(false);
+  // 评分：列表里可能还没抓到，这里允许现取一次，取到后本地立刻显示
+  const [rating, setRating] = useState<number | null>(item.rating ?? null);
+  const [votes, setVotes] = useState<number>(item.rating_votes ?? 0);
+  const [taking, setTaking] = useState(false);
+  const takeRating = useCallback(async () => {
+    if (!item.code_key || taking) return;
+    setTaking(true);
+    try {
+      const one = await api.fetchRating(item.code_key);
+      if (one.status === "ok" && one.score) {
+        setRating(one.score);
+        setVotes(one.votes);
+        toast("ok", `JavDB ${one.score.toFixed(2)} 分（${one.votes} 人评价）`);
+      } else if (one.status === "missing") {
+        toast("err", "JavDB 上没有给这部片打分");
+      } else if (one.status === "login") {
+        toast("err", "这一页要登录 JavDB 才看得到（无码 / FC2 条目）");
+      } else {
+        toast("err", one.error || "取分失败");
+      }
+    } catch (exc) {
+      toast("err", exc instanceof Error ? exc.message : "取分失败");
+    } finally {
+      setTaking(false);
+    }
+  }, [item.code_key, taking, toast]);
+
   const galleryKicked = useRef(false);
   const viewedCb = useRef(onViewed);
   viewedCb.current = onViewed;
@@ -299,6 +326,23 @@ export function DetailModal({
             <div>
               <dt>完成</dt>
               <dd>{item.completed}</dd>
+            </div>
+            <div>
+              <dt>评分</dt>
+              <dd title="JavDB 观众评分（0–5），不是本站的打分">
+                {rating ? (
+                  <>
+                    <b className="rating-score">★ {rating.toFixed(2)}</b>
+                    <span className="rating-votes">{votes ? `${votes} 人` : ""}</span>
+                  </>
+                ) : item.code_key ? (
+                  <button className="link-btn" disabled={taking} onClick={takeRating}>
+                    {taking ? "取分中…" : "现在取分"}
+                  </button>
+                ) : (
+                  "—"
+                )}
+              </dd>
             </div>
             <div>
               <dt>{item.site_release_at ? "发售" : "发布"}</dt>

@@ -21,6 +21,9 @@ import type {
   DownloadedCodeList,
   IngestSkip,
   DuplicateList,
+  RatingList,
+  RatingBackfill,
+  RatingOne,
 } from "./types";
 
 export class ApiError extends Error {
@@ -191,6 +194,25 @@ export const api = {
     const params = new URLSearchParams({ limit: String(limit) });
     if (q.trim()) params.set("q", q.trim());
     return req<DuplicateList>(`/api/duplicates/codes?${params.toString()}`);
+  },
+  ratings(limit = 20) {
+    return req<RatingList>(`/api/ratings?limit=${limit}`);
+  },
+  backfillRatings(limit?: number) {
+    return req<RatingBackfill>("/api/ratings/backfill", {
+      method: "POST",
+      body: JSON.stringify(limit ? { limit } : {}),
+    });
+  },
+  fetchRating(codeKey: string, url?: string) {
+    const q = url ? `?url=${encodeURIComponent(url)}` : "";
+    return req<RatingOne>(`/api/ratings/${encodeURIComponent(codeKey)}${q}`, {
+      method: "POST",
+      body: "{}",
+    });
+  },
+  forgetRating(codeKey: string) {
+    return req<{ ok: boolean }>(`/api/ratings/${encodeURIComponent(codeKey)}`, { method: "DELETE" });
   },
   codeVersions(codeKey: string) {
     return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}`);

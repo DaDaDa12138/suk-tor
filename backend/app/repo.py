@@ -19,6 +19,16 @@ from .repo_payload import (  # noqa: E402  （放在这里是为了让 import �
     payload_sibling_translation,
     payload_siblings,
 )
+# 同理：JavDB 观众评分的读写放在 repo_rating.py，调用点照旧写 repo.set_rating(...)
+from .repo_rating import (  # noqa: E402
+    codes_needing_rating,
+    forget_rating,
+    rating_of,
+    rating_stats,
+    ratings_for,
+    set_rating,
+    top_rated,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +276,9 @@ def list_torrents(
     if code_source_id:
         join = " LEFT JOIN site_codes sc ON sc.code_key = t.code_key AND sc.source_id = ?"
         join_params.append(code_source_id)
+    # 观众评分按番号 JOIN 进来（1:1，不影响下面的折叠窗口函数，也不改 total 口径）。
+    # 没有 code_key 的行（素人 / 无码散图）天然 JOIN 不上，也就没有评分，符合预期。
+    join += " LEFT JOIN code_ratings cr ON cr.code_key = t.code_key"
     params: list[Any] = []
     if query:
         from .numbering import normalize_query
@@ -287,12 +300,12 @@ def list_torrents(
                 branches.append("infohash = ?")
                 params.append(stripped.lower())
             if code_key:
-                branches.append("(code_key >= ? AND code_key < ?)")
+                branches.append("(t.code_key >= ? AND t.code_key < ?)")
                 params += [code_key, code_key + "\uffff"]
             where.append("(" + " OR ".join(branches) + ")")
         else:
             # 短查询（<3 字，如「巨乳」）走不了 trigram，用 LIKE 兜底；译文也要能搜到
-            where.append("(title LIKE ? OR title_zh LIKE ? OR infohash LIKE ? OR code_key LIKE ?)")
+            where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ?)")
             params += [like, like, like, key_like]
     if filter_id == "2":
         # Trusted only：站点只给可信发布者的条目
@@ -327,7 +340,7 @@ def list_torrents(
         where.append("maker = ?")
         params.append(maker)
     if code:
-        where.append("code_key = ?")
+        where.append("t.code_key = ?")
         params.append(code)
     if code_source_id:
         # 站点视图只显示「这个源自己抓到的种子」：番号出现在站点列表里、但当初是别的源
@@ -419,6 +432,14 @@ def list_torrents(
         keys = [("t.leechers", "desc"), ("t.published_at", "desc"), ("t.rowid", "desc")]
     elif sort == "size":
         keys = [("t.size_bytes", "desc"), ("t.rowid", "desc")]
+    elif sort == "rating":
+        # COALESCE(-1)：没有评分的排最后，别让 NULL 钻到前面；同分看人数，
+        # 4.5/3000 人 比 4.5/3 人 更可信
+        keys = [
+            ("COALESCE(cr.score, -1)", "desc"),
+            ("COALESCE(cr.votes, 0)", "desc"),
+            ("t.rowid", "desc"),
+        ]
     else:
         keys = [("t.published_at", "desc"), ("t.rowid", "desc")]
     dirs = [d for _e, d in keys]
@@ -472,7 +493,9 @@ def list_torrents(
                    ROW_NUMBER() OVER (
                        PARTITION BY COALESCE(t.code_key, 'h:' || t.infohash)
                        ORDER BY t.seeders DESC, t.size_bytes DESC, t.rowid ASC) AS _rn"""
-    src = f"SELECT t.*{site_cols}{rn_col}{key_cols} FROM torrents t{join}{clause}"
+    rating_cols = """,
+                      cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status"""
+    src = f"SELECT t.*{site_cols}{rating_cols}{rn_col}{key_cols} FROM torrents t{join}{clause}"
     pick = "" if all_versions else " AND x._rn = 1"
 
     global SLOW_QUERIES
@@ -1115,7 +1138,7 @@ def rows_missing_meta(kind: str = "javdb", limit: int = 60) -> list[dict[str, An
     with db.session() as conn:
         rows = conn.execute(
             """
-            SELECT t.infohash, t.view_url FROM torrents t JOIN sources s ON s.id = t.source_id
+            SELECT t.infohash, t.code_key, t.view_url FROM torrents t JOIN sources s ON s.id = t.source_id
             WHERE s.kind = ? AND t.view_url LIKE '%javdb%' AND t.meta_at IS NULL
             ORDER BY t.published_at DESC LIMIT ?
             """,

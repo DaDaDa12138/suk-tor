@@ -193,6 +193,21 @@ CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);
 CREATE INDEX IF NOT EXISTS idx_dc_last ON downloaded_codes(last_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dc_blocked ON downloaded_codes(blocked);
 
+-- JavDB 观众评分：5 分制 + 评价人数。评分是「番号」的属性，不是种子的属性 ——
+-- 同一部片常有 4K / 中字 / 720p 好几行，按 code_key 存一份，JOIN 出去所有行共享。
+CREATE TABLE IF NOT EXISTS code_ratings (
+    code_key TEXT PRIMARY KEY,
+    score    REAL,
+    votes    INTEGER NOT NULL DEFAULT 0,
+    -- ok = 抓到了；missing = 站点上没有这条（无码/FC2/已下架）；error = 临时失败待重试
+    status   TEXT NOT NULL,
+    url      TEXT,
+    at       INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cr_status ON code_ratings(status, at);
+
 -- 抓取阶段被台账挡掉的记录：只用于「为什么没抓到」的解释，不参与首页。
 CREATE TABLE IF NOT EXISTS ingest_skips (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -250,6 +265,19 @@ DEFAULTS: dict[str, Any] = {
     "db.backup_keep": 7,
     "db.backup_hours": 24,
     "db.last_backup": 0,
+    # JavDB 观众评分：抓取节奏压得很慢（搜索端点实测连打几次就 403）。
+    # daily_budget 是「每天最多发几个请求」，0 = 只靠抓详情页时顺带存，不主动补。
+    "rating.enabled": True,
+    "rating.interval_sec": 600,
+    "rating.batch": 15,
+    "rating.delay_ms": 4000,
+    "rating.daily_budget": 600,
+    # 评分会随人数增加而变：ok 的记录超过这么多天就重新排队（0 = 永不刷新）
+    "rating.ttl_days": 30,
+    "rating.backoff_until": 0,
+    "rating.backoff_hits": 0,
+    "rating.used_day": 0,
+    "rating.used_today": 0,
     "feed.url": config.DEFAULT_RSS,
     "feed.interval_sec": 600,
     "feed.max_items": 300,

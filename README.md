@@ -24,6 +24,7 @@
 | 登录鉴权 | 用户名 + 密码登录（默认 `admin` / `adminadmin`），会话走 HttpOnly cookie（30 天，签名里带 `session_epoch`，改密后旧会话立即失效）；连续错 5 次锁 60 秒；设置页「账号安全」可改用户名/密码。脚本仍可用可选固定口令（`X-Suk-Token` / Bearer / `?token=`）；子路径部署用 `SUK_ROOT_PATH` |
 | 数据维护 | 按保留天数清理老种子（下过的一律保留），连带删封面与图集 + FTS optimize + VACUUM；设置页顶部常驻**磁盘占用**（合计 + 数据库/封面/图集/日志四项明细，每 20 秒自刷新）；「重抓封面」把失败/无图的条目重新排队 |
 | 标题翻译 | 抓到的日文/英文标题自动翻成中文：卡片上中文当主标题、原文缩进一行小字，工具栏「标题：中文 / 原文」一键切换（`?lang=src` 会写进 URL 和分享链接），详情页可单条「翻译标题」。默认走 **DeepL 的免密钥通道**（服务端直连，不填 API key），也可以指向自建的 DLX / DeepLX-Serverless；按批翻译、限流自动退避；上游 429 / 5xx / 连不上时自动切到 MyMemory → Google（都不需要 key），某个通道失败后冷却 10 分钟；译过的按源标题 sha1 缓存，标题变了会自动重翻；搜索同时命中中文与原文 |
+| 观众评分 | JavDB 的「評分」按番号抓下来，显示成封面上的 `★ 4.7 60`（不占标题区、不挡按钮）；**按评分排序**（没评分的沉底，不当 0 分）；详情弹窗有「评分」一行，没抓到可以「现在取分」；抓 JavDB 列表时顺手存（零额外请求），只有 nyaa 的片子才走搜索补抓——那条路限流严格，串行 + 每日预算 + 指数退避，设置面板可调节奏 |
 | 全文搜索 | SQLite FTS5 trigram 索引做子串匹配（日文/中文/番号都行），2 个字符以下自动退回 LIKE；60k 行实测选择性查询快 20 倍 |
 | 只下视频 | 加种后按扩展名把 jpg / url / nfo 等附件设为「不下载」，字幕（srt/ass）保留；同时按体积识别**伪装成 mp4 的广告**（见 7.10）；magnet 元数据没到时自动等下一轮，任务页能手动补一刀，也能一键「重新套用过滤」 |
 | 限速与队列 | 单任务限速（全局 / 1 / 5 / 10 / 20 MB/s）+ 全局下载限速与最大同时下载数；填 0 会把 qBittorrent 还原成改之前的值，不会悄悄改掉你的 WebUI 设置 |
@@ -312,9 +313,13 @@ suk/
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/feed` | 列表。参数 `page` `limit` `q` `sort`(`date|added|seeders|leechers|size`) `min_seeders` `min_size` `max_size` `cover_only` `code`；每条带 `code` `code_key` `variants`（同番号版本数） |
+| GET | `/api/feed` | 列表。参数 `page` `limit` `q` `sort`(`date|added|rating|seeders|leechers|size`) `min_seeders` `min_size` `max_size` `cover_only` `code`；每条带 `code` `code_key` `variants`（同番号版本数） `rating`/`rating_votes`（JavDB 观众评分） |
 | GET | `/api/codes/{code_key}` | 同番号的全部版本，按体积从大到小；每条带 `payload_key` `payload_count` `sibling_infohashes`（同一份文件的兄弟行） |
 | GET | `/api/duplicates/codes` | 有多个版本的番号总览：`summary` 给 `codes/rows/payloads/same_file_rows`，`items` 按行数倒序，参数 `limit` `q` |
+| GET | `/api/ratings` | 评分覆盖度：`summary`（codes/rated/missing/login/error/pending/avg_score、补抓参数与今日预算）+ `pending`（接下来要抓的）+ `top`（最高分） |
+| POST | `/api/ratings/backfill` | 立刻补一批；body `{limit}`，受每日预算与全局退避约束，被限流回 `blocked: true` + 理由 |
+| POST | `/api/ratings/{code_key}` | 现取一个番号（详情弹窗「现在取分」）；`?url=` 可给已知详情页；被限流 429，搜不到 404 |
+| DELETE | `/api/ratings/{code_key}` | 忘掉一条记录，让它重新排队（配好 JavDB 账号后，把 `login` 状态的条目这样重置） |
 | GET | `/api/backup` | 备份列表（文件名、大小、时间）与配置（保留份数 `db.backup_keep`、间隔小时 `db.backup_hours`、上次备份时间与结果） |
 | POST | `/api/backup` | 立刻打一个备份包；body 可带 `{keep}` 覆盖保留份数 |
 | POST | `/api/backup/verify` | 校验归档：body `{name}`，只接受备份目录里的文件名，返回解包后的 torrents/covers 条数 |
@@ -1294,7 +1299,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 265 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 281 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -1346,7 +1351,10 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 | ![JAV 源](docs/screenshots/jav-source.png) | ![多站点](docs/screenshots/sources-multisite.png) |
 | ![最近24小时](docs/screenshots/fresh-24h.png) | ![JavDB 源](docs/screenshots/javdb.png) |
 | 最近 24 小时：一天 800 条新种 | JavDB 番号站：24 条全部带官方封面与磁力 |
-| ![JavDB 源卡片](docs/screenshots/javdb-source-card.png) | ![重复番号](docs/screenshots/duplicates-panel.png) |
+| ![封面上的评分角标](docs/screenshots/rating-cards.png) | ![详情里的评分](docs/screenshots/rating-detail.png) |
+| 按「评分最高」排序：封面右下角 `★ 4.7 60`（金色 = 4.4 分以上） | 详情弹窗的「评分」一行：4.67 分、60 人评价；没抓到时是「现在取分」按钮 |
+| ![评分设置面板](docs/screenshots/rating-panel.png) | ![重复番号](docs/screenshots/duplicates-panel.png) |
+| 评分面板：覆盖度、补抓节奏、每日预算、待抓番号与最高分 | 重复番号面板 |
 | ![JavDB 视图（站点收成下拉）](docs/screenshots/feed-javdb-compact.png) | ![设置页目录](docs/screenshots/settings-nav.png) |
 | ![手机上的 JavDB 视图](docs/screenshots/feed-javdb-compact-mobile.png) | ![版本分组](docs/screenshots/payload-versions.png) |
 | JavDB 源卡片：站点位次、发售日与磁力 | 重复番号：527 个番号有多个版本，392 行其实是同一份文件 |
@@ -2077,7 +2085,7 @@ infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽�
 ### 7.63 把 2000 行的文件拆开：设置页 / 筛选参数 / 重复查询
 
 这一轮没有加功能，只是把「改一个地方要翻三个文件」的结构理顺。四个动作，每个都用
-`tsc` + 265 条后端测试卡住行为：
+`tsc` + 281 条后端测试卡住行为：
 
 **① 设置页 2259 行 → 170 行**（`frontend/src/components/SettingsPage.tsx`）
 原来 11 个面板全是同一文件里的函数组件，想改「通知」要在一屏 2000 行里找。现在：
@@ -2126,10 +2134,159 @@ infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽�
 `payload_key` 一个概念，与「写种子、抓封面」是两件事。搬走后 `repo.py` 从 1330 行降到
 1100 行上下，`repo_payload.py` 130 行。`repo.py` 顶部再导出一次同名函数，
 所以 `api/feed.py`、`covers.py`、`translate_worker.py` 和测试里的 `repo.versions(...)`
-一行都不用改（265 条测试全部照原样通过）。
+一行都不用改（281 条测试全部照原样通过）。
 
 **④ 仍然欠着的**：`repo.py` 里 `list_torrents` 那 300 行（where / order / count / facet 四段
 SQL 各写一遍）还没抽成 builder，`sites.py`（796 行）里抓取与站点预置还混在一起，
 `FeedPage.tsx`（1075 行）的工具栏与分面条也还没独立成组件，`styles.css` 2403 行起的
 「版面整理」覆盖层该合并进上面的规则里。这几块改动面大、收益是「以后好改」而不是
 「现在更快」，留到需要动它们的时候一起做——有 git 和 `scripts/ci.sh` 兜着，下次动手不怕。
+
+### 7.64 JavDB 观众评分：封面上的那颗星
+
+参考项目 [sqzw-x/amane](https://github.com/sqzw-x/amane) 的 `src/amane/crawlers/sites/javdb.py`
+里有一行 XPath：
+
+```
+//span[@class='score-stars']/following-sibling::text()[1]
+```
+
+它想拿的就是详情页上「評分: ★★★★ 4.53分, 由620人評價」这一行。这个需求能接进本项目，
+而且是**两种成本完全不同的路径**——真正值钱的地方不在解析，而在「什么时候你已经把那个页面
+下载下来了」。
+
+**① 数据长在哪**
+
+详情页里评分是独立一块，中英两种界面文案不同、结构相同：
+
+```html
+<div class="panel-block"><strong>評分:</strong>
+  <span class="value"><span class="score-stars"><i class="icon-star"></i>×4
+  <i class="icon-star gray"></i></span>&nbsp;4.53分, 由620人評價</span></div>
+
+<!-- 英文界面同一节点 -->
+<span class="value"><span class="score-stars">…</span>&nbsp;4.4, by 143 users</span>
+```
+
+所以 `backend/app/sites.py::_parse_rating()` 取 `span.score-stars` 的**父节点**整段文字，
+分数取第一个浮点、人次取 `由 N 人` 或 `by N users`。这里踩过一个坑：星星自己也带文字
+（`×4`），直接取父节点文本会拼成 `×44.53分` → 解析出 **44.53 分**。修法是先把星星自己的
+文本当前缀切掉，再匹配浮点。
+
+**② 必须匿名，而且有一部分匿名也看不到**
+
+库里那份 `javdb.cookie_enc` 早就过期了：带上它请求 `/v/xxxx` 会被 302 到
+`https://javdb.com/login`（页面 33 KB、磁力块 0 个、没有 `score-stars`）。不带 Cookie
+反而正常拿到 71–82 KB 的详情页。所以评分抓取**一律匿名**。
+
+但这次铺量时发现了新规律：**无码 / FC2 条目的详情页匿名也会跳登录页**（实测
+`/v/bKv3g0`、`/v/GZ6nQJ`、`/v/3nOE5z` 都是 32747 字节的「登入 | JavDB」）。这类记成
+`login` 状态、不再重试——配好 JavDB 账号后，在面板里删掉记录就能重抓。
+
+判断「这是不是登录页」有个坑：登录页里**也有** `div.panel-block`（空壳，里面既没有
+`strong` 也没有 `value`）。按「一个 panel-block 都没有」判会漏掉一大片 FC2 条目，
+最后表现成 27 条 `番号不符：页面是 空` 的假失败。正确判据是
+`any(b.css_first("strong") for b in tree.css("div.panel-block"))`——真详情页每一块都是
+`<strong>番號:</strong><span class="value">…`。
+
+状态机因此是四档：
+
+| status | 含义 | 会不会再排队 |
+| --- | --- | --- |
+| `ok` | 拿到分数 | 只在超过 `rating.ttl_days` 后重抓 |
+| `missing` | 站点没给这个番号打分（或 0 人评价） | 不会 |
+| `error` | 网络错误 / 解析失败 | 会，最多 `MAX_ATTEMPTS = 3` 次 |
+| `login` | 详情页要登录才看得到 | 不会 |
+
+**③ 两条写入路径，成本差 10 倍**
+
+| 路径 | 触发者 | 每个番号的请求数 |
+| --- | --- | --- |
+| 顺手存 | `sites._detail()`（抓 JavDB 列表时本来就要下详情页）、`sites.backfill_meta()` | **0**（同一棵树上的另一个节点） |
+| 补抓 | `backend/app/ratings.py::backfill()` → `/search?q=CODE&f=all` 换出 `/v/…` 再进详情页 | 1（已知链接）或 2（要搜索） |
+
+搜索端点会限流：早期实测连打 5 次就 403；这一轮铺量里是**大约 130 次请求后开始 403**，
+同一时刻详情页仍然 200。所以补抓这条路被刻意做得很笨：
+
+- **先挑「已经有详情页链接」的番号**：1 次请求、完全不碰 `/search`（库里 964 个对 1893 个，先吃完便宜的）
+- 串行，请求间隔 `rating.delay_ms`（默认 4000ms，另加 0.2–1.2s 抖动——固定节奏比随机节奏更容易被认出来）
+- 撞到 403/429 就退避：`rating.backoff_until = now + min(6h, 300 × 2^(n-1))`（实测第一次 175 秒、第二次 600 秒）。
+  但**只有详情页被限流才整轮停**：`/search` 403 时，只要手上还有免搜索的番号，就跳过这一条继续抓
+  （`Blocked(search=True)` 这个标记就是为它加的）
+- 每日预算 `rating.daily_budget`（默认 600 次请求），用完当天不再动
+- 启动后先睡 45 秒，让列表页 / 封面这些正事跑完再补分
+
+**④ 表与排序**
+
+`code_ratings` 以 `code_key` 为主键——评分是**番号**的属性，同一部片的 4K / 1080p / 中字
+几个版本共享一个分数，不必每行存一份：
+
+```sql
+CREATE TABLE code_ratings (
+  code_key TEXT PRIMARY KEY, score REAL, votes INTEGER NOT NULL DEFAULT 0,
+  status   TEXT NOT NULL,  url TEXT, at INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+  error    TEXT
+);
+```
+
+`repo.list_torrents()` 里加一个 `LEFT JOIN code_ratings cr ON cr.code_key = t.code_key`，
+选出的行就带 `rating` / `rating_votes`。排序 `sort=rating` 用
+`COALESCE(cr.score, -1) DESC, COALESCE(cr.votes, 0) DESC`——**没有评分的排最后而不是当 0 分**，
+同分看人数（4.5 / 3000 人 比 4.5 / 3 人 更可信）。
+
+> 顺带修了个 JOIN 带来的坑：加了 `cr` 之后 `where` 里裸写的 `code_key` 变成
+> `ambiguous column name: code_key`（`cr` 和 `t` 都有），搜索/筛番号的三处必须写成 `t.code_key`。
+> 是 280 条测试里 3 条搜索用例先炸出来的。
+
+**⑤ 前端三处**
+
+- **封面角标**：`frontend/src/components/TorrentCard.tsx` 的 `.cover-score`，压在番号角标上方
+  （`right:8px; bottom:30px; z-index:2`），显示 `★ 4.7 60`；`≥4.4` 金色、`<3.8` 降到 0.66 透明度。
+  不占标题区，也不挡「详情」按钮。
+- **详情弹窗**：`DetailModal.tsx` 在「完成」右边多一格「评分」。没有分数时那里是
+  「现在取分」按钮（`POST /api/ratings/{code_key}`），取到立刻显示，不必刷新列表。
+- **设置面板**：`frontend/src/settings/panels/RatingPanel.tsx`——覆盖度、平均分、今日预算、
+  后台开关、补抓节奏（每轮 / 间隔 / 请求间隔 / 每日预算 / 有效期）、接下来要抓的番号（可单抓）、
+  目前的最高分。这个面板的设置**点一下立刻生效**，不走页面底部的保存条：调预算的人通常就是想
+  马上看到数字变化。
+
+**⑥ 实测（本地库，2026-11-21）**
+
+| 指标 | 数值 |
+| --- | --- |
+| 有番号的种子行 / distinct 番号 | 4023 行 / 2857 个 |
+| 已有 JavDB 详情链接（1 次请求就能抓） | 964 个 |
+| 只有 nyaa 的种子（要先搜索，2 次请求） | 1893 个 |
+| 抽样 8 个番号的解析结果 | 4.53 / 4.39 / 4.33 / 4.14 / 4.39 / 4.30 / 4.02 / 4.49 |
+| 铺量 40 分钟后的覆盖 | 已评分 207 / 需登录 63 / 站点无分 2 / 失败 3（平均 4.22，最低 2.85） |
+
+前几名（按评分排序）：`WM-002` 5.0（23 人）、`WM-004` 5.0（8 人）、`WM-003` 5.0（6 人）、
+`VRNC-110` 4.8、`MMKS-035` 4.7；高码番号里 `RCTD-770` 4.67（60 人）、
+`RCTD-772` 4.64（407 人）、`DLDSS-584` 4.57（1085 人）。
+
+**「需登录」那 63 条不是 bug**：它们是 FC2 / 无码，JavDB 对这些详情页要求登录。剩下 2600 多个
+要靠搜索端点，会一直撞 403，所以覆盖度是「按天慢慢涨」而不是「一次全填满」——这也是默认每天
+600 次请求预算的来源。想快就分几天跑 `scripts/backfill_ratings.py --limit 200`。
+
+截图：`docs/screenshots/rating-cards.png`（按评分排序的封面角标）、
+`rating-detail.png`（详情里的评分行）、`rating-panel.png`（设置面板）。
+铺量用 `scripts/backfill_ratings.py`（`--limit` / `--all` / `--delay` / `--dry-run`）。
+
+**⑦ 配置项**
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `rating.enabled` | `true` | 后台自动补抓（关掉后只是不再排队，已有分数照常显示） |
+| `rating.interval_sec` | `600` | 每轮间隔，最小 60 |
+| `rating.batch` | `15` | 每轮抓几个（1..200） |
+| `rating.delay_ms` | `4000` | 每次请求间隔（1000..60000），下限 2 秒 + 抖动 |
+| `rating.daily_budget` | `600` | 每日请求上限，0 = 不补抓 |
+| `rating.ttl_days` | `30` | 分数有效期，过期重新排队 |
+
+**⑧ 已知取舍**
+
+- 无码 / FC2 条目匿名看不到评分（`login` 状态），要等 JavDB 账号可用时才能补；配好账号后
+  删掉记录重抓即可。
+- 搜索结果靠「标题以番号开头」过滤，然后逐条进详情页核对「番號」字段；合集 / 总集篇会被跳过，
+  代价是偶尔多花 1 次请求。
+- 评分只在 JavDB 有；nyaa 的 `Real Life` 这类素人片没有番号，永远不会有分，排序时沉底。

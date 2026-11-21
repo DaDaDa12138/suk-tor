@@ -1478,6 +1478,48 @@ button {
   border: 1px solid rgba(255, 61, 127, 0.5);
 }
 
+/* JavDB 观众评分：压在番号角标上方，右侧竖排，不占标题区域 */
+.cover-score {
+  z-index: 2;
+  position: absolute;
+  right: 8px;
+  bottom: 30px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(10, 10, 14, 0.74);
+  color: #e8e9ef;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  backdrop-filter: blur(2px);
+}
+.cover-score b {
+  font-size: 9px;
+  color: #ffc44d;
+  line-height: 1;
+}
+.cover-score em {
+  font-style: normal;
+  font-size: 9px;
+  font-weight: 500;
+  color: #9aa0ad;
+}
+.cover-score.high {
+  color: #ffe0a3;
+  background: rgba(120, 74, 8, 0.72);
+}
+.cover-score.high b {
+  color: #ffd479;
+}
+.cover-score.low {
+  opacity: 0.66;
+}
+
 .versions {
   display: flex;
   flex-direction: column;
@@ -1912,6 +1954,9 @@ button {
   padding: 0;
 }
 .link-btn:disabled { color: var(--muted); cursor: default; }
+.stats .link-btn { margin-left: 0; }
+.rating-score { color: #ffd479; font-variant-numeric: tabular-nums; }
+.rating-votes { margin-left: 6px; color: var(--muted); font-size: 11.5px; }
 section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
 .panel .rules + .muted.small { margin-top: 10px; }
 
@@ -2585,3 +2630,50 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
 section.panel {
   scroll-margin-top: 112px;
 }
+
+/* JavDB 评分面板：一排输入 + 待抓列表 + 高分小胶囊 */
+.rating-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.rating-form label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.rating-form input[type="number"] {
+  width: 74px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.rating-form .check input { width: auto; }
+.rating-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; }
+.rating-row .muted { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rating-row .link-btn { margin-left: 0; flex: 0 0 auto; }
+.rating-top { display: flex; flex-wrap: wrap; gap: 8px; }
+.rating-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  font-size: 12px;
+}
+.rating-chip b { color: #ffd479; font-variant-numeric: tabular-nums; }
+.rating-chip i { font-style: normal; font-size: 10.5px; color: var(--muted); }

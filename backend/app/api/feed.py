@@ -50,6 +50,11 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "payload_count": int(row.get("payload_count") or 1),
         "sibling_infohashes": row.get("sibling_infohashes") or [],
         "variants": int(row.get("variants") or 0),
+        # JavDB 观众评分（按番号存一份，同一番号的所有版本共享）；没抓到就是 None
+        "rating": row.get("rating"),
+        "rating_votes": row.get("rating_votes"),
+        "rating_at": row.get("rating_at"),
+        "rating_status": row.get("rating_status"),
         "downloaded": bool(row.get("downloaded")),
         # added / exists = 在 qBittorrent 里；completed = 下完了；removed = 加过但后来删了
         "download_status": row.get("download_status"),

@@ -1,0 +1,315 @@
+"""JavDB 评分：解析、体积无关的键、队列选择、限流退避。
+
+跑测试时不出网：所有涉及 HTTP 的地方都 monkeypatch 掉，只验证「解析 + 落库 +
+排队 + 退避」这套逻辑。真实抓取靠 `scripts/backfill_ratings.py` 手动跑。
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+
+import pytest
+
+from app import config, db, ratings, repo, settings_store, sites
+from app.numbering import payload_key
+
+
+def wipe() -> None:
+    with db.session() as conn:
+        conn.execute("DELETE FROM torrents")
+        conn.execute("DELETE FROM source_items")
+        conn.execute("DELETE FROM code_ratings")
+
+
+@pytest.fixture()
+def clean(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "COVER_DIR", tmp_path / "covers")
+    (tmp_path / "covers").mkdir(parents=True, exist_ok=True)
+    db.init_db()
+    wipe()
+    # 设置是全局的，前一例留下的退避/预算会串味
+    settings_store.set_many({"rating.enabled": True, "rating.batch": 15,
+                             "rating.delay_ms": 4000, "rating.daily_budget": 600,
+                             "rating.ttl_days": 30, "rating.backoff_until": 0,
+                             "rating.backoff_hits": 0, "rating.used_day": 0,
+                             "rating.used_today": 0})
+    yield
+    wipe()
+
+
+def _title_for(code_key: str) -> str:
+    """库里的 key 是连写的，站点的标题是带分隔符的；upsert 只从标题推 key。"""
+    m = re.fullmatch(r"([0-9]*[A-Z]+)(\d+)", code_key)
+    return f"{m.group(1)}-{m.group(2)} 测试标题" if m else f"{code_key} 测试标题"
+
+
+def _item(code_key: str, infohash: str, **kw) -> dict:
+    item = {
+        "infohash": infohash,
+        "title": _title_for(code_key),
+        "size_bytes": kw.pop("size_bytes", 5 * 1024**3),
+        "seeders": kw.pop("seeders", 5),
+        "leechers": 1,
+        "completed": 3,
+        "published_at": kw.pop("published_at", 1_700_000_000),
+        "source_id": 1,
+        "site": "javdb",
+        "category_id": "1",
+        "category_name": "有碼",
+        "view_url": f"https://example.invalid/{infohash}",
+        "magnet": "magnet:?xt=urn:btih:" + infohash,
+        "code": _title_for(code_key).split(" ")[0],
+        "code_key": code_key,
+        "trusted": 0,
+    }
+    item.update(kw)
+    return item
+
+
+def _detail_html(code: str, score_text: str) -> str:
+    return f"""
+    <html><body>
+      <div class="panel-block"><strong>番號:</strong>
+        <span class="value">{code}</span></div>
+      <div class="panel-block"><strong>評分:</strong>
+        <span class="value"><span class="score-stars"><i class="icon-star"></i>×4</span>
+        &nbsp;{score_text}</span></div>
+    </body></html>
+    """
+
+
+# ---------------------------------------------------------------- 解析
+
+
+def test_parse_rating_chinese_and_english():
+    zh = sites.HTMLParser(_detail_html("MIGD-625", "4.53分, 由620人評價"))
+    assert sites._parse_rating(zh) == (4.53, 620)
+
+    en = sites.HTMLParser(_detail_html("MIGD-625", "4.4, by 143 users"))
+    assert sites._parse_rating(en) == (4.4, 143)
+
+
+def test_parse_rating_without_score_is_none():
+    tree = sites.HTMLParser("<div class='panel-block'><strong>評分:</strong></div>")
+    assert sites._parse_rating(tree) == (None, 0)
+
+
+# ---------------------------------------------------------------- 落库
+
+
+def test_set_rating_upsert_and_missing(clean):
+    repo.set_rating("SSIS858", 4.53, 620, url="https://javdb.com/v/abc")
+    row = repo.rating_of("SSIS858")
+    assert float(row["score"]) == pytest.approx(4.53)
+    assert int(row["votes"]) == 620
+    assert row["status"] == "ok"
+
+    # 第二次抓到时人数变了，分数也要跟着更新，而不是被忽略
+    repo.set_rating("SSIS858", 4.61, 700)
+    row = repo.rating_of("SSIS858")
+    assert float(row["score"]) == pytest.approx(4.61)
+    assert row["votes"] == 700
+    assert row["attempts"] == 2
+    # 这次没给 url，已有的 url 不能被冲成 NULL
+    assert row["url"] == "https://javdb.com/v/abc"
+
+    # score 为空 + status=ok 会降级成 missing，避免 0 分污染排序
+    repo.set_rating("SSIS858", None, 0)
+    assert repo.rating_of("SSIS858")["status"] == "missing"
+
+
+def test_rating_stats_counts_by_status(clean):
+    repo.set_rating("AAA111", 4.2, 30)
+    repo.set_rating("BBB222", None, 0, status="missing")
+    repo.set_rating("CCC333", None, 0, status="error")
+    stats = repo.rating_stats()
+    assert stats["rated"] == 1
+    assert stats["missing"] == 1
+    assert stats["error"] == 1
+
+
+# ---------------------------------------------------------------- 队列
+
+
+def test_codes_needing_rating_skips_fresh_and_retries_errors(clean):
+    repo.upsert_items([_item("AAA111", "a" * 40), _item("BBB222", "b" * 40),
+                       _item("CCC333", "c" * 40)])
+    repo.set_rating("AAA111", 4.2, 30)                     # 刚抓过，不该再排队
+    repo.set_rating("BBB222", None, 0, status="error")      # 失败过：还要重试
+    keys = [row["code_key"] for row in repo.codes_needing_rating(5, ttl_days=30)]
+    assert "AAA111" not in keys
+    assert "BBB222" in keys
+    assert "CCC333" in keys
+
+
+def test_codes_needing_rating_prefers_known_url(clean):
+    repo.upsert_items([_item("AAA111", "a" * 40), _item("BBB222", "b" * 40)])
+    repo.set_rating("AAA111", None, 0, status="error", url=None)
+    with db.session() as conn:
+        conn.execute("UPDATE code_ratings SET url = 'https://javdb.com/v/known' WHERE code_key = 'AAA111'")
+    rows = repo.codes_needing_rating(2, ttl_days=30)
+    assert rows[0]["code_key"] == "AAA111"       # 有详情页链接的排前面，省一次搜索
+    assert rows[0]["url"] == "https://javdb.com/v/known"
+
+
+def test_codes_needing_rating_respects_ttl(clean):
+    repo.upsert_items([_item("AAA111", "a" * 40)])
+    repo.set_rating("AAA111", 4.2, 30)
+    with db.session() as conn:
+        conn.execute("UPDATE code_ratings SET at = ?", (int(time.time()) - 40 * 86400,))
+    assert repo.codes_needing_rating(5, ttl_days=30)          # 过期了要重抓
+    assert not repo.codes_needing_rating(5, ttl_days=90)      # 90 天有效期内不抓
+
+
+# ---------------------------------------------------------------- 补抓与限流
+
+
+def test_format_code_for_search(clean):
+    assert ratings.format_code("REAL906") == "REAL-906"
+    assert ratings.format_code("FC24920518") == "FC2-PPV-4920518"
+    assert ratings.format_code("SSIS-858") == "SSIS-858"
+
+
+def test_backfill_writes_rating_from_search(clean, monkeypatch):
+    repo.upsert_items([_item("REAL906", "a" * 40)])
+
+    async def fake_search(code_key):
+        return ["https://javdb.com/v/real906"]
+
+    async def fake_get(url):
+        assert url == "https://javdb.com/v/real906"
+        return _detail_html("REAL-906", "4.7分, 由88人評價")
+
+    monkeypatch.setattr(ratings, "_search_urls", fake_search)
+    monkeypatch.setattr(ratings, "_get", fake_get)
+    monkeypatch.setattr(ratings, "_delay", lambda: 0.0)
+    settings_store.set_many({"rating.used_day": ratings._today(), "rating.used_today": 0})
+
+    out = asyncio.run(ratings.backfill(5))
+    assert out["ok"] == 1 and out["blocked"] is False
+    row = repo.rating_of("REAL906")
+    assert row["status"] == "ok"
+    assert float(row["score"]) == pytest.approx(4.7)
+    assert row["votes"] == 88
+    assert row["url"] == "https://javdb.com/v/real906"
+
+
+def test_backfill_skips_wrong_code(clean, monkeypatch):
+    """搜索结果第一条经常是合集：番号对不上就不能把它的分数安上去。"""
+    repo.upsert_items([_item("REAL906", "a" * 40)])
+
+    async def fake_search(code_key):
+        return ["https://javdb.com/v/wrong"]
+
+    async def fake_get(url):
+        return _detail_html("OTHER-111", "4.9分, 由10人評價")
+
+    monkeypatch.setattr(ratings, "_search_urls", fake_search)
+    monkeypatch.setattr(ratings, "_get", fake_get)
+    settings_store.set_many({"rating.used_day": ratings._today(), "rating.used_today": 0})
+
+    out = asyncio.run(ratings.backfill(5))
+    assert out["ok"] == 0 and out["error"] == 1
+    assert repo.rating_of("REAL906")["status"] == "error"
+
+
+def test_backfill_marks_login_page_without_retry(clean, monkeypatch):
+    """无码 / FC2 的详情页匿名叫 302 到 /login：整页没有 panel-block，记成 login 不再重试。"""
+    repo.upsert_items([_item("REAL906", "a" * 40)])
+
+    async def fake_search(code_key):
+        return ["https://javdb.com/v/needslogin"]
+
+    async def fake_get(url):
+        return "<html><head><title>登入 | JavDB</title></head><body><form></form></body></html>"
+
+    monkeypatch.setattr(ratings, "_search_urls", fake_search)
+    monkeypatch.setattr(ratings, "_get", fake_get)
+    settings_store.set_many({"rating.used_day": ratings._today(), "rating.used_today": 0})
+
+    out = asyncio.run(ratings.backfill(5))
+    assert out["login"] == 1
+    assert repo.rating_of("REAL906")["status"] == "login"
+    # login 不再排队：下一轮不该再挑到它
+    assert not repo.codes_needing_rating(5, ttl_days=30)
+
+
+def test_search_block_does_not_stop_known_url_rows(clean, monkeypatch):
+    """搜索端点 403 时，只要还有「已知详情页链接」的番号，就该继续抓而不是整轮停手。"""
+    repo.upsert_items([
+        _item("AAA111", "a" * 40, view_url="https://javdb.com/v/known1"),
+        _item("BBB222", "b" * 40, view_url="https://javdb.com/v/known2"),
+        _item("CCC333", "c" * 40),
+    ])
+    async def fake_search(code_key):
+        raise ratings.Blocked("403", search=True)
+
+    async def fake_get(url):
+        return _detail_html("AAA-111", "4.4, by 143 users")
+
+    monkeypatch.setattr(ratings, "_search_urls", fake_search)
+    monkeypatch.setattr(ratings, "_get", fake_get)
+    settings_store.set_many({"rating.used_day": ratings._today(), "rating.used_today": 0,
+                             "rating.backoff_until": 0, "rating.backoff_hits": 0})
+
+    out = asyncio.run(ratings.backfill(2))
+    assert out["tried"] == 2
+    assert out["blocked"] is False
+    assert settings_store.get("rating.backoff_until", 0) == 0
+
+
+def test_backfill_sets_backoff_when_blocked(clean, monkeypatch):
+    repo.upsert_items([_item("REAL906", "a" * 40)])
+
+    async def fake_search(code_key):
+        return ["https://javdb.com/v/real906"]
+
+    async def fake_get(url):
+        raise ratings.Blocked("403")
+
+    monkeypatch.setattr(ratings, "_search_urls", fake_search)
+    monkeypatch.setattr(ratings, "_get", fake_get)
+    settings_store.set_many({"rating.used_day": ratings._today(), "rating.used_today": 0,
+                             "rating.backoff_until": 0, "rating.backoff_hits": 0})
+
+    out = asyncio.run(ratings.backfill(5))
+    assert out["blocked"] is True
+    assert settings_store.get("rating.backoff_until", 0) > time.time()
+    # 退避期间再调用直接返回，不发请求
+    again = asyncio.run(ratings.backfill(5))
+    assert again["tried"] == 0 and again["blocked"] is True
+
+
+def test_backfill_stops_when_disabled(clean):
+    settings_store.set_many({"rating.enabled": False})
+    out = asyncio.run(ratings.backfill(5))
+    assert out["tried"] == 0
+    assert "关闭" in out["reason"]
+    settings_store.set_many({"rating.enabled": True})
+
+
+def test_backfill_respects_daily_budget(clean):
+    settings_store.set_many({"rating.used_day": ratings._today(), "rating.used_today": 600,
+                             "rating.daily_budget": 600})
+    out = asyncio.run(ratings.backfill(5))
+    assert out["tried"] == 0
+    assert "预算" in out["reason"]
+
+
+# ---------------------------------------------------------------- 与列表/接口的衔接
+
+
+def test_feed_rows_carry_rating_and_sort(clean):
+    repo.upsert_items([_item("AAA111", "a" * 40), _item("BBB222", "b" * 40)])
+    repo.set_rating("AAA111", 4.2, 30)
+    rows, total = repo.list_torrents(limit=10, sort="rating")
+    assert total == 2
+    assert [row["code_key"] for row in rows] == ["AAA111", "BBB222"]
+    assert float(rows[0]["rating"]) == pytest.approx(4.2)
+    assert rows[1]["rating"] is None
+
+
+def test_payload_key_still_works_with_rating(clean):
+    """评分是按番号存的，跟「同一份文件」的体积桶互不影响。"""
+    assert payload_key("AAA111", "a" * 40, 5 * 1024**3) == payload_key("AAA111", "b" * 40, 5 * 1024**3)

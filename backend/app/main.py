@@ -18,7 +18,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
-from . import (auth, config, covers, db, feed, gallery, javdb_auth, maintenance, metrics, net, notify,
+from . import (auth, config, covers, db, feed, gallery, javdb_auth, maintenance, metrics, net, notify, ratings,
                observability, peers, qbit, repo, settings_store, sources, translate_worker, translator,
                videofilter)
 from .api import auth as auth_api
@@ -29,6 +29,7 @@ from .api import downloads as downloads_api
 from .api import duplicates as duplicates_api
 from .api import feed as feed_api
 from .api import maintenance as maintenance_api
+from .api import ratings as ratings_api
 from .api import rules as rules_api
 from .api import settings as settings_api
 from .api import sources as sources_api
@@ -111,6 +112,7 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_supervise("video-filter", videofilter.filter_loop), name="video-filter"),
             asyncio.create_task(_supervise("maintenance", maintenance.daily_loop), name="maintenance"),
             asyncio.create_task(_supervise("backup", maintenance.backup_loop), name="backup"),
+            asyncio.create_task(_supervise("ratings", ratings.loop), name="ratings"),
             asyncio.create_task(_supervise("translate-worker", translate_worker.worker_loop),
                                 name="translate-worker"),
         ]
@@ -177,6 +179,7 @@ app.include_router(settings_api.router)
 app.include_router(rules_api.router)
 app.include_router(sources_api.router)
 app.include_router(maintenance_api.router)
+app.include_router(ratings_api.router)
 app.include_router(translate_api.router)
 
 

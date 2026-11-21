@@ -28,6 +28,12 @@ EDITABLE: dict[str, type] = {
     "db.retain_days": int,
     "db.backup_keep": int,
     "db.backup_hours": int,
+    "rating.enabled": bool,
+    "rating.interval_sec": int,
+    "rating.batch": int,
+    "rating.delay_ms": int,
+    "rating.daily_budget": int,
+    "rating.ttl_days": int,
     "auth.token": str,
     "auth.enabled": bool,
     "feed.interval_sec": int,
@@ -143,6 +149,31 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 0)
         if value < 0 or value > 720:
             raise HTTPException(status_code=400, detail="备份间隔应在 0..720 小时（0 = 关闭自动备份）")
+        return value
+    if key == "rating.interval_sec":
+        value = int(value or 600)
+        if value < 60 or value > 86400:
+            raise HTTPException(status_code=400, detail="评分补抓间隔应在 60..86400 秒")
+        return value
+    if key == "rating.batch":
+        value = int(value or 15)
+        if value < 1 or value > 200:
+            raise HTTPException(status_code=400, detail="每轮补抓数量应在 1..200")
+        return value
+    if key == "rating.delay_ms":
+        value = int(value or 4000)
+        if value < 1000 or value > 60000:
+            raise HTTPException(status_code=400, detail="评分请求间隔应在 1000..60000 毫秒")
+        return value
+    if key == "rating.daily_budget":
+        value = int(value or 0)
+        if value < 0 or value > 5000:
+            raise HTTPException(status_code=400, detail="每日请求预算应在 0..5000（0 = 不补抓）")
+        return value
+    if key == "rating.ttl_days":
+        value = int(value or 30)
+        if value < 1 or value > 3650:
+            raise HTTPException(status_code=400, detail="评分有效期应在 1..3650 天")
         return value
     if key == "qbit.small_video_mb":
         value = int(value or 0)

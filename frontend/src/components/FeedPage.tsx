@@ -33,6 +33,8 @@ const SORTS = [
   { value: "date", label: "最新发布" },
   // 番号站（JavDB）列表按「最近收录」排，条目本身的发行日期可能是十几年前
   { value: "added", label: "最近收录" },
+  // 评分只有 JavDB 有的番号才有，没评分的排在最后（不是 0 分）
+  { value: "rating", label: "评分最高" },
   { value: "seeders", label: "做种最多" },
   { value: "leechers", label: "下载最多" },
   { value: "size", label: "体积最大" },

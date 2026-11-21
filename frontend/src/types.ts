@@ -47,6 +47,13 @@ export type Torrent = {
   payload_count?: number;
   /** 同尺寸的其它种子 infohash */
   sibling_infohashes?: string[];
+  /** JavDB 观众评分（0–5），null = 还没抓到 */
+  rating?: number | null;
+  /** 评分人数 */
+  rating_votes?: number;
+  rating_at?: number | null;
+  /** ok / missing（站点没给分）/ error（抓失败） / null（没抓过） */
+  rating_status?: string | null;
   trusted: boolean;
   cover: string | null;
   cover_status: "pending" | "ok" | "missing" | string;
@@ -394,4 +401,69 @@ export type DuplicateSummary = {
 export type DuplicateList = {
   summary: DuplicateSummary;
   items: DuplicateCode[];
+};
+
+/** 评分抓取的队列状态（设置面板 + DetailModal 都用） */
+export type RatingSummary = {
+  codes: number;
+  rated: number;
+  missing: number;
+  error: number;
+  /** 匿名看不到、需要登录的番号（无码 / FC2） */
+  login: number;
+  pending: number;
+  avg_score: number | null;
+  last_at: number;
+  enabled: boolean;
+  interval_sec: number;
+  batch: number;
+  delay_ms: number;
+  daily_budget: number;
+  ttl_days: number;
+  used_today: number;
+  budget_left: number;
+  backoff_until: number;
+};
+
+export type RatingPending = {
+  code_key: string;
+  code?: string | null;
+  url?: string | null;
+  title?: string | null;
+  published_at?: number | null;
+};
+
+export type RatingTop = {
+  code_key: string;
+  code?: string | null;
+  score: number;
+  votes: number;
+  at?: number | null;
+};
+
+export type RatingList = {
+  summary: RatingSummary;
+  pending: RatingPending[];
+  top: RatingTop[];
+};
+
+export type RatingBackfill = {
+  ok: boolean;
+  tried: number;
+  ok_count?: number;
+  missing: number;
+  error: number;
+  blocked: boolean;
+  reason: string;
+  budget_left: number;
+};
+
+export type RatingOne = {
+  ok: boolean;
+  code_key: string;
+  status: "ok" | "missing" | "error" | string;
+  score: number | null;
+  votes: number;
+  url: string | null;
+  error: string;
 };
