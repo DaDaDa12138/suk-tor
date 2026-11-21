@@ -36,6 +36,7 @@ from .sites import _JD_BASE, _JD_HEADERS, _parse_rating
 logger = logging.getLogger("app.ratings")
 
 #: 被搜索端点挡下来之后最多退避到多久（秒）
+SEARCH_FAIL_LIMIT = 4
 MAX_BACKOFF = 6 * 3600
 #: 搜索结果里最多翻几条详情页去核对番号（第一条经常是「合集」，不是目标）
 MAX_CANDIDATES = 3
@@ -89,8 +90,8 @@ def _backoff_until() -> int:
 
 
 def _set_backoff(hits: int) -> int:
-    """第 n 次撞墙：300 * 2^(n-1) 秒，最长 6 小时。"""
-    until = int(time.time()) + min(MAX_BACKOFF, 300 * (2 ** max(0, min(6, hits - 1))))
+    """第 n 次撞墙：120 * 2^(n-1) 秒，最长 6 小时。"""
+    until = int(time.time()) + min(MAX_BACKOFF, 120 * (2 ** max(0, min(6, hits - 1))))
     settings_store.set_many({"rating.backoff_until": until, "rating.backoff_hits": hits})
     logger.warning("javdb rate limited, backing off %ds (hit #%d)", until - int(time.time()), hits)
     return until
@@ -325,6 +326,7 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
             return ("error", exc, code_key)
 
     stop = False
+    search_fails = 0
     width = len(lanes)
     for start in range(0, len(queue), width):
         if stop:
@@ -334,13 +336,20 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
         for kind, payload, code_key in outcomes:
             if kind == "blocked":
                 exc = payload
-                if exc.search and known:
-                    # 搜索被限流，但手上还有「不用搜索」的番号：跳过这条接着抓，
-                    # 既不清退避也不记 error（下次还能再搜）。
+                if exc.search:
+                    # 搜索被限流：一条被挡不代表整个站都打不动，跳过它接着抓下一条。
+                    # 连续 N 条都搜不动才认账、写全局退避。
+                    search_fails += 1
                     result["search_blocked"] = True
-                    continue
+                    if search_fails < SEARCH_FAIL_LIMIT:
+                        continue
+                    result["blocked"] = True
+                    result["reason"] = "搜索连续被限流"
+                    _set_backoff(hits + 1)
+                    stop = True
+                    break
                 result["blocked"] = True
-                result["reason"] = "搜索被限流" if exc.search else "被限流"
+                result["reason"] = "被限流"
                 _set_backoff(hits + 1)
                 stop = True
                 break
@@ -351,6 +360,7 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
                 result["tried"] += 1
                 continue
             hits = 0
+            search_fails = 0
             result["tried"] += 1
             result[payload["status"]] = result.get(payload["status"], 0) + 1
         if stop:
