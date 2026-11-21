@@ -783,6 +783,26 @@ def has_code_in_source(code: str, source_id: int) -> bool:
         ).fetchone() is not None
 
 
+def codes_in_source(source_id: int) -> set[str]:
+    """该源已有的全部番号（一次取回，供列表页判重时查内存 set）。
+
+    `has_code_in_source` 是「一条一次查询」，一页 60 条、六页就是 360 次往返；
+    抓一轮 9 个 javdb 源等于几千次 DB 调用。这里一次取回整源番号，查 set 即可。
+    """
+    if not source_id:
+        return set()
+    with db.session() as conn:
+        return {
+            row["code_key"]
+            for row in conn.execute(
+                """SELECT DISTINCT t.code_key FROM torrents t
+                     JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?
+                    WHERE t.code_key IS NOT NULL AND t.code_key != ''""",
+                (source_id,),
+            )
+        }
+
+
 def has_code(code: str) -> bool:
     """这个番号是否已经在库里（用来避免重复抓详情页）。"""
     from .numbering import normalize_query

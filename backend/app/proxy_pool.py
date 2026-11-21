@@ -18,6 +18,7 @@ from . import db, mihomo, proxycore, settings_store
 
 log = logging.getLogger("suk.proxypool")
 
+_fallback_note = ""
 COOLDOWN_MAX = 6 * 3600
 _rotations: list[float] = []
 
@@ -135,7 +136,11 @@ def pick(host: str) -> tuple[str, str] | None:
         # 8 个槽位全在冷却里：退回最早解冻的那个。硬走直连只会更糟——本机出口
         # 已经被 javdb 记过一次了，而槽位换个节点就是一份新额度。
         slots = [min(every, key=lambda row: int(row.get("cooldown_until") or 0))]
-        log.info("所有槽位都在冷却里，先用最早解冻的 %s", slots[0]["slot"])
+        # 这条每轮抓取会命中几十次，只在「挑中的槽位变了」时记一笔，免得刷屏
+        global _fallback_note
+        if _fallback_note != slots[0]["slot"]:
+            _fallback_note = slots[0]["slot"]
+            log.info("所有槽位都在冷却里，先用最早解冻的 %s", _fallback_note)
     slots.sort(key=lambda row: (int(row.get("fails") or 0), int(row.get("ok_at") or 0), row["slot"]))
     best = slots[0]
     return best["slot"], proxy_url(best)

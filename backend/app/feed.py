@@ -314,13 +314,26 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             min_year = int((source.get("params") or {}).get("min_year")
                            or settings_store.get("feed.javdb_min_year") or 0)
             cat_id, cat_name = (scope, sites.JD_SCOPE_LABEL.get(scope, "JavDB")) if kind == "javdb" else ("", "")
+            # 判重走内存 set：列表页每条都要问一次「这个番号本源码过没」，
+            # 用 DB 单查的话一轮下来是几千次往返。
+            known = repo.codes_in_source(source.get("id")) if kind == "javdb" else set()
+            if known:
+                from .numbering import normalize_query, parse_code
+
+                def _known(code: str) -> bool:
+                    parsed = parse_code(code)
+                    key = parsed[1] if parsed else normalize_query(code)
+                    return bool(key) and key in known
+            else:
+                def _known(code: str) -> bool:
+                    return False
             try:
                 items = await asyncio.wait_for(
                     sites.fetch(
                         kind, source, limit=200,
                         cookie=javdb_auth.stored_cookie() if kind == "javdb" else "",
                         skip_codes=blocked, min_year=min_year,
-                        has_code=lambda code, sid=source.get("id"): repo.has_code_in_source(code, sid),
+                        has_code=_known,
                         rank_cb=(
                             lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
                                 pairs, at, sid, cat_id, cat_name
@@ -345,7 +358,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                     sites.fetch(
                         kind, source, limit=200,
                         cookie=javdb_auth.stored_cookie(), skip_codes=blocked, min_year=min_year,
-                        has_code=lambda code, sid=source.get("id"): repo.has_code_in_source(code, sid),
+                        has_code=_known,
                         rank_cb=lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
                             pairs, at, sid, cat_id, cat_name
                         ),
