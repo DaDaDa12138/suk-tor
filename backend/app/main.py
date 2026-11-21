@@ -19,7 +19,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from . import (auth, config, covers, db, feed, gallery, javdb_auth, maintenance, metrics, net, notify, ratings,
-               observability, peers, qbit, repo, settings_store, sources, translate_worker, translator,
+               observability, peers, proxy_pool, proxycore, qbit, repo, settings_store, sources, translate_worker, translator,
                videofilter)
 from .api import auth as auth_api
 from .api import javdb as javdb_api
@@ -29,6 +29,7 @@ from .api import downloads as downloads_api
 from .api import duplicates as duplicates_api
 from .api import feed as feed_api
 from .api import maintenance as maintenance_api
+from .api import net as net_api
 from .api import ratings as ratings_api
 from .api import rules as rules_api
 from .api import settings as settings_api
@@ -94,6 +95,11 @@ async def lifespan(app: FastAPI):
         javdb_auth.apply_to_sources("")
     except Exception as exc:  # noqa: BLE001
         logger.warning("javdb source cookie cleanup skipped: %s", exc)
+    if config.WORKERS:
+        try:
+            proxy_pool.sync_slots()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("proxy slots sync skipped: %s", exc)
     tasks = []
     if config.WORKERS:
         covers.enqueue_many(repo.pending_covers(500))
@@ -113,6 +119,7 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_supervise("maintenance", maintenance.daily_loop), name="maintenance"),
             asyncio.create_task(_supervise("backup", maintenance.backup_loop), name="backup"),
             asyncio.create_task(_supervise("ratings", ratings.loop), name="ratings"),
+            asyncio.create_task(_supervise("proxy-core", proxycore.core_loop), name="proxy-core"),
             asyncio.create_task(_supervise("translate-worker", translate_worker.worker_loop),
                                 name="translate-worker"),
         ]
@@ -135,6 +142,7 @@ async def lifespan(app: FastAPI):
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        proxycore.stop()
         await net.close()
         downloads_api.reset_shared()
         logger.info("suk stopped")
@@ -179,6 +187,7 @@ app.include_router(settings_api.router)
 app.include_router(rules_api.router)
 app.include_router(sources_api.router)
 app.include_router(maintenance_api.router)
+app.include_router(net_api.router)
 app.include_router(ratings_api.router)
 app.include_router(translate_api.router)
 

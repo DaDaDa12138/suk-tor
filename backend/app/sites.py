@@ -455,6 +455,21 @@ def _parse_meta(detail: Any, *, scope: str = "") -> dict[str, Any]:
     }
 
 
+def _pick(url: str) -> tuple[str | None, str | None]:
+    """代理池开着、且这个域名在白名单里，才返回 ``(代理地址, 槽位)``；否则直连。
+
+    关掉开关时 ``pick`` 直接返回 None —— 行为和没有这个功能时一模一样。
+    """
+    from . import proxy_pool
+    from urllib.parse import urlparse
+
+    picked = proxy_pool.pick(urlparse(url).hostname or "")
+    if not picked:
+        return None, None
+    slot, proxy = picked
+    return proxy, slot
+
+
 async def backfill_meta(limit: int = 40) -> int:
     """给已经入库、但还没有标签的 JavDB 条目补一次详情页元数据。"""
     # 先把「分類」对齐：老条目入库时 category_id 还是 'javdb'，按来源的 scope 补成 有碼/無碼
@@ -468,11 +483,13 @@ async def backfill_meta(limit: int = 40) -> int:
     # （实测：带 Cookie 32915 字节 / 无 panel-block，不带 71219 字节 / 11 个 panel-block）
     async def one(row: dict[str, Any]) -> int:
         meta: dict[str, Any] = {}
+        proxy, slot = _pick(row["view_url"])
         for headers in (dict(_JD_HEADERS), {}):
             try:
                 raw, _c, _f = await net.get(
                     row["view_url"], delay=_JD_DETAIL_DELAY,
                     headers=headers or None, timeout=config.HTTP_TIMEOUT,
+                    proxy=proxy, slot=slot,
                 )
             except Exception:  # noqa: BLE001
                 continue
@@ -574,8 +591,10 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 break
             sep = "&" if "?" in path else "?"
             url = f"{_JD_BASE}{path}{sep}page={page}"
+            list_proxy, list_slot = _pick(url)
             raw, _ctype, _final = await net.get(
-                url, delay=_JD_LIST_DELAY, headers=use_headers, timeout=config.HTTP_TIMEOUT
+                url, delay=_JD_LIST_DELAY, headers=use_headers, timeout=config.HTTP_TIMEOUT,
+                proxy=list_proxy, slot=list_slot,
             )
             tree = HTMLParser(raw.decode("utf-8", errors="replace"))
             nodes = tree.css(_JD_BOX)
@@ -657,12 +676,14 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             logger.warning("javdb rank write failed: %s", exc)
 
     async def _detail(cand: dict[str, str]) -> dict[str, Any] | None:
+        d_proxy, d_slot = _pick(cand["view_url"])
         try:
             detail_raw, _c, _f = await net.get(
                 cand["view_url"],
                 delay=_JD_DETAIL_DELAY,
                 headers=headers,
                 timeout=config.HTTP_TIMEOUT,
+                proxy=d_proxy, slot=d_slot,
             )
         except Exception:
             return None

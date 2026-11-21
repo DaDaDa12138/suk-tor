@@ -467,3 +467,78 @@ export type RatingOne = {
   url: string | null;
   error: string;
 };
+
+export type NetSlot = {
+  slot: string;
+  port: number;
+  url: string;
+  node: string;
+  ip: string;
+  fails: number;
+  /** 还剩多少秒冷却（0 = 可用） */
+  cooldown: number;
+  last_code: number | null;
+  last_ms: number | null;
+  ok_at: number;
+};
+
+export type NetCore = {
+  available: boolean;
+  running: boolean;
+  pid: number;
+  uptime: number;
+  version: string;
+  config: string;
+  restarts: number;
+  last_exit: string;
+  slots: number;
+  ports: number[];
+  controller: string;
+};
+
+export type NetStatus = {
+  core: NetCore;
+  provider: { nodes: number; updated_at: number; vehicle: string };
+  pool: { slots: number; cooling: number; fails: number; parallel: number };
+  slots: NetSlot[];
+  settings: {
+    enabled: boolean;
+    sub_url: string;
+    sub_hours: number;
+    slots: number;
+    proxy_hosts: string;
+    proxy_parallel: number;
+    proxy_cooldown_sec: number;
+    rotate_on_block: boolean;
+    rotate_per_min: number;
+    node_filter: string;
+    extra_proxies: string;
+    slot_port_base: number;
+    core_port: number;
+  };
+  log: string[];
+};
+
+export type NetProbe = {
+  slot: string;
+  ok: boolean;
+  ip?: string;
+  ms: number;
+  bytes?: number;
+  error?: string;
+};
+
+export type NetTest = {
+  ok: boolean;
+  tested: number;
+  passed: number;
+  unique_ips: number;
+  items: NetProbe[];
+  pool: { slots: number; cooling: number; fails: number; parallel: number };
+};
+
+export type NetRotated = {
+  ok: boolean;
+  items: { slot: string; node: string }[];
+  slots: NetSlot[];
+};

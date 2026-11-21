@@ -82,6 +82,9 @@ def public_settings() -> dict[str, Any]:
     data["javdb.password_set"] = bool(javdb_password)
     data["javdb.cookie_set"] = bool(javdb_cookie)
     data["javdb.cookie_at"] = int(data.get("javdb.cookie_at") or 0)
+    # 代理内核的控制面密钥只在后端用，浏览器只需要知道「有没有生成」
+    core_secret = data.pop("net.core_secret", "")
+    data["net.core_secret_set"] = bool(core_secret)
     return data
 
 

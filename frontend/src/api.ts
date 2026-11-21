@@ -24,6 +24,9 @@ import type {
   RatingList,
   RatingBackfill,
   RatingOne,
+  NetStatus,
+  NetTest,
+  NetRotated,
 } from "./types";
 
 export class ApiError extends Error {
@@ -213,6 +216,30 @@ export const api = {
   },
   forgetRating(codeKey: string) {
     return req<{ ok: boolean }>(`/api/ratings/${encodeURIComponent(codeKey)}`, { method: "DELETE" });
+  },
+  netStatus() {
+    return req<NetStatus>("/api/net/status");
+  },
+  saveNetSubscription(url: string, enabled?: boolean) {
+    return req<NetStatus & { ok: boolean; restarted: boolean }>("/api/net/subscription", {
+      method: "POST",
+      body: JSON.stringify(enabled === undefined ? { url } : { url, enabled }),
+    });
+  },
+  testNet(slots: string[] = []) {
+    return req<NetTest>("/api/net/test", { method: "POST", body: JSON.stringify({ slots }) });
+  },
+  rotateNet(slots: string[] = []) {
+    return req<NetRotated>("/api/net/rotate", { method: "POST", body: JSON.stringify({ slots }) });
+  },
+  resetNet() {
+    return req<{ ok: boolean; cleared: number } & { slots: unknown[] }>("/api/net/reset", {
+      method: "POST",
+      body: "{}",
+    });
+  },
+  restartNet() {
+    return req<NetStatus & { ok: boolean }>("/api/net/restart", { method: "POST", body: "{}" });
   },
   codeVersions(codeKey: string) {
     return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}`);

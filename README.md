@@ -24,6 +24,7 @@
 | 登录鉴权 | 用户名 + 密码登录（默认 `admin` / `adminadmin`），会话走 HttpOnly cookie（30 天，签名里带 `session_epoch`，改密后旧会话立即失效）；连续错 5 次锁 60 秒；设置页「账号安全」可改用户名/密码。脚本仍可用可选固定口令（`X-Suk-Token` / Bearer / `?token=`）；子路径部署用 `SUK_ROOT_PATH` |
 | 数据维护 | 按保留天数清理老种子（下过的一律保留），连带删封面与图集 + FTS optimize + VACUUM；设置页顶部常驻**磁盘占用**（合计 + 数据库/封面/图集/日志四项明细，每 20 秒自刷新）；「重抓封面」把失败/无图的条目重新排队 |
 | 标题翻译 | 抓到的日文/英文标题自动翻成中文：卡片上中文当主标题、原文缩进一行小字，工具栏「标题：中文 / 原文」一键切换（`?lang=src` 会写进 URL 和分享链接），详情页可单条「翻译标题」。默认走 **DeepL 的免密钥通道**（服务端直连，不填 API key），也可以指向自建的 DLX / DeepLX-Serverless；按批翻译、限流自动退避；上游 429 / 5xx / 连不上时自动切到 MyMemory → Google（都不需要 key），某个通道失败后冷却 10 分钟；译过的按源标题 sha1 缓存，标题变了会自动重翻；搜索同时命中中文与原文 |
+| 自带代理池 | 设置页贴一条 Clash 订阅，镜像里自带的 mihomo 内核把它展开成 8 个本地 HTTP 槽位（`127.0.0.1:17901-17908`），抓 JavDB 时按槽位分流：某条出口被 403/429 就记账、冷却、换节点；订阅里有 600 个节点、十几种协议，不需要宿主机装任何东西，换台机器部署照样能用 |
 | 观众评分 | JavDB 的「評分」按番号抓下来，显示成封面上的 `★ 4.7 60`（不占标题区、不挡按钮）；**按评分排序**（没评分的沉底，不当 0 分）；详情弹窗有「评分」一行，没抓到可以「现在取分」；抓 JavDB 列表时顺手存（零额外请求），只有 nyaa 的片子才走搜索补抓——那条路限流严格，串行 + 每日预算 + 指数退避，设置面板可调节奏 |
 | 全文搜索 | SQLite FTS5 trigram 索引做子串匹配（日文/中文/番号都行），2 个字符以下自动退回 LIKE；60k 行实测选择性查询快 20 倍 |
 | 只下视频 | 加种后按扩展名把 jpg / url / nfo 等附件设为「不下载」，字幕（srt/ass）保留；同时按体积识别**伪装成 mp4 的广告**（见 7.10）；magnet 元数据没到时自动等下一轮，任务页能手动补一刀，也能一键「重新套用过滤」 |
@@ -270,6 +271,10 @@ suk/
 │   │   ├── security.py        URL 归一化、封面 SSRF 白名单校验
 │   │   ├── repo.py            torrents / download_log / feed_state 数据访问
 │   │   ├── repo_payload.py    番号重复度查询（payload_key / 版本 / 兄弟封面译文）
+│   │   ├── repo_rating.py     观众评分（code_ratings 读写、待抓队列、覆盖度统计）
+│   │   ├── proxycore.py       代理内核：生成 mihomo 配置、起停、退避重拉
+│   │   ├── mihomo.py          内核控制面客户端（节点 / 槽位 / 换节点 / 热加载）
+│   │   ├── proxy_pool.py      代理池选路与记账（白名单、冷却、换节点、外部代理）
 │   │   ├── net.py             共享 httpx 客户端 + 按 host 串行限速
 │   │   ├── feed.py            RSS 解析、磁力拼接、轮询循环
 │   │   ├── detail.py          详情页解析（简介/文件表/磁力/发布者）
@@ -316,6 +321,12 @@ suk/
 | GET | `/api/feed` | 列表。参数 `page` `limit` `q` `sort`(`date|added|rating|seeders|leechers|size`) `min_seeders` `min_size` `max_size` `cover_only` `code`；每条带 `code` `code_key` `variants`（同番号版本数） `rating`/`rating_votes`（JavDB 观众评分） |
 | GET | `/api/codes/{code_key}` | 同番号的全部版本，按体积从大到小；每条带 `payload_key` `payload_count` `sibling_infohashes`（同一份文件的兄弟行） |
 | GET | `/api/duplicates/codes` | 有多个版本的番号总览：`summary` 给 `codes/rows/payloads/same_file_rows`，`items` 按行数倒序，参数 `limit` `q` |
+| GET | `/api/net/status` | 代理池状态：内核（版本/pid/uptime/重拉次数）、订阅节点数、槽位表（节点/出口 IP/失败/冷却）、开关与参数、内核日志尾部 |
+| POST | `/api/net/subscription` | 保存订阅链接；body `{url, enabled?}`，会立刻重建配置并按需重启内核 |
+| POST | `/api/net/test` | 测出口：每个槽位请求一次 `api.ipify.org`，返回各自出口 IP 与耗时（顺带写回槽位表） |
+| POST | `/api/net/rotate` | 让槽位切到新节点（出口 IP 会变）；body 可带 `{slots: [...]}` 只换指定槽位 |
+| POST | `/api/net/reset` | 清空所有槽位的失败计数与冷却 |
+| POST | `/api/net/restart` | 重启内核（改端口 / 换订阅后手动来一下） |
 | GET | `/api/ratings` | 评分覆盖度：`summary`（codes/rated/missing/login/error/pending/avg_score、补抓参数与今日预算）+ `pending`（接下来要抓的）+ `top`（最高分） |
 | POST | `/api/ratings/backfill` | 立刻补一批；body `{limit}`，受每日预算与全局退避约束，被限流回 `blocked: true` + 理由 |
 | POST | `/api/ratings/{code_key}` | 现取一个番号（详情弹窗「现在取分」）；`?url=` 可给已知详情页；被限流 429，搜不到 404 |
@@ -1299,7 +1310,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 282 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 308 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -1362,6 +1373,8 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 | JavDB 源卡片：站点位次、发售日与磁力 | 重复番号：527 个番号有多个版本，392 行其实是同一份文件 |
 | ![版本分组](docs/screenshots/payload-versions.png) | |
 | 版本弹窗：同尺寸的并成一组，`同尺寸 ×3` 一点就展开 | |
+| ![代理池面板](docs/screenshots/proxy-pool.png) | ![代理槽位](docs/screenshots/proxy-slots.png) |
+| 代理池：订阅、内核状态、槽位表与四个动作按钮 | 测出口后每个槽位各自的出口 IP 与耗时 |
 | ![JavDB 200 条](docs/screenshots/javdb-200.png) | |
 | ![真实做种数](docs/screenshots/javdb-seeds.png) | |
 | ![JavDB 分面](docs/screenshots/javdb-facets.png) | ![JavDB 标签筛选](docs/screenshots/javdb-tag.png) |
@@ -2087,7 +2100,7 @@ infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽�
 ### 7.63 把 2000 行的文件拆开：设置页 / 筛选参数 / 重复查询
 
 这一轮没有加功能，只是把「改一个地方要翻三个文件」的结构理顺。四个动作，每个都用
-`tsc` + 282 条后端测试卡住行为：
+`tsc` + 305 条后端测试卡住行为：
 
 **① 设置页 2259 行 → 170 行**（`frontend/src/components/SettingsPage.tsx`）
 原来 11 个面板全是同一文件里的函数组件，想改「通知」要在一屏 2000 行里找。现在：
@@ -2136,7 +2149,7 @@ infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽�
 `payload_key` 一个概念，与「写种子、抓封面」是两件事。搬走后 `repo.py` 从 1330 行降到
 1100 行上下，`repo_payload.py` 130 行。`repo.py` 顶部再导出一次同名函数，
 所以 `api/feed.py`、`covers.py`、`translate_worker.py` 和测试里的 `repo.versions(...)`
-一行都不用改（282 条测试全部照原样通过）。
+一行都不用改（305 条测试全部照原样通过）。
 
 **④ 仍然欠着的**：`repo.py` 里 `list_torrents` 那 300 行（where / order / count / facet 四段
 SQL 各写一遍）还没抽成 builder，`sites.py`（796 行）里抓取与站点预置还混在一起，
@@ -2289,10 +2302,142 @@ CREATE TABLE code_ratings (
 | `rating.daily_budget` | `600` | 每日请求上限，0 = 不补抓 |
 | `rating.ttl_days` | `30` | 分数有效期，过期重新排队 |
 
-**⑧ 已知取舍**
+**⑦ 已知取舍**
 
 - 无码 / FC2 条目匿名看不到评分（`login` 状态），要等 JavDB 账号可用时才能补；配好账号后
   删掉记录重抓即可。
 - 搜索结果靠「标题以番号开头」过滤，然后逐条进详情页核对「番號」字段；合集 / 总集篇会被跳过，
   代价是偶尔多花 1 次请求。
 - 评分只在 JavDB 有；nyaa 的 `Real Life` 这类素人片没有番号，永远不会有分，排序时沉底。
+
+### 7.65 项目自带代理池：贴一条订阅，镜像里的 mihomo 把出口 IP 换起来
+
+JavDB 的搜索端点对单个 IP 很不客气：实测连打 **5** 次就 403，20 分钟后同一个 IP 仍然 403
+（详情页同一时刻 9/9 正常）。想让 2600 多个「只有 nyaa 的番号」补上评分，就必须换出口 IP。
+
+一开始的方案是借宿主机上那个 `wb-mihomo`（15 个 `in-slot-*` 监听器 + 606 个节点），但它把
+本项目绑死在「那台机器、那个容器」上。换成自带：
+
+> 设置页贴一条 Clash 订阅，镜像里的 mihomo 把它展开成 8 个本地 HTTP 端口，抓取按端口分流。
+
+**① 为什么必须有真内核**
+
+订阅实测：**1.96 MB / 3235 条代理条目**（mihomo 认下 2864 个），协议分布 `vless 1036 / ss 684 / trojan 355 / vmess 347 /
+http 188 / socks5 76 / hysteria2 68 / anytls 42 / ssr 41 / wireguard 29 / hysteria 5 / tuic 2`。
+用 Python 自己解析 YAML 再实现 vless / hysteria2 是不可能的，也不该做——这类活交给 mihomo：
+它是一个 **61 MB 的 Go 静态二进制**（`Mihomo Meta v1.19.34 linux amd64 with go1.26.11`），
+拷进 debian-slim 直接跑，不需要 root、不需要 TUN。
+
+所以 `Dockerfile` 只多两行：
+
+```dockerfile
+COPY --from=metacubex/mihomo:latest /mihomo /usr/local/bin/mihomo
+RUN useradd -r -u 10001 -m suk && … && chmod +x /usr/local/bin/mihomo
+```
+
+**② 三个模块各管一段**
+
+| 文件 | 职责 | 关键点 |
+| --- | --- | --- |
+| `backend/app/proxycore.py` | 生成配置、起停子进程、退避重拉、日志尾部 | 配置是拼字符串，不是 YAML 库 |
+| `backend/app/mihomo.py` | 控制面客户端（`/proxies`、`/configs`、`/providers`） | 全部 4 秒超时、异常吞掉返回 `None` |
+| `backend/app/proxy_pool.py` | 选槽位、记账、冷却、换节点 | 全冷却时返回 `None` → 直连 |
+
+生成的配置里最容易踩的一行是 `listeners`，它把「内核里的代理组」变成「本机的一个 HTTP 端口」：
+
+```yaml
+external-controller: 127.0.0.1:19090
+secret: "<随机 32 位>"
+dns:
+  enable: false              # 别去改宿主的解析
+proxy-providers:
+  sub:
+    type: http
+    url: "https://…?format=clash"
+    interval: 21600
+    path: ./providers/sub.yaml
+    proxy: DIRECT            # 拉订阅本身不走代理
+    health-check: { enable: true, lazy: true, url: "https://www.gstatic.com/generate_204", interval: 600 }
+proxy-groups:
+  - { name: "suk-01", type: select, use: ["sub"] }
+listeners:
+  - { name: "in-suk-01", type: http, port: 17901, listen: 127.0.0.1, proxy: "suk-01" }
+rules:
+  - MATCH,DIRECT
+```
+
+订阅地址/过滤正则都用 `json.dumps()` 包成 YAML 标量（YAML 是 JSON 的超集）——用户输入不能直接
+拼进配置文件，`?token=a:b#c` 里的冒号和井号会把 YAML 拆坏。
+
+**③ 选路规则只有三条**
+
+1. **域名白名单**：默认 `javdb.com,jdbstatic.com`。nyaa / 字幕站这些不走代理（它们没打你）。
+2. **冷却**：失败一次冷却 `min(6h, 基数 × 2^(失败数-1))` 秒，默认基数 1800 秒。
+3. **最闲优先**：失败少的、最久没用的先上；全在冷却就返回 `None` —— 走直连，而不是让抓取失败。
+
+被封（403/429）时 `proxy_pool.on_block()` 做两件事：记账 + **换节点**（`PUT /proxies/suk-01 {"name": …}`）。
+换完同一个端口就是新出口 IP，调用方重试一次即可。换节点本身也有限速（`net.rotate_per_min`，默认 20 次/分钟），
+否则一次限流风暴能把 600 个节点全试废。
+
+**④ httpx 没有 per-request 代理**
+
+`httpx==0.28` 的 `AsyncClient.request()` 签名里没有 `proxy`，只能在构造客户端时给。所以
+`net.py` 改成「一个出口一个连接池」：
+
+```python
+_clients: dict[str, httpx.AsyncClient] = {}
+
+async def client(proxy: str | None = None) -> httpx.AsyncClient:
+    key = proxy or ""
+    …  # 有就复用，没有就 httpx.AsyncClient(proxy=proxy, trust_env=False)
+```
+
+限速仍然是**按出口分开记**的（key 用 `proxy or host`）：直连 1 请求/4 秒，而 8 个槽位是 8 条独立
+的 4 秒——这才是并发的来源。代理自己连不上（`httpx.TransportError`）时记一次失败并**直连重试一次**：
+代理是加速器，不能变成单点故障。
+
+**⑤ 补评分时的分工**
+
+| 番号类型 | 走哪条路 | 成本 |
+| --- | --- | --- |
+| 已经有 JavDB 详情链接（964 个） | 直接进详情页，**优先直连** | 1 次请求 |
+| 只有 nyaa（1893 个） | `/search` 换链接 → 详情页，**走槽位轮换** | 2 次请求 + 换 IP |
+| 无码 / FC2 | 匿名看不到，记 `login` | 0 次重试 |
+
+`ratings.backfill()` 会给每条出口分一组番号（lanes），`asyncio.gather` 并发跑；撞 403 只影响那一条，
+换节点后继续。关掉代理开关时 lanes 只有一条，行为和 2026-11-22a 完全一致。
+
+**⑥ 设置项**
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `net.proxy_enabled` | `false` | 总开关；关掉就是全直连 |
+| `net.sub_url` | 空 | Clash 订阅地址（明文，属于凭证） |
+| `net.slots` | `8` | 槽位数量（1..8），对应端口 `17901..` |
+| `net.slot_port_base` | `17901` | 起始端口 |
+| `net.proxy_hosts` | `javdb.com,jdbstatic.com` | 走代理的域名，`*` = 全部 |
+| `net.proxy_parallel` | `4` | 同时用几条出口补抓（1..8） |
+| `net.proxy_cooldown_sec` | `1800` | 冷却基数 |
+| `net.rotate_on_block` | `true` | 被封就自动换节点 |
+| `net.rotate_per_min` | `20` | 换节点频率上限 |
+| `net.extra_proxies` | 空 | 手填外部代理（一行一条，`http://` / `socks5://`） |
+| `net.sub_hours` | `6` | 订阅刷新间隔 |
+| `net.node_filter` | 空 | mihomo 的 filter 正则（如 `HK|TW|JP`） |
+
+**⑦ 实测（本地 + 远端）**
+
+| 项目 | 结果 |
+| --- | --- |
+| 内核 | 镜像里 `mihomo -v` → `v1.19.34 linux amd64 with go1.26.11`；容器内 `pid 11`、`restarts 0` |
+| 订阅展开 | 面板显示 `订阅节点 2864 个`、`槽位 8 个`、端口 `17901-17908` |
+| 出口 IP | 「测出口」8/8 通过，**7 个互不相同的 IP**（两个节点共用同一个出口） |
+| 补评分 | 4 条出口并发，**40 个番号 58 秒**（约 41 个/分钟，比直连快 4 倍左右） |
+| 限流处理 | 某个节点被 403/429 → 该槽位记账、换节点，其它槽位继续跑（`blocked 0`） |
+| 失败兜底 | 个别出口 `ConnectError` 时自动直连重试一次，那一条不会失败 |
+
+**⑧ 已知取舍**
+
+- 订阅链接是明文凭证：接口要登录才返回，但它会显示在面板输入框里（不然没法编辑）；
+- 内核崩了不影响抓取，只是慢：`core.restarts` / `core.last_exit` 会在面板上显示；
+- 不用 TUN、不加 `NET_ADMIN`，容器权限和以前一模一样；
+- 节点质量由订阅决定，面板只负责「哪个出口还能用」，不评判速度。

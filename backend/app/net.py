@@ -1,39 +1,59 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 import httpx
 
+_log = logging.getLogger("suk.net")
+
 from . import config
 
-_client: httpx.AsyncClient | None = None
+_clients: dict[str, httpx.AsyncClient] = {}
 _lock = asyncio.Lock()
 
 
-async def client() -> httpx.AsyncClient:
-    global _client
-    if _client is None:
-        async with _lock:
-            if _client is None:
-                _client = httpx.AsyncClient(
-                    timeout=httpx.Timeout(config.HTTP_TIMEOUT, connect=8.0),
-                    follow_redirects=True,
-                    headers={
-                        "User-Agent": config.USER_AGENT,
-                        "Accept-Language": "en-US,en;q=0.8,ja;q=0.6",
-                    },
-                    limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
-                )
-    return _client
+def _make(proxy: str | None) -> httpx.AsyncClient:
+    kwargs: dict[str, Any] = {}
+    if proxy:
+        # httpx 0.28 已经不支持 per-request proxy，只能一个出口一个 client
+        kwargs["proxy"] = proxy
+        kwargs["trust_env"] = False
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(config.HTTP_TIMEOUT, connect=8.0),
+        follow_redirects=True,
+        headers={
+            "User-Agent": config.USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.8,ja;q=0.6",
+        },
+        limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+        **kwargs,
+    )
+
+
+async def client(proxy: str | None = None) -> httpx.AsyncClient:
+    """``proxy`` 非空时返回该出口专用的 client（每条代理一个连接池）。"""
+    key = proxy or ""
+    existing = _clients.get(key)
+    if existing is not None:
+        return existing
+    async with _lock:
+        existing = _clients.get(key)
+        if existing is None:
+            existing = _make(proxy)
+            _clients[key] = existing
+    return existing
 
 
 async def close() -> None:
-    global _client
-    if _client is not None:
-        await _client.aclose()
-        _client = None
+    while _clients:
+        _key, item = _clients.popitem()
+        try:
+            await item.aclose()
+        except Exception:  # noqa: BLE001 - 关闭失败（含跨事件循环）不该影响退出
+            pass
 
 
 class HostThrottle:
@@ -74,7 +94,9 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
               concurrency: int | None = None, method: str = "GET",
               json_body: Any | None = None,
               headers: dict[str, str] | None = None,
-              timeout: float | None = None) -> tuple[bytes, str, str]:
+              timeout: float | None = None,
+              proxy: str | None = None,
+              slot: str | None = None) -> tuple[bytes, str, str]:
     """GET/POST with per-host throttle and an optional streaming size cap.
 
     ``concurrency`` 只放大「同时在飞」的数量，不改起跑间隔，平均速率还是
@@ -82,31 +104,56 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
 
     ``method`` / ``json_body`` / ``timeout`` 是给 JSON 接口用的（Knaben 的
     搜索是 POST JSON），默认值保持原来的 GET 行为不变。
+
+    ``proxy`` / ``slot``：走代理池时传入。代理本身连不上会记账并**直连重试
+    一次**（代理是加速器，不能变成单点故障）；对方站点返回 4xx 则照常抛给
+    调用方，由它决定是换节点还是退避。
     """
     from urllib.parse import urlparse
 
     host = urlparse(url).hostname or ""
-    c = await client()
-    kwargs: dict[str, Any] = {}
+    kw: dict[str, Any] = {}
     if timeout:
-        kwargs["timeout"] = httpx.Timeout(timeout, connect=8.0)
+        kw["timeout"] = httpx.Timeout(timeout, connect=8.0)
     if json_body is not None:
-        kwargs["json"] = json_body
+        kw["json"] = json_body
     if headers:
-        kwargs["headers"] = headers
-    async with throttle.slot(host, delay, concurrency):
-        if max_bytes is None:
-            resp = await c.request(method, url, **kwargs)
-            resp.raise_for_status()
-            return resp.content, resp.headers.get("content-type", ""), str(resp.url)
+        kw["headers"] = headers
 
-        chunks: list[bytes] = []
-        size = 0
-        async with c.stream(method, url, **kwargs) as resp:
-            resp.raise_for_status()
-            async for chunk in resp.aiter_bytes(65536):
-                size += len(chunk)
-                if size > max_bytes:
-                    raise ValueError(f"response larger than {max_bytes} bytes")
-                chunks.append(chunk)
-            return b"".join(chunks), resp.headers.get("content-type", ""), str(resp.url)
+    async def attempt(px: str | None) -> tuple[bytes, str, str]:
+        c = await client(px)
+        async with throttle.slot(px or host, delay, concurrency):
+            if max_bytes is None:
+                resp = await c.request(method, url, **kw)
+                resp.raise_for_status()
+                return resp.content, resp.headers.get("content-type", ""), str(resp.url)
+
+            chunks: list[bytes] = []
+            size = 0
+            async with c.stream(method, url, **kw) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.aiter_bytes(65536):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise ValueError(f"response larger than {max_bytes} bytes")
+                    chunks.append(chunk)
+                return b"".join(chunks), resp.headers.get("content-type", ""), str(resp.url)
+
+    if not proxy:
+        return await attempt(None)
+    try:
+        return await attempt(proxy)
+    except httpx.HTTPStatusError as exc:
+        # 站点层面的拒绝（403/429）：记账后原样抛出，换节点由调用方决定
+        if slot:
+            from . import proxy_pool
+
+            proxy_pool.report(slot, ok=False, code=exc.response.status_code)
+        raise
+    except (httpx.TransportError, OSError) as exc:
+        if slot:
+            from . import proxy_pool
+
+            proxy_pool.report(slot, ok=False)
+        _log.warning("代理 %s 不可用（%s），本次改走直连", proxy, exc.__class__.__name__)
+        return await attempt(None)

@@ -1,4 +1,9 @@
-# 两段构建：前端用 node 打包成静态文件，运行镜像只留 Python + dist。
+# 三段构建：前端用 node 打包成静态文件，mihomo 只取二进制，运行镜像留 Python + dist。
+# 国内拉不到 Docker Hub 时用镜像源覆盖：
+#   docker build --build-arg MIHOMO_IMAGE=docker.1ms.run/metacubex/mihomo:latest …
+ARG MIHOMO_IMAGE=metacubex/mihomo:latest
+FROM ${MIHOMO_IMAGE} AS mihomo
+
 FROM node:22-alpine AS web
 WORKDIR /src/frontend
 # 先只拷依赖清单，源码变动时不用重装依赖
@@ -21,10 +26,19 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
+# 代理池内核：mihomo 是 Go 静态二进制（with_gvisor），拷进来就能跑，
+# 不需要宿主装任何东西，也不需要 NET_ADMIN（我们只用 HTTP 监听器，不用 TUN）。
+# --from 不接受变量展开，所以先用 ARG 起一个「只取二进制」的阶段
+COPY --from=mihomo /mihomo /usr/local/bin/mihomo
+
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir -r /app/backend/requirements.txt \
-    && pip install --no-cache-dir --no-deps ddddocr==1.6.1 \
-    && python -m pip uninstall -y pip setuptools wheel >/dev/null 2>&1 || true
+# 不要在这里加 || true：它会吞掉 pip 的失败，产出一个「能起容器但缺依赖」的镜像。
+# 国内网络慢时用 --build-arg PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple 换源。
+ARG PIP_INDEX=https://pypi.org/simple
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX" -r /app/backend/requirements.txt \
+    && pip install --no-cache-dir --no-deps --index-url "$PIP_INDEX" ddddocr==1.6.1 \
+    && python -c "import fastapi, uvicorn, httpx, selectolax, onnxruntime; print('deps ok')" \
+    && python -m pip uninstall -y pip setuptools wheel
 
 COPY backend/ /app/backend/
 COPY --from=web /src/frontend/dist /app/frontend/dist
@@ -32,7 +46,8 @@ COPY scripts/ /app/scripts/
 
 # 运行时以 root 起步（entrypoint 里修 /data 属主后立刻 setpriv 降权），
 # 否则宿主机 bind mount 进来的目录是 root 的话容器根本起不来。
-RUN useradd -r -u 10001 -m suk && mkdir -p /data && chown -R suk:suk /data /app
+RUN useradd -r -u 10001 -m suk && mkdir -p /data && chown -R suk:suk /data /app \
+    && chmod +x /usr/local/bin/mihomo
 COPY deploy/docker-entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

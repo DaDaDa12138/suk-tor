@@ -308,3 +308,41 @@ asyncio.run(main())"
 
 2026-11-16 实测：旧账号 `fearshameful7` 已被封（`banned: true`），换 `kamidaking00` 后 2 次过码、5 秒拿到 Cookie，
 `/api/javdb/check` 返回 `boxes 40 / 59 KB`；「JavDB · 无码」源从 30 条涨到 44 条（把 pages 调到 3），封面 44/44 全部抓到。
+
+## 12. 自带代理池：订阅、槽位与换出口
+
+镜像里已经带了 mihomo（`COPY --from=metacubex/mihomo:latest /mihomo /usr/local/bin/mihomo`），
+所以远端**不需要**再装任何代理软件，也不需要 `NET_ADMIN` / TUN：我们只用它的 HTTP 监听器。
+
+```bash
+# 1) 贴订阅（页面：设置 → 代理池，或直接打接口）
+curl -s -X POST https://suk.example.com/api/net/subscription \
+  -H 'content-type: application/json' -H "cookie: suk_session=…" \
+  -d '{"url":"https://…/sub/xxx?format=clash","enabled":true}'
+
+# 2) 看内核与节点
+curl -s https://suk.example.com/api/net/status | jq '{core:.core.running, nodes:.provider.nodes, slots:(.slots|length)}'
+
+# 3) 测出口：每个槽位各自的 IP
+curl -s -X POST https://suk.example.com/api/net/test -H 'content-type: application/json' -d '{}'
+```
+
+容器内的落点：
+
+| 东西 | 路径 |
+| --- | --- |
+| 生成的配置 | `/data/mihomo/config.yaml`（改设置页会重写，别手改） |
+| 订阅缓存 | `/data/mihomo/providers/sub.yaml` |
+| 内核日志 | `/data/logs/mihomo.log`（面板里只显示尾部 20 行） |
+| 监听端口 | `127.0.0.1:17901-17908`（**只绑回环**，不对外） |
+| 控制面 | `127.0.0.1:19090`，`secret` 存在 settings 里，接口不回显明文 |
+
+几个远端特有的注意点：
+
+- **容器内访问 `127.0.0.1:1790x` 是通的**（内核和 app 在同一个容器里），宿主机连不上，这是故意的；
+- 内核崩了 `docker ps` 里容器还是 healthy —— 它由 `_supervise("proxy-core")` 每 10 秒检查并按
+  5s/10s/30s 退避重拉，看 `GET /api/net/status` 的 `core.restarts` 与 `core.last_exit`；
+- 想换订阅只改设置页，**不用重启容器**：面板上的「重启内核」只重启子进程；
+- 订阅链接本身就是凭证（`…/sub/<token>?format=clash`），面板会明文显示——它只在登录后可见，
+  但别把它贴进 issue 或截图；
+- 关掉「启用代理池」开关后，抓取立刻退回直连，和 2026-11-22a 的行为完全一致（可以用它做回滚开关）。

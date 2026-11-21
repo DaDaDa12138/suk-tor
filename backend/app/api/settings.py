@@ -28,6 +28,19 @@ EDITABLE: dict[str, type] = {
     "db.retain_days": int,
     "db.backup_keep": int,
     "db.backup_hours": int,
+    "net.proxy_enabled": bool,
+    "net.sub_url": str,
+    "net.sub_hours": int,
+    "net.node_filter": str,
+    "net.slots": int,
+    "net.proxy_hosts": str,
+    "net.proxy_parallel": int,
+    "net.proxy_cooldown_sec": int,
+    "net.rotate_on_block": bool,
+    "net.rotate_per_min": int,
+    "net.extra_proxies": str,
+    "net.slot_port_base": int,
+    "net.core_port": int,
     "rating.enabled": bool,
     "rating.interval_sec": int,
     "rating.batch": int,
@@ -149,6 +162,54 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 0)
         if value < 0 or value > 720:
             raise HTTPException(status_code=400, detail="备份间隔应在 0..720 小时（0 = 关闭自动备份）")
+        return value
+    if key == "net.sub_url":
+        url = str(value or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="订阅链接要以 http:// 或 https:// 开头")
+        return url
+    if key == "net.extra_proxies":
+        lines = [item.strip() for item in str(value or "").replace(",", "\n").splitlines() if item.strip()]
+        if len(lines) > 20:
+            raise HTTPException(status_code=400, detail="外部代理最多 20 条")
+        for item in lines:
+            if "://" in item and not item.startswith(("http://", "https://", "socks5://")):
+                raise HTTPException(status_code=400, detail=f"只支持 http:// 或 socks5:// 代理：{item}")
+        return "\n".join(lines)
+    if key == "net.sub_hours":
+        value = int(value or 6)
+        if value < 1 or value > 168:
+            raise HTTPException(status_code=400, detail="订阅刷新间隔应在 1..168 小时")
+        return value
+    if key == "net.slots":
+        value = int(value or 8)
+        if value < 1 or value > 8:
+            raise HTTPException(status_code=400, detail="槽位数量应在 1..8")
+        return value
+    if key == "net.proxy_parallel":
+        value = int(value or 4)
+        if value < 1 or value > 8:
+            raise HTTPException(status_code=400, detail="并发抓取数应在 1..8")
+        return value
+    if key == "net.proxy_cooldown_sec":
+        value = int(value or 1800)
+        if value < 60 or value > 86400:
+            raise HTTPException(status_code=400, detail="冷却时间应在 60..86400 秒")
+        return value
+    if key == "net.rotate_per_min":
+        value = int(value or 20)
+        if value < 1 or value > 120:
+            raise HTTPException(status_code=400, detail="每分钟换节点次数应在 1..120")
+        return value
+    if key == "net.slot_port_base":
+        value = int(value or 17901)
+        if value < 1024 or value > 60000:
+            raise HTTPException(status_code=400, detail="槽位起始端口应在 1024..60000")
+        return value
+    if key == "net.core_port":
+        value = int(value or 19090)
+        if value < 1024 or value > 65000:
+            raise HTTPException(status_code=400, detail="控制面端口应在 1024..65000")
         return value
     if key == "rating.interval_sec":
         value = int(value or 600)

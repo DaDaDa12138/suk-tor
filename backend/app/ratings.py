@@ -29,7 +29,7 @@ from urllib.parse import quote
 import httpx
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, net, repo, settings_store
+from . import config, net, proxy_pool, repo, settings_store
 from .numbering import normalize_query, parse_code
 from .sites import _JD_BASE, _JD_HEADERS, _parse_rating
 
@@ -114,11 +114,15 @@ def format_code(code_key: str) -> str:
     return key
 
 
-async def _get(url: str) -> str:
-    """带节奏的一次请求；403/429 抛 Blocked，其它错误也往上抛给调用方计数。"""
+async def _get(url: str, *, proxy: str | None = None, slot: str | None = None) -> str:
+    """带节奏的一次请求；403/429 抛 Blocked，其它错误也往上抛给调用方计数。
+
+    ``proxy`` 非空就走代理槽位（同一条链路上的列表页请求不受影响）。
+    """
     try:
         raw, _ctype, _final = await net.get(
-            url, delay=_delay(), headers=dict(_JD_HEADERS), timeout=TIMEOUT
+            url, delay=_delay(), headers=dict(_JD_HEADERS), timeout=TIMEOUT,
+            proxy=proxy, slot=slot,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response is not None and exc.response.status_code in (403, 429):
@@ -147,11 +151,11 @@ def _same_code(expected: str, found: str) -> bool:
     return normalize_query(expected) == normalize_query(found)
 
 
-async def _search_urls(code_key: str) -> list[str]:
+async def _search_urls(code_key: str, *, proxy: str | None = None, slot: str | None = None) -> list[str]:
     """搜索结果里「标题确实以这个番号开头」的详情页链接。"""
     query = quote(format_code(code_key) or code_key)
     try:
-        html = await _get(f"{_JD_BASE}/search?q={query}&f=all")
+        html = await _get(f"{_JD_BASE}/search?q={query}&f=all", proxy=proxy, slot=slot)
     except Blocked as exc:
         raise Blocked(str(exc), search=True) from exc
     tree = HTMLParser(html)
@@ -171,7 +175,28 @@ async def _search_urls(code_key: str) -> list[str]:
     return out
 
 
-async def fetch_one(code_key: str, url: str | None = None) -> dict[str, Any]:
+async def fetch_one(code_key: str, url: str | None = None, *,
+                     proxy: str | None = None, slot: str | None = None,
+                     retries: int = 3) -> dict[str, Any]:
+    """带换节点的单条抓取：被 403/429 挡住就换一个出口再试，最多 retries 次。"""
+    last: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            return await _fetch_once(code_key, url, proxy=proxy, slot=slot)
+        except Blocked as exc:
+            last = exc
+            # 搜索被限流：换出口也没用（同一个 IP 刚被打过），交给上层决策
+            if exc.search or not slot:
+                raise
+            if attempt + 1 >= retries:
+                raise
+            node = await proxy_pool.on_block(slot, code=403)
+            logger.info("换出口重试 %s（第 %d 次）：%s", code_key, attempt + 1, node or "无可用节点")
+    raise last if last else RuntimeError("fetch failed")
+
+
+async def _fetch_once(code_key: str, url: str | None = None, *,
+                      proxy: str | None = None, slot: str | None = None) -> dict[str, Any]:
     """抓一个番号。``url`` 给了就直接进详情页，否则先搜索换链接。
 
     返回 ``{"code_key", "status", "score", "votes", "url", "error"}``，
@@ -180,7 +205,7 @@ async def fetch_one(code_key: str, url: str | None = None) -> dict[str, Any]:
     tried: list[str] = []
     candidates = [url] if url else []
     if not candidates:
-        candidates = await _search_urls(code_key)
+        candidates = await _search_urls(code_key, proxy=proxy, slot=slot)
         if not candidates:
             repo.set_rating(code_key, None, 0, status="missing", error="搜索没有匹配结果")
             return {"code_key": code_key, "status": "missing", "score": None,
@@ -190,7 +215,7 @@ async def fetch_one(code_key: str, url: str | None = None) -> dict[str, Any]:
     for candidate in candidates[:MAX_CANDIDATES]:
         tried.append(candidate)
         try:
-            html = await _get(candidate)
+            html = await _get(candidate, proxy=proxy, slot=slot)
         except Blocked:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -262,29 +287,61 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
         return result
 
     hits = int(_setting("rating.backoff_hits", 0) or 0)
-    for row in rows:
+
+    # 代理池开着就多路并发：一个槽位就是一个独立出口 IP，被挡掉一条不连累其它条。
+    # 关着就退回单路直连，行为和 22a 完全一致。
+    lanes: list[tuple[str | None, str | None]] = [(None, None)]
+    if proxy_pool.enabled():
+        free = [row for row in proxy_pool.snapshot() if row["url"] and row["cooldown"] == 0]
+        width = min(proxy_pool.parallel(), len(free))
+        if width > 1:
+            lanes = [(free[i]["slot"], free[i]["url"]) for i in range(width)]
+    result["lanes"] = len(lanes)
+    queue = [(row, lanes[i % len(lanes)]) for i, row in enumerate(rows)]
+
+    async def one(item: tuple[dict, tuple[str | None, str | None]]) -> tuple[str, Any, str]:
+        row, (slot, proxy) = item
         code_key = row["code_key"]
         try:
-            one = await fetch_one(code_key, row.get("url"))
+            data = await fetch_one(code_key, row.get("url"), proxy=proxy, slot=slot,
+                                   retries=3 if slot else 1)
+            return ("ok", data, code_key)
         except Blocked as exc:
-            if exc.search and known:
-                # 搜索被限流，但手上还有「不用搜索」的番号：跳过这条接着抓，
-                # 既不清退避也不记 error（下次还能再搜）。
-                result["search_blocked"] = True
-                continue
-            result["blocked"] = True
-            result["reason"] = "搜索被限流" if exc.search else "被限流"
-            _set_backoff(hits + 1)
-            break
+            return ("blocked", exc, code_key)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("rating fetch failed %s: %s", code_key, exc)
-            repo.set_rating(code_key, None, 0, status="error", error=str(exc))
-            result["error"] += 1
+            return ("error", exc, code_key)
+
+    stop = False
+    width = len(lanes)
+    for start in range(0, len(queue), width):
+        if stop:
+            break
+        chunk = queue[start:start + width]
+        outcomes = await asyncio.gather(*(one(item) for item in chunk))
+        for kind, payload, code_key in outcomes:
+            if kind == "blocked":
+                exc = payload
+                if exc.search and known:
+                    # 搜索被限流，但手上还有「不用搜索」的番号：跳过这条接着抓，
+                    # 既不清退避也不记 error（下次还能再搜）。
+                    result["search_blocked"] = True
+                    continue
+                result["blocked"] = True
+                result["reason"] = "搜索被限流" if exc.search else "被限流"
+                _set_backoff(hits + 1)
+                stop = True
+                break
+            if kind == "error":
+                logger.warning("rating fetch failed %s: %s", code_key, payload)
+                repo.set_rating(code_key, None, 0, status="error", error=str(payload)[:200])
+                result["error"] += 1
+                result["tried"] += 1
+                continue
+            hits = 0
             result["tried"] += 1
-            continue
-        hits = 0
-        result["tried"] += 1
-        result[one["status"]] = result.get(one["status"], 0) + 1
+            result[payload["status"]] = result.get(payload["status"], 0) + 1
+        if stop:
+            break
         if _budget_left() <= 0:
             result["reason"] = "今日预算已用完"
             break

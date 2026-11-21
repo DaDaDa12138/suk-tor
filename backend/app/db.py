@@ -221,6 +221,29 @@ CREATE TABLE IF NOT EXISTS ingest_skips (
     UNIQUE(code_key, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_skips_time ON ingest_skips(seen_at DESC);
+
+-- 自带代理池：一个槽位 = 内核里的一条 HTTP 监听 = 一个出口 IP。
+-- 被封（403/429）就换节点并冷却，成功后清零。节点维度的失败单独记，避免反复撞死节点。
+CREATE TABLE IF NOT EXISTS proxy_slot (
+    slot           TEXT PRIMARY KEY,
+    port           INTEGER,
+    node           TEXT,
+    ip             TEXT,
+    ok_at          INTEGER,
+    fails          INTEGER NOT NULL DEFAULT 0,
+    cooldown_until INTEGER NOT NULL DEFAULT 0,
+    last_code      INTEGER,
+    last_ms        INTEGER,
+    note           TEXT
+);
+CREATE TABLE IF NOT EXISTS proxy_node (
+    node           TEXT PRIMARY KEY,
+    fails          INTEGER NOT NULL DEFAULT 0,
+    cooldown_until INTEGER NOT NULL DEFAULT 0,
+    ip             TEXT,
+    ok_at          INTEGER,
+    note           TEXT
+);
 """
 
 # v2：标题与中文译名一起进索引，搜「巨乳」和搜 SSIS-858 都能命中。
@@ -278,6 +301,22 @@ DEFAULTS: dict[str, Any] = {
     "rating.backoff_hits": 0,
     "rating.used_day": 0,
     "rating.used_today": 0,
+    # 自带代理池：设置页贴一条 Clash 订阅，项目自己拉起 mihomo 内核，
+    # 展开成 N 个本地 HTTP 槽位（127.0.0.1:17901..），按域名白名单分流抓取。
+    "net.proxy_enabled": False,
+    "net.sub_url": "",
+    "net.sub_hours": 6,
+    "net.node_filter": "",
+    "net.slots": 8,
+    "net.proxy_hosts": "javdb.com,jdbstatic.com",
+    "net.proxy_parallel": 4,
+    "net.proxy_cooldown_sec": 1800,
+    "net.rotate_on_block": True,
+    "net.rotate_per_min": 20,
+    "net.extra_proxies": "",
+    "net.core_secret": "",
+    "net.core_port": 19090,
+    "net.slot_port_base": 17901,
     "feed.url": config.DEFAULT_RSS,
     "feed.interval_sec": 600,
     "feed.max_items": 300,

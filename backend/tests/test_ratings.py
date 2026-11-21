@@ -174,10 +174,10 @@ def test_format_code_for_search(clean):
 def test_backfill_writes_rating_from_search(clean, monkeypatch):
     repo.upsert_items([_item("REAL906", "a" * 40)])
 
-    async def fake_search(code_key):
+    async def fake_search(code_key, **_kwargs):
         return ["https://javdb.com/v/real906"]
 
-    async def fake_get(url):
+    async def fake_get(url, **_kwargs):
         assert url == "https://javdb.com/v/real906"
         return _detail_html("REAL-906", "4.7分, 由88人評價")
 
@@ -199,10 +199,10 @@ def test_backfill_skips_wrong_code(clean, monkeypatch):
     """搜索结果第一条经常是合集：番号对不上就不能把它的分数安上去。"""
     repo.upsert_items([_item("REAL906", "a" * 40)])
 
-    async def fake_search(code_key):
+    async def fake_search(code_key, **_kwargs):
         return ["https://javdb.com/v/wrong"]
 
-    async def fake_get(url):
+    async def fake_get(url, **_kwargs):
         return _detail_html("OTHER-111", "4.9分, 由10人評價")
 
     monkeypatch.setattr(ratings, "_search_urls", fake_search)
@@ -218,10 +218,10 @@ def test_backfill_marks_login_page_without_retry(clean, monkeypatch):
     """无码 / FC2 的详情页匿名叫 302 到 /login：整页没有 panel-block，记成 login 不再重试。"""
     repo.upsert_items([_item("REAL906", "a" * 40)])
 
-    async def fake_search(code_key):
+    async def fake_search(code_key, **_kwargs):
         return ["https://javdb.com/v/needslogin"]
 
-    async def fake_get(url):
+    async def fake_get(url, **_kwargs):
         return "<html><head><title>登入 | JavDB</title></head><body><form></form></body></html>"
 
     monkeypatch.setattr(ratings, "_search_urls", fake_search)
@@ -242,10 +242,10 @@ def test_search_block_does_not_stop_known_url_rows(clean, monkeypatch):
         _item("BBB222", "b" * 40, view_url="https://javdb.com/v/known2"),
         _item("CCC333", "c" * 40),
     ])
-    async def fake_search(code_key):
+    async def fake_search(code_key, **_kwargs):
         raise ratings.Blocked("403", search=True)
 
-    async def fake_get(url):
+    async def fake_get(url, **_kwargs):
         return _detail_html("AAA-111", "4.4, by 143 users")
 
     monkeypatch.setattr(ratings, "_search_urls", fake_search)
@@ -262,10 +262,10 @@ def test_search_block_does_not_stop_known_url_rows(clean, monkeypatch):
 def test_backfill_sets_backoff_when_blocked(clean, monkeypatch):
     repo.upsert_items([_item("REAL906", "a" * 40)])
 
-    async def fake_search(code_key):
+    async def fake_search(code_key, **_kwargs):
         return ["https://javdb.com/v/real906"]
 
-    async def fake_get(url):
+    async def fake_get(url, **_kwargs):
         raise ratings.Blocked("403")
 
     monkeypatch.setattr(ratings, "_search_urls", fake_search)

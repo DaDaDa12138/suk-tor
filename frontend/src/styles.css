@@ -2677,3 +2677,15 @@ section.panel {
 }
 .rating-chip b { color: #ffd479; font-variant-numeric: tabular-nums; }
 .rating-chip i { font-style: normal; font-size: 10.5px; color: var(--muted); }
+
+/* 代理池面板 */
+.rating-form label.grow{flex:1 1 260px;min-width:220px}
+.rating-form label.grow input{width:100%;min-width:0}
+.net-table{width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 8px}
+.net-table th{text-align:left;font-weight:600;color:var(--muted);border-bottom:1px solid var(--line);padding:4px 6px}
+.net-table td{padding:4px 6px;border-bottom:1px solid rgba(255,255,255,.04);vertical-align:top}
+.net-table td.ellipsis{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.net-log{margin-top:6px}
+.net-log pre{max-height:220px;overflow:auto;background:rgba(0,0,0,.28);border-radius:8px;padding:8px 10px;
+  font-size:11.5px;line-height:1.5;color:#b9c3cf;white-space:pre-wrap;word-break:break-all}
+.net-log summary{cursor:pointer}

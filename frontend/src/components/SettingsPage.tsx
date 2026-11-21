@@ -10,6 +10,7 @@ import { SourcesPanel } from "../settings/panels/SourcesPanel";
 import { DownloadedCodesPanel } from "../settings/panels/DownloadedCodesPanel";
 import { DuplicatesPanel } from "../settings/panels/DuplicatesPanel";
 import { JavdbPanel } from "../settings/panels/JavdbPanel";
+import { NetworkPanel } from "../settings/panels/NetworkPanel";
 import { RatingPanel } from "../settings/panels/RatingPanel";
 import { TranslatePanel } from "../settings/panels/TranslatePanel";
 import { SecurityPanel } from "../settings/panels/SecurityPanel";
@@ -151,6 +152,7 @@ export function SettingsPage({
       <JavdbPanel toast={toast} />
 
       <RatingPanel toast={toast} />
+      <NetworkPanel toast={toast} />
 
       <TranslatePanel toast={toast} />
 
