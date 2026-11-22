@@ -96,6 +96,7 @@ def _state() -> dict[str, Any]:
             "sweep_auto": settings_store.get("net.sweep_auto", True),
             "sweep_url": settings_store.get("net.sweep_url", ""),
             "block_after_fails": settings_store.get("net.block_after_fails", 1),
+            "unblock_hours": settings_store.get("net.unblock_hours", 12),
         },
         "log": proxycore.log_tail(20),
     }

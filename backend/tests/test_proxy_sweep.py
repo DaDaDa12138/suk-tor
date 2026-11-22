@@ -249,3 +249,46 @@ def test_force_triggers_kernel_recheck(monkeypatch):
     result = asyncio.run(run())
     assert result["refreshing"] is True
     assert called == ["https://javdb.com/robots.txt"]
+
+
+def test_stale_blocked_nodes_get_a_second_chance(monkeypatch):
+    """拉黑太久的节点要能复检：javdb 封 IP 是临时的，只拉黑不回收等于黑名单只增不减。"""
+    _kernel(monkeypatch, {"a": 100, "b": 100, "c": 100})
+    now = int(time.time())
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO proxy_node(node, fails, blocked, blocked_at, blocked_reason, tested_at) "
+            "VALUES('b', 3, 1, ?, '测活无响应', ?)",
+            (now - 13 * 3600, now - 13 * 3600),
+        )
+        conn.execute(
+            "INSERT INTO proxy_node(node, fails, blocked, blocked_at, blocked_reason, tested_at) "
+            "VALUES('c', 3, 1, ?, '测活无响应', ?)",
+            (now - 60, now - 60),
+        )
+    settings_store.set_many({"net.unblock_hours": 12, "net.sweep_limit": 10})
+    out = asyncio.run(proxy_pool.sweep(limit=10, force=False))
+    assert out["ok"] is True
+    # a 是新节点、b 过期该复检、c 刚拉黑不碰
+    assert out["tested"] == 2
+    assert out["blocked"] == 1
+    with db.session() as conn:
+        rows = {r["node"]: dict(r) for r in conn.execute("SELECT node, blocked FROM proxy_node")}
+    assert rows["b"]["blocked"] == 0
+    assert rows["c"]["blocked"] == 1
+
+
+def test_freshly_blocked_nodes_stay_out_of_the_queue(monkeypatch):
+    """`net.unblock_hours` 调大时，刚拉黑的节点不该被立刻拉回来。"""
+    _kernel(monkeypatch, {"a": 100, "b": 100})
+    now = int(time.time())
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO proxy_node(node, fails, blocked, blocked_at, blocked_reason, tested_at) "
+            "VALUES('b', 3, 1, ?, '测活无响应', ?)",
+            (now - 3600, now - 3600),
+        )
+    settings_store.set_many({"net.unblock_hours": 24, "net.sweep_limit": 10})
+    out = asyncio.run(proxy_pool.sweep(limit=10, force=False))
+    assert out["tested"] == 1
+    assert out["blocked"] == 1

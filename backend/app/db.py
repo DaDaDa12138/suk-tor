@@ -333,6 +333,7 @@ DEFAULTS: dict[str, Any] = {
     "net.sweep_url": "https://javdb.com/robots.txt",
     "net.block_after_fails": 1,
     "net.last_sweep": 0,
+    "net.unblock_hours": 12,
     "feed.url": config.DEFAULT_RSS,
     "feed.interval_sec": 600,
     "feed.max_items": 300,

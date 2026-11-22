@@ -48,6 +48,7 @@ EDITABLE: dict[str, type] = {
     "net.sweep_auto": bool,
     "net.sweep_url": str,
     "net.block_after_fails": int,
+    "net.unblock_hours": int,
     "rating.enabled": bool,
     "rating.interval_sec": int,
     "rating.batch": int,
@@ -242,6 +243,11 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 1)
         if value < 1 or value > 10:
             raise HTTPException(status_code=400, detail="连续失败几次才拉黑应在 1..10")
+        return value
+    if key == "net.unblock_hours":
+        value = int(value or 12)
+        if value < 1 or value > 720:
+            raise HTTPException(status_code=400, detail="拉黑多久后复检应在 1..720 小时")
         return value
     if key == "net.sweep_url":
         url = str(value or "").strip()

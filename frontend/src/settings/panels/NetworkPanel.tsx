@@ -326,6 +326,17 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
               />
               小时
             </label>
+            <label>
+              拉黑后多久复检
+              <input
+                type="number"
+                min={1}
+                max={720}
+                defaultValue={settings.unblock_hours}
+                onBlur={(event) => saveNumbers({ "net.unblock_hours": Number(event.target.value) })}
+              />
+              小时
+            </label>
             <label className="check">
               <input
                 type="checkbox"

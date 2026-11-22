@@ -512,6 +512,17 @@ async def sweep(limit: int | None = None, *, max_delay: int | None = None,
     limit = max(1, min(3000, int(limit or _int_setting("net.sweep_limit", 150, 1, 2000))))
     pending = [name for name in history if not int((rows.get(name) or {}).get("blocked") or 0)]
     pending.sort(key=lambda name: int((rows.get(name) or {}).get("tested_at") or 0))
+    # 拉黑太久的节点拉回来复检：javdb 封 IP 是临时的，节点本身常常还是好的，
+    # 只拉黑不复检等于黑名单只增不减。排在队尾，名额够才轮到。
+    stale_before = int(time.time()) - _int_setting("net.unblock_hours", 12, 1, 720) * 3600
+    retry = [
+        name
+        for name in history
+        if int((rows.get(name) or {}).get("blocked") or 0)
+        and int((rows.get(name) or {}).get("blocked_at") or 0) < stale_before
+    ]
+    retry.sort(key=lambda name: int((rows.get(name) or {}).get("blocked_at") or 0))
+    pending.extend(retry)
     batch = pending[:limit]
     if not batch:
         result.update({"ok": True, "reason": "没有可测的节点（全在拉黑名单里）"})
