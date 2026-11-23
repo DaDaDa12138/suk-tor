@@ -396,3 +396,24 @@ docker exec suk sh -c 'curl -s -X POST -H "content-type: application/json" \
 - **解封**：面板每行有「解封」，底部「全部解封」清空整张表；SQL 也行——
   `UPDATE proxy_node SET blocked=0, fails=0, blocked_reason=NULL, blocked_at=0`；
 - 黑名单在 `proxy_node` 表里，跟着 `/data/suk.db` 一起备份，容器重建不会丢。
+
+### 12.2 运维排查的两个坑（2026-11-23 起）
+
+- **镜像里没有 `ps`**（debian-slim 没装 procps），所以 `docker exec suk ps aux` 输出是空的，
+  容易误判「后台脚本没在跑」。用 `/proc` 扫：
+
+  ```bash
+  docker exec suk sh -c 'for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline 2>/dev/null);
+    case "$c" in *backfill_ratings*) echo "$p: $c";; esac; done'
+  ```
+
+- **后台补抓要包一层循环**。`docker exec -d suk python …/backfill_ratings.py` 会跑一轮就退出
+  （被限流时退出更快），要让它连着跑得自己套 `while`：
+
+  ```bash
+  docker exec -d suk sh -c 'cd /app && export PYTHONPATH=/app/backend;
+    while true; do python /app/scripts/backfill_ratings.py --limit 300 --delay 1300 --batch 8 \
+      >> /data/logs/backfill.log 2>&1; sleep 300; done'
+  ```
+
+  注意别同时起两份——两个循环会抢同一份「每 IP 两次」的搜索额度，反而更慢。
