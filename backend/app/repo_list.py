@@ -1,0 +1,353 @@
+"""种子列表查询（list_torrents）。
+
+从 repo.py 拆出来：这一个函数 330 行、占原文件四分之一，而它和「写种子」「抓封面」
+「番号台账」都不共享状态。搬走后 repo.py 只剩真正需要集中管理的写路径。
+
+慢查询计时留在 repo.py 的包装层（这里只暴露 LAST_MS），因为计数器是 repo 的模块级
+变量，metrics 与测试都直接读它。
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any
+
+from . import db
+from .numbering import parse_code
+
+# 只要在 qBittorrent 里存在过就算「下过」，包括后来被删掉的（removed）。
+# 与 repo.DONE_STATUSES 同源，改动要两边一起。
+DONE_STATUSES = ("added", "exists", "completed", "removed")
+_STATUS_SQL = "(" + ", ".join("'" + name + "'" for name in DONE_STATUSES) + ")"
+
+# 上一次查询耗时（毫秒），由 repo.list_torrents 的包装层读取
+LAST_MS = 0.0
+
+
+def list_torrents(
+    *,
+    page: int = 1,
+    limit: int = 48,
+    query: str = "",
+    sort: str = "date",
+    category: str = "",
+    min_seeders: int = 0,
+    cover: str = "any",
+    min_size: int = 0,
+    max_size: int = 0,
+    code: str = "",
+    source_id: int = 0,
+    filter_id: str = "",
+    days: int = 0,
+    tag: str = "",
+    maker: str = "",
+    lang: str = "",
+    hide_downloaded: bool = False,
+    hide_viewed: bool = False,
+    include_downloaded: bool = False,
+    code_source_id: int = 0,
+    all_versions: bool = False,
+    min_year: int = 0,
+    cursor: str = "",
+    hide_before: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    where: list[str] = []
+    # 番号站要按「站点视图」筛：番号先被 nyaa 收录也一样要出现在 JavDB 这个源里，
+    # 否则用户点开 JavDB 只看到「第一次入库时正好来自 JavDB」的那一小撮。
+    join = ""
+    join_params: list[Any] = []
+    if code_source_id:
+        join = " LEFT JOIN site_codes sc ON sc.code_key = t.code_key AND sc.source_id = ?"
+        join_params.append(code_source_id)
+    # 观众评分按番号 JOIN 进来（1:1，不影响下面的折叠窗口函数，也不改 total 口径）。
+    # 没有 code_key 的行（素人 / 无码散图）天然 JOIN 不上，也就没有评分，符合预期。
+    join += " LEFT JOIN code_ratings cr ON cr.code_key = t.code_key"
+    params: list[Any] = []
+    if query:
+        from .numbering import normalize_query
+
+        like = f"%{query}%"
+        # 用户可能把番号连写（fc2ppv5004007）或带分隔符（FC2-PPV-5004007），两种都要能命中
+        code_key = normalize_query(query)
+        key_like = f"%{code_key}%" if code_key else "\u0000"
+        stripped = query.strip()
+        if db.FTS_ENABLED and len(stripped) >= 3:
+            # 走 trigram 索引做子串匹配。注意不能写成
+            #   rowid IN (...) OR infohash LIKE '%x%' OR code_key LIKE '%x%'
+            # —— LIKE 那两个分支用不上索引，会把整表扫一遍，FTS 反而更慢。
+            # 所以这里每个分支都必须能走索引：FTS 索引 / 主键等值 / code_key 范围。
+            phrase = '"' + stripped.replace('"', '""') + '"'
+            branches = ["t.rowid IN (SELECT rowid FROM torrents_fts WHERE torrents_fts MATCH ?)"]
+            params.append(phrase)
+            if re.fullmatch(r"[0-9a-fA-F]{40}", stripped):
+                branches.append("infohash = ?")
+                params.append(stripped.lower())
+            if code_key:
+                branches.append("(t.code_key >= ? AND t.code_key < ?)")
+                params += [code_key, code_key + "\uffff"]
+            where.append("(" + " OR ".join(branches) + ")")
+        else:
+            # 短查询（<3 字，如「巨乳」）走不了 trigram，用 LIKE 兜底；译文也要能搜到
+            where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ?)")
+            params += [like, like, like, key_like]
+    if filter_id == "2":
+        # Trusted only：站点只给可信发布者的条目
+        where.append("trusted = 1")
+    elif filter_id == "1":
+        # No remakes：排除重制版（列表页/ RSS 的 nyaa:remake）
+        where.append("COALESCE(remake, 0) = 0")
+    if category:
+        # 站点视图里分类要用来源自己的口径（JavDB 有碼/無碼），不是种子原始来源的 nyaa 分类
+        col = "COALESCE(sc.category_id, t.category_id)" if code_source_id else "category_id"
+        # 父分类（`2_0`）在站点里不会出现在条目的 categoryId 上，按前缀匹配整棵子树
+        if category.endswith("_0"):
+            where.append(f"{col} LIKE ?")
+            params.append(category.split("_")[0] + "_%")
+        else:
+            where.append(f"{col} = ?")
+            params.append(category)
+    if min_seeders > 0:
+        where.append("seeders >= ?")
+        params.append(min_seeders)
+    if min_size > 0:
+        where.append("size_bytes >= ?")
+        params.append(min_size)
+    if max_size > 0:
+        where.append("size_bytes <= ?")
+        params.append(max_size)
+    if tag:
+        # tags 存成 |高清|字幕|，用两侧竖线保证是整词匹配（否则「巨」会命中「巨乳」）
+        where.append("tags LIKE ?")
+        params.append(f"%|{tag}|%")
+    if maker:
+        where.append("maker = ?")
+        params.append(maker)
+    if code:
+        where.append("t.code_key = ?")
+        params.append(code)
+    if code_source_id:
+        # 站点视图只显示「这个源自己抓到的种子」：番号出现在站点列表里、但当初是别的源
+        # 入库的（nyaa 先发过），要等本源的详情页抓回来再出现——否则 JavDB 分类里会
+        # 冒出 nyaa 的标题和做种数，看起来像抓串了源
+        # 一个种子可以同时出现在多个源里（JavDB 的「最新」和「榜单/标签页」大量重叠），
+        # 归属看 source_items 映射，而不是 torrents.source_id（那只是「第一个见到它的源」）
+        where.append(
+            "EXISTS(SELECT 1 FROM source_items si WHERE si.infohash = t.infohash AND si.source_id = ?)"
+        )
+        params.append(code_source_id)
+
+    elif source_id:
+        where.append(
+            "EXISTS(SELECT 1 FROM source_items si WHERE si.infohash = t.infohash AND si.source_id = ?)"
+        )
+        params.append(source_id)
+    if min_year:
+        # 只要这年（含）以后发售的片：JavDB 的「最新」里混着被补种的老片
+        import time as _time
+
+        where.append("t.published_at >= ?")
+        params.append(int(_time.mktime((min_year, 1, 1, 0, 0, 0, 0, 0, -1))))
+
+    if days > 0:
+        # 「最近 N 天」按「我们什么时候第一次见到它」算：JavDB 会新收录十几年前的老片，
+        # 用发行日期算的话这些刚入库的条目会被判成「很久以前」而筛掉。
+        # nyaa 的「时间」就是发布/回溯到的日期；番号站（kind != nyaa）用收录时间，
+        # 否则 JavDB 新收录的老片会被「最近 24 小时」筛掉。
+        where.append(
+            """(CASE WHEN COALESCE((SELECT s.kind FROM sources s WHERE s.id = t.source_id), '')
+                          = 'nyaa' THEN t.published_at
+                     ELSE COALESCE(t.first_seen, t.published_at) END) >= ?"""
+        )
+        params.append(int(time.time()) - days * 86400)
+    if lang == "zh":
+        where.append("title_zh IS NOT NULL AND title_zh != ''")
+    if hide_viewed:
+        where.append("viewed_at IS NULL")
+    if not include_downloaded:
+        # 台账里的番号默认整条不显示（blocked=1 才算；用户解除后 blocked=0 就放出来）。
+        # 没有番号的种子继续用 download_log 的 infohash 判定，避免误伤。
+        where.append(
+            """NOT EXISTS (SELECT 1 FROM downloaded_codes dc
+                            WHERE dc.blocked = 1 AND dc.code_key = t.code_key
+                              AND dc.last_at < ?)
+                AND (t.code_key IS NOT NULL
+                     OR NOT EXISTS (SELECT 1 FROM download_log d
+                                     WHERE d.infohash = t.infohash AND d.status IN """
+            + _STATUS_SQL
+            + """))"""
+        )
+        # hide_before = 打开这一页的时间：只隐藏「上次刷新之前」就下载过的番号。
+        # 滚动过程中刚点的下载继续显示（带绿色「已添加」），下次刷新页面才消失——
+        # 既符合直觉，也不会因为列表突然变短让后面的页错位。
+        params.append(hide_before or 2**31 - 1)
+    elif hide_downloaded:
+        # 兼容老链接 ?hide=1：只按「自己这个种子下过」挡，不看番号
+        where.append(
+            f"""NOT EXISTS (SELECT 1 FROM download_log d
+                            WHERE d.infohash = t.infohash AND d.status IN {_STATUS_SQL})"""
+        )
+    if cover == "yes":
+        where.append("cover_status = 'ok'")
+    elif cover == "no":
+        where.append("cover_status <> 'ok'")
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+
+    # 排序键 + 游标：无限滚动不能用 OFFSET——抓取一插新种子，整页就往下错位，
+    # 下一页会把上一页末尾的条目再发一遍（用户看到的就是「滚动时又出现一遍」）。
+    # 这里把排序用的列显式选出来（_k1/_k2/_rid），翻页时按「上一页最后一条」做
+    # 字典序比较，插入/删除都不会让后面的页错位。
+    if sort == "added":
+        if code_source_id:
+            keys = [
+                ("COALESCE(sc.site_rank_at, t.site_rank_at, t.first_seen, t.published_at)", "desc"),
+                ("COALESCE(sc.site_rank, t.site_rank, 1000000)", "asc"),
+                ("t.rowid", "asc"),
+            ]
+        else:
+            keys = [
+                ("t.sort_added", "desc"),
+                ("COALESCE(t.site_rank, 1000000)", "asc"),
+                ("t.rowid", "asc"),
+            ]
+    elif sort == "seeders":
+        keys = [("t.seeders", "desc"), ("t.published_at", "desc"), ("t.rowid", "desc")]
+    elif sort == "leechers":
+        keys = [("t.leechers", "desc"), ("t.published_at", "desc"), ("t.rowid", "desc")]
+    elif sort == "size":
+        keys = [("t.size_bytes", "desc"), ("t.rowid", "desc")]
+    elif sort == "rating":
+        # COALESCE(-1)：没有评分的排最后，别让 NULL 钻到前面；同分看人数，
+        # 4.5/3000 人 比 4.5/3 人 更可信
+        keys = [
+            ("COALESCE(cr.score, -1)", "desc"),
+            ("COALESCE(cr.votes, 0)", "desc"),
+            ("t.rowid", "desc"),
+        ]
+    else:
+        keys = [("t.published_at", "desc"), ("t.rowid", "desc")]
+    dirs = [d for _e, d in keys]
+    while len(keys) < 3:
+        keys.append(("t.rowid", dirs[-1]))
+        dirs.append(dirs[-1])
+    order = ", ".join(
+        f"x._{name} {d.upper()}" for name, d in zip(("k1", "k2", "rid"), dirs)
+    )
+    key_cols = (
+        f", {keys[0][0]} AS _k1, {keys[1][0]} AS _k2, t.rowid AS _rid"
+    )
+
+    cursor_where = ""
+    cursor_params: list[Any] = []
+    if cursor:
+        try:
+            vals = [int(v) for v in json.loads(cursor)]
+            if len(vals) != 3:
+                raise ValueError
+        except (ValueError, TypeError, json.JSONDecodeError):
+            vals = []
+        if vals:
+            names = ("_k1", "_k2", "_rid")
+            parts = []
+            for i in range(3):
+                eq = [f"x.{names[j]} = ?" for j in range(i)]
+                op = "<" if dirs[i] == "desc" else ">"
+                parts.append("(" + " AND ".join(eq + [f"x.{names[i]} {op} ?"]) + ")")
+            cursor_where = " AND (" + " OR ".join(parts) + ")"
+            cursor_params = []
+            for i in range(3):
+                cursor_params.extend(vals[:i] + [vals[i]])
+
+    offset = max(0, (page - 1) * limit)
+    site_cols = ""
+    if code_source_id:
+        site_cols = """,
+                       sc.category_id AS site_category_id,
+                       sc.category_name AS site_category_name,
+                       sc.site_rank AS _sc_rank,
+                       sc.site_rank_at AS _sc_rank_at,
+                       sc.release_at AS site_release_at"""
+
+    # 同一个番号常有 4K / 中字 / 720p 好几个种子（不同来源各发一遍）。默认按番号
+    # 折叠成一张卡：留做种最多的那条，其余在详情弹窗的「版本」里。不折叠的话，
+    # 同一部片会在相邻几页反复出现，翻页时看着像「上一页又回来了」。
+    # 折叠必须在过滤之后的集合里做，否则「≥5GB」这类筛选会把整部片一起筛掉
+    # （做种最多的那条是大体积、但被别的过滤条件挡掉时尤其明显）。
+    # 折叠成一张卡：同番号只留做种最多的一条。
+    #
+    # 快路径：查询没有任何「行级条件」时，直接用物化好的 is_primary（写入期由
+    # db.rebuild_primary / _refresh_primary 维护）。首页默认视图就是这条路，
+    # 1.4 万行从 1.0 秒降到 0.2 秒。
+    #
+    # 慢路径：一旦带了体积/做种/标签/关键词/封面/已读这类行级条件，折叠就必须
+    # 发生在**过滤之后**——否则「≥10GB」会把代表行（做种多的那条，往往是小体积）
+    # 之外的兄弟整条筛掉，用户看到空列表。这时回退窗口函数，行为与优化前一致。
+    row_level = bool(
+        query or category or min_seeders or min_size or max_size or code
+        or tag or maker or lang or days or min_year or filter_id
+        or source_id or code_source_id
+        or (cover and cover != "any") or hide_viewed
+    )
+    fast = not all_versions and not row_level
+    rn_col = ""
+    if not fast:
+        rn_col = """,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY COALESCE(t.code_key, 'h:' || t.infohash)
+                       ORDER BY t.seeders DESC, t.size_bytes DESC, t.rowid ASC) AS _rn"""
+    rating_cols = """,
+                      cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status"""
+    src = f"SELECT t.*{site_cols}{rating_cols}{rn_col}{key_cols} FROM torrents t{join}{clause}"
+    pick = "" if all_versions else (" AND x.is_primary = 1" if fast else " AND x._rn = 1")
+
+    started = time.perf_counter()
+    with db.session() as conn:
+        if all_versions:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS c FROM ({src}) x", join_params + params
+            ).fetchone()["c"]
+        else:
+            # 折叠模式下总数 = 过滤后的番号数（没有番号的按 infohash 各算一条），
+            # 比再跑一遍窗口函数快十几倍
+            total = conn.execute(
+                f"""SELECT COUNT(*) AS c FROM (
+                        SELECT 1 FROM torrents t{join}{clause}
+                         GROUP BY COALESCE(t.code_key, 'h:' || t.infohash))""",
+                join_params + params,
+            ).fetchone()["c"]
+        rows = conn.execute(
+            f"""SELECT x.*, EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=x.infohash
+                                   AND d.status IN {_STATUS_SQL}) AS downloaded,
+                       (SELECT d.status FROM download_log d
+                         WHERE d.infohash = x.infohash
+                         ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS download_status,
+                       (SELECT d.finished_at FROM download_log d
+                         WHERE d.infohash = x.infohash AND d.finished_at IS NOT NULL
+                         ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS download_finished_at,
+                       EXISTS(SELECT 1 FROM downloaded_codes dc
+                               WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_downloaded,
+                       (SELECT COUNT(*) FROM torrents v
+                         WHERE v.code_key IS NOT NULL AND v.code_key = x.code_key) AS variants,
+                       (SELECT s.kind FROM sources s WHERE s.id = x.source_id) AS source_kind
+                FROM ({src}) x WHERE 1=1{pick}{cursor_where} ORDER BY {order} LIMIT ?{"" if cursor_where else " OFFSET ?"}""",
+            [*join_params, *params, *cursor_params, limit, *([] if cursor_where else [offset])],
+        ).fetchall()
+    if code_source_id:
+        # 站点视图：分类按来源口径显示（有碼/無碼），别把 nyaa 的「Real Life - Videos」带进来；
+        # 位次/更新也一律用本源的 site_codes——同一个种子可能先在 nyaa 入库，
+        # torrents.site_rank_at 是「nyaa 那行」的时间，拿它当「站点更新」就串味了。
+        rows = [
+            {
+                **dict(r),
+                "category_id": r["site_category_id"] or r["category_id"],
+                "category_name": r["site_category_name"] or r["category_name"],
+                "site_rank": r["_sc_rank"] if r["_sc_rank"] is not None else r["site_rank"],
+                "site_rank_at": r["_sc_rank_at"] if r["_sc_rank_at"] is not None else r["site_rank_at"],
+            }
+            for r in rows
+        ]
+    # 计时交给 repo 的包装层：慢查询计数器是模块级变量，metrics 与测试直接读它，
+    # 在这里自增会变成另一个变量。
+    global LAST_MS
+    LAST_MS = (time.perf_counter() - started) * 1000
+    return [dict(r) for r in rows], int(total)
