@@ -124,6 +124,8 @@ async def _get(url: str, *, proxy: str | None = None, slot: str | None = None) -
         raw, _ctype, _final = await net.get(
             url, delay=_delay(), headers=dict(_JD_HEADERS), timeout=TIMEOUT,
             proxy=proxy, slot=slot,
+            # 搜索绝不退回直连：本机出口早被 javdb 记过，退回去只是白挨一次 403
+            direct_fallback=False,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response is not None and exc.response.status_code in (403, 429):
@@ -188,6 +190,21 @@ async def fetch_one(code_key: str, url: str | None = None, *,
     for attempt in range(max(1, retries)):
         try:
             return await _fetch_once(code_key, url, proxy=proxy, slot=slot)
+        except (httpx.TransportError, OSError) as exc:
+            # 代理节点自己挂了：换一个节点再来，别拿同一出口硬撞
+            last = exc
+            if not slot or attempt + 1 >= retries:
+                raise
+            node = await proxy_pool.on_block(slot, code=0)
+            if node:
+                logger.info("代理不可用，换节点重试 %s（第 %d 次）：%s", code_key, attempt + 1, node)
+                continue
+            picked = proxy_pool.pick("javdb.com")
+            if not picked:
+                raise
+            slot, proxy = picked
+            logger.info("代理不可用，换槽位重试 %s（第 %d 次）：%s", code_key, attempt + 1, slot)
+            continue
         except Blocked as exc:
             last = exc
             if not slot:
@@ -229,6 +246,9 @@ async def _fetch_once(code_key: str, url: str | None = None, *,
         try:
             html = await _get(candidate, proxy=proxy, slot=slot)
         except Blocked:
+            raise
+        except (httpx.TransportError, OSError):
+            # 代理节点/链路本身出问题：这不算「这个页面抓不到」，冒泡给 fetch_one 换节点
             raise
         except Exception as exc:  # noqa: BLE001
             last_error = f"{type(exc).__name__}: {exc}"[:200]

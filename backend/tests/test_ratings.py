@@ -313,3 +313,37 @@ def test_feed_rows_carry_rating_and_sort(clean):
 def test_payload_key_still_works_with_rating(clean):
     """评分是按番号存的，跟「同一份文件」的体积桶互不影响。"""
     assert payload_key("AAA111", "a" * 40, 5 * 1024**3) == payload_key("AAA111", "b" * 40, 5 * 1024**3)
+
+
+def test_transport_error_swaps_node_instead_of_direct(clean, monkeypatch):
+    """代理节点自己挂了要换节点重试——不能退回直连，本机出口早被 javdb 记过。"""
+    import httpx
+
+    from app import proxy_pool
+
+    repo.upsert_items([_item("REAL906", "a" * 40)])
+    calls: list[str] = []
+    rotated: list[str] = []
+
+    async def fake_search(code_key, **_kwargs):
+        return ["https://javdb.com/v/real906"]
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise httpx.ConnectError("proxy down")
+        return _detail_html("REAL-906", "4.5分, 由100人評價")
+
+    async def fake_on_block(slot, code=None):
+        rotated.append(slot)
+        return "node-b"
+
+    monkeypatch.setattr(ratings, "_search_urls", fake_search)
+    monkeypatch.setattr(ratings, "_get", fake_get)
+    monkeypatch.setattr(proxy_pool, "on_block", fake_on_block)
+    settings_store.set_many({"rating.used_day": ratings._today(), "rating.used_today": 0})
+
+    row = asyncio.run(ratings.fetch_one("REAL906", proxy="http://127.0.0.1:17901", slot="suk-01"))
+    assert row["status"] == "ok"
+    assert rotated == ["suk-01"]
+    assert len(calls) == 2

@@ -97,7 +97,8 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
               headers: dict[str, str] | None = None,
               timeout: float | None = None,
               proxy: str | None = None,
-              slot: str | None = None) -> tuple[bytes, str, str]:
+              slot: str | None = None,
+              direct_fallback: bool = True) -> tuple[bytes, str, str]:
     """GET/POST with per-host throttle and an optional streaming size cap.
 
     ``concurrency`` 只放大「同时在飞」的数量，不改起跑间隔，平均速率还是
@@ -106,9 +107,10 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
     ``method`` / ``json_body`` / ``timeout`` 是给 JSON 接口用的（Knaben 的
     搜索是 POST JSON），默认值保持原来的 GET 行为不变。
 
-    ``proxy`` / ``slot``：走代理池时传入。代理本身连不上会记账并**直连重试
-    一次**（代理是加速器，不能变成单点故障）；对方站点返回 4xx 则照常抛给
-    调用方，由它决定是换节点还是退避。
+    ``proxy`` / ``slot``：走代理池时传入。代理本身连不上会记账、顺手换掉那个
+    节点；``direct_fallback`` 为真时再直连试一次（代理是加速器，不能变成单点
+    故障）。对 javdb 的搜索要传 ``False``：直连用的是本机出口，那里早被记过，
+    退回去只是多挨一次 403 并加重封禁。对方站点返回 4xx 则照常抛给调用方。
     """
     from urllib.parse import urlparse
 
@@ -155,11 +157,12 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
         if slot:
             from . import proxy_pool
 
-            proxy_pool.report(slot, ok=False)
-            # 顺手把「这个节点连不上」记到节点账上：下次排到它就去后面待着
-            for row in proxy_pool.snapshot():
-                if row["slot"] == slot and row.get("node"):
-                    proxy_pool.note_node(str(row["node"]), ok=False)
-                    break
+            # 节点本身连不上：记账并把节点换掉（换不掉时 on_block 里已经记过账了）
+            try:
+                await proxy_pool.on_block(slot, code=0)
+            except Exception:  # noqa: BLE001 - 换节点失败不该影响本次请求的走向
+                proxy_pool.report(slot, ok=False)
+        if not direct_fallback:
+            raise
         _log.warning("代理 %s 不可用（%s），本次改走直连", proxy, exc.__class__.__name__)
         return await attempt(None)
