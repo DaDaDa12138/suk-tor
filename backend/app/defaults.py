@@ -117,4 +117,12 @@ DEFAULTS: dict[str, Any] = {
     "javdb.cookie_enc": "",
     "javdb.cookie_at": "0",
     "javdb.banned_at": "0",
+
+    # ---- 运行时状态键（不是用户配置，但列在这里，`settings_store.get_all()`
+    #      才有完整的键集合；否则运维查库时会以为这些值来路不明）
+    "db.last_maintenance": 0,
+    "qbit.applied_max_active": "",
+    "qbit.applied_global_limit": "",
+    "qbit.orig_max_active": "",
+    "qbit.orig_global_limit": "",
 }
