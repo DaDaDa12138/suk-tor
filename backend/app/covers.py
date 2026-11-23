@@ -9,7 +9,7 @@ import shutil
 import time
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 from PIL import Image
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
@@ -200,7 +200,9 @@ _host_blocked_until: dict[str, float] = {}
 
 
 def _host_of(url: str) -> str:
-    return (urlparse(url).hostname or "").lower()
+    # 有些图床地址是百分号编码的（%73%31%35...），不还原的话熔断器按编码串记账，
+    # 日志里也认不出是哪个站。
+    return unquote(urlparse(url).hostname or "").lower()
 
 
 def host_blocked(url: str) -> bool:

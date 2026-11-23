@@ -254,7 +254,8 @@ async def backfill(source: dict[str, Any], target: int | None = None) -> dict[st
                 net.get(page_url, delay=3.0), timeout=config.HTTP_TIMEOUT * 2 + 10
             )
         except Exception as exc:  # noqa: BLE001 - 单页失败不废掉整次回溯
-            logger.warning("backfill %s page %d failed: %s", source.get("name"), pages, exc)
+            logger.warning("backfill %s page %d failed: %s", source.get("name"), pages,
+                           str(exc) or type(exc).__name__)
             break
         items = parse_listing(body.decode("utf-8", errors="replace"))
         if not items:
@@ -429,10 +430,13 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
                 "skipped": skipped, "hashes": new_hashes}
     except Exception as exc:  # noqa: BLE001 - reported through feed_state
-        logger.warning("feed %s failed: %s", name, exc)
-        repo.save_feed_state(url, error=str(exc)[:300], count=0)
-        sources.mark_run(source.get("id"), count=0, error=str(exc)[:300])
-        return {"source": name, "ok": False, "error": str(exc), "items": 0, "new": 0, "hashes": []}
+        # httpx 的超时/连接类异常 str() 是空的，日志会变成「failed: 」查不出是哪一步，
+        # 所以没有消息时退回类名。
+        detail = str(exc) or type(exc).__name__
+        logger.warning("feed %s failed: %s", name, detail)
+        repo.save_feed_state(url, error=detail[:300], count=0)
+        sources.mark_run(source.get("id"), count=0, error=detail[:300])
+        return {"source": name, "ok": False, "error": detail, "items": 0, "new": 0, "hashes": []}
 
 
 def _javdb_interval() -> int:

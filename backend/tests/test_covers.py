@@ -183,3 +183,10 @@ def test_rescan_requeues_stranded_pending_items():
     assert "7" * 40 in covers._queued
     # 第二次扫描不应该重复入队
     assert asyncio.run(covers.rescan_once()) == 0
+
+
+def test_host_of_decodes_percent_encoded_host():
+    """图床地址有时是百分号编码的，熔断器要按真实域名记账，否则日志里认不出是谁。"""
+    assert covers._host_of("https://s315.gifyu.com/x.jpg") == "s315.gifyu.com"
+    assert covers._host_of("https://%73%33%31%35.gifyu.com/x.jpg") == "s315.gifyu.com"
+    assert covers._host_of("") == ""
