@@ -28,6 +28,8 @@ EDITABLE: dict[str, type] = {
     "db.retain_days": int,
     "db.backup_keep": int,
     "db.backup_hours": int,
+    "db.backup_media": int,
+    "db.backup_max_mb": int,
     "net.proxy_enabled": bool,
     "net.sub_url": str,
     "net.sub_hours": int,
@@ -170,6 +172,16 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 0)
         if value < 0 or value > 720:
             raise HTTPException(status_code=400, detail="备份间隔应在 0..720 小时（0 = 关闭自动备份）")
+        return value
+    if key == "db.backup_media":
+        value = int(value or 0)
+        if value not in (0, 1):
+            raise HTTPException(status_code=400, detail="「备份含封面」只能是 0 或 1")
+        return value
+    if key == "db.backup_max_mb":
+        value = int(value or 0)
+        if value < 0 or value > 200000:
+            raise HTTPException(status_code=400, detail="备份总量上限应在 0..200000 MB（0 = 不限）")
         return value
     if key == "net.sub_url":
         url = str(value or "").strip()

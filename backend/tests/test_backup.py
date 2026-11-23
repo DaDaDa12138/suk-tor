@@ -40,7 +40,7 @@ def _seed(tmp: Path) -> None:
 
 def test_backup_roundtrip(tmp_path: Path):
     _seed(tmp_path)
-    result = backup.run(out_dir=tmp_path / "backups", keep=3, data_dir=tmp_path)
+    result = backup.run(out_dir=tmp_path / "backups", keep=3, data_dir=tmp_path, media=True)
     assert result["ok"] and Path(result["path"]).exists()
     info = backup.verify(result["path"])
     assert info["torrents"] == 1 and info["covers"] == 0

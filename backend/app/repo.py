@@ -11,6 +11,8 @@ from . import db
 from .numbering import normalize_query, parse_code, payload_key as make_payload_key
 # 这几条查询搬到了 repo_payload.py，这里再导出一次：`repo.versions(...)` 之类的
 # 调用点（api/feed.py、covers.py、translate_worker.py、测试）一行都不用改。
+# 折叠物化的重算入口挂在 db 上（迁移和后台循环共用同一份 SQL）
+from .db import rebuild_primary  # noqa: E402,F401  （再导出：feed/maintenance 直接 repo.rebuild_primary）
 from .repo_payload import (  # noqa: E402  （放在这里是为了让 import 顺序与旧文件一致）
     duplicate_codes,
     duplicate_summary,
@@ -71,6 +73,41 @@ def _samples_blob(value: Any) -> str | None:
         return None
 
 
+def _refresh_primary(conn, keys: Iterable[str]) -> None:
+    """只重算这几个番号的「留哪一条」，供 upsert 后立刻生效。
+
+    全表重算 1.4 万行要 150ms，放在每个源入库后跑会拖慢轮询；
+    而一批新条目通常只涉及几十个番号，按 key 过滤基本是毫秒级。
+    """
+    keys = [k for k in dict.fromkeys(keys) if k]
+    if not keys:
+        return
+    marks = ",".join("?" * len(keys))
+    conn.execute(f"UPDATE torrents SET is_primary = 0 WHERE primary_key IN ({marks})", keys)
+    conn.execute(
+        f"""UPDATE torrents SET is_primary = 1 WHERE rowid IN (
+                SELECT rowid FROM (
+                    SELECT rowid, ROW_NUMBER() OVER (
+                        PARTITION BY primary_key
+                        ORDER BY seeders DESC, size_bytes DESC, rowid) AS rn
+                      FROM torrents WHERE primary_key IN ({marks}))
+                 WHERE rn = 1)""",
+        keys,
+    )
+
+
+def _sort_added(item: dict[str, Any], now: int) -> int:
+    """「最新入库」的排序键：站点位次时间 > 首次见到 > 发布时刻。
+
+    与 db._migrate 里的 COALESCE(site_rank_at, first_seen, published_at) 等价，
+    改成真实列是为了能建索引（表达式排序 1.9 秒，索引后 0.0 秒）。
+    """
+    rank_at = item.get("site_rank_at")
+    if not rank_at and item.get("site_rank") is not None:
+        rank_at = now
+    return int(rank_at or now or item.get("published_at") or 0)
+
+
 def upsert_items(
     items: Iterable[dict[str, Any]], source_id: int | None = None
 ) -> list[str]:
@@ -92,8 +129,9 @@ def upsert_items(
                         infohash, title, view_url, torrent_url, magnet, category_id, category_name,
                         code, code_key, size_bytes, seeders, leechers, completed, published_at,
                         trusted, remake, first_seen, last_seen, source_id, desc_text, tags, maker, samples,
-                        title_src_hash, title_zh_status, site_rank, site_rank_at, payload_key)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        title_src_hash, title_zh_status, site_rank, site_rank_at, payload_key,
+                        primary_key, sort_added)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         item["infohash"], item["title"], item["view_url"], item.get("torrent_url"),
                         item.get("magnet"), item.get("category_id"), item.get("category_name"),
@@ -106,6 +144,8 @@ def upsert_items(
                         thash, "pending",
                         item.get("site_rank"), item.get("site_rank_at") or (now if item.get("site_rank") is not None else None),
                         make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
+                        item.get("code_key") or code_key or f"h:{item['infohash']}",
+                        _sort_added(item, now),
                     ),
                 )
             else:
@@ -128,7 +168,9 @@ def upsert_items(
                            title_zh_attempts=CASE WHEN COALESCE(title_src_hash,'')=?
                                THEN COALESCE(title_zh_attempts,0) ELSE 0 END,
                            title_src_hash=?,
-                           payload_key=COALESCE(?, payload_key)
+                           payload_key=COALESCE(?, payload_key),
+                           primary_key=COALESCE(?, primary_key),
+                           sort_added=COALESCE(?, sort_added)
                        WHERE infohash=?""",
                     (
                         item["title"], item.get("seeders", 0), item.get("leechers", 0),
@@ -141,9 +183,17 @@ def upsert_items(
                         source_id,
                         thash, thash, thash, thash,
                         make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
+                        code_key or item.get("code_key") or f"h:{item['infohash']}",
+                        _sort_added(item, now),
                         item["infohash"],
                     ),
                 )
+        # 折叠物化：本批涉及的番号重算「留哪一条」。全表重算 150ms，
+        # 这里只碰本批的几十个 key，毫秒级，入库后首页立刻正确。
+        _refresh_primary(
+            conn,
+            [(parse_code(it["title"]) or (None, None))[1] or f"h:{it['infohash']}" for it in items],
+        )
     if source_id:
         # 多对多：同一个种子被「最新 / 榜单 / 标签页」都抓到时要能同时出现在各自源里
         with db.session() as conn:
@@ -422,7 +472,7 @@ def list_torrents(
             ]
         else:
             keys = [
-                ("COALESCE(t.site_rank_at, t.first_seen, t.published_at)", "desc"),
+                ("t.sort_added", "desc"),
                 ("COALESCE(t.site_rank, 1000000)", "asc"),
                 ("t.rowid", "asc"),
             ]
@@ -489,14 +539,32 @@ def list_torrents(
     # 同一部片会在相邻几页反复出现，翻页时看着像「上一页又回来了」。
     # 折叠必须在过滤之后的集合里做，否则「≥5GB」这类筛选会把整部片一起筛掉
     # （做种最多的那条是大体积、但被别的过滤条件挡掉时尤其明显）。
-    rn_col = "" if all_versions else """,
+    # 折叠成一张卡：同番号只留做种最多的一条。
+    #
+    # 快路径：查询没有任何「行级条件」时，直接用物化好的 is_primary（写入期由
+    # db.rebuild_primary / _refresh_primary 维护）。首页默认视图就是这条路，
+    # 1.4 万行从 1.0 秒降到 0.2 秒。
+    #
+    # 慢路径：一旦带了体积/做种/标签/关键词/封面/已读这类行级条件，折叠就必须
+    # 发生在**过滤之后**——否则「≥10GB」会把代表行（做种多的那条，往往是小体积）
+    # 之外的兄弟整条筛掉，用户看到空列表。这时回退窗口函数，行为与优化前一致。
+    row_level = bool(
+        query or category or min_seeders or min_size or max_size or code
+        or tag or maker or lang or days or min_year or filter_id
+        or source_id or code_source_id
+        or (cover and cover != "any") or hide_viewed
+    )
+    fast = not all_versions and not row_level
+    rn_col = ""
+    if not fast:
+        rn_col = """,
                    ROW_NUMBER() OVER (
                        PARTITION BY COALESCE(t.code_key, 'h:' || t.infohash)
                        ORDER BY t.seeders DESC, t.size_bytes DESC, t.rowid ASC) AS _rn"""
     rating_cols = """,
                       cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status"""
     src = f"SELECT t.*{site_cols}{rating_cols}{rn_col}{key_cols} FROM torrents t{join}{clause}"
-    pick = "" if all_versions else " AND x._rn = 1"
+    pick = "" if all_versions else (" AND x.is_primary = 1" if fast else " AND x._rn = 1")
 
     global SLOW_QUERIES
     started = time.perf_counter()

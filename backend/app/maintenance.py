@@ -158,6 +158,13 @@ def run(retain_days: int | None = None, *, vacuum: bool = True,
             conn.executemany(
                 "DELETE FROM torrents WHERE infohash = ?", [(h,) for h, _ in targets]
             )
+        # 删掉的可能是某个番号唯一的行，也可能是「代表行」。如果不重算，
+        # 同组剩下的兄弟 is_primary 还是 0，这个番号就会从列表里整条消失。
+        if targets:
+            try:
+                db.rebuild_primary()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("rebuild_primary after cleanup failed: %s", exc)
 
     vacuumed = False
     if vacuum and not dry_run:
@@ -242,6 +249,8 @@ def backup_list(limit: int = 20) -> dict[str, Any]:
                 "name": path.name,
                 "bytes": stat.st_size,
                 "at": int(stat.st_mtime),
+                # 大于 200MB 的包一定带了封面（纯库 + 密钥只有几十 MB）
+                "media": stat.st_size > 200 * 1024 * 1024,
             })
     entries = entries[-limit:]
     total = sum(e["bytes"] for e in entries)
@@ -253,14 +262,29 @@ def backup_list(limit: int = 20) -> dict[str, Any]:
         "keep": int(settings_store.get("db.backup_keep") or 0),
         "hours": int(settings_store.get("db.backup_hours") or 0),
         "last_backup": int(settings_store.get("db.last_backup") or 0) or None,
+        "media": bool(int(settings_store.get("db.backup_media") or 0)),
+        "max_mb": int(settings_store.get("db.backup_max_mb") or 0),
+        "media_count": sum(1 for e in entries if e["media"]),
     }
 
 
-def run_backup(keep: int | None = None) -> dict[str, Any]:
-    """立刻打一份备份（手动触发和定时任务共用）。"""
+def run_backup(keep: int | None = None, media: bool | None = None) -> dict[str, Any]:
+    """立刻打一份备份（手动触发和定时任务共用）。
+
+    默认只打库 + 密钥（约 74MB）。封面/画廊一共 600MB+，占数据的九成，
+    而它们能从 cover_url 重抓（covers.process 幂等），所以默认不进备份。
+    要整机迁移时手动传 media=True 打全量。
+    """
     global LAST_BACKUP
-    keep = int(settings_store.get("db.backup_keep") or 7) if keep is None else int(keep)
-    result = backup.run(out_dir=backup_dir(), keep=keep)
+    if keep is None:
+        keep = int(settings_store.get("db.backup_keep") or 7)
+    else:
+        keep = int(keep)
+    if media is None:
+        media = bool(int(settings_store.get("db.backup_media") or 0))
+    max_mb = int(settings_store.get("db.backup_max_mb") or 0)
+    result = backup.run(out_dir=backup_dir(), keep=keep, media=bool(media),
+                        max_bytes=max_mb * 1024 * 1024)
     LAST_BACKUP = result
     settings_store.set_many({"db.last_backup": int(time.time())})
     return result

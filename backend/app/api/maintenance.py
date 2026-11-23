@@ -34,8 +34,12 @@ async def list_backups() -> dict[str, Any]:
 async def create_backup(body: dict[str, Any] | None = None) -> dict[str, Any]:
     body = body or {}
     keep = body.get("keep")
+    media = body.get("media")
     try:
-        return maintenance.run_backup(None if keep is None else int(keep))
+        return maintenance.run_backup(
+            None if keep is None else int(keep),
+            None if media is None else bool(media),
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:

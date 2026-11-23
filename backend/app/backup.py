@@ -29,7 +29,8 @@ def _snapshot_db(src: Path, dst: Path) -> None:
         source.close()
 
 
-def run(out_dir: str | Path | None = None, keep: int = 7, data_dir: str | Path | None = None) -> dict[str, Any]:
+def run(out_dir: str | Path | None = None, keep: int = 7, data_dir: str | Path | None = None,
+        media: bool = False, max_bytes: int = 0) -> dict[str, Any]:
     data = Path(data_dir) if data_dir else config.DATA_DIR
     out = Path(out_dir) if out_dir else data / "backups"
     out.mkdir(parents=True, exist_ok=True)
@@ -49,17 +50,31 @@ def run(out_dir: str | Path | None = None, keep: int = 7, data_dir: str | Path |
             secret = data / "secret.key"
             if secret.exists():
                 tar.add(secret, arcname="secret.key")
-            for name in ("covers", "gallery"):
-                folder = data / name
-                if folder.is_dir():
-                    tar.add(folder, arcname=name)
+            # 封面/画廊默认不进备份：623MB 的图占了整套数据的九成，而它们本来就能
+            # 从 cover_url 重抓（covers.process 幂等）。留个开关给「迁移整机」用。
+            if media:
+                for name in ("covers", "gallery"):
+                    folder = data / name
+                    if folder.is_dir():
+                        tar.add(folder, arcname=name)
 
-    # 只保留最近 keep 份，按文件名里的时间戳排序（格式固定，字典序=时间序）
+    # 只保留最近 keep 份，按文件名里的时间戳排序（格式固定，字典序=时间序）。
+    # 另外叠一条「总量上限」：哪天有人开了 media=true 打全量包，不至于把盘吃满。
     removed = 0
+    kept = sorted(out.glob("suk-*.tar.gz"))
     if keep > 0:
-        olds = sorted(out.glob("suk-*.tar.gz"))[:-keep]
-        for old in olds:
+        for old in kept[:-keep]:
             old.unlink(missing_ok=True)
+            removed += 1
+        kept = kept[-keep:]
+    if max_bytes > 0:
+        total = sum(f.stat().st_size for f in kept if f.exists())
+        for old in list(kept):
+            if total <= max_bytes or old == archive:
+                break
+            size = old.stat().st_size if old.exists() else 0
+            old.unlink(missing_ok=True)
+            total -= size
             removed += 1
 
     result = {
@@ -67,6 +82,7 @@ def run(out_dir: str | Path | None = None, keep: int = 7, data_dir: str | Path |
         "path": str(archive),
         "bytes": archive.stat().st_size,
         "removed": removed,
+        "media": bool(media),
     }
     logger.info("backup: %s (%.1f MB), pruned %d", archive, archive.stat().st_size / 1e6, removed)
     return result

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .. import categories, feed, repo, sources
+from .. import categories, db, feed, repo, sources
 
 router = APIRouter()
 
@@ -93,7 +94,32 @@ async def fetch_category(payload: FetchRequest) -> dict[str, Any]:
     return {"ok": True, "created": created, "source_id": existing["id"], **result}
 
 
+# 分面要跑三组带子查询的 GROUP BY（实测 700ms），但它的输入只有两样：
+# 「过滤条件」和「已下载台账」。首页每次刷新都会调它（切源、切分类都要重算），
+# 所以按 (source_id, 台账版本) 缓存 30 秒，台账一动立刻失效。
+_FACET_TTL = 30.0
+_facet_cache: dict[tuple, tuple[float, dict[str, object]]] = {}
+
+
+def _codes_stamp() -> tuple[int, int, int]:
+    """台账版本：条数 + 被挡条数 + 最后变动时间。写台账时这三样必然变一样。"""
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(blocked), 0) AS b,"
+            " COALESCE(MAX(last_at), 0) AS t FROM downloaded_codes"
+        ).fetchone()
+    return int(row["n"]), int(row["b"]), int(row["t"])
+
+
 @router.get("/api/javdb/facets")
 def javdb_facets(source_id: int = 0) -> dict[str, object]:
     """JavDB 条目的本地分面：有码/无码、标签（高清、字幕、巨乳…）、片商。"""
-    return repo.facet_counts("javdb", source_id)
+    key = (source_id, _codes_stamp())
+    now = time.monotonic()
+    hit = _facet_cache.get(key)
+    if hit and now - hit[0] < _FACET_TTL:
+        return hit[1]
+    data = repo.facet_counts("javdb", source_id)
+    _facet_cache.clear()  # 只留最新一份，别让旧 key 越攒越多
+    _facet_cache[key] = (now, data)
+    return data

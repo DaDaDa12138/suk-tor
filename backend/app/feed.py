@@ -497,6 +497,12 @@ async def refresh_all() -> dict[str, Any]:
                 await rules.apply_new(new_hashes)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("auto-download rules failed: %s", exc)
+        # 折叠物化：seeders 每轮刷新都会变，「同番号留哪一条」会漂移，这里重算一次。
+        # 1.4 万行约 150ms，十分钟一轮，不挡请求路径（首页只读 is_primary）。
+        try:
+            repo.rebuild_primary()
+        except Exception as exc:  # noqa: BLE001 - 重算失败不能影响轮询
+            logger.warning("rebuild_primary failed: %s", exc)
         return {"ok": all(r["ok"] for r in results) if results else False,
                 "results": results, "new": len(new_hashes), "backfill": backfills}
 

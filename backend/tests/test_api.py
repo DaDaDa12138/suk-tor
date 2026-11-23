@@ -422,6 +422,10 @@ def test_javdb_source_shows_only_its_own_torrents():
         with db.session() as conn:
             conn.execute("DELETE FROM site_codes")
             conn.execute("DELETE FROM torrents WHERE infohash=?", ("f" * 40,))
+        # f 做种比 c 多，折叠时抢到了 SIRO5715 的代表位；删掉它必须重算，
+        # 否则 c 的 is_primary 永远停在 0，后面的用例就看不到它了。
+        repo.rebuild_primary()
+        with db.session() as conn:
             conn.execute(
                 "UPDATE torrents SET site_rank=NULL, site_rank_at=NULL WHERE infohash=?",
                 ("c" * 40,),

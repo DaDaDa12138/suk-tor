@@ -292,6 +292,9 @@ DEFAULTS: dict[str, Any] = {
     # 每天自动打包一份数据库+封面+图集，保留最近 N 份（0 = 关掉自动备份）
     "db.backup_keep": 7,
     "db.backup_hours": 24,
+    # 封面/画廊默认不进备份（占九成体积、可重抓）；backup_max_mb=0 表示只按份数保留
+    "db.backup_media": 0,
+    "db.backup_max_mb": 2000,
     "db.last_backup": 0,
     # JavDB 观众评分：抓取节奏压得很慢（搜索端点实测连打几次就 403）。
     # daily_budget 是「每天最多发几个请求」，0 = 只靠抓详情页时顺带存，不主动补。
@@ -474,6 +477,40 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE torrents ADD COLUMN payload_key TEXT")
     # 同一份文件的去重键（番号 + 体积桶），见 numbering.payload_key
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_payload ON torrents(payload_key)")
+
+    # 「折叠成一张卡」的物化：同番号只留做种最多的一条，其余留给详情弹窗的「版本」。
+    # 原来靠窗口函数在查询期算，13907 行每次翻页都要整体排序 → 首屏 1 秒。
+    # 改成写入期维护（feed 每轮刷新后 rebuild_primary），查询直接 is_primary=1。
+    if "is_primary" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 1")
+    if "primary_key" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN primary_key TEXT")
+    # 「最新入库」的排序键：COALESCE(site_rank_at, first_seen, published_at)。
+    # 表达式没法走索引，改成真实列，由 upsert / touch_site_ranks 维护。
+    if "sort_added" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN sort_added INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_primary ON torrents(is_primary, published_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_primary_seen ON torrents(is_primary, first_seen DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_added ON torrents(sort_added DESC)")
+    # sort_added / primary_key 必须与来源列永远一致：别处（脚本、SQL 手改、测试）
+    # 直接 UPDATE site_rank_at / code_key 时也要跟着变，否则排序和折叠会悄悄错位。
+    # 触发器只在被监视的列出现时才跑，内部那条 UPDATE 不碰它们，不会递归。
+    conn.executescript("""
+        CREATE TRIGGER IF NOT EXISTS trg_torrents_sort_added
+        AFTER UPDATE OF site_rank_at, first_seen, published_at ON torrents
+        BEGIN
+            UPDATE torrents
+               SET sort_added = COALESCE(NEW.site_rank_at, NEW.first_seen, NEW.published_at)
+             WHERE infohash = NEW.infohash;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_torrents_primary_key
+        AFTER UPDATE OF code_key ON torrents
+        BEGIN
+            UPDATE torrents
+               SET primary_key = COALESCE(NEW.code_key, 'h:' || NEW.infohash)
+             WHERE infohash = NEW.infohash;
+        END;
+    """)
     if "samples" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN samples TEXT")
     if "meta_at" not in cols:
@@ -726,8 +763,46 @@ def _migrate(conn: sqlite3.Connection) -> None:
             ("migration.payload_key_v1", "1", int(time.time())),
         )
 
+    # 折叠物化的一次性回填（之后由 feed 每轮 rebuild_primary 维护）
+    if not conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.is_primary_v1'"
+    ).fetchone():
+        conn.execute(
+            "UPDATE torrents SET primary_key = COALESCE(code_key, 'h:' || infohash),"
+            " sort_added = COALESCE(site_rank_at, first_seen, published_at)"
+        )
+        _rebuild_primary(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.is_primary_v1", "1", int(time.time())),
+        )
+
     # 早期版本建过一张空的分词表 t_fts，代码从来不读它，白占 schema。
     conn.execute("DROP TABLE IF EXISTS t_fts")
+
+
+def _rebuild_primary(conn) -> int:
+    """重算「每个番号留哪一条」。返回被标记为主行的条数。
+
+    seeders 每轮刷新都会变，代表行会漂移，所以 feed 每轮结束都要跑一次；
+    全表 UPDATE 在 1.4 万行上约 150ms，放在后台循环里不挡请求。
+    """
+    conn.execute("UPDATE torrents SET is_primary = 0")
+    cur = conn.execute(
+        """UPDATE torrents SET is_primary = 1 WHERE rowid IN (
+               SELECT rowid FROM (
+                   SELECT rowid, ROW_NUMBER() OVER (
+                       PARTITION BY COALESCE(primary_key, 'h:' || infohash)
+                       ORDER BY seeders DESC, size_bytes DESC, rowid) AS rn
+                     FROM torrents)
+                WHERE rn = 1)"""
+    )
+    return cur.rowcount
+
+
+def rebuild_primary() -> int:
+    with session() as conn:
+        return _rebuild_primary(conn)
 
 
 def init_db() -> None:

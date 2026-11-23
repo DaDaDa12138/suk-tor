@@ -335,8 +335,8 @@ suk/
 | POST | `/api/ratings/backfill` | 立刻补一批；body `{limit}`，受每日预算与全局退避约束，被限流回 `blocked: true` + 理由 |
 | POST | `/api/ratings/{code_key}` | 现取一个番号（详情弹窗「现在取分」）；`?url=` 可给已知详情页；被限流 429，搜不到 404 |
 | DELETE | `/api/ratings/{code_key}` | 忘掉一条记录，让它重新排队（配好 JavDB 账号后，把 `login` 状态的条目这样重置） |
-| GET | `/api/backup` | 备份列表（文件名、大小、时间）与配置（保留份数 `db.backup_keep`、间隔小时 `db.backup_hours`、上次备份时间与结果） |
-| POST | `/api/backup` | 立刻打一个备份包；body 可带 `{keep}` 覆盖保留份数 |
+| GET | `/api/backup` | 备份列表（文件名、大小、时间、是否含封面）与配置（保留份数 `db.backup_keep`、间隔小时 `db.backup_hours`、总量上限 `db.backup_max_mb`、上次备份时间与结果） |
+| POST | `/api/backup` | 立刻打一个备份包；body 可带 `{keep}` 覆盖保留份数、`{media:true}` 连封面一起打（默认只备份数据库，见 7.67 ⑦） |
 | POST | `/api/backup/verify` | 校验归档：body `{name}`，只接受备份目录里的文件名，返回解包后的 torrents/covers 条数 |
 | GET | `/api/torrents/{infohash}` | 单条（含详情缓存） |
 | POST | `/api/torrents/{infohash}/refresh` | 强制重抓详情页 |
@@ -1314,7 +1314,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 327 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 331 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -2563,3 +2563,143 @@ async def client(proxy: str | None = None) -> httpx.AsyncClient:
    搜索机会，等 403 再换等于白扔请求——但实测连续两批全挂：主动换出来的节点大多没验证过，
    反而把好节点换掉了。回退（22o）之后回到「只在 403/429 时才换」，单批成功率重新回到
    13~15/24。这类改动只能靠实测，不能靠推理。
+
+### 7.67 首屏 1 秒变 46 毫秒：把「折叠」从查询期搬到写入期
+
+**① 慢在哪**
+
+「同番号只留一张卡」这个折叠，原来是查询期用窗口函数算的：
+
+```sql
+SELECT * FROM (
+  SELECT t.*, ROW_NUMBER() OVER (
+      PARTITION BY COALESCE(t.code_key, 'h:' || t.infohash)
+      ORDER BY t.seeders DESC, t.size_bytes DESC, t.rowid) AS _rn
+    FROM torrents t WHERE ...) x
+WHERE x._rn = 1 ORDER BY x.published_at DESC LIMIT 48
+```
+
+`ROW_NUMBER()` 要先把**整个过滤集**按番号分区并排序，再丢掉 99.6%，只为了那 48 行。
+1.4 万行时这一步 42 毫秒，而 SQLite 每页还要再算一遍 `COUNT(*)`——首屏 1.01 秒里有
+0.9 秒花在这里。`sort=added` 更糟，排序键是 `COALESCE(site_rank_at, first_seen, published_at)`
+表达式，索引一律吃不到，1.88 秒。
+
+**② 三列物化，三个索引**
+
+折叠结果只跟「哪些行、各自多少做种」有关，跟用户怎么翻页无关——那就写进表里：
+
+| 列 | 含义 | 谁维护 |
+| --- | --- | --- |
+| `is_primary` | 这一行是不是所在番号的代表卡 | `upsert_items` 后按 key 局部重算；feed 每轮 `rebuild_primary()` 全量校准 |
+| `primary_key` | 分组键，`code_key`，没有番号时 `h:<infohash>` | 同上 |
+| `sort_added` | 「最新入库」的真实值 `COALESCE(site_rank_at, first_seen, published_at)` | 同上 |
+
+配合三个索引，查询退化成一次索引等值扫描：
+
+```sql
+CREATE INDEX idx_torrents_primary      ON torrents(is_primary, published_at DESC);
+CREATE INDEX idx_torrents_primary_seen ON torrents(is_primary, first_seen DESC);
+CREATE INDEX idx_torrents_added        ON torrents(sort_added DESC);
+```
+
+**③ 快慢双路径（关键取舍）**
+
+一开始想「既然物化了，就永远用它」，结果测试立刻炸了两条：`?min_size=10GB` 返回空列表。
+
+原因是折叠的**时机**变了。原来折叠发生在过滤**之后**：筛出 ≥10GB 的 3 条，其中正好有一条属于
+`FC25004007`，它就是这组的代表。物化是**全表**选代表——那组选中的是做种最多的小体积版本，
+被 `min_size` 筛掉之后，`is_primary=1` 的那条不在结果里，整组消失。
+
+所以现在按「查询有没有行级条件」分两条路：
+
+```python
+row_level = bool(query or category or min_seeders or min_size or max_size or code
+                 or tag or maker or lang or days or min_year or filter_id
+                 or source_id or code_source_id
+                 or (cover and cover != "any") or hide_viewed)
+fast = not all_versions and not row_level
+pick = " AND x.is_primary = 1" if fast else " AND x._rn = 1"
+```
+
+首页（无筛选）走快路径 46 毫秒；一旦带上体积/做种/标签/关键词/已读这类条件就回退窗口函数，
+行为和优化前一模一样。取舍很清楚：**最常见的请求快 20 倍，少见的请求保持原样**。
+
+**④ 触发器兜住「别处直接 UPDATE」**
+
+`sort_added` 和 `primary_key` 是派生列，只要来源列变了就得跟着变。产品代码里只有
+`upsert_items` 一处在写，但脚本、SQL 手改、测试都会绕过它——绕过一次排序就悄悄错位，
+而且不会报错，只会「怎么翻页顺序不对」。
+
+```sql
+CREATE TRIGGER trg_torrents_sort_added
+AFTER UPDATE OF site_rank_at, first_seen, published_at ON torrents
+BEGIN UPDATE torrents SET sort_added = COALESCE(NEW.site_rank_at, NEW.first_seen, NEW.published_at)
+ WHERE infohash = NEW.infohash; END;
+```
+
+只在被监视的列出现时才跑，内部那条 `UPDATE` 不碰它们，不会递归。加上触发器之后
+`test_added_sort_follows_site_rank` 那种「直接 UPDATE site_rank_at」的用例自动就对了。
+
+**⑤ 一个真 bug：删行之后代表卡会消失**
+
+`maintenance.run()` 的保留期清理会 `DELETE FROM torrents`。如果删掉的正好是某组的代表行，
+同组剩下的兄弟 `is_primary` 还是 0——这个番号就**整条从列表里消失了**，而且没有任何报错。
+本地 5521 行里就有一条 `orphan`（`is_primary=0` 且组内没有代表）。
+
+修法是在删除之后重算：
+
+```python
+if targets:
+    db.rebuild_primary()
+```
+
+`rebuild_primary()` 全表 1.4 万行约 150 毫秒，只在真有删除时跑，可以接受。同时把
+`orphan` 计数加进一致性检查——它应该永远是 0。
+
+**⑥ facets 缓存 30 秒**
+
+`/api/javdb/facets` 每次要 join `site_codes` 统计 29 个分类的数量，0.70 秒。这东西在同一屏里
+被请求两次（首屏 + 切换源），且 30 秒内不会变。按 `(source_id, 台账指纹)` 缓存：
+
+```python
+def _codes_stamp() -> tuple[int, int, int]:
+    """番号台账一旦变化（新增、解除、时间戳更新）就换 key，缓存自然失效。"""
+    SELECT COUNT(*), COALESCE(SUM(blocked), 0), COALESCE(MAX(last_at), 0) FROM downloaded_codes
+```
+
+首次 85 毫秒、命中 6 毫秒。
+
+**⑦ 备份瘦身：2.1G 变 21M**
+
+原来每次备份把 `covers/`（623M、1.3 万张图）整个打进包，三个包就是 2.1G，占了磁盘 3/4。
+但封面是**可再生的**——真出事时列表能立刻用，图慢慢重抓就行。改成默认只备份数据库：
+
+```python
+backup.run(..., media=False)   # 只打 suk.db + meta.json
+```
+
+需要带图时在面板勾「备份含封面」，或 `POST /api/backup {"media": true}`。保留策略也从
+「只按个数」改成「个数 + 总量上限」双闸（`db.backup_keep` / `db.backup_max_mb`），
+避免有人一天点十次把盘塞满。
+
+**⑧ 实测**
+
+远端 13 936 行（折叠后 10 469 个番号，`orphan` 0）：
+
+| 接口 | 优化前 | 优化后 |
+| --- | --- | --- |
+| `GET /api/feed?limit=48` | 1.01 s | **46 ms** |
+| `GET /api/feed?limit=48&page=2` | 1.18 s | **42 ms** |
+| `sort=added` | 1.88 s | **83 ms** |
+| `sort=rating` | 1.29 s | **102 ms** |
+| `all_versions=1` | 0.89 s | 0.59 s |
+| `min_size=2G`（慢路径） | — | 149 ms |
+| `GET /api/javdb/facets` 首次 | 0.70 s | **85 ms** |
+| 同上，缓存命中 | 0.70 s | **6 ms** |
+| `data/backups` | 2.1 G | **21 M** |
+| `data` 总量 | 2.9 G | **813 M** |
+
+本地 5 521 行：默认 7.9 ms、`sort=added` 13.7 ms、`all_versions` 94.6 ms、`min_size=2G` 32.4 ms
+（本地库小，窗口函数本来也不慢，收益主要体现在远端）。
+
+`all_versions=1` 没做折叠，仍是全表扫——列表页不需要它变快，真需要再单独加路径。

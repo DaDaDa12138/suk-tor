@@ -5,7 +5,7 @@
 | 项 | 值 |
 | --- | --- |
 | 主机 | `203.0.113.10`，SSH 端口 `22`，Debian 13 / x86_64 / Docker 26.1.5 |
-| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-22h`） |
+| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-24a`） |
 | 容器 | `suk`，只监听 `127.0.0.1:18787`，不直接暴露公网 |
 | 数据 | 宿主机 `/opt/suk/data`（bind mount 到容器 `/data`） |
 | 反代 | 1Panel 的 OpenResty 容器（`1Panel-openresty`），配置在 `/opt/1panel/www/conf.d/suk.example.com.conf` |
@@ -417,3 +417,57 @@ docker exec suk sh -c 'curl -s -X POST -H "content-type: application/json" \
   ```
 
   注意别同时起两份——两个循环会抢同一份「每 IP 两次」的搜索额度，反而更慢。
+
+### 12.3 备份策略（2026-11-24a 起默认不带封面）
+
+远端磁盘上最占地方的一项从来不是数据库（74 MB），而是 `data/backups`：
+
+```
+-rw-r--r-- 733374152  suk-20261120-235821.tar.gz
+-rw-r--r-- 729341285  suk-20261122-000803.tar.gz
+-rw-r--r-- 762108963  suk-20261123-002022.tar.gz     ← 2.1 G，三个包
+```
+
+每个包都把 `covers/`（623 M、1.3 万张 webp）整个塞进去。封面是可再生的——真出事时列表
+立刻能用，图慢慢重抓就行——所以 2026-11-24a 起默认只备份数据库：
+
+```bash
+# 默认：只打 suk.db + meta.json，21 MB，0.8 秒
+curl -s -X POST -H "Cookie: suk_session=$CK" -H 'Content-Type: application/json' \
+     -d '{}' http://127.0.0.1:18787/api/backup
+
+# 需要带图时（面板「备份含封面」开关，或显式传 media）
+curl -s -X POST ... -d '{"media":true}' http://127.0.0.1:18787/api/backup
+```
+
+落点不变，仍是 `/opt/suk/data/backups/`，文件名 `suk-YYYYMMDD-HHMMSS.tar.gz`。
+`GET /api/backup` 每行带 `media` 字段（按 >200 MB 判定），顶层有 `media`/`max_mb`/`media_count`。
+
+三项设置：
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `db.backup_keep` | 7 | 保留几份（0 = 不自动备份） |
+| `db.backup_hours` | 24 | 每隔几小时打一次（0 = 不自动备份） |
+| `db.backup_max_mb` | 2000 | 备份目录总量上限，超了先删最老的；0 = 不限 |
+
+保留策略是**双闸**：份数超了就删，总量超了也删，取先触发的那个。这样即使有人手动连点
+几次「立刻备份」并勾上含封面，也不会把盘塞满。
+
+远端实测（2026-11-23）：
+
+```
+清理前：2.1 G（3 个包）      data 总量 2.9 G
+POST /api/backup（默认）  →  {"bytes":21091090,"media":false}   21 MB
+POST /api/backup/verify   →  {"torrents":13936,"covers":12960,"members":2}
+删掉两个旧的大包
+清理后：21 M                 data 总量 813 M      df 27G/98G
+```
+
+**注意两点**：
+
+1. `verify` 返回的 `covers` 是**数据库里记了多少张封面**（`cover_status='ok'` 的行数），
+   不是包里真有几个文件。slim 包的 `members` 只有 2（`suk.db` + `meta.json`），
+   `covers` 有 12 960 —— 这两个数字不矛盾，前者数行、后者数文件。
+2. 换镜像 tag 时如果顺手把 `/opt/suk/data` 清掉，备份就一起没了。备份目录和 `suk.db`
+   在同一个卷上，真要异地容灾得另外 `scp` 出来。
