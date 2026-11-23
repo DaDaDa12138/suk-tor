@@ -337,6 +337,8 @@ DEFAULTS: dict[str, Any] = {
     "net.block_after_fails": 1,
     "net.last_sweep": 0,
     "net.unblock_hours": 12,
+    "net.prune_hours": 24,
+    "net.last_prune": 0,
     "feed.url": config.DEFAULT_RSS,
     "feed.interval_sec": 600,
     "feed.max_items": 300,

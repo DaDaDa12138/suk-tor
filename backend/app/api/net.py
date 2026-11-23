@@ -97,6 +97,7 @@ def _state() -> dict[str, Any]:
             "sweep_url": settings_store.get("net.sweep_url", ""),
             "block_after_fails": settings_store.get("net.block_after_fails", 1),
             "unblock_hours": settings_store.get("net.unblock_hours", 12),
+            "prune_hours": settings_store.get("net.prune_hours", 24),
         },
         "log": proxycore.log_tail(20),
     }
@@ -170,6 +171,12 @@ async def post_rotate(body: SlotsBody) -> dict[str, Any]:
         out.append({"slot": row["slot"], "node": node or ""})
     proxy_pool.reset()
     return {"ok": True, "items": out, "slots": proxy_pool.snapshot()}
+
+
+@router.post("/prune")
+async def prune() -> dict:
+    """把订阅里已经没有的节点从表里删掉（护栏：订阅突然变少时不动手）。"""
+    return await proxy_pool.prune_nodes()
 
 
 @router.post("/reset")

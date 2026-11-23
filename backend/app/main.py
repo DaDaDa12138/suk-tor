@@ -32,6 +32,7 @@ from .api import duplicates as duplicates_api
 from .api import feed as feed_api
 from .api import maintenance as maintenance_api
 from .api import net as net_api
+from .api import notify as notify_api
 from .api import ratings as ratings_api
 from .api import rules as rules_api
 from .api import settings as settings_api
@@ -191,6 +192,7 @@ app.include_router(sources_api.router)
 app.include_router(maintenance_api.router)
 app.include_router(bootstrap_api.router)
 app.include_router(net_api.router)
+app.include_router(notify_api.router)
 app.include_router(ratings_api.router)
 app.include_router(translate_api.router)
 

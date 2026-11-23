@@ -533,6 +533,7 @@ export type NetStatus = {
     sweep_auto: boolean;
     sweep_url: string;
     unblock_hours: number;
+    prune_hours: number;
     block_after_fails: number;
   };
   log: string[];

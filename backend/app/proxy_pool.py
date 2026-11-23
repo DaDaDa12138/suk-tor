@@ -565,3 +565,60 @@ def sweep_due() -> bool:
         return False
     hours = _int_setting("net.sweep_hours", 2, 1, 168)
     return time.time() - _last_sweep() >= hours * 3600
+
+
+def _prune_hours() -> int:
+    # 0 是「不清理」，不能被 `value or default` 吃掉，所以不走 _int_setting
+    try:
+        hours = int(settings_store.get("net.prune_hours", 24) or 0)
+    except (TypeError, ValueError):
+        hours = 24
+    return max(0, min(720, hours))
+
+
+def _last_prune() -> int:
+    return _int_setting("net.last_prune", 0, 0, 2**31 - 1)
+
+
+async def prune_nodes() -> dict:
+    """把「已经不在订阅里」的节点从 `proxy_node` 删掉。
+
+    订阅每刷新一次都可能换掉一批节点，旧行留着会有两个后果：`_order()` 一直把它们
+    当候选（测活队列被塞满不存在的东西），黑名单里的死节点也永远躺在表里让面板越滚越长。
+
+    护栏：新订阅只回来不到原来一半的节点时不动手——那更可能是订阅临时拉挂了，
+    真删了会把攒了几天的心跳/黑名单全丢光。
+    """
+    if not await mihomo.alive():
+        return {"ok": False, "removed": 0, "reason": "内核没在跑"}
+    fresh = await mihomo.nodes()
+    if not fresh:
+        return {"ok": False, "removed": 0, "reason": "内核没返回节点"}
+    names = set(fresh)
+    with db.session() as conn:
+        old = {row["node"] for row in conn.execute("SELECT node FROM proxy_node")}
+    stale = old - names
+    if not stale:
+        settings_store.set_many({"net.last_prune": int(time.time())})
+        return {"ok": True, "removed": 0, "kept": len(names), "before": len(old)}
+    if len(names) < max(20, len(old) // 2):
+        return {
+            "ok": False,
+            "removed": 0,
+            "kept": len(names),
+            "before": len(old),
+            "reason": f"订阅只回来 {len(names)} 个节点（原来 {len(old)} 个），先不删",
+        }
+    with db.session() as conn:
+        conn.executemany("DELETE FROM proxy_node WHERE node = ?", [(name,) for name in sorted(stale)])
+    settings_store.set_many({"net.last_prune": int(time.time())})
+    log.info("清理失效节点：删 %d 个，保留 %d 个", len(stale), len(names))
+    return {"ok": True, "removed": len(stale), "kept": len(names), "before": len(old)}
+
+
+def prune_due() -> bool:
+    """后台是否该清理一轮（`net.prune_hours`，0 = 关闭）。"""
+    hours = _prune_hours()
+    if hours <= 0:
+        return False
+    return time.time() - _last_prune() >= hours * 3600

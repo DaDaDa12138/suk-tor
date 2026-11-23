@@ -150,6 +150,29 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
     }
   };
 
+  const prune = async () => {
+    setNodeBusy("prune");
+    try {
+      const out = await api.pruneNet();
+      if (!out.ok) {
+        toast("err", out.reason || "清理没做成");
+        return;
+      }
+      toast(
+        "ok",
+        out.removed
+          ? `清掉 ${out.removed} 个已经不在订阅里的节点（保留 ${out.kept} 个）`
+          : `没有失效节点（订阅里 ${out.kept} 个）`,
+      );
+      load(true);
+      loadNodes();
+    } catch (err) {
+      toast("err", (err as Error).message);
+    } finally {
+      setNodeBusy("");
+    }
+  };
+
   return (
     <section className="panel">
       <h3>代理池</h3>
@@ -337,6 +360,17 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
               />
               小时
             </label>
+            <label>
+              清理失效节点
+              <input
+                type="number"
+                min={0}
+                max={720}
+                defaultValue={settings.prune_hours}
+                onBlur={(event) => saveNumbers({ "net.prune_hours": Number(event.target.value) })}
+              />
+              小时一次（0 = 不清理）
+            </label>
             <label className="check">
               <input
                 type="checkbox"
@@ -488,6 +522,14 @@ export function NetworkPanel({ toast }: { toast: ToastFn }) {
                 disabled={nodeBusy === "all" || !nodes || nodes.stats.blocked === 0}
               >
                 {nodeBusy === "all" ? "解封中…" : "全部解封"}
+              </button>
+              <button
+                className="ghost-btn"
+                onClick={prune}
+                disabled={nodeBusy === "prune"}
+                title="把已经不在订阅里的节点从表里删掉；订阅突然变少时不会动手"
+              >
+                {nodeBusy === "prune" ? "清理中…" : "清理失效节点"}
               </button>
             </div>
           </div>

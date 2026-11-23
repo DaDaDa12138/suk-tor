@@ -2690,3 +2690,12 @@ section.panel {
 .net-log pre{max-height:220px;overflow:auto;background:rgba(0,0,0,.28);border-radius:8px;padding:8px 10px;
   font-size:11.5px;line-height:1.5;color:#b9c3cf;white-space:pre-wrap;word-break:break-all}
 .net-log summary{cursor:pointer}
+
+/* 通知面板：最近发出去的几条 */
+.notify-log {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.7;
+  opacity: 0.85;
+}

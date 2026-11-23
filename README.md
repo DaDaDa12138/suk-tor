@@ -799,6 +799,9 @@ JavDB 的无码、FC2、标签页（`/tags?c10=1`）这些分类匿名看不到�
 | --- | --- | --- |
 | GET | `/api/bootstrap` | 首屏合并：`{auth, health, settings}`，免鉴权（未登录时 settings 为空） |
 | GET | `/api/bootstrap/meta` | 种子库元数据：`{sources, presets, categories}` |
+| GET | `/api/notify` | 通知状态：通道填没填、watcher 上次检查、最近 20 条发送记录 |
+| POST | `/api/notify/test` | 发一条测试通知（不看总开关，方便「先测通再打开」） |
+| POST | `/api/net/prune` | 把已经不在订阅里的节点从 `proxy_node` 删掉（订阅骤减时不动手） |
 | GET | `/api/javdb` | 状态：用户名、Cookie 是否已存、更新时间、上次结果 |
 | POST | `/api/javdb/login` | `{username,password}` → 登录并保存，返回试了几次验证码 |
 | POST | `/api/javdb/check` | 用当前 Cookie 打开 `/uncensored`，返回条目数 |
@@ -1319,7 +1322,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 334 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 340 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -2785,3 +2788,51 @@ JavDB 视图多一个 `/api/javdb/facets`（分面随源变，不能预取），
 **没有做的**：把 `feed` 也塞进 bootstrap。列表依赖十几个筛选参数和游标分页，
 打包进去只会让「换一个分类」也重算整包元数据；而且 feed 是唯一需要等后端 SQL 的，
 它和元数据并行发出去比串在一个响应里更快。
+
+### 7.69 两个「装了但没通电」的功能：通知的总开关和节点表的垃圾
+
+C 批里有两件事不是「慢」，是「根本没生效」。
+
+**通知：面板上没有总开关。** `notify._enabled()` 第一行是
+`if not bool(settings_store.get("notify.enabled")): return False`，而 `notify.enabled`
+的默认值是 `False`，面板上只有「新片命中时通知」「下载完成时通知」两个子开关——
+总开关既没渲染也没法改。于是哪怕把 webhook 填好、两个子开关都勾上，`send()` 依然在
+第一行就返回 `{"skipped": "disabled"}`，`notify_log` 永远是 0 条。线上库确实是 0 条。
+
+修法三处：
+
+- `frontend/src/settings/types.ts` 里的 `Form.notifyOn` 本来就有（映射 `notify.enabled`），
+  只是 `NotifyPanel` 没渲染它 → 补一个「启用通知」勾选，注明「关着时下面两个勾选都不会发出去」。
+- 新增 `GET /api/notify`：返回 `{enabled, on_new, on_done, channels{webhook,telegram,bark}, ready, status, recent[]}`。
+  `channels` 只看「这一项填没填」，`ready` 是「至少填了一个」——比 `notify.enabled` 更能说明
+  「为什么没收到通知」。
+- 新增 `POST /api/notify/test`。原来的 `/api/settings/test-notify` 也能发，但那个路由要求
+  **先保存设置**；新路由和 `GET` 放在一起，面板点一下就能同时看到「发没发出去」和「记录里有没有」。
+  测试发送故意**不看总开关**——「先测通、再打开」这个顺序才走得通。
+
+面板底部现在会显示：当前填了哪几个通道、后台 watcher 上次检查时间、最近 5 条发送记录
+（`notify_log` 表，`kind/ref/channel/ok/detail/created_at`）。
+
+**节点表：`proxy_node` 只增不减。** 订阅每刷新一次都可能换掉一批节点，旧行留在表里有两个后果：
+`mihomo._order()` 一直把它们当候选（测活队列被塞满不存在的东西），黑名单里的死节点也永远躺在
+面板上。线上这张表 4 896 行，其中 1 153 行在黑名单里。
+
+新增 `proxy_pool.prune_nodes()`：
+
+```python
+fresh = set(await mihomo.nodes())          # 订阅现在有哪些节点
+stale = old - fresh                        # 表里有、订阅里没有
+if len(fresh) < max(20, len(old) // 2):    # 护栏：订阅突然变少，多半是拉挂了
+    return {"ok": False, "reason": "订阅只回来 N 个节点（原来 M 个），先不删"}
+DELETE FROM proxy_node WHERE node = ?      # 只删真正消失的
+```
+
+护栏这条是必须的：订阅偶尔会 502 一次、返回一个只有几个节点的空壳，这时候按「不在订阅里」
+无脑删，会把攒了几天的心跳、失败次数、黑名单全丢光，下一轮测活又要从零开始。
+
+触发方式两个：`POST /api/net/prune` 手动，或 `proxycore.core_loop` 里按 `net.prune_hours`
+（默认 24 小时，0 = 关闭）自动跑一次。面板「拉黑名单」区多了「清理失效节点」按钮和间隔输入框。
+
+**坑**：`_int_setting()` 内部是 `int(settings_store.get(key, default) or default)`——传 0 会被
+`or` 吃掉变成默认值。凡是「0 表示关闭」的整型设置都不能走它，`_prune_hours()` 里改成直接
+`int(settings_store.get("net.prune_hours", 24) or 0)` 再 `max(0, min(720, hours))`。

@@ -1,5 +1,5 @@
 // 通知面板：Webhook / Telegram / Bark 三个通道、开关与测试发送。
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../../api";
 import type { Form } from "../types";
 
@@ -11,6 +11,14 @@ export function NotifyPanel({
   set: <K extends keyof Form>(key: K, value: Form[K]) => void;
 }) {
   const [notifyProbe, setNotifyProbe] = useState<string>("");
+  const [state, setState] = useState<Awaited<ReturnType<typeof api.notifyState>> | null>(null);
+
+  const loadState = () => {
+    api.notifyState().then(setState).catch(() => setState(null));
+  };
+  useEffect(() => {
+    loadState();
+  }, []);
 
   const testNotify = async () => {
     setNotifyProbe("发送中…");
@@ -27,6 +35,7 @@ export function NotifyPanel({
     } catch (err) {
       setNotifyProbe(`失败：${(err as Error).message}`);
     }
+    loadState();
   };
 
   return (
@@ -90,6 +99,14 @@ export function NotifyPanel({
       <label className="check">
         <input
           type="checkbox"
+          checked={form.notifyOn}
+          onChange={(event) => set("notifyOn", event.target.checked)}
+        />
+        <strong>启用通知</strong>（总开关；关着时下面两个勾选都不会发出去）
+      </label>
+      <label className="check">
+        <input
+          type="checkbox"
           checked={form.notifyNew}
           onChange={(event) => set("notifyNew", event.target.checked)}
         />
@@ -103,6 +120,25 @@ export function NotifyPanel({
         />
         下载完成时通知（后台每 60 秒查一次）
       </label>
+
+      {state ? (
+        <div className="muted small">
+          通道：{Object.entries(state.channels).filter(([, on]) => on).map(([name]) => name).join(" / ") || "都还没填"}
+          {" · "}
+          最近检查：{state.status.last_check ? new Date(state.status.last_check * 1000).toLocaleString() : "还没跑过"}
+          {state.recent.length ? (
+            <ul className="notify-log">
+              {state.recent.slice(0, 5).map((row, index) => (
+                <li key={index}>
+                  {row.ok ? "✓" : "✗"} {row.kind} · {row.channel} · {row.detail || "—"}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div>还没有发过通知（配好通道后点「发一条测试」）。</div>
+          )}
+        </div>
+      ) : null}
     </section>
   );
 }

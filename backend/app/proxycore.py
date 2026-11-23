@@ -316,6 +316,10 @@ async def core_loop(interval: float = 10.0) -> None:
                 if proxy_pool.sweep_due():
                     result = await proxy_pool.sweep()
                     log.info("自动测活：%s", result)
+                if proxy_pool.prune_due():
+                    pruned = await proxy_pool.prune_nodes()
+                    if pruned.get("removed"):
+                        log.info("清理失效节点：%s", pruned)
         except Exception as exc:  # noqa: BLE001 - 守护线程不能因为一次异常就退出
             log.warning("代理内核守护异常：%s", exc)
         await asyncio.sleep(interval)

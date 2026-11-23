@@ -192,3 +192,73 @@ def test_warm_picks_nodes_for_empty_slots(monkeypatch):
     monkeypatch.setattr(mihomo, "rotate", fake_rotate)
     assert asyncio.run(proxy_pool.warm()) == 1
     assert picked == ["suk-01"]
+
+
+def _seed_nodes(names: list[str]) -> None:
+    with db.session() as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO proxy_node(node, fails) VALUES(?, 0)",
+            [(name,) for name in names],
+        )
+
+
+def _node_names() -> set[str]:
+    with db.session() as conn:
+        return {row["node"] for row in conn.execute("SELECT node FROM proxy_node")}
+
+
+def test_prune_removes_nodes_no_longer_in_subscription(monkeypatch):
+    _seed_nodes(["a", "b", "c"] + [f"keep-{i}" for i in range(30)])
+
+    async def fake_alive():
+        return True
+
+    fresh = [f"keep-{i}" for i in range(30)] + ["c"]
+
+    async def fake_nodes():
+        return fresh
+
+    monkeypatch.setattr(proxy_pool.mihomo, "alive", fake_alive)
+    monkeypatch.setattr(proxy_pool.mihomo, "nodes", fake_nodes)
+    out = asyncio.run(proxy_pool.prune_nodes())
+    assert out["ok"] is True
+    assert out["removed"] == 2
+    assert _node_names() == set(fresh)
+
+
+def test_prune_refuses_when_subscription_shrinks_too_much(monkeypatch):
+    _seed_nodes([f"old-{i}" for i in range(40)])
+
+    async def fake_alive():
+        return True
+
+    async def fake_nodes():
+        return ["old-0", "old-1"]  # 订阅像是拉挂了
+
+    monkeypatch.setattr(proxy_pool.mihomo, "alive", fake_alive)
+    monkeypatch.setattr(proxy_pool.mihomo, "nodes", fake_nodes)
+    out = asyncio.run(proxy_pool.prune_nodes())
+    assert out["ok"] is False
+    assert "先不删" in out["reason"]
+    assert len(_node_names()) == 40
+
+
+def test_prune_reports_when_core_is_down(monkeypatch):
+    _seed_nodes(["a"])
+
+    async def fake_alive():
+        return False
+
+    monkeypatch.setattr(proxy_pool.mihomo, "alive", fake_alive)
+    out = asyncio.run(proxy_pool.prune_nodes())
+    assert out["ok"] is False and out["reason"] == "内核没在跑"
+    assert _node_names() == {"a"}
+
+
+def test_prune_due_honours_interval(monkeypatch):
+    settings_store.set_many({"net.prune_hours": 24, "net.last_prune": int(time.time()) - 3600})
+    assert proxy_pool.prune_due() is False
+    settings_store.set_many({"net.last_prune": int(time.time()) - 25 * 3600})
+    assert proxy_pool.prune_due() is True
+    settings_store.set_many({"net.prune_hours": 0})
+    assert proxy_pool.prune_due() is False

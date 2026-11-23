@@ -259,6 +259,12 @@ export const api = {
       body: JSON.stringify({ nodes }),
     });
   },
+  pruneNet() {
+    return req<{ ok: boolean; removed: number; kept?: number; before?: number; reason?: string }>(
+      "/api/net/prune",
+      { method: "POST" },
+    );
+  },
   unblockNodes(nodes: string[] = []) {
     return req<{ ok: boolean; unblocked: number }>("/api/net/nodes/unblock", {
       method: "POST",
@@ -457,6 +463,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     });
+  },
+  notifyState() {
+    return req<{
+      enabled: boolean;
+      on_new: boolean;
+      on_done: boolean;
+      channels: Record<string, boolean>;
+      ready: boolean;
+      status: { last_check: number | null; completed: number; error: string | null };
+      recent: { kind: string; ref: string; channel: string; ok: number; detail: string; created_at: number }[];
+    }>("/api/notify");
   },
   testNotify() {
     return req<{
