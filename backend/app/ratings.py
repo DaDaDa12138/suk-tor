@@ -164,7 +164,13 @@ def _same_code(expected: str, found: str) -> bool:
         return False
     if want == got:
         return True
-    return got.startswith(want) and not got[len(want):].isdigit()
+    # 页面的番号栏带后缀（`scute-1585-yuna`）：多出来的部分含字母才算同一条，
+    # 全是数字说明是另一个更长的番号（`SIRO57` 不能匹配 `SIRO5715`）
+    if got.startswith(want) and not got[len(want):].isdigit():
+        return True
+    # 页面把三位数字厂牌前缀省了（`300MIUM-1456` 的页面写 `MIUM-1456`）。
+    # 只有当被省掉的正好是一段纯数字前缀时才算——否则 `SSNI392` 会匹配 `SI392` 之类。
+    return want.endswith(got) and want[:len(want) - len(got)].isdigit()
 
 
 async def _search_urls(code_key: str, *, proxy: str | None = None, slot: str | None = None) -> list[str]:

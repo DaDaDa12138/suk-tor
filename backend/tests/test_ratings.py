@@ -237,6 +237,10 @@ def test_backfill_skips_wrong_code(clean, monkeypatch):
         # 完全对不上
         ("REAL906", "OTHER-111", False),
         ("REAL906", "REAL-906", True),
+        # 页面把三位数字厂牌前缀省了
+        ("300MIUM1456", "MIUM-1456", True),
+        # 被省掉的不是纯数字前缀就不能算
+        ("SSNI392", "NI-392", False),
     ],
 )
 def test_same_code_accepts_slug_suffix_but_not_longer_number(expected, found, same):
