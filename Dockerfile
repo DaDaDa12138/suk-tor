@@ -21,9 +21,17 @@ ENV PYTHONUNBUFFERED=1 \
     SUK_PORT=8787
 WORKDIR /app
 
-# onnxruntime（ddddocr 的依赖）要 libgomp1，opencv-headless 要 libglib2.0-0
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 \
+# onnxruntime（ddddocr 的依赖）要 libgomp1，opencv-headless 要 libglib2.0-0。
+# procps 是给运维用的：没有它 docker exec suk ps aux 永远输出空，看起来像进程全死了。
+# deb.debian.org 在国内经常卡在 update 上十几分钟，所以默认换清华源，可用 --build-arg 覆盖。
+ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    else \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi \
+    && apt-get update -o Acquire::Retries=3 \
+    && apt-get install -y --no-install-recommends libgomp1 procps \
     && rm -rf /var/lib/apt/lists/*
 
 # 代理池内核：mihomo 是 Go 静态二进制（with_gvisor），拷进来就能跑，

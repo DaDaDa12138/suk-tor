@@ -34,7 +34,7 @@
 | 抓取数量 | 设置里可填「种子库目标条数」（0 = 只抓 RSS 最新 75 条，最大 5000）。填了正数，每轮轮询会按需翻列表页把历史补齐到目标值，补够就停、单次最多 12 页、每页间隔 3 秒 |
 | 移动端 | ≤900px 固定两列（768 平板不再挤三列）、≤380px 一列；「列数」在手机上可选 1 列（大封面）/2 列；底部四个 tab、筛选收进「筛选 · N」抽屉、详情左右滑动翻上/下一条，顶栏从 166px 压到 62px |
 | 前端性能 | 列表接口带 `ETag` + gzip（30 KB → 8.7 KB，切筛选再切回是 `304` 0 字节）；React / 设置页 / 自动下载 / 详情弹窗分包懒加载，首屏只下 index + react + css；切到后台标签页时轮询暂停 |
-| 备份 | `./scripts/backup.sh` 用 SQLite backup API 取一致快照，连 `secret.key`、封面、图集打成一个 tar.gz，默认保留最近 7 份；`--verify` 会解出库并数一遍种子 |
+| 备份 | `./scripts/backup.sh` 用 SQLite backup API 取一致快照，连 `secret.key` 打成一个 tar.gz（2026-11-24a 起**默认不含封面/图集**，要含就 `--media`），按「个数 + 总量」双闸保留；`--verify` 会解出库并数一遍种子 |
 | 开发环境 | `docker compose -f docker-compose.dev.yml up`：后端 `--reload`、前端 Vite HMR（改代码 3 秒内热更新，不整页刷新），端口与生产容器分开（8788 / 5181） |
 | 设置 | qBittorrent 地址、用户名、登录密码、密钥（5.2+，填了优先于密码）、保存路径、分类、标签、添加后暂停；RSS 地址、轮询间隔、封面间隔、封面并发数、默认模糊、每页数量；账号安全（改用户名/密码、退出登录）；两个「测试」按钮会真的打一次接口并回显版本号与认证方式；「已下载番号」台账可搜索、手动加入、解除、导出 CSV |
 
@@ -214,11 +214,16 @@ journalctl -u suk -f
 ### 4.8 备份与恢复
 
 ```bash
-./scripts/backup.sh                    # 备份到 data/backups/suk-YYYYmmdd-HHMMSS.tar.gz，保留最近 7 份
+./scripts/backup.sh                    # 备份到 data/backups/suk-YYYYmmdd-HHMMSS.tar.gz（默认 slim：只有库 + secret.key）
 ./scripts/backup.sh --keep 14          # 保留 14 份
+./scripts/backup.sh --media            # 连封面和图集一起打（体积大一个量级）
 ./scripts/backup.sh --verify data/backups/suk-20261108-001712.tar.gz
-# {"ok": true, "torrents": 301, "covers": 301, "members": 351, "bytes": 21956413}
+# {"ok": true, "torrents": 301, "covers": 301, "members": 2, "bytes": 21956413}
 ```
+
+2026-11-24a 起默认 **slim**：线上那三个 700 MB 的包里，封面占 96%，而这些图重下就行、
+真正不可再生的只有库和 `secret.key`。线上实测同一个库 slim 21 MB、带封面 700 MB。
+`--verify` 的 `covers` 数的是**库里有多少行**，`members` 才是包里的文件数，两者不相等是正常的。
 
 备份内容：`suk.db`（用 SQLite backup API 取的一致快照，WAL 下也不会拿到半截事务）、`secret.key`（没有它，库里的 qBittorrent 密码解不开）、`covers/`、`gallery/`。设置和规则都在库里，所以一个文件就是全部状态。
 
@@ -1323,7 +1328,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 343 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 343 passed + 16 前端单测 —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -2879,3 +2884,50 @@ for row in download_log where status in (added, completed, removed):
 
 离线时 `client.info()` 抛 `QbitError`，直接返回 `{"ok": false, "error": ...}`，一个字都不改——
 对账的前提是「拿到真的任务列表」，拿不到就不该猜。
+
+### 7.71 D 批：三个「平时不疼、出事时要命」的底座
+
+**镜像里没有 `ps`。** 排查「后台补评分脚本还在不在跑」时踩过：`docker exec suk ps aux` 永远输出空，
+看起来像进程全死了，其实是 debian-slim 没装 `procps`。当时的绕法是扫 `/proc`：
+
+```sh
+for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline); case "$c" in *backfill_ratings*) echo "$p $c";; esac; done
+```
+
+能查，但每次都要现写。Dockerfile 的 `apt-get install` 补一个 `procps`，`ps aux` 直接可用——
+多 1.2 MB，换来不用记这段 shell。
+
+**前端零测试。** 后端 343 条、前端 0 条。`FeedPage` 有 41 个 `useState`、`feedQuery.ts`
+管着 16 个字段到接口参数的翻译，全靠手点和 tsc。补 vitest：
+
+```bash
+cd frontend && pnpm test        # vitest run
+```
+
+先锁住最值得锁的两块纯逻辑，16 条：
+
+- `src/feedQuery.test.ts`（6 条）：`feedQueryFrom()` 把界面状态摊成接口参数（`cover` 翻译成
+  `yes`/`any`、空游标不下发、`hide_before` 只在下拉刷新时有值）、`feedStateToInputs()` 的
+  `lang` 归一化（只认 `src`，其它一律回落 `zh`）和 `catFilter` 空值补 `0`（否则受控组件变 uncontrolled）。
+- `src/format.test.ts`（10 条）：`bytes` 的进位与取整规则（字节数不带小数、0 给破折号）、
+  `speed`/`eta`/`percent`、`quality` 只认分辨率关键词不猜字幕、`stateLabel` 认不出就原样透出。
+
+写测试时改了一次预期——原本照着「应该怎样」写断言，`bytes(0)` 以为该是 `"0 B"`、`quality("[中字]")`
+以为该是 `"中字"`，跑出来才发现实现是 `"—"` 和 `null`。**测试是锁行为的，不是改行为的**：照实际改断言。
+
+`scripts/ci.sh` 里 pytest 之后加一步 `vitest run --silent`，`--fast` 也跑（146ms，不值得省）。
+
+**`backup.py` 没跟上 24a 的新默认。** 24a 把 `backup.run()` 的 `media` 默认改成 `False`
+（slim），但 `scripts/backup.py` 的 CLI 没暴露这个开关，`--media` 打不出来。补上：
+
+```bash
+python scripts/backup.py            # {"bytes": 7912680,  "media": false}   7.9 MB
+python scripts/backup.py --media    # {"bytes": 249079887,"media": true}    249 MB
+```
+
+同一个库，差 31 倍。README 里那三处「连封面、图集打成一个 tar.gz」也一并改了——
+文档说带封面、代码默认不带，这种不一致比没文档更误导。
+
+**另一个「不是 bug」的结论**：`scripts/backup.sh` 和 `scripts/backup.py` 看着重复，其实
+`.sh` 只有 8 行，是 `docker compose exec -T suk python /app/scripts/backup.py` 的包装——
+在宿主机跑要进容器，这一层是必要的。**没删。**
