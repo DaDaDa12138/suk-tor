@@ -2928,6 +2928,10 @@ python scripts/backup.py --media    # {"bytes": 249079887,"media": true}    249 
 同一个库，差 31 倍。README 里那三处「连封面、图集打成一个 tar.gz」也一并改了——
 文档说带封面、代码默认不带，这种不一致比没文档更误导。
 
+**顺带确认的一个运维事实**：`docker exec -d` 起的后台循环活在**容器里**，`docker compose up -d
+--force-recreate` 一换镜像就全没了。24f 部署完 `ps aux` 只剩 4 个进程、`backfill_ratings` 循环
+不在了，得重新起一遍。**每次部署镜像后都要检查后台脚本还在不在**——这也是装 `procps` 的直接收益。
+
 **另一个「不是 bug」的结论**：`scripts/backup.sh` 和 `scripts/backup.py` 看着重复，其实
 `.sh` 只有 8 行，是 `docker compose exec -T suk python /app/scripts/backup.py` 的包装——
 在宿主机跑要进容器，这一层是必要的。**没删。**
