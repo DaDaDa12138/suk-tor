@@ -797,6 +797,8 @@ JavDB 的无码、FC2、标签页（`/tags?c10=1`）这些分类匿名看不到�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| GET | `/api/bootstrap` | 首屏合并：`{auth, health, settings}`，免鉴权（未登录时 settings 为空） |
+| GET | `/api/bootstrap/meta` | 种子库元数据：`{sources, presets, categories}` |
 | GET | `/api/javdb` | 状态：用户名、Cookie 是否已存、更新时间、上次结果 |
 | POST | `/api/javdb/login` | `{username,password}` → 登录并保存，返回试了几次验证码 |
 | POST | `/api/javdb/check` | 用当前 Cookie 打开 `/uncensored`，返回条目数 |
@@ -1317,7 +1319,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 331 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 334 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -2722,3 +2724,64 @@ backup.run(..., media=False)   # 只打 suk.db + meta.json
 （本地库小，窗口函数本来也不慢，收益主要体现在远端）。
 
 `all_versions=1` 没做折叠，仍是全表扫——列表页不需要它变快，真需要再单独加路径。
+
+### 7.68 首屏 9 个请求变 3 个：把「跟筛选无关」的元数据打包
+
+7.67 把每个请求本身压到了几十毫秒，接着看首屏到底发了几个。用 Playwright 记 `page.on("request")`
+里所有 `/api/` 请求，打开种子库首页是 9 个：
+
+```
+/api/health
+/api/auth
+/api/settings
+/api/sources
+/api/sources/presets
+/api/categories
+/api/feed?page=1&limit=48&sort=date...
+/api/javdb/facets?source_id=13
+/api/feed?...sort=added          ← 同一个页面第二次拿列表
+```
+
+**其中 6 个跟筛选条件无关**：换分类、换源、翻页、改排序，这 6 个的返回值一个字节都不变。
+它们只是「页面骨架」——要不要登录、库里有多少条、有哪些源可选、分类条怎么排、设置里
+`ui.blur` / `ui.page_size` 是多少。跨洋访问时每个往返都要几十毫秒，串起来就是首屏那几百毫秒。
+
+**做法**：两个合并端点。
+
+| 端点 | 返回 | 替代了 |
+| --- | --- | --- |
+| `GET /api/bootstrap` | `{auth, health, settings}` | `/api/auth` + `/api/health` + `/api/settings` |
+| `GET /api/bootstrap/meta` | `{sources, presets, categories}` | `/api/sources` + `/api/sources/presets` + `/api/categories` |
+
+`health` 是这里面最贵的一个（`repo.stats()` 里有 5 次全表 count，还有 9 个后台 loop 的
+状态），放进 bootstrap 之后每次首屏只算一遍。
+
+**为什么 `meta` 单独一个端点**：切 tab 回来、点「同步」之后只需要刷源列表和分类条，
+不必再算一遍 `health`。前端 `FeedPage` 里原来三个 `useEffect`（sources / presets /
+categories，依赖分别是 `[refreshToken]`、`[]`、`[refreshToken, reloadKey]`）现在合成
+一个，依赖取并集。
+
+**两个坑**：
+
+1. **`/api/bootstrap` 必须免鉴权**。它带着 `auth` 状态，如果被 `auth.py` 的中间件拦下来，
+   前端连「要不要登录」都问不出来，只能看到一个空白的「正在连接…」。加进
+   `PUBLIC_PATHS` 之后，未登录时它照样返回 `auth.required=true` 和 `auth.authenticated=false`，
+   只是 `settings` 给空对象（里面有订阅链接、路径这些）。`/api/bootstrap/meta` 则仍然要登录。
+2. **`health` 的载荷构造得搬出去**。它原来写在 `main.py` 的路由函数里，而
+   `api/bootstrap.py` 反过来 `from ..main import health` 就成环（main 要 include 这个 router）。
+   抽到 `backend/app/health.py::snapshot(probe_qbit=False)`，`main.py` 的 `/api/health`
+   变成一行 `return await health_mod.snapshot(probe_qbit=probe_qbit)`。
+
+**实测**（Playwright 记请求，`networkidle` 之后统计）：
+
+| 视图 | 优化前 | 优化后 | 首卡位置 | console error |
+| --- | --- | --- | --- | --- |
+| 本地容器 · 全部 | 9 | **3** | 246 | 0 |
+| 远端 · 全部 | 9 | **3** | 230 | 0 |
+| 远端 · `?src=13&sort=added` | 10 | **4** | 290 | 0 |
+
+JavDB 视图多一个 `/api/javdb/facets`（分面随源变，不能预取），所以是 4 个。
+
+**没有做的**：把 `feed` 也塞进 bootstrap。列表依赖十几个筛选参数和游标分页，
+打包进去只会让「换一个分类」也重算整包元数据；而且 feed 是唯一需要等后端 SQL 的，
+它和元数据并行发出去比串在一个响应里更快。
