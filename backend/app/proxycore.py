@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 from . import config, settings_store
+from .settings_store import int_setting as _int_setting
 
 log = logging.getLogger("suk.proxycore")
 
@@ -68,14 +69,6 @@ def _q(value: str) -> str:
     """YAML 标量用 JSON 引号包裹：YAML 是 JSON 的超集，这样订阅地址/正则里
     的引号、冒号、井号都不会把配置写坏（用户输入不能直接拼进配置）。"""
     return json.dumps(str(value or ""), ensure_ascii=False)
-
-
-def _int_setting(key: str, default: int, low: int, high: int) -> int:
-    try:
-        value = int(settings_store.get(key, default) or default)
-    except (TypeError, ValueError):
-        value = default
-    return max(low, min(high, value))
 
 
 def enabled() -> bool:

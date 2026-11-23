@@ -51,6 +51,23 @@ def get(key: str, default: Any = None) -> Any:
     return get_all().get(key, default)
 
 
+def int_setting(key: str, default: int, lo: int, hi: int) -> int:
+    """取一个整型设置并钳到 ``[lo, hi]``。
+
+    注意 ``or default`` 的语义：**存进去的 0 会落回 ``default``**。这是历史行为
+    （早期所有开关都用 0/1，0 等同于「没配」），所以需要「0 有独立含义」的地方
+    别用这个函数，自己写 ``int(get(key, default) or 0)``——例如
+    ``proxy_pool._prune_hours()``（0 = 不清理）。
+
+    ``proxy_pool`` 与 ``proxycore`` 曾经各有一份一模一样的实现。
+    """
+    try:
+        value = int(get(key, default) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(lo, min(hi, value))
+
+
 def set_many(values: dict[str, Any]) -> None:
     now = int(time.time())
     with db.session() as conn:

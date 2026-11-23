@@ -15,6 +15,7 @@ import logging
 import time
 
 from . import db, mihomo, proxycore, settings_store
+from .settings_store import int_setting as _int_setting
 
 log = logging.getLogger("suk.proxypool")
 
@@ -308,14 +309,6 @@ def stats() -> dict:
         "untested": nodes["untested"],
         "last_sweep": _last_sweep(),
     }
-
-
-def _int_setting(key: str, default: int, lo: int, hi: int) -> int:
-    try:
-        value = int(settings_store.get(key, default) or default)
-    except (TypeError, ValueError):
-        value = default
-    return max(lo, min(hi, value))
 
 
 def _last_sweep() -> int:
