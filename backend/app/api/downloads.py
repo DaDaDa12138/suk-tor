@@ -285,6 +285,20 @@ async def delete_download(infohash: str, delete_files: bool = False) -> dict[str
     return {"ok": True}
 
 
+@router.post("/api/downloads/reconcile")
+async def reconcile() -> dict[str, Any]:
+    """拿 qBittorrent 现在真正在的任务，把本地下载日志的错账纠正过来。"""
+    client = shared_client()
+    try:
+        rows = await client.info()
+    except qbit.QbitError as exc:
+        return {"ok": False, "error": str(exc)}
+    present = {(row.get("hash") or "").lower() for row in rows}
+    stats = repo.reconcile_downloads(present)
+    _cache.update({"rows": None, "key": None, "at": 0})
+    return {"ok": True, "in_qbit": len(present), **stats}
+
+
 def _respond(request: Request, payload: dict[str, Any]) -> Response:
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     etag = 'W/"' + hashlib.md5(body).hexdigest()[:32] + '"'

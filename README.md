@@ -802,6 +802,7 @@ JavDB 的无码、FC2、标签页（`/tags?c10=1`）这些分类匿名看不到�
 | GET | `/api/notify` | 通知状态：通道填没填、watcher 上次检查、最近 20 条发送记录 |
 | POST | `/api/notify/test` | 发一条测试通知（不看总开关，方便「先测通再打开」） |
 | POST | `/api/net/prune` | 把已经不在订阅里的节点从 `proxy_node` 删掉（订阅骤减时不动手） |
+| POST | `/api/downloads/reconcile` | 拿 qBittorrent 当前任务对账，双向纠正 `download_log` / `downloaded_codes` |
 | GET | `/api/javdb` | 状态：用户名、Cookie 是否已存、更新时间、上次结果 |
 | POST | `/api/javdb/login` | `{username,password}` → 登录并保存，返回试了几次验证码 |
 | POST | `/api/javdb/check` | 用当前 Cookie 打开 `/uncensored`，返回条目数 |
@@ -1322,7 +1323,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 340 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 343 passed —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -2836,3 +2837,45 @@ DELETE FROM proxy_node WHERE node = ?      # 只删真正消失的
 **坑**：`_int_setting()` 内部是 `int(settings_store.get(key, default) or default)`——传 0 会被
 `or` 吃掉变成默认值。凡是「0 表示关闭」的整型设置都不能走它，`_prune_hours()` 里改成直接
 `int(settings_store.get("net.prune_hours", 24) or 0)` 再 `max(0, min(720, hours))`。
+
+### 7.70 下载日志对账：单向的 mark_removed 会把账记反
+
+`download_log` 的状态只有三个方向：`added` → `completed` → `removed`。往下走的地方有三处
+（轮询里 qBittorrent 看不到就 `mark_removed`、手动删任务、`video-filter` 过滤后），**往回走的地方一处都没有**。
+
+于是这三种情况会把账永久记反：
+
+- qBittorrent 那一瞬间连不上，或者在「最近添加」的两分钟保护期外抖了一下——轮询看到 `found` 里没有它，直接 `mark_removed`；
+- 用户在 qBittorrent 里删了任务又手工加回来——`adopt_download` 只补「库里完全没记录」的，已经 `removed` 的不动；
+- 更早的版本按 `hash` 比对时没统一小写，旧记录里存的是大写。
+
+线上 480 条记录里 461 条是 `removed`，其中有多少是记反的，之前没人知道。
+
+新增 `repo.reconcile_downloads(present: set[str])`，拿 qBittorrent 当前全部任务的 hash 集合，两个方向一起过：
+
+```python
+for row in download_log where status in (added, completed, removed):
+    if status == "removed" and infohash in present:   to_restore.append(infohash)
+    elif status in ("added", "completed") and infohash not in present: to_remove.append(infohash)
+```
+
+恢复时的状态不是无脑写 `added`：查 `downloaded_codes.finished_at` 有没有记过，记过就是 `completed`。
+
+**台账要跟着改。** `downloaded_codes` 决定「下过的番号挡不挡重新下载」，只在 `download_log`
+里改会让两边说法不一致——首页标着「没下过」、设置页却还在挡。所以两个方向都同时更新台账的
+`status`，恢复时 `status='removed'` 的那批才动（别把正常记录也覆盖了）。
+
+匹配口径用 `infohash=? OR code_key IN (SELECT code_key FROM torrents WHERE infohash=?)`：
+台账里 `infohash` 字段本身就有值，只靠 join `torrents` 的话，种子行被保留期清掉之后就再也匹配不上
+（这个坑是测试先踩出来的——测试库里没有对应的 `torrents` 行，join 直接返回空）。
+
+入口 `POST /api/downloads/reconcile`：调一次 `client.info()` 拿 `present`，对完账顺手清掉列表缓存
+（`_cache.update({"rows": None, "key": None, "at": 0})`），页面下一次轮询就是新状态。
+设置页「已下载番号」面板多了「对账下载日志」按钮，toast 里报四个数：
+
+```
+对完账：qBittorrent 里 12 个任务，恢复 3 条，补记移除 9 条（台账跟着改了 3 个番号）
+```
+
+离线时 `client.info()` 抛 `QbitError`，直接返回 `{"ok": false, "error": ...}`，一个字都不改——
+对账的前提是「拿到真的任务列表」，拿不到就不该猜。

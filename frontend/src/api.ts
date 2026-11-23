@@ -475,6 +475,12 @@ export const api = {
       recent: { kind: string; ref: string; channel: string; ok: number; detail: string; created_at: number }[];
     }>("/api/notify");
   },
+  reconcileDownloads() {
+    return req<{ ok: boolean; error?: string; in_qbit?: number; checked?: number; restored?: number; removed?: number; restored_keys?: number }>(
+      "/api/downloads/reconcile",
+      { method: "POST" },
+    );
+  },
   testNotify() {
     return req<{
       ok: boolean;

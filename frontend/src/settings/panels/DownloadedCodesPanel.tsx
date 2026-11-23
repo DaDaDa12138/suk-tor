@@ -35,6 +35,27 @@ export function DownloadedCodesPanel({
     }).catch(() => undefined);
   }, [load]);
 
+  const reconcile = async () => {
+    setBusy(true);
+    try {
+      const result = await api.reconcileDownloads();
+      if (!result.ok) {
+        toast("err", result.error ?? "对账失败");
+      } else {
+        toast(
+          "ok",
+          `对完账：qBittorrent 里 ${result.in_qbit ?? 0} 个任务，恢复 ${result.restored ?? 0} 条，`
+            + `补记移除 ${result.removed ?? 0} 条（台账跟着改了 ${result.restored_keys ?? 0} 个番号）`,
+        );
+      }
+      await load(draft);
+    } catch (err) {
+      toast("err", (err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const run = async (work: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -95,6 +116,7 @@ export function DownloadedCodesPanel({
         <div className="row-btns">
           <button className="ghost-btn" onClick={() => void exportCsv()} disabled={busy}>导出 CSV</button>
           <button className="ghost-btn" onClick={() => void unblockAll()} disabled={busy || !list?.blocked}>全部解除</button>
+          <button className="ghost-btn" onClick={() => void reconcile()} disabled={busy}>对账下载日志</button>
         </div>
       </div>
 

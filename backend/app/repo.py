@@ -612,6 +612,77 @@ def mark_removed(infohash: str) -> None:
         )
 
 
+def reconcile_downloads(present: set[str]) -> dict:
+    """拿 qBittorrent 当前任务列表对一遍账，双向纠错。
+
+    平时只有单向的 ``mark_removed``（qbit 里看不到就记 removed）。三个场景会让它记错：
+
+    * qBittorrent 那一瞬间连不上，或者在「最近添加」的两分钟保护期外抖了一下；
+    * 用户在 qBittorrent 里删了任务又手工加回来；
+    * 早先版本按 hash 比对时大小写不一（现在已经统一 lower，但旧记录还在）。
+
+    记错之后记录永远不会自己回来——``mark_removed`` 只把 added/completed 往下调，没有反向。
+    这个函数把两个方向都过一遍：还在 qbit 里的 ``removed`` 恢复成 ``added``/``completed``，
+    qbit 里确实没有的 ``added``/``completed`` 落成 ``removed``。
+
+    ``downloaded_codes`` 的台账跟着一起纠正：它决定「下过的番号挡不挡重新下载」，
+    只在 ``download_log`` 里改会让两边说法不一致。
+    """
+    present = {str(h or "").lower() for h in present if h}
+    now = int(time.time())
+    stats = {"checked": 0, "restored": 0, "removed": 0, "restored_keys": 0}
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT infohash, status FROM download_log "
+            "WHERE status IN ('added','completed','removed')"
+        ).fetchall()
+        stats["checked"] = len(rows)
+        to_remove: list[str] = []
+        to_restore: list[str] = []
+        for row in rows:
+            infohash = str(row["infohash"] or "").lower()
+            status = str(row["status"] or "")
+            if status == "removed" and infohash in present:
+                to_restore.append(infohash)
+            elif status in ("added", "completed") and infohash not in present:
+                to_remove.append(infohash)
+
+        for infohash in to_remove:
+            conn.execute(
+                "UPDATE download_log SET status='removed' WHERE infohash=?", (infohash,)
+            )
+            conn.execute(
+                """UPDATE downloaded_codes SET status='removed', last_at=?
+                   WHERE infohash=? OR code_key IN (
+                         SELECT code_key FROM torrents WHERE infohash=?)""",
+                (now, infohash, infohash),
+            )
+        for infohash in to_restore:
+            # 恢复时的状态按「有没有真正下完」定：台账里记过 finished_at 就算 completed
+            done = conn.execute(
+                """SELECT 1 FROM downloaded_codes
+                   WHERE finished_at IS NOT NULL
+                     AND code_key IN (SELECT code_key FROM torrents WHERE infohash=?)
+                   LIMIT 1""",
+                (infohash,),
+            ).fetchone()
+            status = "completed" if done else "added"
+            conn.execute(
+                "UPDATE download_log SET status=? WHERE infohash=?", (status, infohash)
+            )
+            cur = conn.execute(
+                """UPDATE downloaded_codes SET status=?, last_at=?
+                   WHERE status='removed'
+                     AND (infohash=? OR code_key IN (
+                           SELECT code_key FROM torrents WHERE infohash=?))""",
+                (status, now, infohash, infohash),
+            )
+            stats["restored_keys"] += cur.rowcount or 0
+        stats["removed"] = len(to_remove)
+        stats["restored"] = len(to_restore)
+    return stats
+
+
 def adopt_download(infohash: str, *, savepath: str = "", category: str = "",
                    status: str = "added") -> bool:
     """qBittorrent 里已经有这个任务、但我们没记过（用户手动加的）——补一条记录。
