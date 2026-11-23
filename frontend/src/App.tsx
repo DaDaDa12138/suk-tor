@@ -78,26 +78,15 @@ function Shell() {
   }, [tab]);
   const [total, setTotal] = useState(0);
 
-  useEffect(() => {
-    // 没登录时别去拉设置，否则控制台会多出一串 401
-    if (!auth || (auth.required && !auth.authenticated)) return;
-    api
-      .settings()
-      .then(({ settings: values }) => {
-        setSettings(values);
-        if (typeof values["ui.blur"] === "boolean") setBlur(values["ui.blur"]);
-        if (typeof values["ui.page_size"] === "number") setPageSize(values["ui.page_size"]);
-      })
-      .catch(() => undefined);
-  }, [auth]);
+
 
   useEffect(() => {
+    // 首屏那份 health 由 /api/bootstrap 一起带回来，这里只负责后续轮询
     const load = () =>
       api
         .health()
         .then(setHealth)
         .catch(() => undefined);
-    void load();
     // 标签页在后台时不轮询，切回来立刻补一次
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void load();
@@ -113,19 +102,34 @@ function Shell() {
   }, []);
 
   useEffect(() => {
-    // 问一次「要不要登录、现在登没登」，登录页和业务页面据此切换
+    // 一次拿全：要不要登录 + 健康状态 + 设置。原来是三个独立请求，
+    // 而且 settings 要等 auth 回来才敢发（否则先吃一串 401）。
+    let cancelled = false;
     api
-      .authStatus()
-      .then(setAuth)
-      .catch(() =>
+      .bootstrap()
+      .then(({ auth: state, health: data, settings: values }) => {
+        if (cancelled) return;
+        setAuth(state);
+        setHealth(data);
+        if (values && Object.keys(values).length) {
+          setSettings(values);
+          if (typeof values["ui.blur"] === "boolean") setBlur(values["ui.blur"]);
+          if (typeof values["ui.page_size"] === "number") setPageSize(values["ui.page_size"]);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
         setAuth({
           required: true,
           authenticated: false,
           username: "admin",
           user: null,
           has_password: true,
-        }),
-      );
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const [patch, setPatch] = useState<DownloadPatch | null>(null);
@@ -222,6 +226,15 @@ function Shell() {
           setAuth({ ...auth, authenticated: true, user: username });
           setRefreshToken((value) => value + 1);
           api.health().then(setHealth).catch(() => undefined);
+          // 登录前 bootstrap 里没有 settings（后端不给未登录的请求发），这里补一次
+          api
+            .settings()
+            .then(({ settings: values }) => {
+              setSettings(values);
+              if (typeof values["ui.blur"] === "boolean") setBlur(values["ui.blur"]);
+              if (typeof values["ui.page_size"] === "number") setPageSize(values["ui.page_size"]);
+            })
+            .catch(() => undefined);
         }}
       />
     );

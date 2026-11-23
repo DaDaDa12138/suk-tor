@@ -36,7 +36,15 @@ DEFAULT_USERNAME = "admin"
 DEFAULT_PASSWORD = "adminadmin"
 
 # 健康检查必须免鉴权：容器 HEALTHCHECK / systemd / 探活脚本都不会带 cookie
-PUBLIC_PATHS = {"/api/health", "/api/auth", "/api/auth/login", "/api/auth/logout"}
+PUBLIC_PATHS = {
+    "/api/health",
+    "/api/auth",
+    "/api/auth/login",
+    "/api/auth/logout",
+    # 首屏合并请求：里面本来就带着 auth 状态，未登录时 settings 返回空对象。
+    # 它必须免鉴权，否则前端连「要不要登录」都问不出来。
+    "/api/bootstrap",
+}
 
 # 登录爆破保护：同一 IP 10 分钟内错 5 次，锁 60 秒
 MAX_FAILS = 5

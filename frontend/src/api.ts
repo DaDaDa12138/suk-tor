@@ -380,6 +380,18 @@ export const api = {
   settings() {
     return req<{ settings: SettingsMap; editable: string[] }>("/api/settings");
   },
+  // 首屏合并请求：auth + health + settings 一次拿回（原来三个往返）
+  bootstrap() {
+    return req<{ auth: AuthStatus; health: Health; settings: SettingsMap }>("/api/bootstrap");
+  },
+  // 种子库页面挂载时只要这一份：源列表 + 推荐源 + 分类/档位
+  bootstrapMeta() {
+    return req<{
+      sources: { items: Source[]; count: number };
+      presets: SourcePresets;
+      categories: CategoryList;
+    }>("/api/bootstrap/meta");
+  },
   saveSettings(patch: SettingsMap) {
     return req<{ ok: boolean; settings: SettingsMap }>("/api/settings", {
       method: "PUT",

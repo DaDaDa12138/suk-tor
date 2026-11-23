@@ -18,9 +18,11 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
+from . import health as health_mod
 from . import (auth, config, covers, db, feed, gallery, javdb_auth, maintenance, metrics, net, notify, ratings,
                observability, peers, proxy_pool, proxycore, qbit, repo, settings_store, sources, translate_worker, translator,
                videofilter)
+from .api import bootstrap as bootstrap_api
 from .api import auth as auth_api
 from .api import javdb as javdb_api
 from .api import categories as categories_api
@@ -187,6 +189,7 @@ app.include_router(settings_api.router)
 app.include_router(rules_api.router)
 app.include_router(sources_api.router)
 app.include_router(maintenance_api.router)
+app.include_router(bootstrap_api.router)
 app.include_router(net_api.router)
 app.include_router(ratings_api.router)
 app.include_router(translate_api.router)
@@ -202,33 +205,7 @@ def _task_done(task: asyncio.Task) -> None:
 
 @app.get("/api/health")
 async def health(probe_qbit: bool = False) -> dict[str, Any]:
-    source = str(settings_store.get("feed.url") or config.DEFAULT_RSS)
-    data: dict[str, Any] = {
-        "ok": True,
-        "timezone": config.TZ_NAME,
-        "server_time": int(time.time()),
-        "server_time_local": config.now_local().isoformat(timespec="seconds"),
-        "db": repo.stats(),
-        "feed": repo.feed_state(source),
-        "notify": notify.status(),
-        "peers": peers.status(),
-        "javdb": javdb_auth.status(),
-        "videofilter": videofilter.status(),
-        "gallery": gallery.status(),
-        "maintenance": maintenance.status(),
-        "translate": translate_worker.status(),
-        "workers": config.WORKERS,
-        "worker": {
-            "feed": feed.status(),
-            "covers": covers.status(),
-            "interval_sec": int(settings_store.get("feed.interval_sec") or 600),
-        },
-    }
-    if probe_qbit:
-        from . import qbit
-
-        data["qbit"] = await qbit.probe()
-    return data
+    return await health_mod.snapshot(probe_qbit=probe_qbit)
 
 
 @app.get("/api/metrics", include_in_schema=False)

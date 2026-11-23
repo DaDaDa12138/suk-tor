@@ -413,31 +413,28 @@ export function FeedPage({
     void loadFirst();
   }, [activated, loadFirst, reloadKey, refreshToken, filterSig]);
 
-  // 订阅源列表只用来渲染筛选下拉；只有一个源时完全不占位置
+  // 源列表 + 推荐源 + 分类档位：三份数据都跟筛选无关，合成一个请求拿
+  // （/api/bootstrap/meta）。原来这里是三个 useEffect、三个往返。
   useEffect(() => {
+    let cancelled = false;
     api
-      .sources()
-      .then(({ items: list }) => setSources(list))
-      .catch(() => setSources([]));
-  }, [refreshToken]);
-
-  // 推荐源里属于 JavDB 的那几条：榜单、标签页，用来补齐「分类」切换条
-  useEffect(() => {
-    api
-      .sourcePresets()
-      .then(({ items }) => setJdPresets(items.filter((item) => item.kind === "javdb")))
-      .catch(() => setJdPresets([]));
-  }, []);
-
-  // 分类与过滤档位：条数是「库里已入库」的数量，空分类点一下就会去抓
-  useEffect(() => {
-    api
-      .categories()
-      .then(({ categories: list, filters: list2 }) => {
-        setCats(list);
-        setFilters(list2);
+      .bootstrapMeta()
+      .then(({ sources: rows, presets, categories: payload }) => {
+        if (cancelled) return;
+        setSources(rows.items);
+        setJdPresets(presets.items.filter((item) => item.kind === "javdb"));
+        setCats(payload.categories);
+        setFilters(payload.filters);
       })
-      .catch(() => setCats([]));
+      .catch(() => {
+        if (cancelled) return;
+        setSources([]);
+        setJdPresets([]);
+        setCats([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshToken, reloadKey]);
 
   const pickFilter = (value: string) => {
