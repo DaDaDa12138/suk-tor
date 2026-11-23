@@ -271,8 +271,10 @@ suk/
 ├── backend/
 │   ├── app/
 │   │   ├── config.py          路径/常量（PORT 8787、UA、超时、限速）
-│   │   ├── db.py              schema + 默认配置 + 连接
-│   │   ├── settings_store.py  Fernet 加密读写配置
+│   │   ├── db.py              连接 / 迁移 / 事务（457 行）
+│   │   ├── schema.py          建表语句（SCHEMA + FTS_SCHEMA）
+│   │   ├── defaults.py        设置默认值表（DEFAULTS，99 个键）
+│   │   ├── settings_store.py  Fernet 加密读写配置 + int_setting()
 │   │   ├── security.py        URL 归一化、封面 SSRF 白名单校验
 │   │   ├── repo.py            torrents / download_log / feed_state 数据访问
 │   │   ├── repo_payload.py    番号重复度查询（payload_key / 版本 / 兄弟封面译文）
@@ -3041,3 +3043,58 @@ OR (cr.status = 'error'
 **顺带一个没改的观察。** 另外 57 条 `status='login'` 是「无码 / FC2 的详情页匿名叫 302 到 /login」，
 `attempts` 停在 1 就不动了。这类能靠已登录的 cookie 救回来，但项目里那个账号已经被封过一次
 （`javdb account banned`），用账号去换 57 个评分不划算，维持现状。
+
+### 7.74 同一件事写两遍，两个地方各说一套
+
+审查时按「同一个东西在几个地方出现」扫了一遍，抓到三类。
+
+**一、`_int_setting` 有两份一模一样的实现。** `backend/app/proxy_pool.py:313` 与
+`backend/app/proxycore.py:73` 除了参数名（`lo/hi` vs `low/high`）完全一致。收进
+`backend/app/settings_store.py::int_setting()`，两处改成
+`from .settings_store import int_setting as _int_setting`。
+
+搬的时候把那个坑写进 docstring 了：函数体是 `int(get(key, default) or default)`，
+**存进去的 0 会落回 `default`**。这是历史行为（早期开关全是 0/1，0 等同「没配」），
+所以需要「0 有独立含义」的地方不能用它——`proxy_pool._prune_hours()` 就是自己写的
+`int(get(key, default) or 0)`（0 = 不清理）。
+
+**二、前后端各有一份默认值。** `backend/app/defaults.py::DEFAULTS` 是权威（`init_db()`
+写进 settings 表），`frontend/src/settings/types.ts::EMPTY` 是「后端没返回时」的兜底。
+两边手工维护，写了个脚本把 `fromSettings()` 里 24 个映射键逐个比对，抓到两处漂移：
+
+| 键 | 后端 | 前端 fallback |
+| --- | --- | --- |
+| `feed.max_items` | **300** | 0（会被当成「不限」） |
+| `feed.javdb_interval_sec` | **3600** | 10800（JavDB 每 3 小时才抓一次） |
+
+因为 `public_settings()` 每次都返回全量键，fallback 平时走不到，所以线上看不出来；
+但只要哪天某个键没返回，行为就静默变了。两处对齐到后端值。
+
+**三、五个运行时状态键不在 `DEFAULTS` 里。** `db.last_maintenance`、
+`qbit.applied_max_active`、`qbit.applied_global_limit`、`qbit.orig_max_active`、
+`qbit.orig_global_limit` —— 它们是程序自己写的状态（「上次维护是什么时候」「qBittorrent
+的原始限速备份」），不是用户配置，但不在表里意味着 `settings_store.get_all()` 的键集合
+是不完整的，查库时看到这些值会以为来路不明。补进 `DEFAULTS`，注释标成运行时状态。
+
+**四、`db.py` 824 行拆成三个文件。** 那个文件里 262 行是建表 DDL、109 行是默认值表，
+剩下 453 行才是「连接 + 迁移 + 事务」。DDL 和默认值是纯数据，搬走零风险：
+
+- `backend/app/schema.py` —— `SCHEMA` + `FTS_SCHEMA`
+- `backend/app/defaults.py` —— `DEFAULTS`
+- `backend/app/db.py` —— 824 → **457 行**，用 `from .defaults import DEFAULTS` /
+  `from .schema import FTS_SCHEMA, SCHEMA` 再导出，`db.DEFAULTS` 等外部引用零改动
+
+**没拆的两个，以及为什么。** `backend/app/repo.py` 还剩 1227 行、`covers.py` /
+`gallery.py` / `translate_worker.py` 各有一套「deque + worker_loop + DONE/FAILED 计数 +
+status()」。
+
+- `repo.py` 已经被拆过三次（`repo_list.py` / `repo_payload.py` / `repo_rating.py`），
+  剩下的是核心 CRUD，函数之间互相调用（`upsert_items` → `_refresh_primary` / `_tag_blob`），
+  按职责切会立刻成环。1227 行但单函数都短，读起来不费劲。
+- 三个队列的差异在关键路径上：`covers` 用 `set` + DB 查询、`gallery` 用 `asyncio.Queue`、
+  `translate_worker` 用 `PriorityQueue` 且多一个 `SKIPPED` 计数。抽公共骨架会加一层间接，
+  省不下多少行，还得重跑三条并发路径的测试。
+
+**先不动的：`FeedPage.tsx` 1085 行 / 41 个 useState。** 它没法用「计算样式比对」证明等价
+（那是 CSS 合并时的办法），hook 抽错了只在某个交互路径出问题。没有前端交互测试之前动它
+是在赌——D 批的 vitest 才是前提。
