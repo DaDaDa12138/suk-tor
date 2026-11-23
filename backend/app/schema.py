@@ -1,0 +1,270 @@
+"""建表语句。
+
+拆出 `db.py` 只是为了让那个文件回到「连接 + 迁移 + 事务」的体量；
+这些 DDL 除了加表加列以外不改逻辑。
+"""
+
+from __future__ import annotations
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS torrents (
+    infohash       TEXT PRIMARY KEY,
+    title          TEXT NOT NULL,
+    view_url       TEXT NOT NULL,
+    torrent_url    TEXT,
+    magnet         TEXT,
+    category_id    TEXT,
+    category_name  TEXT,
+    code           TEXT,
+    code_key       TEXT,
+    size_bytes     INTEGER DEFAULT 0,
+    seeders        INTEGER DEFAULT 0,
+    leechers       INTEGER DEFAULT 0,
+    completed      INTEGER DEFAULT 0,
+    published_at   INTEGER NOT NULL,
+    trusted        INTEGER DEFAULT 0,
+    remake         INTEGER DEFAULT 0,
+    submitter      TEXT,
+    cover_url      TEXT,
+    cover_path     TEXT,
+    cover_status   TEXT DEFAULT 'pending',
+    cover_attempts INTEGER DEFAULT 0,
+    gallery_json   TEXT,
+    gallery_status TEXT DEFAULT 'idle',
+    gallery_at     INTEGER,
+    desc_text      TEXT,
+    tags           TEXT,
+    maker          TEXT,
+    samples        TEXT,
+    meta_at        INTEGER,
+    viewed_at      INTEGER,
+    cover_w        INTEGER,
+    cover_h        INTEGER,
+    files_json     TEXT,
+    detail_at      INTEGER,
+    first_seen     INTEGER NOT NULL,
+    last_seen      INTEGER NOT NULL,
+    peers_at       INTEGER,
+    title_zh       TEXT,
+    title_zh_status TEXT DEFAULT 'pending',
+    title_zh_at    INTEGER,
+    title_zh_attempts INTEGER DEFAULT 0,
+    title_src_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_torrents_pub   ON torrents(published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_torrents_cover ON torrents(cover_status, cover_attempts);
+-- 列表默认按番号折叠：同一番号只留做种最多的那条，窗口函数要按这个顺序取
+CREATE INDEX IF NOT EXISTS idx_torrents_code_rank ON torrents(code_key, seeders DESC, size_bytes DESC);
+
+
+
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS download_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    infohash  TEXT NOT NULL,
+    qbit_hash TEXT,
+    savepath  TEXT,
+    category  TEXT,
+    added_at  INTEGER NOT NULL,
+    status    TEXT NOT NULL,
+    error     TEXT,
+    finished_at INTEGER,
+    only_video  INTEGER DEFAULT 0,
+    filtered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_dl_hash ON download_log(infohash);
+
+CREATE TABLE IF NOT EXISTS sources (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    name             TEXT NOT NULL,
+    url              TEXT NOT NULL,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    default_category TEXT,
+    category         TEXT,
+    filter           TEXT,
+    kind             TEXT NOT NULL DEFAULT 'nyaa',
+    params           TEXT NOT NULL DEFAULT '{}',
+    created_at       INTEGER,
+    last_run         INTEGER,
+    last_count       INTEGER,
+    last_error       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rules (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    enabled      INTEGER DEFAULT 1,
+    priority     INTEGER DEFAULT 100,
+    pattern      TEXT DEFAULT '',
+    exclude      TEXT DEFAULT '',
+    min_size     INTEGER DEFAULT 0,
+    max_size     INTEGER DEFAULT 0,
+    min_seeders  INTEGER DEFAULT 0,
+    category     TEXT DEFAULT '',
+    savepath     TEXT DEFAULT '',
+    tags         TEXT DEFAULT '',
+    start_paused INTEGER,
+    dry_run      INTEGER DEFAULT 0,
+    max_per_run  INTEGER DEFAULT 3,
+    created_at   INTEGER,
+    last_match   INTEGER
+);
+CREATE TABLE IF NOT EXISTS rule_hits (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id    INTEGER,
+    infohash   TEXT,
+    title      TEXT,
+    action     TEXT,
+    detail     TEXT,
+    created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_hits_time ON rule_hits(created_at DESC);
+CREATE TABLE IF NOT EXISTS notify_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT,
+    ref        TEXT,
+    channel    TEXT,
+    ok         INTEGER,
+    detail     TEXT,
+    created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_notify_ref ON notify_log(kind, ref);
+CREATE TABLE IF NOT EXISTS feed_state (
+    source     TEXT PRIMARY KEY,
+    last_run   INTEGER,
+    last_ok    INTEGER,
+    last_error TEXT,
+    item_count INTEGER DEFAULT 0
+);
+
+-- 下载番号台账：一个番号一行，是「下过没有」的唯一真相。
+-- blocked=1 表示抓取时跳过、首页默认不显示；用户可以在设置页解除（改 0，不删行）。
+CREATE TABLE IF NOT EXISTS downloaded_codes (
+    code_key    TEXT PRIMARY KEY,
+    code        TEXT NOT NULL,
+    infohash    TEXT,
+    title       TEXT,
+    status      TEXT NOT NULL,
+    blocked     INTEGER NOT NULL DEFAULT 1,
+    times       INTEGER NOT NULL DEFAULT 1,
+    first_at    INTEGER NOT NULL,
+    last_at     INTEGER NOT NULL,
+    finished_at INTEGER,
+    note        TEXT
+);
+-- 番号站在列表页看到的「番号 → 位次」。同一个番号可能先被 nyaa 收录（torrents.source_id
+-- 是 nyaa 的源），但它在 JavDB 首页仍然是最新那批；这张表把「站点视图」和「入库来源」分开。
+CREATE TABLE IF NOT EXISTS site_codes (
+    code_key      TEXT NOT NULL,
+    source_id     INTEGER NOT NULL,
+    site_rank     INTEGER,
+    site_rank_at  INTEGER,
+    first_at      INTEGER,
+    -- 这个源眼里的分类（JavDB：有碼 / 無碼）。同一个番号可能先被 nyaa 收录，
+    -- 那时 torrents.category_id 是 nyaa 的 2_2「Real Life - Videos」，详情里就串味了。
+    category_id   TEXT,
+    category_name TEXT,
+    -- 站点列表上写的发售日（JavDB 只有日期，落在当地 0 点）。
+    -- 同一个种子常常先在 nyaa 入库，那行的 published_at 是「上传时刻」，
+    -- 拿它当「发行」就跟站点对不上；站点视图改用这一列。
+    release_at    INTEGER,
+    PRIMARY KEY (code_key, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sc_source ON site_codes(source_id, site_rank_at DESC, site_rank);
+
+-- 种子 ↔ 订阅源：一个种子可以同时被「最新」「榜单」「标签页」抓到，归属是多对多。
+-- torrents.source_id 只记「第一个见到它的源」，首页按源筛选要走这张表。
+CREATE TABLE IF NOT EXISTS source_items (
+    source_id INTEGER NOT NULL,
+    infohash  TEXT NOT NULL,
+    first_at  INTEGER,
+    PRIMARY KEY (source_id, infohash)
+);
+CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);
+
+CREATE INDEX IF NOT EXISTS idx_dc_last ON downloaded_codes(last_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dc_blocked ON downloaded_codes(blocked);
+
+-- JavDB 观众评分：5 分制 + 评价人数。评分是「番号」的属性，不是种子的属性 ——
+-- 同一部片常有 4K / 中字 / 720p 好几行，按 code_key 存一份，JOIN 出去所有行共享。
+CREATE TABLE IF NOT EXISTS code_ratings (
+    code_key TEXT PRIMARY KEY,
+    score    REAL,
+    votes    INTEGER NOT NULL DEFAULT 0,
+    -- ok = 抓到了；missing = 站点上没有这条（无码/FC2/已下架）；error = 临时失败待重试
+    status   TEXT NOT NULL,
+    url      TEXT,
+    at       INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cr_status ON code_ratings(status, at);
+
+-- 抓取阶段被台账挡掉的记录：只用于「为什么没抓到」的解释，不参与首页。
+CREATE TABLE IF NOT EXISTS ingest_skips (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code_key    TEXT NOT NULL,
+    code        TEXT,
+    title       TEXT,
+    infohash    TEXT,
+    source_id   INTEGER,
+    source_name TEXT,
+    seen_at     INTEGER NOT NULL,
+    UNIQUE(code_key, infohash)
+);
+CREATE INDEX IF NOT EXISTS idx_skips_time ON ingest_skips(seen_at DESC);
+
+-- 自带代理池：一个槽位 = 内核里的一条 HTTP 监听 = 一个出口 IP。
+-- 被封（403/429）就换节点并冷却，成功后清零。节点维度的失败单独记，避免反复撞死节点。
+CREATE TABLE IF NOT EXISTS proxy_slot (
+    slot           TEXT PRIMARY KEY,
+    port           INTEGER,
+    node           TEXT,
+    ip             TEXT,
+    ok_at          INTEGER,
+    fails          INTEGER NOT NULL DEFAULT 0,
+    cooldown_until INTEGER NOT NULL DEFAULT 0,
+    last_code      INTEGER,
+    last_ms        INTEGER,
+    note           TEXT
+);
+CREATE TABLE IF NOT EXISTS proxy_node (
+    node           TEXT PRIMARY KEY,
+    fails          INTEGER NOT NULL DEFAULT 0,
+    cooldown_until INTEGER NOT NULL DEFAULT 0,
+    ip             TEXT,
+    ok_at          INTEGER,
+    note           TEXT,
+    delay_ms       INTEGER NOT NULL DEFAULT 0,
+    tested_at      INTEGER NOT NULL DEFAULT 0,
+    blocked        INTEGER NOT NULL DEFAULT 0,
+    blocked_at     INTEGER NOT NULL DEFAULT 0,
+    blocked_reason TEXT
+);
+"""
+
+# v2：标题与中文译名一起进索引，搜「巨乳」和搜 SSIS-858 都能命中。
+# 注意 external content 表要和 torrents 的列名对齐；升级由 _setup_fts 负责重建。
+FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS torrents_fts USING fts5(
+    title, title_zh, tokenize='trigram', content='torrents', content_rowid='rowid'
+);
+CREATE TRIGGER IF NOT EXISTS torrents_fts_ai AFTER INSERT ON torrents BEGIN
+    INSERT INTO torrents_fts(rowid, title, title_zh) VALUES (new.rowid, new.title, new.title_zh);
+END;
+CREATE TRIGGER IF NOT EXISTS torrents_fts_ad AFTER DELETE ON torrents BEGIN
+    INSERT INTO torrents_fts(torrents_fts, rowid, title, title_zh)
+        VALUES('delete', old.rowid, old.title, old.title_zh);
+END;
+CREATE TRIGGER IF NOT EXISTS torrents_fts_au AFTER UPDATE OF title, title_zh ON torrents BEGIN
+    INSERT INTO torrents_fts(torrents_fts, rowid, title, title_zh)
+        VALUES('delete', old.rowid, old.title, old.title_zh);
+    INSERT INTO torrents_fts(rowid, title, title_zh) VALUES (new.rowid, new.title, new.title_zh);
+END;
+"""
+
