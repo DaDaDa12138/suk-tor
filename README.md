@@ -272,6 +272,9 @@ suk/
 │   │   ├── repo.py            torrents / download_log / feed_state 数据访问
 │   │   ├── repo_payload.py    番号重复度查询（payload_key / 版本 / 兄弟封面译文）
 │   │   ├── repo_rating.py     观众评分（code_ratings 读写、待抓队列、覆盖度统计）
+│   │   ├── repo_list.py       种子列表查询（list_torrents：折叠、筛选、排序、游标分页）
+│   │   ├── sites_javdb.py     JavDB 抓取与解析（列表页 / 详情页 / 评分 / 代理选路）
+│   │   ├── sites_util.py      订阅源共用小工具（btih 转 hex、数字清洗）
 │   │   ├── proxycore.py       代理内核：生成 mihomo 配置、起停、退避重拉
 │   │   ├── mihomo.py          内核控制面客户端（节点 / 槽位 / 换节点 / 热加载）
 │   │   ├── proxy_pool.py      代理池选路与记账（白名单、冷却、换节点、外部代理）
@@ -1421,7 +1424,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
    单轮能省下几十次请求；单个源想例外就在源参数里写 `"min_year": 2022`，优先级高于全局。
 
 ```python
-# backend/app/sites.py::_fetch_javdb
+# backend/app/sites_javdb.py::_fetch_javdb
 year = _year_of(date_text)          # 2026-10-06 / 10/07/2026 都认
 if min_year and year and year < min_year:
     continue                        # 位次已经记过，不影响站点顺序
@@ -2160,11 +2163,27 @@ infohash 被记了 2–5 次（共 26 行，全是 `removed`），盘和带宽�
 所以 `api/feed.py`、`covers.py`、`translate_worker.py` 和测试里的 `repo.versions(...)`
 一行都不用改（305 条测试全部照原样通过）。
 
-**④ 仍然欠着的**：`repo.py` 里 `list_torrents` 那 300 行（where / order / count / facet 四段
-SQL 各写一遍）还没抽成 builder，`sites.py`（796 行）里抓取与站点预置还混在一起，
-`FeedPage.tsx`（1075 行）的工具栏与分面条也还没独立成组件，`styles.css` 2403 行起的
-「版面整理」覆盖层该合并进上面的规则里。这几块改动面大、收益是「以后好改」而不是
-「现在更快」，留到需要动它们的时候一起做——有 git 和 `scripts/ci.sh` 兜着，下次动手不怕。
+**④ 后来补上的（2026-11-24a 的 B 批）**：剩下的两处大文件也拆了。
+
+| 文件 | 拆之前 | 拆之后 | 搬到哪 |
+| --- | --- | --- | --- |
+| `repo.py` | 1467 行 | 1156 行 | `repo_list.py`（353 行）：`list_torrents` 一个函数 330 行 |
+| `sites.py` | 877 行 | 394 行 | `sites_javdb.py`（506 行）+ `sites_util.py`（30 行） |
+
+`list_torrents` 慢查询的计时留在 `repo.py` 的包装层——计数器是模块级变量，`metrics.py`
+和 `test_observability` 都直接读 `repo.SLOW_QUERIES`，跟着函数搬走会变成另一个变量，
+指标就永远是 0 了。这种「看起来只是搬家、其实有个跨模块引用」的地方，靠测试兜。
+
+`sites.py` 拆的时候撞了一次循环导入：`_hex_from_btih` 两边都要用，而 `sites_javdb`
+反过来 `from .sites import` 就成环。解法是把 `_int` 和 `_hex_from_btih` 提到
+`sites_util.py`，两边都从那里拿（`sites.py` 里保留 `_int` / `_hex_from_btih` 的同名别名，
+测试里的 `sites._int(...)` 照旧能用）。
+
+**⑤ 仍然欠着的**：`FeedPage.tsx`（1088 行 / 41 个 `useState`）的筛选状态还没收进
+`useFeedFilters`，工具栏与分面条也还没独立成组件；`styles.css` 2478 行起的「版面整理」
+覆盖层该合并进上面的规则里。这两块是纯前端可维护性改造，改动面大、收益是「以后好改」
+而不是「现在更快」，而且每一步都可能有视觉回归（覆盖层里有 150 多条规则靠「后写的赢」
+压住前面的）。留到需要动它们的时候再做——有 git 和 `scripts/ci.sh` 兜着，下次动手不怕。
 
 ### 7.64 JavDB 观众评分：封面上的那颗星
 
