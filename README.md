@@ -2991,3 +2991,47 @@ python scripts/backup.py --media    # {"bytes": 249079887,"media": true}    249 
 **没做的事。** `FeedPage.tsx`（1088 行、41 个 `useState`）的 hook 抽取没动。它和 CSS 不同，
 没法用「计算样式比对」证明等价——抽错了只会在某个交互路径上出问题，而那要靠交互测试覆盖，
 不是一次改完就能验的。留到有前端交互测试之后再说。
+
+### 7.73 番号会认错，认错了就永远合不到一组
+
+评分表里有 7 条 `status='error'`，点开看错误信息全是「番号不符：页面是 X」。追下去发现不是同一个问题。
+
+**第一种：标题把番号写了两遍。**
+
+`SSNI-392 SSNI-392 婚約者の目の前で輪姦された新任女教師` 被解析成 `392SSNI-392`，key `392SSNI392`。
+`numbering._DIGIT_PREFIX` 的中间那段是 `[\s_-]*`——允许空格，于是把前一个番号的尾巴 `392`
+当成了「三位数字厂牌前缀」。真实的三位数字厂牌（`300MIUM`、`259LUXU`）都是紧凑写法，
+所以改成 `[-_]?`：`300MIUM-1456` 照旧匹配，`392 SSNI-392` 落回字母分支得到 `SSNI-392`。
+
+这个错误的代价比「7 条评分抓不到」大得多：`code_key` 是去重的分组键。`392SSNI392` 和
+`SSNI392` 是两个组，这部片在首页显示两张卡、`versions()` 里互相看不见、`downloaded_codes`
+的台账也记成两条。本地库扫出 **4 行**受影响的（`147NHDTC147`、`018RIKURI018`、`382SSNI382`、`613MIDE613`），
+`scripts/fix_digit_prefix_codes.py` 重新解析 + `rebuild_primary()` 修掉。
+
+**第二种：页面的番号栏带了女优名。**
+
+javdb 有些页面的「番號」写成 `scute-1585-yuna`。`_same_code` 原来是
+`normalize_query(expected) == normalize_query(found)`，去符号之后是 `SCUTE1585` vs `SCUTE1585YUNA`，
+判「不符」，于是页面明明是对的也被记成 error。
+
+放行条件是「页面番号以期望番号开头，且多出来的部分**含字母**」。多出来全是数字的要拒绝——
+`SIRO57` 不能匹配 `SIRO5715`，那是另一部片。
+
+**第三种：标题本身写错。**
+
+`STD-02EXSP` 的页面是 `STD-026`。这不是解析器的问题，是数据源的笔误。但原来的行为是
+`attempts` 到 3 就写 `error`，然后**永不重试**——一条记录的死亡没有回头路。
+
+新增 `rating.error_ttl_days`（默认 30）：失败的番号在 `attempts` 用完之后，隔这么多天再排一次队
+（0 = 永不重试）。`_needs_sql` 里 error 分支变成两条路径并联：
+
+```sql
+OR (cr.status = 'error'
+    AND (cr.attempts < ? OR (? > 0 AND COALESCE(cr.at, 0) < ?)))
+```
+
+重试再失败会刷新 `at`，所以是「每 30 天试一次」而不是死循环。
+
+**顺带一个没改的观察。** 另外 57 条 `status='login'` 是「无码 / FC2 的详情页匿名叫 302 到 /login」，
+`attempts` 停在 1 就不动了。这类能靠已登录的 cookie 救回来，但项目里那个账号已经被封过一次
+（`javdb account banned`），用账号去换 57 个评分不划算，维持现状。

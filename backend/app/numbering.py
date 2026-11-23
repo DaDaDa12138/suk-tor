@@ -25,8 +25,12 @@ _FC2 = re.compile(r"FC2[\s_-]*PPV[\s_-]*(\d{5,8})", re.I)
 # `normalize_query("FC2-5009781")` 一致（都是 FC25009781），否则站点的位次/分类
 # 写进 site_codes 后，跟 torrents.code_key 对不上，详情里就退回 nyaa 的分类。
 _FC2_SHORT = re.compile(r"(?<![A-Z0-9])FC2[\s_-]?(\d{6,8})(?![0-9])", re.I)
-# 厂牌字母必须大写（标题里的番号几乎都是大写），否则 `some video 60fps` 会被误判成 VIDEO-60
-_DIGIT_PREFIX = re.compile(r"(?<![0-9A-Z])(\d{3})[\s_-]*([A-Z]{2,6})[\s_-]*(\d{3,5})(?![0-9])")
+# 厂牌字母必须大写（标题里的番号几乎都是大写），否则 `some video 60fps` 会被误判成 VIDEO-60。
+# 数字前缀与字母之间**不允许空格**：真实的三位数字厂牌（300MIUM / 259LUXU）都是紧凑写法，
+# 而 `SSNI-392 SSNI-392 婚約者…` 这种「番号重复一遍」的标题会被空格版正则吃成
+# `392SSNI-392`——key 变成 `392SSNI392` 之后跟真正的 `SSNI392` 永远合不到一组，
+# 首页显示两张卡、versions() 里互相看不见。
+_DIGIT_PREFIX = re.compile(r"(?<![0-9A-Z])(\d{3})([A-Z]{2,6})[-_]?(\d{3,5})(?![0-9])")
 _LETTER_PREFIX = re.compile(r"(?<![A-Z0-9])([A-Z]{2,6})[-_](\d{2,5})(?![0-9])")
 _DATE_PREFIX = re.compile(
     r"(?<!\d)(\d{6})[-_](\d{2,3})(?:[-_](?=[A-Z0-9]*[A-Z])([A-Z0-9]{2,7}))?(?!\d)"

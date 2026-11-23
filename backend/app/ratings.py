@@ -149,9 +149,22 @@ def _detail_code(tree: Any) -> str:
 
 
 def _same_code(expected: str, found: str) -> bool:
+    """页面的「番號」栏不一定是干净的番号。
+
+    两种实际遇到的形态：javdb 有些页面写成 `scute-1585-yuna`（番号 + 女优名），
+    有些页面因为标题本身写错而对不上（`STD-02EXSP` 的页面是 `STD-026`）。
+
+    相等之外只放行一种：页面番号以期望番号**开头**，且多出来的部分含字母。
+    多出来全是数字说明是另一个更长的番号（`SIRO57` 不能匹配 `SIRO5715`）。
+    """
     if not expected or not found:
         return False
-    return normalize_query(expected) == normalize_query(found)
+    want, got = normalize_query(expected), normalize_query(found)
+    if not want or not got:
+        return False
+    if want == got:
+        return True
+    return got.startswith(want) and not got[len(want):].isdigit()
 
 
 async def _search_urls(code_key: str, *, proxy: str | None = None, slot: str | None = None) -> list[str]:
@@ -309,11 +322,12 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
     batch = int(limit or _setting("rating.batch", 15) or 15)
     batch = max(1, min(batch, left, 200))
     ttl = int(_setting("rating.ttl_days", 30) or 0)
+    error_ttl = int(_setting("rating.error_ttl_days", 30) or 0)
     # 先只挑「已经有详情页链接」的：一个番号 1 次请求，完全不碰 /search。
     # 搜索端点比详情页敏感得多（实测详情页 200 的同时 /search 已经在 403），
     # 所以只要有免搜索的活儿，就不去敲那个门。
-    known = repo.codes_needing_rating(batch, ttl_days=ttl, only_known_url=True)
-    rows = known or repo.codes_needing_rating(batch, ttl_days=ttl)
+    known = repo.codes_needing_rating(batch, ttl_days=ttl, error_ttl_days=error_ttl, only_known_url=True)
+    rows = known or repo.codes_needing_rating(batch, ttl_days=ttl, error_ttl_days=error_ttl)
     if not rows:
         result["reason"] = "没有待抓的番号"
         return result

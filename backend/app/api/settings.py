@@ -58,6 +58,7 @@ EDITABLE: dict[str, type] = {
     "rating.delay_ms": int,
     "rating.daily_budget": int,
     "rating.ttl_days": int,
+    "rating.error_ttl_days": int,
     "auth.token": str,
     "auth.enabled": bool,
     "feed.interval_sec": int,
@@ -291,6 +292,11 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 0)
         if value < 0 or value > 5000:
             raise HTTPException(status_code=400, detail="每日请求预算应在 0..5000（0 = 不补抓）")
+        return value
+    if key == "rating.error_ttl_days":
+        value = int(value or 0)
+        if value < 0 or value > 3650:
+            raise HTTPException(400, "失败番号的重试间隔应在 0..3650 天（0 = 永不重试）")
         return value
     if key == "rating.ttl_days":
         value = int(value or 30)

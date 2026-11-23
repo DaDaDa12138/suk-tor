@@ -153,6 +153,19 @@ def test_codes_needing_rating_prefers_known_url(clean):
     assert rows[0]["url"] == "https://javdb.com/v/known"
 
 
+def test_error_rows_come_back_after_error_ttl(clean):
+    """attempts 用完不是终点：失败久了要重新排队（数据源的标题会写错）。"""
+    repo.upsert_items([_item("AAA111", "a" * 40)])
+    repo.set_rating("AAA111", None, 0, status="error")
+    with db.session() as conn:
+        conn.execute("UPDATE code_ratings SET attempts = 3")
+    assert not repo.codes_needing_rating(5, ttl_days=30, error_ttl_days=30)   # 刚失败，不重试
+    with db.session() as conn:
+        conn.execute("UPDATE code_ratings SET at = ?", (int(time.time()) - 40 * 86400,))
+    assert repo.codes_needing_rating(5, ttl_days=30, error_ttl_days=30)       # 40 天前的事，再来一次
+    assert not repo.codes_needing_rating(5, ttl_days=30, error_ttl_days=0)    # 0 = 永不重试
+
+
 def test_codes_needing_rating_respects_ttl(clean):
     repo.upsert_items([_item("AAA111", "a" * 40)])
     repo.set_rating("AAA111", 4.2, 30)
@@ -212,6 +225,22 @@ def test_backfill_skips_wrong_code(clean, monkeypatch):
     out = asyncio.run(ratings.backfill(5))
     assert out["ok"] == 0 and out["error"] == 1
     assert repo.rating_of("REAL906")["status"] == "error"
+
+
+@pytest.mark.parametrize(
+    ("expected", "found", "same"),
+    [
+        # 页面写成「番号-女优名」，页面对、番号也对
+        ("SCUTE1585", "scute-1585-yuna", True),
+        # 多出来的全是数字：那是另一个更长的番号，不能算同一条
+        ("SIRO57", "SIRO5715", False),
+        # 完全对不上
+        ("REAL906", "OTHER-111", False),
+        ("REAL906", "REAL-906", True),
+    ],
+)
+def test_same_code_accepts_slug_suffix_but_not_longer_number(expected, found, same):
+    assert ratings._same_code(expected, found) is same
 
 
 def test_backfill_marks_login_page_without_retry(clean, monkeypatch):

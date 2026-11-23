@@ -305,6 +305,9 @@ DEFAULTS: dict[str, Any] = {
     "rating.daily_budget": 600,
     # 评分会随人数增加而变：ok 的记录超过这么多天就重新排队（0 = 永不刷新）
     "rating.ttl_days": 30,
+    # 失败的番号不是终点：attempts 用完后再等这么多天才重试一次（0 = 永不重试）。
+    # 数据源的标题会写错（STD-02EXSP 的页面是 STD-026），笔误不该让一条记录永久死亡。
+    "rating.error_ttl_days": 30,
     "rating.backoff_until": 0,
     "rating.backoff_hits": 0,
     "rating.used_day": 0,

@@ -14,6 +14,9 @@ from app.numbering import normalize_query, parse_code
         ("+++ 300MIUM-1451 目つきがもう", ("300MIUM-1451", "300MIUM1451")),
         ("+++ 110726-001-CARIB カリビアンコム", ("110726-001-CARIB", "110726001CARIB")),
         ("+++ 110726_001-1PON 一本道", ("110726-001-1PON", "1107260011PON")),
+        # 标题里把番号写了两遍时，三位数字前缀不能把前一个番号的尾巴吃掉
+        # （否则 key 变成 392SSNI392，跟 SSNI392 永远合不到一组）
+        ("SSNI-392 SSNI-392 婚約者の目の前で輪姦された新任女教師", ("SSNI-392", "SSNI392")),
     ],
 )
 def test_parse_code_known_shapes(title: str, expected: tuple[str, str]) -> None:

@@ -90,23 +90,30 @@ def ratings_for(code_keys: list[str]) -> dict[str, dict[str, Any]]:
     return {r["code_key"]: dict(r) for r in rows}
 
 
-def _needs_sql(now: int, ttl_days: int) -> tuple[str, list[Any]]:
+def _needs_sql(now: int, ttl_days: int, error_ttl_days: int = 30) -> tuple[str, list[Any]]:
     """「需要抓」的判定：从未抓过 / 失败还可重试 / ok 但超过 TTL。
+
+    ``error`` 有两条复活路径：``attempts`` 还没用完，或者失败已经是 ``error_ttl_days``
+    天前的事。只有前者的话，标题本身写错的番号（`STD-02EXSP` 的页面是 `STD-026`）
+    会永远停在 error —— 数据源的笔误不该让一条记录永久死亡。
 
     返回的片段自带 JOIN 与 WHERE，调用方直接接在 ``FROM torrents t`` 后面。
     """
     stale = now - int(ttl_days or 0) * 86400 if ttl_days else 0
+    retry = now - int(error_ttl_days or 0) * 86400 if error_ttl_days else 0
     clause = """
         LEFT JOIN code_ratings cr ON cr.code_key = t.code_key
          WHERE t.code_key IS NOT NULL
            AND (cr.code_key IS NULL
-                OR (cr.status = 'error' AND cr.attempts < ?)
+                OR (cr.status = 'error'
+                    AND (cr.attempts < ? OR (? > 0 AND COALESCE(cr.at, 0) < ?)))
                 OR (? > 0 AND cr.status = 'ok' AND COALESCE(cr.at, 0) < ?))
     """
-    return clause, [MAX_ATTEMPTS, ttl_days, stale]
+    return clause, [MAX_ATTEMPTS, error_ttl_days, retry, ttl_days, stale]
 
 
 def codes_needing_rating(limit: int = 15, *, ttl_days: int = 30,
+                         error_ttl_days: int = 30,
                          only_known_url: bool = False) -> list[dict[str, Any]]:
     """按「最新入库」排序返回待抓番号，顺带带上已知的 JavDB 链接。
 
@@ -114,7 +121,7 @@ def codes_needing_rating(limit: int = 15, *, ttl_days: int = 30,
     老番号慢慢补。已知链接的番号优先——抓一个番号只需 1 次请求，搜索要 2 次。
     """
     now = int(time.time())
-    needs, params = _needs_sql(now, ttl_days)
+    needs, params = _needs_sql(now, ttl_days, error_ttl_days)
     # 已知链接优先取评分表里记下的那条（上次成功抓过的详情页），否则用种子行上的
     url_expr = ("MAX(COALESCE(cr.url,"
                 " CASE WHEN t.view_url LIKE '%javdb.com/v/%' THEN t.view_url END))")
