@@ -1328,7 +1328,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 343 passed + 16 前端单测 —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 351 passed + 16 前端单测 —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -2897,7 +2897,7 @@ for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline); case "$c" in *backfill_
 能查，但每次都要现写。Dockerfile 的 `apt-get install` 补一个 `procps`，`ps aux` 直接可用——
 多 1.2 MB，换来不用记这段 shell。
 
-**前端零测试。** 后端 343 条、前端 0 条。`FeedPage` 有 41 个 `useState`、`feedQuery.ts`
+**前端零测试。** 后端 351 条、前端 16 条。`FeedPage` 有 41 个 `useState`、`feedQuery.ts`
 管着 16 个字段到接口参数的翻译，全靠手点和 tsc。补 vitest：
 
 ```bash
