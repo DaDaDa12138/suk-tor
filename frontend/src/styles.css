@@ -475,11 +475,7 @@ button {
 .cover.masked .cover-main {
   filter: blur(22px) saturate(0.7);
   transform: scale(1.02);
-}
-
-
-
-.cover-empty {
+}.cover-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -492,12 +488,10 @@ button {
   font-size: 12px;
   letter-spacing: 0.4px;
   background: repeating-linear-gradient(135deg, #14141a 0 10px, #17171e 10px 20px);
-}
-
-.cover-empty-icon {
-  font-size: 22px;
+}.cover-empty-icon {
+  font-size: 18px;
   line-height: 1;
-  opacity: 0.55;
+  opacity: .35;
 }
 
 .cover-empty.none {
@@ -549,30 +543,26 @@ button {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.badge {
-  padding: 2px 8px;
+}.badge {
+  padding: 2px 7px;
   border-radius: 999px;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.3px;
   backdrop-filter: blur(6px);
-}
-
-.badge-trust {
-  background: rgba(74, 222, 128, 0.18);
-  color: #86efac;
+}.badge-trust {
+  background: rgba(0, 0, 0, .38);
+  color: #9fe6b8;
   border: 1px solid rgba(74, 222, 128, 0.35);
-}
-
-.badge-done {
+  border-color: rgba(255, 255, 255, .14);
+  font-weight: 500;
+}.badge-done {
   background: #16a34a;
   color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.24);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
-  padding: 3px 9px;
+  padding: 2px 8px;
   letter-spacing: 0.2px;
   box-shadow: 0 2px 10px rgba(22, 163, 74, 0.45);
 }
@@ -595,10 +585,11 @@ button {
   background: rgba(255, 255, 255, 0.08);
   color: var(--muted);
   border: 1px solid var(--line);
-}
-
-.cover-badges {
-  max-width: calc(100% - 62px);
+}.cover-badges {
+  max-width: calc(100% - 70px);
+  top: 8px;
+  left: 8px;
+  gap: 4px;
 }
 
 .cover-res {
@@ -615,38 +606,30 @@ button {
   background: rgba(0, 0, 0, 0.55);
   border: 1px solid rgba(255, 255, 255, 0.22);
   backdrop-filter: blur(4px);
-}
-
-.card-body {
+}.card-body {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 9px;
-  padding: 10px 12px 11px;
-}
-
-.card-body h3 {
+  gap: 7px;
+  padding: 9px 11px 10px;
+}.card-body h3 {
   margin: 0;
   font-size: 12.5px;
   font-weight: 500;
-  line-height: 1.45;
+  line-height: 1.42;
   color: #dcdce4;
   cursor: pointer;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  min-height: 36px;
+  min-height: 2.84em;
 }
 
 .card-body h3:hover {
   color: #fff;
-}
-
-/* 译文当主标题时，原文缩成一行小字；没有译文时显示「翻译中…」 */
-.title-src {
+}.title-src {
   margin: 2px 0 0;
-  /* 没有译文也占住这一行，否则有没有翻译的卡片高度不一样，网格就又不齐了 */
   min-height: 1.45em;
   font-size: 10.5px;
   line-height: 1.4;
@@ -654,13 +637,12 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  display: none;
 }
 
 .title-src.muted {
   color: #4d4d59;
-}
-
-.card-stats {
+}.card-stats {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -711,16 +693,14 @@ button {
   color: #9fe6b8;
   background: rgba(74, 222, 128, 0.1);
   border-color: rgba(74, 222, 128, 0.2);
-}
-
-/* 时间一行、按钮一行：三颗按钮（详情 / 已读至此 / 下载）一行放不下，
-   挤在一起会把「下载」折到第二行还错位，干脆上下分开 */
-.card-actions {
+}.card-actions {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
   margin-top: 2px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(255, 255, 255, .06);
 }
 
 .card-btns {
@@ -755,12 +735,11 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.card-actions .ghost-btn,
+}.card-actions .ghost-btn,
 .card-actions .primary-btn {
-  padding: 5px 10px;
+  padding: 0 10px;
   font-size: 12px;
+  height: 27px;
 }
 
 /* ---------- pager / states ---------- */
@@ -2291,13 +2270,13 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
 }
 .src-bar::-webkit-scrollbar {
   display: none;
-}
-.src-label {
+}.src-label {
   flex: 0 0 auto;
   font-size: 11px;
-  letter-spacing: 0.08em;
+  letter-spacing: .06em;
   color: var(--text-dim);
   padding-right: 2px;
+  opacity: .6;
 }
 .src-chip {
   flex: 0 0 auto;
@@ -2403,11 +2382,10 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   border-color: rgba(255, 255, 255, 0.08);
 }
 
-.panel .row-btns + p.muted { margin-top: 12px; }
-
-.cat-chip.tag-chip {
+.panel .row-btns + p.muted { margin-top: 12px; }.cat-chip.tag-chip {
   border-style: dashed;
   color: #a5b4fc;
+  opacity: .85;
 }
 .cat-chip.tag-chip.active {
   border-style: solid;
@@ -2475,12 +2453,9 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   to { background-position: -40% 0; }
 }
 
-/* ---------- 2026-11-19d 版面整理 ----------
-   目标：工具栏整齐成一个高度、筛选条只留一层视觉重点、卡片信息压缩到
-   「封面 → 标题 → 规格/做种 → 时间 + 按钮」四段，扫视时不打架。 */
+/* ---------- 事后调整 ----------
+   这些选择器在这一版之前不存在（或只在这里定义过），追加在末尾，值是唯一的。 */
 
-/* 工具栏里的复选框本来吃的是设置页的 .check 样式（带 12px 下外边距），
-   在 flex 行里会把整行撑歪；这里给它们套一个同高的胶囊。 */
 .toolbar .check {
   margin: 0;
   height: 34px;
@@ -2492,69 +2467,70 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   font-size: 12px;
   white-space: nowrap;
 }
-.toolbar .check:hover { border-color: rgba(255, 255, 255, .18); color: var(--text); }
-.toolbar .check input { width: 14px; height: 14px; }
+
+.toolbar .check:hover {
+  border-color: rgba(255, 255, 255, .18);
+  color: var(--text);
+}
+
+.toolbar .check input {
+  width: 14px;
+  height: 14px;
+}
+
 .toolbar select,
-.toolbar .ghost-btn { height: 34px; }
-/* 统计行浮到最右，不再独占一行把工具栏撑成两截 */
-.toolbar-summary { margin-left: auto; padding-left: 4px; }
-
-/* 源 / 分类 / 标签：统一高度与低饱和底色，避免三排彩色胶囊抢戏 */
-.src-bar, .cat-bar { padding-bottom: 8px; }
-.src-chip, .cat-chip { height: 28px; padding: 0 11px; font-size: 12px; }
-.cat-chip.tag-chip { opacity: .85; }
-.src-label { font-size: 11px; opacity: .6; letter-spacing: .06em; }
-
-/* 卡片：信息分段更紧，标题固定两行，原文标题悬停才出现 */
-.card-body { gap: 7px; padding: 9px 11px 10px; }
-.card-body h3 { font-size: 12.5px; line-height: 1.42; min-height: 2.84em; }
-.title-src { display: none; }
-.card:hover .title-src { display: block; }
-.card-stats { margin-top: auto; }
-.card-actions {
-  padding-top: 7px;
-  border-top: 1px solid rgba(255, 255, 255, .06);
-}
-.card-actions .ghost-btn,
-.card-actions .primary-btn { height: 27px; padding: 0 10px; font-size: 12px; }
-
-/* 没封面时不要占一整块 3:4 的空图位，压成 16:10，整屏密度立刻均匀 */
-.cover.empty { aspect-ratio: 16 / 10 !important; }
-.cover-empty { gap: 6px; }
-.cover-empty-text { font-size: 11px; opacity: .55; }
-.cover-empty-icon { font-size: 18px; opacity: .35; }
-
-/* 徽标：只保留一个主状态，次要徽标缩小去边框，别在封面上堆成一排 */
-.cover-badges { top: 8px; left: 8px; gap: 4px; max-width: calc(100% - 70px); }
-.badge { padding: 2px 7px; font-size: 10px; }
-.badge-trust { background: rgba(0, 0, 0, .38); border-color: rgba(255, 255, 255, .14); color: #9fe6b8; font-weight: 500; }
-.badge-done { font-size: 10.5px; padding: 2px 8px; }
-
-@media (max-width: 900px) {
-  .toolbar .check { height: 32px; padding: 0 8px; }
-  .toolbar-summary { margin-left: 0; width: 100%; }
-  .card-actions .ghost-btn, .card-actions .primary-btn { height: 30px; }
+.toolbar .ghost-btn {
+  height: 34px;
 }
 
-/* JavDB 分类切换条：榜单 / 标签页各是一条源，跟主源条同一套胶囊 */
+.toolbar-summary {
+  margin-left: auto;
+  padding-left: 4px;
+}
+
+.src-bar, .cat-bar {
+  padding-bottom: 8px;
+}
+
+.src-chip, .cat-chip {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.card:hover .title-src {
+  display: block;
+}
+
+.cover.empty {
+  aspect-ratio: 16 / 10 !important;
+}
+
+.cover-empty-text {
+  font-size: 11px;
+  opacity: .55;
+}
+
 .src-bar.src-sub {
   padding-top: 0;
   padding-bottom: 8px;
 }
+
 .src-bar.src-sub .cat-chip {
   height: 28px;
   font-size: 12px;
 }
+
 .cat-chip.add {
   border-style: dashed;
   color: var(--text-dim);
 }
+
 .cat-chip.add:hover {
   color: var(--text);
   border-color: rgba(255, 61, 127, .45);
 }
 
-/* 设置页「重复番号」：一行一个番号，左边番号右边份数 */
 .rule.dup-row {
   display: flex;
   align-items: baseline;
@@ -2563,19 +2539,20 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   flex-wrap: wrap;
   padding: 9px 12px;
 }
+
 .dup-head {
   display: flex;
   align-items: baseline;
   gap: 8px;
 }
 
-/* 「源」条里的 JavDB 站点下拉：和胶囊同高，不换行、不占第二行 */
 .site-select {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
+
 .site-select select {
   height: 30px;
   max-width: 200px;
@@ -2586,24 +2563,12 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   color: var(--text);
   font-size: 12px;
 }
+
 .site-select select:focus-visible {
   outline: 2px solid rgba(255, 61, 127, 0.5);
   outline-offset: 1px;
 }
-@media (max-width: 640px) {
-  /* 手机上「源」那排要横向滚才能看见站点下拉，把它提到最前面（跟随「源」标签） */
-  .src-bar > .src-label {
-    order: -2;
-  }
-  .site-select {
-    order: -1;
-  }
-  .site-select select {
-    max-width: 46vw;
-  }
-}
 
-/* 设置页目录：贴在顶栏下面，横向滚动，当前所在块高亮 */
 .settings-nav {
   position: sticky;
   top: 56px;
@@ -2616,9 +2581,11 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   margin-bottom: 6px;
   background: linear-gradient(var(--bg) 82%, rgba(8, 8, 10, 0));
 }
+
 .settings-nav::-webkit-scrollbar {
   display: none;
 }
+
 .settings-nav .cat-chip {
   flex: 0 0 auto;
   max-width: 220px;
@@ -2627,11 +2594,11 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   white-space: nowrap;
   font-size: 12px;
 }
+
 section.panel {
   scroll-margin-top: 112px;
 }
 
-/* JavDB 评分面板：一排输入 + 待抓列表 + 高分小胶囊 */
 .rating-form {
   display: flex;
   flex-wrap: wrap;
@@ -2645,11 +2612,13 @@ section.panel {
   font-size: 12.5px;
   color: var(--muted);
 }
+
 .rating-form label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
+
 .rating-form input[type="number"] {
   width: 74px;
   padding: 4px 6px;
@@ -2660,11 +2629,37 @@ section.panel {
   font: inherit;
   font-variant-numeric: tabular-nums;
 }
-.rating-form .check input { width: auto; }
-.rating-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; }
-.rating-row .muted { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rating-row .link-btn { margin-left: 0; flex: 0 0 auto; }
-.rating-top { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.rating-form .check input {
+  width: auto;
+}
+
+.rating-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+}
+
+.rating-row .muted {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rating-row .link-btn {
+  margin-left: 0;
+  flex: 0 0 auto;
+}
+
+.rating-top {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .rating-chip {
   display: inline-flex;
   align-items: baseline;
@@ -2675,27 +2670,113 @@ section.panel {
   background: var(--panel);
   font-size: 12px;
 }
-.rating-chip b { color: #ffd479; font-variant-numeric: tabular-nums; }
-.rating-chip i { font-style: normal; font-size: 10.5px; color: var(--muted); }
 
-/* 代理池面板 */
-.rating-form label.grow{flex:1 1 260px;min-width:220px}
-.rating-form label.grow input{width:100%;min-width:0}
-.net-table{width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 8px}
-.net-table th{text-align:left;font-weight:600;color:var(--muted);border-bottom:1px solid var(--line);padding:4px 6px}
-.net-table td{padding:4px 6px;border-bottom:1px solid rgba(255,255,255,.04);vertical-align:top}
-.net-table td.ellipsis{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.net-table .ghost-btn.tiny{padding:2px 8px;font-size:11.5px;line-height:1.4}
-.net-log{margin-top:6px}
-.net-log pre{max-height:220px;overflow:auto;background:rgba(0,0,0,.28);border-radius:8px;padding:8px 10px;
-  font-size:11.5px;line-height:1.5;color:#b9c3cf;white-space:pre-wrap;word-break:break-all}
-.net-log summary{cursor:pointer}
+.rating-chip b {
+  color: #ffd479;
+  font-variant-numeric: tabular-nums;
+}
 
-/* 通知面板：最近发出去的几条 */
+.rating-chip i {
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.rating-form label.grow {
+  flex:1 1 260px;
+  min-width:220px;
+}
+
+.rating-form label.grow input {
+  width:100%;
+  min-width:0;
+}
+
+.net-table {
+  width:100%;
+  border-collapse:collapse;
+  font-size:12px;
+  margin:4px 0 8px;
+}
+
+.net-table th {
+  text-align:left;
+  font-weight:600;
+  color:var(--muted);
+  border-bottom:1px solid var(--line);
+  padding:4px 6px;
+}
+
+.net-table td {
+  padding:4px 6px;
+  border-bottom:1px solid rgba(255,255,255,.04);
+  vertical-align:top;
+}
+
+.net-table td.ellipsis {
+  max-width:220px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.net-table .ghost-btn.tiny {
+  padding:2px 8px;
+  font-size:11.5px;
+  line-height:1.4;
+}
+
+.net-log {
+  margin-top:6px;
+}
+
+.net-log pre {
+  max-height:220px;
+  overflow:auto;
+  background:rgba(0,0,0,.28);
+  border-radius:8px;
+  padding:8px 10px;
+  font-size:11.5px;
+  line-height:1.5;
+  color:#b9c3cf;
+  white-space:pre-wrap;
+  word-break:break-all;
+}
+
+.net-log summary {
+  cursor:pointer;
+}
+
 .notify-log {
   margin: 6px 0 0;
   padding-left: 18px;
   font-size: 12px;
   line-height: 1.7;
   opacity: 0.85;
+}
+
+@media (max-width: 900px) {
+  .toolbar .check {
+    height: 32px;
+    padding: 0 8px;
+  }
+  .toolbar-summary {
+    margin-left: 0;
+    width: 100%;
+  }
+  .card-actions .ghost-btn, .card-actions .primary-btn {
+    height: 30px;
+  }
+}
+
+@media (max-width: 640px) {
+  .src-bar > .src-label {
+    order: -2;
+  }
+  .site-select {
+    order: -1;
+  }
+  .site-select select {
+    max-width: 46vw;
+  }
 }
