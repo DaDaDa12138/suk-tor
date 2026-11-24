@@ -131,8 +131,8 @@ def upsert_items(
                         code, code_key, size_bytes, seeders, leechers, completed, published_at,
                         trusted, remake, first_seen, last_seen, source_id, desc_text, tags, maker, samples,
                         title_src_hash, title_zh_status, site_rank, site_rank_at, payload_key,
-                        primary_key, sort_added)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        primary_key, sort_added, source_scope)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         item["infohash"], item["title"], item["view_url"], item.get("torrent_url"),
                         item.get("magnet"), item.get("category_id"), item.get("category_name"),
@@ -147,6 +147,11 @@ def upsert_items(
                         make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
                         item.get("code_key") or code_key or f"h:{item['infohash']}",
                         _sort_added(item, now),
+                        # 番号站的分类口径单独存一列，见 apply_source_scope 的注释
+                        (item.get("category_id") or "")
+                        if (item.get("category_id") or "") in ("ranking", "censored", "uncensored",
+                                                              "western", "fc2", "anime")
+                        else None,
                     ),
                 )
             else:
@@ -169,6 +174,7 @@ def upsert_items(
                            title_zh_attempts=CASE WHEN COALESCE(title_src_hash,'')=?
                                THEN COALESCE(title_zh_attempts,0) ELSE 0 END,
                            title_src_hash=?,
+                           source_scope=COALESCE(?, source_scope),
                            payload_key=COALESCE(?, payload_key),
                            primary_key=COALESCE(?, primary_key),
                            sort_added=COALESCE(?, sort_added)
@@ -183,6 +189,10 @@ def upsert_items(
                         item.get("site_rank"), item.get("site_rank"), item.get("site_rank_at") or now,
                         source_id,
                         thash, thash, thash, thash,
+                        (item.get("category_id") or "")
+                        if (item.get("category_id") or "") in ("ranking", "censored", "uncensored",
+                                                              "western", "fc2", "anime")
+                        else None,
                         make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
                         code_key or item.get("code_key") or f"h:{item['infohash']}",
                         _sort_added(item, now),
@@ -962,12 +972,17 @@ def set_peers(infohash: str, *, seeders: int, leechers: int, completed: int = 0)
 
 
 def apply_source_scope(scope: str, label: str, source_id: int) -> int:
-    """把某个番号站来源下的老条目补上分类（有碼/無碼…）。"""
+    """把某个番号站来源下的老条目补上口径（有碼/無碼…）。
+
+    2026-11-24n 起写 `source_scope` 而不是 `category_id`：后者同时被 nyaa 的
+    `2_2`/`1_1` 占着，两套语义挤在一列里，「只看有碼」和「只看 Real Life」会互相干扰。
+    `category_id` 保留旧值不动，出问题可以直接切回按它筛。
+    """
     with db.session() as conn:
         cur = conn.execute(
-            """UPDATE torrents SET category_id = ?, category_name = ?
-               WHERE source_id = ? AND (category_id IS NULL OR category_id != ?)""",
-            (scope, label, source_id, scope),
+            """UPDATE torrents SET source_scope = ?
+               WHERE source_id = ? AND (source_scope IS NULL OR source_scope != ?)""",
+            (scope, source_id, scope),
         )
         return cur.rowcount or 0
 

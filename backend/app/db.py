@@ -189,6 +189,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute(ddl)
     if "release_at" not in sc_cols:
         conn.execute("ALTER TABLE site_codes ADD COLUMN release_at INTEGER")
+    # 番号站自己的分类口径（有碼/無碼/歐美/FC2/動漫/榜單）从 torrents.category_id 里拆出来：
+    # 那一列同时被 nyaa 的 `2_2` 这种分类占着，混在一起就没法「只看有碼」而不误伤 nyaa 视图。
+    if "source_scope" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN source_scope TEXT")
+        conn.execute(
+            """UPDATE torrents SET source_scope = category_id
+               WHERE category_id IN ('ranking','censored','uncensored','western','fc2','anime')"""
+        )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_scope ON torrents(source_scope)")
     rcols = {r["name"] for r in conn.execute("PRAGMA table_info(rules)")}
     for name, ddl in (
         ("want_tags", "ALTER TABLE rules ADD COLUMN want_tags TEXT DEFAULT ''"),

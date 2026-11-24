@@ -270,15 +270,28 @@ export function FeedPage({
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  // 选中的是 JavDB 源时，分类条换成番号站自己的分面（有码/无码 + 标签）；
+  // 放在 fetchPage 之前是因为发请求时要用它决定 category/scope 走哪个参数
+  const activeSource = sourceId ? sources.find((item) => item.id === sourceId) : undefined;
+  const isJavdb = activeSource?.kind === "javdb";
+
   const fetchPage = useCallback(
     (page: number, cursor = "") =>
       api.feed(
         feedQueryFrom(
           { ...feedFilters, q: debounced },
-          { page, limit: pageSize, cursor, hideBefore: hideBeforeRef.current },
+          {
+            page,
+            limit: pageSize,
+            cursor,
+            hideBefore: hideBeforeRef.current,
+            // JavDB 视图的「分类」是站点口径（有碼/無碼/歐美…），走 scope；
+            // 其它视图还是 nyaa 的分类（`2_2` 这种），走 category
+            scopeIsCat: isJavdb,
+          },
         ),
       ),
-    [pageSize, debounced, feedFilters],
+    [pageSize, debounced, feedFilters, isJavdb],
   );
 
   // 第一页：筛选变化、手动刷新、外部 refreshToken 都会走这里，整列表重置
@@ -561,8 +574,6 @@ export function FeedPage({
   // 分类条只对 sukebei 有意义：混入 Knaben / TPB / 通用 RSS 时，它们的
   // category_id 不是 1_1 / 2_2 这套编号，硬显示会多出「5001000」这种看不懂的 chip。
   // 选中的是 JavDB 源时，分类条换成番号站自己的分面（有码/无码 + 标签）
-  const activeSource = sourceId ? sources.find((item) => item.id === sourceId) : undefined;
-  const isJavdb = activeSource?.kind === "javdb";
   // 同类的 JavDB 源（榜单 / 标签页）在同一条「分类」切换条里列出来
   const jdSources = sources.filter((item) => item.kind === "javdb");
   const jdMissing = jdPresets.filter((preset) => !sources.some((item) => item.name === preset.name));

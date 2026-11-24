@@ -32,6 +32,7 @@ def list_torrents(
     query: str = "",
     sort: str = "date",
     category: str = "",
+    scope: str = "",
     min_seeders: int = 0,
     cover: str = "any",
     min_size: int = 0,
@@ -110,6 +111,11 @@ def list_torrents(
         else:
             where.append(f"{col} = ?")
             params.append(category)
+    if scope:
+        # 番号站自己的口径（有碼/無碼/歐美/FC2/動漫/榜單）走独立的 source_scope 列，
+        # 不再和 nyaa 的 category_id（`2_2` 这种）挤在同一个字段里
+        where.append("source_scope = ?")
+        params.append(scope)
     if min_seeders > 0:
         where.append("seeders >= ?")
         params.append(min_seeders)
@@ -276,6 +282,7 @@ def list_torrents(
     if code_source_id:
         site_cols = """,
                        sc.category_id AS site_category_id,
+                       t.source_scope AS source_scope,
                        sc.category_name AS site_category_name,
                        sc.site_rank AS _sc_rank,
                        sc.site_rank_at AS _sc_rank_at,
@@ -296,7 +303,7 @@ def list_torrents(
     # 发生在**过滤之后**——否则「≥10GB」会把代表行（做种多的那条，往往是小体积）
     # 之外的兄弟整条筛掉，用户看到空列表。这时回退窗口函数，行为与优化前一致。
     row_level = bool(
-        query or category or min_seeders or min_size or max_size or code
+        query or category or scope or min_seeders or min_size or max_size or code
         or tag or maker or min_rating or max_rating or unrated
         or lang or days or min_year or filter_id
         or source_id or code_source_id
@@ -355,6 +362,7 @@ def list_torrents(
                 **dict(r),
                 "category_id": r["site_category_id"] or r["category_id"],
                 "category_name": r["site_category_name"] or r["category_name"],
+                "source_scope": r["source_scope"],
                 "site_rank": r["_sc_rank"] if r["_sc_rank"] is not None else r["site_rank"],
                 "site_rank_at": r["_sc_rank_at"] if r["_sc_rank_at"] is not None else r["site_rank_at"],
             }

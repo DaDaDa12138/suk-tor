@@ -727,3 +727,30 @@ def test_site_view_reads_rank_from_site_codes_only():
             conn.execute("DELETE FROM site_codes WHERE source_id=?", (sid,))
             conn.execute("DELETE FROM source_items WHERE source_id=?", (sid,))
             conn.execute("DELETE FROM torrents WHERE infohash=?", (h,))
+
+
+def test_upsert_keeps_site_scope_apart_from_nyaa_category() -> None:
+    """`source_scope` 只装番号站口径，nyaa 的 `2_2` 不会写进去（2026-11-24n）。"""
+    now = int(time.time())
+    repo.upsert_items([
+        {"infohash": "a1" * 20, "title": "[FHD] SSIS-858 有碼", "size_bytes": 4 * 1024**3,
+         "seeders": 10, "published_at": now, "view_url": "https://javdb.com/v/a",
+         "category_id": "censored", "category_name": "有碼"},
+    ])
+    repo.upsert_items([
+        {"infohash": "b2" * 20, "title": "Real Life - Videos 素人", "size_bytes": 2 * 1024**3,
+         "seeders": 5, "published_at": now, "view_url": "https://sukebei.nyaa.si/view/1",
+         "category_id": "2_2", "category_name": "Real Life - Videos"},
+    ])
+    with db.session() as conn:
+        a = conn.execute("SELECT source_scope, category_id FROM torrents WHERE infohash=?", ("a1" * 20,)).fetchone()
+        b = conn.execute("SELECT source_scope, category_id FROM torrents WHERE infohash=?", ("b2" * 20,)).fetchone()
+    assert a["source_scope"] == "censored" and a["category_id"] == "censored"
+    assert b["source_scope"] is None and b["category_id"] == "2_2"
+    rows, _total = repo.list_torrents(scope="censored")
+    assert [r["infohash"] for r in rows] == ["a1" * 20]
+    rows, _total = repo.list_torrents(category="2_2")
+    assert "b2" * 20 in [r["infohash"] for r in rows]
+    with db.session() as conn:
+        conn.execute("DELETE FROM torrents WHERE infohash IN (?,?)", ("a1" * 20, "b2" * 20))
+    repo.rebuild_primary()

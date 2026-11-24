@@ -126,6 +126,7 @@ export type FeedQuery = {
   all_versions?: boolean;
   min_year?: number;
   /** 只要 JavDB 评分 ≥ 这个值（0/缺省 = 不限） */
+  scope?: string;
   min_rating?: number;
   /** 只看还没抓到评分（或明确无分）的番号 */
   unrated?: boolean;
@@ -185,6 +186,7 @@ export const api = {
     if (query.cover && query.cover !== "any") params.set("cover", query.cover);
     if (query.source_id) params.set("source_id", String(query.source_id));
     if (query.category) params.set("category", query.category);
+  if (query.scope) params.set("scope", query.scope);
     if (query.filter && query.filter !== "0") params.set("filter", query.filter);
     return req<FeedResponse>(`/api/feed?${params.toString()}`);
   },

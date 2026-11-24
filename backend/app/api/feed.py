@@ -36,6 +36,8 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "site_release_at": row.get("site_release_at"),
         "category_id": row.get("category_id"),
         "category_name": row.get("category_name"),
+        # 番号站自己的口径（有碼/無碼/歐美/FC2/動漫/榜單），跟 category_id 是两套体系
+        "source_scope": row.get("source_scope"),
         "tags": [t for t in str(row.get("tags") or "").strip("|").split("|") if t],
         "maker": row.get("maker"),
         "trusted": bool(row.get("trusted")),
@@ -98,6 +100,7 @@ async def get_feed(
     q: str = "",
     sort: str = "date",
     category: str = "",
+    scope: str = "",
     min_seeders: int = 0,
     cover: str = "any",
     min_size: int = Query(0, ge=0),
@@ -132,7 +135,7 @@ async def get_feed(
     rows, total = repo.list_torrents(
         page=page, limit=limit, query=q.strip(), sort=sort,
         code_source_id=code_source_id,
-        category=category, min_seeders=min_seeders, cover=cover,
+        category=category, scope=scope, min_seeders=min_seeders, cover=cover,
         min_size=min_size, max_size=max_size, code=code.strip(), source_id=source_id,
         hide_downloaded=hide_downloaded,
         hide_viewed=hide_viewed,

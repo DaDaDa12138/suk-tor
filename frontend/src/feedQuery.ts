@@ -12,7 +12,14 @@ import type { FeedState } from "./urlState";
 
 export function feedQueryFrom(
   state: FeedState,
-  opts: { page: number; limit: number; cursor?: string; hideBefore?: number },
+  opts: {
+    page: number;
+    limit: number;
+    cursor?: string;
+    hideBefore?: number;
+    /** JavDB 视图里 `cat` 存的是站点口径（有碼/無碼…），要发 `scope` 而不是 `category` */
+    scopeIsCat?: boolean;
+  },
 ): FeedQuery {
   return {
     page: opts.page,
@@ -33,7 +40,8 @@ export function feedQueryFrom(
     unrated: state.minRating < 0 ? true : undefined,
     hide_viewed: state.viewed,
     source_id: state.src,
-    category: state.cat,
+    category: opts.scopeIsCat ? undefined : state.cat,
+    scope: opts.scopeIsCat ? state.cat : undefined,
     filter: state.flt,
     tag: state.tag,
   };

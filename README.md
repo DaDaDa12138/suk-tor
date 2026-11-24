@@ -911,6 +911,8 @@ JavDB 有个 `/tags` 页面，看起来像「标签总览」，但匿名访问�
   （`categories` / `tags` / `makers` 各带 count）；
 - 按评分筛：`GET /api/feed?min_rating=4`（只要 4 分以上）、`?min_rating=4&max_rating=4.5`（区间）、
   `?unrated=1`（只看还没抓到分的）；详情弹窗里点标签会回填 `?tag=`，见 7.76；
+- 按站点口径筛：`GET /api/feed?scope=censored`（有碼 / `uncensored` 無碼 / `western` 歐美 /
+  `fc2` / `anime` 動漫 / `ranking` 榜單）。这一列和 nyaa 的 `?category=2_2` 完全分开，见 7.78；
 - `POST /api/javdb/backfill?limit=60` 给老条目补标签：取 `tags IS NULL` 的 JavDB 行，匿名抓详情页，
   每批 60 条、相邻请求间隔 1 秒、并发 4。本地 426 条跑了 10 批；远端 577 条跑了 15 批。
   `refresh_source()` 抓到新条目后也会顺手补 12 条。
@@ -3332,3 +3334,53 @@ for infohash in hashes:
 
 测试：`backend/tests/test_rules.py` 新增 9 条（任一命中、三种分隔符、整词排除、
 片商子串、评分与人数下限、`_meta_of` 补字段、五列落库）。全套 **364 passed**。
+
+### 7.78 一个字段装两套分类：把番号站的口径拆出来
+
+`torrents.category_id` 原本同时被两套互不相干的东西写着：
+
+| 谁写的 | 值的形态 | 例子 |
+| --- | --- | --- |
+| sukebei（nyaa） | `大类_子类` 编号 | `2_2` = Real Life - Videos、`1_1` = Art |
+| JavDB 番号站 | 站点自己的口径名 | `censored`、`uncensored`、`western`、`fc2`、`anime`、`ranking` |
+
+于是「只看有碼」和「只看 Real Life」会互相踩：`?category=censored` 会漏掉
+nyaa 里那些被标成 `2_2` 的同番号种子，反过来 `?category=2_2` 也筛不干净。
+更要紧的是 `repo.apply_source_scope()` 每轮抓取都会把 `category_id` 覆写成站点口径，
+nyaa 视图里那批条目的原始分类就被悄悄改掉了。
+
+改法：`torrents` 加一列 `source_scope`，两套语义各走各的。
+
+```sql
+ALTER TABLE torrents ADD COLUMN source_scope TEXT;
+UPDATE torrents SET source_scope = category_id
+ WHERE category_id IN ('ranking','censored','uncensored','western','fc2','anime');
+CREATE INDEX IF NOT EXISTS idx_torrents_scope ON torrents(source_scope);
+```
+
+- `repo.apply_source_scope()` 改写 `source_scope`，**不再碰 `category_id`**——旧值原样留着，
+  出问题把筛选切回 `category` 就能回滚。
+- `repo.upsert_items()` 入库时，`category_id` 落在六个合法口径里才同时写 `source_scope`，
+  nyaa 的 `2_2` 一律写 `NULL`。
+- `repo_list.list_torrents(scope=…)` 走 `source_scope = ?`；`row_level` 加上它，
+  走慢路径窗口折叠（快路径会把整组筛空，7.67 ③ 踩过）。
+- 前端 `feedQueryFrom(state, { scopeIsCat: isJavdb })`：JavDB 视图把 «分类» 发成 `scope`，
+  其它视图仍发 `category`。`isJavdb` 为此从组件中部提前到 `fetchPage` 之前——
+  发请求时就要用它决定参数名。
+
+**踩的坑**：`upsert_items()` 的 `UPDATE` 里我把 `source_scope` 的新参数塞在了
+`source_id` 之后，而 SQL 里它出现在 `title_src_hash=?` 之后。参数错位一位，
+写进去的是标题哈希（40 位 hex）——本地 130 行脏数据。修法是把参数挪到
+`thash, thash, thash, thash,` 之后，脏值一次性清掉：
+
+```sql
+UPDATE torrents SET source_scope = NULL
+ WHERE source_scope IS NOT NULL
+   AND source_scope NOT IN ('ranking','censored','uncensored','western','fc2','anime');
+```
+
+**实测**：`?scope=censored` → 968 条（`source_scope` 全 `censored`）、
+`?scope=fc2` → 67 条、`?category=2_2` → 3017 条且 `source_scope` 全 `NULL`、
+`?source_id=12`（JavDB 源）→ 114 条（`censored` 与 `ranking` 混排，符合该源的采集口径）。
+测试 `test_upsert_keeps_site_scope_apart_from_nyaa_category` 同时断言
+「`censored` 写进 `source_scope`」与「`2_2` 只留在 `category_id`」，全套 **365 passed**。

@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS torrents (
     magnet         TEXT,
     category_id    TEXT,
     category_name  TEXT,
+    source_scope TEXT,
     code           TEXT,
     code_key       TEXT,
     size_bytes     INTEGER DEFAULT 0,
