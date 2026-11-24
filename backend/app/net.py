@@ -48,6 +48,19 @@ async def client(proxy: str | None = None) -> httpx.AsyncClient:
     return existing
 
 
+async def drop(proxy: str | None) -> None:
+    """丢掉某个出口的连接池。
+
+    换了节点以后池里的 keepalive 连接指向的还是上一个出口，复用它们只会再错一次。
+    """
+    item = _clients.pop(proxy or "", None)
+    if item is not None:
+        try:
+            await item.aclose()
+        except Exception:  # noqa: BLE001 - 关不掉也不该影响本次请求
+            pass
+
+
 async def close() -> None:
     while _clients:
         _key, item = _clients.popitem()
@@ -159,10 +172,21 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
 
             # 节点本身连不上：记账并把节点换掉（换不掉时 on_block 里已经记过账了）
             try:
-                await proxy_pool.on_block(slot, code=0)
+                node = await proxy_pool.on_block(slot, code=0)
             except Exception:  # noqa: BLE001 - 换节点失败不该影响本次请求的走向
+                node = None
                 proxy_pool.report(slot, ok=False)
+            if node:
+                # 换了节点，同一个端口背后的出口 IP 已经变了，值得再试一次。
+                # 不试的话，「这个节点坏了、下一个是好的」会被直接降级成直连——
+                # 而直连用的正是被站点记过的那台机器。
+                await drop(proxy)
+                try:
+                    return await attempt(proxy)
+                except (httpx.TransportError, OSError) as again:
+                    proxy_pool.report(slot, ok=False)
+                    exc = again
         if not direct_fallback:
-            raise
+            raise exc
         _log.warning("代理 %s 不可用（%s），本次改走直连", proxy, exc.__class__.__name__)
         return await attempt(None)

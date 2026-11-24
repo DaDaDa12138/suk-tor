@@ -1330,7 +1330,7 @@ items = await sites.fetch(kind, source, skip_codes=blocked)
 
 ```bash
 .venv/bin/python -m pytest backend/tests -q
-# 351 passed + 16 前端单测 —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
+# 353 passed + 16 前端单测 —— 路由层（ASGITransport，分页/排序/筛选/番号搜索/404/设置白名单与钳制）、
 #              RSS 解析/单位换算/磁力编码/pubDate 无时区按 UTC、登录 204/401/Fails.、
 #              2.11 参数切换、add 的 JSON 与 409 语义、子路径部署、URL 归一化、封面 SSRF 拦截、
 #              worker 心跳与崩溃自愈、番号抽取（日期式带厂牌、画质词不误判）、
@@ -3098,3 +3098,75 @@ status()」。
 **先不动的：`FeedPage.tsx` 1085 行 / 41 个 useState。** 它没法用「计算样式比对」证明等价
 （那是 CSS 合并时的办法），hook 抽错了只在某个交互路径出问题。没有前端交互测试之前动它
 是在赌——D 批的 vitest 才是前提。
+
+### 7.75 换了节点却没重试：一次「兜底」把流量送回被封的出口
+
+2026-11-24 的巡检。先给结论：远端容器 Up 10 小时 healthy、`/api/health` 200、
+24 小时 **0 条 ERROR、0 Traceback、0 次后台任务崩溃**，feed 抓取失败 0 次、
+评分退避 0 次。九个源 `last_error` 全空，`orphan 0`、`multi_primary 0`。
+真正要看的不是 ERROR，是 WARNING 里那 6 行。
+
+**现象。** 24 小时里 6 次 `代理 http://127.0.0.1:1790X 不可用（ConnectError），本次改走直连`，
+全部集中在槽位 `suk-07`，而且都是同一秒内连着换 3 个节点、每次都立刻报 ConnectError。
+
+**为什么这行值得修。** 直连用的是本机出口，而那台机器早就被 JavDB 记过号了
+（2026-11-23b 就是为这件事改的 `ratings.py`：搜索绝不退直连）。可 `net.get` 自己
+那条路没改——它换完节点就直接退直连，**没有用新节点再试一次**：
+
+```python
+except (httpx.TransportError, OSError) as exc:
+    if slot:
+        try:
+            await proxy_pool.on_block(slot, code=0)   # 换节点
+        except Exception:
+            proxy_pool.report(slot, ok=False)
+    if not direct_fallback:
+        raise
+    _log.warning("代理 %s 不可用（%s），本次改走直连", proxy, exc.__class__.__name__)
+    return await attempt(None)                        # ← 新节点一次都没试
+```
+
+`on_block` 换的是 mihomo 组里的节点，端口不变、出口 IP 变了——这正是「值得再试一次」
+的场合。不试的话，「这个节点坏了、下一个是好的」会被直接降级成直连，等于用被封的 IP
+去撞站点。
+
+**改法。** 换到新节点后先用同一个端口重试一次，只有换不到节点（`on_block` 返回 `None`）
+或者新节点也失败，才走兜底：
+
+```python
+node = await proxy_pool.on_block(slot, code=0)
+if node:
+    await drop(proxy)          # 丢掉旧连接池：里面的 keepalive 还连着上一个出口
+    try:
+        return await attempt(proxy)
+    except (httpx.TransportError, OSError) as again:
+        proxy_pool.report(slot, ok=False)
+        exc = again
+```
+
+新增 `backend/app/net.py::drop(proxy)`：换节点后必须把那个出口的 `AsyncClient` 关掉重建。
+httpx 的连接池里躺着到旧节点的 keepalive 连接，复用它们只会再错一次。
+
+**实测（8 个槽位逐个用 javdb 的 robots.txt 试一遍）**：
+
+| 槽位 | 结果 | 槽位 | 结果 |
+| --- | --- | --- | --- |
+| suk-01 | 200 / 1061ms | suk-05 | 200 / 929ms |
+| suk-02 | 200 / 931ms | suk-06 | ConnectError / 5021ms |
+| suk-03 | ConnectError / 5016ms | suk-07 | **200 / 208ms** |
+| suk-04 | ConnectError / 2549ms | suk-08 | ConnectError / 3134ms |
+
+一半槽位当场连不上——这不是槽位坏了，是它们绑的节点那一刻是死的。`suk-07` 实测
+208ms 最快，日志里那 6 次失败是「换节点的瞬间」的竞态，不是持久故障。
+
+**顺带停掉一个多余的后台循环。** 评分已经抓完了：`codes 6562 / rated 5431 / pending 0`，
+剩下的 1131 个是 `missing`（页面有但没人评分，1083）、`login`（无码页匿名 302，57）、
+`error`（真抓不到，5）。主程序本来就有 `ratings.loop`（`backend/app/main.py:124`，
+每 `rating.interval_sec` 秒跑一次 `backfill()`），它自己会处理新增番号；外面那个
+`while true; do backfill_ratings.py --limit 300; sleep 300; done` 现在每轮都是
+「停下来：没有待抓的番号」，纯空转，而且和主循环抢同一份搜索额度。已 kill。
+
+**测试。** 新增 `backend/tests/test_net.py` 两条：换节点成功时两次请求都走代理
+（`calls == ["http://127.0.0.1:17901", "http://127.0.0.1:17901"]`），换不到节点时
+第二次是直连（`calls == ["http://127.0.0.1:17901", None]`）。全套 **353 passed**。
+
