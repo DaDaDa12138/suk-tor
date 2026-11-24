@@ -28,6 +28,9 @@ export function feedQueryFrom(
     include_downloaded: state.showDl,
     all_versions: state.allVer,
     min_year: state.minYear,
+    // -1 是一个约定值：只看还没评分的（列表里「评分」一栏是空的那些）
+    min_rating: state.minRating > 0 ? state.minRating : undefined,
+    unrated: state.minRating < 0 ? true : undefined,
     hide_viewed: state.viewed,
     source_id: state.src,
     category: state.cat,
@@ -47,6 +50,7 @@ export function feedStateToInputs(state: FeedState) {
     showDownloaded: state.showDl,
     allVersions: state.allVer,
     minYear: state.minYear,
+    minRating: state.minRating,
     hideViewed: state.viewed,
     cols: state.cols,
     sourceId: state.src,

@@ -539,6 +539,43 @@ def test_feed_min_year_filters_old_releases() -> None:
             )
 
 
+def test_feed_min_rating_filters_unrated_rows() -> None:
+    """按评分筛：没抓过评分的番号不该出现在「★4 以上」里。"""
+    with db.session() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO code_ratings(code_key, score, votes, status, at) VALUES (?,?,?,?,?)",
+            ("SIRO5715", 4.6, 120, "ok", NOW),
+        )
+    try:
+        high = call("GET", "/api/feed?min_rating=4&limit=50").json()
+        assert {i["infohash"] for i in high["items"]} == {"c" * 40}
+        assert high["items"][0]["rating"] == 4.6
+        # 门槛提高就筛光了
+        assert call("GET", "/api/feed?min_rating=4.9&limit=50").json()["items"] == []
+        # 其它条目还在（证明不是把整张表筛空）
+        assert len(call("GET", "/api/feed?limit=50").json()["items"]) >= 4
+    finally:
+        with db.session() as conn:
+            conn.execute("DELETE FROM code_ratings WHERE code_key = 'SIRO5715'")
+
+
+def test_feed_unrated_only_skips_rows_with_score() -> None:
+    """「未评分」这一档：只留还没抓到分的，抓到的要消失。"""
+    with db.session() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO code_ratings(code_key, score, votes, status, at) VALUES (?,?,?,?,?)",
+            ("SIRO5715", 4.6, 120, "ok", NOW),
+        )
+    try:
+        body = call("GET", "/api/feed?unrated=1&all_versions=1&limit=50").json()
+        hashes = {i["infohash"] for i in body["items"]}
+        assert "c" * 40 not in hashes
+        assert "a" * 40 in hashes  # 没评分的那条照常显示
+    finally:
+        with db.session() as conn:
+            conn.execute("DELETE FROM code_ratings WHERE code_key = 'SIRO5715'")
+
+
 def test_feed_cursor_pagination_survives_new_inserts() -> None:
     """滚动时抓取插了新种子，游标翻页不能把上一页的条目再发一遍。"""
     from urllib.parse import quote

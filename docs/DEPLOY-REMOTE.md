@@ -471,3 +471,37 @@ POST /api/backup/verify   →  {"torrents":13936,"covers":12960,"members":2}
    `covers` 有 12 960 —— 这两个数字不矛盾，前者数行、后者数文件。
 2. 换镜像 tag 时如果顺手把 `/opt/suk/data` 清掉，备份就一起没了。备份目录和 `suk.db`
    在同一个卷上，真要异地容灾得另外 `scp` 出来。
+
+### 12.4 同名 tag 重建后远端还是旧镜像（2026-11-24l 踩的）
+
+远端 `docker info` 里配了两个镜像加速器：
+
+```
+Registry Mirrors:
+  https://docker.1panel.live/
+  https://docker.1ms.run/
+```
+
+**问题**：`docker compose pull` 走加速器，而加速器对**同名 tag 的 manifest 有缓存**。
+用同一个 tag（`2026-11-24l`）重新 build + push 之后，`docker compose pull -q` 报
+`Pulled`、`up -d --force-recreate` 也成功，但 `docker inspect suk --format '{{.Image}}'`
+出来的还是上一次的 image ID —— 前端改动完全没生效，health 却是 200，很容易误判「部署成功」。
+
+**怎么发现**：本地 `docker images nick404/suk:2026-11-24l` 是 `3df3d1287b06`（56 秒前），
+远端 tag 却是 `4e3303445a75`（7 分钟前），两个 ID 不一致。
+
+**绕法**：按 digest 拉，跳过 tag 缓存。
+
+```bash
+# 本地 push 的输出里有 digest
+docker push nick404/suk:2026-11-24l
+#  → 2026-11-24l: digest: sha256:92eed27d37f7… size: 3462
+
+# 远端按 digest 拉，再本地打 tag
+ssh root@HOST "docker pull nick404/suk@sha256:92eed27d37f7… && \
+  docker tag nick404/suk@sha256:92eed27d37f7… nick404/suk:2026-11-24l && \
+  cd /opt/suk && docker compose up -d --force-recreate"
+```
+
+**以后的做法**：每次 push 完把 digest 记下来，部署时对比本地与远端的 image ID；
+不一致就按 digest 拉。`/tmp/remote_deploy.sh` 只做「同名 tag 首次上线」，重建同名 tag 时不够用。

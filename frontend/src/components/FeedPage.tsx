@@ -97,6 +97,7 @@ export function FeedPage({
   patch,
   refreshToken,
   onStats,
+  tagJump,
   active = true,
 }: {
   blur: boolean;
@@ -111,6 +112,8 @@ export function FeedPage({
   patch?: { infohash: string; status: string; code_key?: string | null; at: number } | null;
   refreshToken: number;
   onStats: (total: number) => void;
+  /** 详情弹窗里点了标签：上层把弹窗关掉并把 tag 带回来（n 变一次就应用一次） */
+  tagJump?: { tag: string; n: number } | null;
   active?: boolean;
 }) {
   const toast = useToast();
@@ -153,6 +156,18 @@ export function FeedPage({
   const [catFilter, setCatFilter] = useState(initial.flt || "0");
   const [cat, setCat] = useState(initial.cat);
   const [tag, setTag] = useState(initial.tag);
+  // 评分下限：0 = 不限，4 / 4.5 / 3.5 = 「★N 以上」，-1 = 只看还没评分的
+  const [minRating, setMinRating] = useState(initial.minRating);
+  // 标签 chip 默认只放 30 个，避免整条工具栏被标签淹掉
+  const [tagsOpen, setTagsOpen] = useState(false);
+  // 详情弹窗里点标签 → 上层把 tag 送回来。只在 n 变化时应用一次，
+  // 否则用户点了「全部」清掉标签，下一次重渲染又会被这条 effect 塞回去。
+  useEffect(() => {
+    if (!tagJump) return;
+    setTag(tagJump.tag);
+    setCat("");
+    window.scrollTo({ top: 0 });
+  }, [tagJump]);
   // zh = 优先显示中文标题（有译文时），src = 只看原文
   const [lang, setLang] = useState<"zh" | "src">(initial.lang === "src" ? "src" : "zh");
   const [facets, setFacets] = useState<JavdbFacets | null>(null);
@@ -211,10 +226,12 @@ export function FeedPage({
       lang,
       allVer: allVersions,
       minYear,
+      minRating,
     }),
     [
       query, sort, minSeeders, minSize, coverOnly, sourceId, cat, catFilter,
       days, tag, showDownloaded, hideViewed, cols, lang, allVersions, minYear,
+      minRating,
     ],
   );
 
@@ -239,6 +256,7 @@ export function FeedPage({
       setShowDownloaded(next.showDownloaded);
       setAllVersions(next.allVersions);
       setMinYear(next.minYear);
+      setMinRating(next.minRating);
       setHideViewed(next.hideViewed);
       setCols(next.cols);
       setSourceId(next.sourceId);
@@ -793,6 +811,7 @@ export function FeedPage({
                   q: query, sort, seeders: minSeeders, size: minSize,
                   cover: coverOnly, src: sourceId, cat, flt: catFilter, days, tag,
                   showDl: showDownloaded, viewed: hideViewed, cols, lang, allVer: allVersions, minYear,
+                  minRating,
                 }),
               );
               toast("ok", "链接已复制，打开就是当前筛选");
@@ -890,6 +909,25 @@ export function FeedPage({
               </select>
             </label>
           ) : null}
+          {/* 评分是按番号 JOIN 的，跟来源无关：所以它不能待在 isJavdb 那个块里
+              （那样 nyaa 分类视图就筛不了评分）。放进「源」条尾部，跟站点下拉同一行，
+              首屏高度不变。 */}
+          <label className="site-select rate-select" title="按 JavDB 观众评分筛选">
+            <span className="src-label">评分</span>
+            <select
+              value={String(minRating)}
+              onChange={(event) => {
+                setMinRating(Number(event.target.value));
+                window.scrollTo({ top: 0 });
+              }}
+            >
+              <option value="0">全部</option>
+              <option value="4.5">★4.5 以上</option>
+              <option value="4">★4 以上</option>
+              <option value="3.5">★3.5 以上</option>
+              <option value="-1">未评分</option>
+            </select>
+          </label>
         </div>
       ) : null}
 
@@ -925,7 +963,7 @@ export function FeedPage({
                 <span className="cat-count">{item.count}</span>
               </button>
             ))}
-            {(facets?.tags ?? []).slice(0, 18).map((item) => (
+            {(facets?.tags ?? []).slice(0, tagsOpen ? 200 : 30).map((item) => (
               <button
                 key={item.tag}
                 className={`cat-chip tag-chip${tag === item.tag ? " active" : ""}`}
@@ -941,6 +979,15 @@ export function FeedPage({
                 <span className="cat-count">{item.count}</span>
               </button>
             ))}
+            {(facets?.tags?.length ?? 0) > 30 ? (
+              <button
+                className={`cat-chip add${tagsOpen ? " active" : ""}`}
+                onClick={() => setTagsOpen((v) => !v)}
+                title={`共 ${facets?.tags?.length ?? 0} 个标签`}
+              >
+                {tagsOpen ? "收起" : `更多标签 +${(facets?.tags?.length ?? 0) - 30}`}
+              </button>
+            ) : null}
           </div>
         </div>
       ) : showCats ? (

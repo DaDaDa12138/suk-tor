@@ -31,6 +31,8 @@ export type FeedState = {
   allVer: boolean;
   /** 只看这年（含）以后发售的片；0 = 不限 */
   minYear: number;
+  /** 只看 JavDB 评分不低于这个值的番号；0 = 不限。-1 = 只看还没评分的 */
+  minRating: number;
 };
 
 export const FEED_DEFAULTS: FeedState = {
@@ -50,6 +52,7 @@ export const FEED_DEFAULTS: FeedState = {
   lang: "zh",
   allVer: false,
   minYear: 0,
+  minRating: 0,
 };
 
 const STORAGE_KEY = "suk.feed.filters";
@@ -90,6 +93,7 @@ export function readFeedState(): FeedState {
     showDl: params.has("showdl") ? params.get("showdl") === "1" : Boolean(stored.showDl),
     allVer: params.has("allver") ? params.get("allver") === "1" : Boolean(stored.allVer),
     minYear: params.has("year") ? Number(params.get("year")) || 0 : Number(stored.minYear) || 0,
+    minRating: params.has("minr") ? Number(params.get("minr")) || 0 : Number(stored.minRating) || 0,
     viewed: params.has("hideviewed") ? params.get("hideviewed") === "1" : Boolean(stored.viewed),
     cols: [1, 2, 3, 4, 5, 6].includes(Number(params.get("cols") ?? stored.cols))
       ? Number(params.get("cols") ?? stored.cols)
@@ -107,7 +111,7 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
 
   const params = new URLSearchParams(window.location.search);
   // 清掉旧参数再按需写回，避免 URL 里残留默认值
-  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "hideviewed", "cols", "lang", "allver", "year"]) params.delete(key);
+  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "hideviewed", "cols", "lang", "allver", "year", "minr"]) params.delete(key);
   if (state.q.trim()) params.set("q", state.q.trim());
   if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
   if (state.seeders > 0) params.set("seeders", String(state.seeders));
@@ -121,6 +125,7 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
   if (state.showDl) params.set("showdl", "1");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));
+  if (state.minRating) params.set("minr", String(state.minRating));
   if (state.viewed) params.set("hideviewed", "1");
   if (state.cols) params.set("cols", String(state.cols));
   if (state.lang === "src") params.set("lang", "src");
@@ -148,6 +153,7 @@ export function feedShareUrl(state: FeedState): string {
   if (state.showDl) params.set("showdl", "1");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));
+  if (state.minRating) params.set("minr", String(state.minRating));
   if (state.viewed) params.set("hideviewed", "1");
   if (state.cols) params.set("cols", String(state.cols));
   if (state.lang === "src") params.set("lang", "src");

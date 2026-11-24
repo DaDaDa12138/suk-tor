@@ -15,6 +15,7 @@ export function DetailModal({
   index = 0,
   total = 1,
   onViewed,
+  onTagClick,
 }: {
   item: Torrent;
   blur: boolean;
@@ -26,6 +27,8 @@ export function DetailModal({
   index?: number;
   total?: number;
   onViewed?: (infohash: string) => void;
+  /** 点详情里的标签：由列表页接管（关弹窗 + 应用 tag 筛选） */
+  onTagClick?: (tag: string) => void;
 }) {
   const toast = useToast();
   const [detail, setDetail] = useState<TorrentDetail | null>(null);
@@ -380,7 +383,33 @@ export function DetailModal({
               <dt>分类</dt>
               <dd title={item.category_id ?? ""}>{item.category_name ?? "—"}</dd>
             </div>
+            {item.maker ? (
+              <div>
+                <dt>片商</dt>
+                <dd title="JavDB 详情页的「賣片商」">{item.maker}</dd>
+              </div>
+            ) : null}
           </dl>
+
+          {item.tags?.length ? (
+            <section className="detail-tags">
+              <h4>
+                标签<span className="muted small"> · {item.tags.length} 个，点一下按它筛</span>
+              </h4>
+              <div className="tag-list">
+                {item.tags.map((tag) => (
+                  <button
+                    key={tag}
+                    className="tag-chip"
+                    onClick={() => onTagClick?.(tag)}
+                    title={`只看带「${tag}」的番号`}
+                  >
+                    {tag}
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : null}
 
           <div className="hash-row">
             <code>{item.infohash}</code>

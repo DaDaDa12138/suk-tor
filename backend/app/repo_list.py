@@ -42,6 +42,9 @@ def list_torrents(
     days: int = 0,
     tag: str = "",
     maker: str = "",
+    min_rating: float = 0,
+    max_rating: float = 0,
+    unrated: bool = False,
     lang: str = "",
     hide_downloaded: bool = False,
     hide_viewed: bool = False,
@@ -123,6 +126,16 @@ def list_torrents(
     if maker:
         where.append("maker = ?")
         params.append(maker)
+    # 评分区间。cr 已经在 JOIN 里（sort=rating 用的就是它），不额外加表。
+    # 「没评分的排在最后」是排序语义，这里说的是一旦要筛，没评分的就进不来。
+    if min_rating > 0:
+        where.append("COALESCE(cr.score, -1) >= ?")
+        params.append(float(min_rating))
+    if max_rating > 0:
+        where.append("COALESCE(cr.score, -1) <= ?")
+        params.append(float(max_rating))
+    if unrated:
+        where.append("cr.score IS NULL")
     if code:
         where.append("t.code_key = ?")
         params.append(code)
@@ -284,7 +297,8 @@ def list_torrents(
     # 之外的兄弟整条筛掉，用户看到空列表。这时回退窗口函数，行为与优化前一致。
     row_level = bool(
         query or category or min_seeders or min_size or max_size or code
-        or tag or maker or lang or days or min_year or filter_id
+        or tag or maker or min_rating or max_rating or unrated
+        or lang or days or min_year or filter_id
         or source_id or code_source_id
         or (cover and cover != "any") or hide_viewed
     )

@@ -125,6 +125,10 @@ export type FeedQuery = {
   include_downloaded?: boolean;
   all_versions?: boolean;
   min_year?: number;
+  /** 只要 JavDB 评分 ≥ 这个值（0/缺省 = 不限） */
+  min_rating?: number;
+  /** 只看还没抓到评分（或明确无分）的番号 */
+  unrated?: boolean;
   /** 游标翻页：无限滚动用它替代 page/offset，抓取插入新条目也不会重复 */
   cursor?: string;
   /** 打开这一页的时间：只隐藏这之前下载过的番号，刚点的下载本次继续显示 */
@@ -169,10 +173,12 @@ export const api = {
     if (query.min_seeders) params.set("min_seeders", String(query.min_seeders));
     if (query.min_size) params.set("min_size", String(query.min_size));
     if (query.days) params.set("days", String(query.days));
-  if (query.tag) params.set("tag", query.tag);
+    if (query.tag) params.set("tag", query.tag);
     if (query.include_downloaded) params.set("include_downloaded", "1");
     if (query.all_versions) params.set("all_versions", "1");
     if (query.min_year) params.set("min_year", String(query.min_year));
+    if (query.min_rating) params.set("min_rating", String(query.min_rating));
+    if (query.unrated) params.set("unrated", "1");
     if (query.cursor) params.set("cursor", query.cursor);
     if (query.hide_before) params.set("hide_before", String(query.hide_before));
     if (query.hide_viewed) params.set("hide_viewed", "1");

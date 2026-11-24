@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { asset } from "../api";
 import type { Torrent } from "../types";
 import { bytes, dateOnly, dateTime, quality, relative } from "../format";
@@ -64,6 +64,15 @@ export function TorrentCard({
   lang?: "zh" | "src";
   siteView?: boolean;
 }) {
+  // 手机上「下载」紧挨着「已读至此」，误点会直接把种子发给 qBittorrent。
+  // 点一次进入确认态（3 秒后自动复位），再点一次才真的发送；桌面单击照旧。
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    if (!confirming) return;
+    const timer = window.setTimeout(() => setConfirming(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirming]);
+
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
 
@@ -221,12 +230,27 @@ export function TorrentCard({
               </button>
             ) : null}
             <button
-              className={`primary-btn${dl ? " is-done" : ""}`}
+              className={`primary-btn${dl ? " is-done" : ""}${confirming ? " is-confirming" : ""}`}
               disabled={busy}
-              title={dl?.hint}
-              onClick={() => onDownload(item)}
+              title={confirming ? "再点一次才会真的发给 qBittorrent" : dl?.hint}
+              onClick={() => {
+                // 已经下过/在下载里的不再问（按钮本身就是「再发一次」，不是误触高发区）
+                if (dl || busy) {
+                  onDownload(item);
+                  return;
+                }
+                const narrow =
+                  typeof window !== "undefined" &&
+                  window.matchMedia("(max-width: 640px)").matches;
+                if (narrow && !confirming) {
+                  setConfirming(true);
+                  return;
+                }
+                setConfirming(false);
+                onDownload(item);
+              }}
             >
-              {busy ? "添加中…" : dl ? dl.button : "下载"}
+              {confirming ? "确认下载？" : busy ? "添加中…" : dl ? dl.button : "下载"}
             </button>
           </div>
         </div>

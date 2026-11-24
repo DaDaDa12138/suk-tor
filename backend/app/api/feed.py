@@ -108,6 +108,9 @@ async def get_feed(
     days: int = Query(0, ge=0, le=365),
     tag: str = "",
     maker: str = "",
+    min_rating: float = Query(0, ge=0, le=5),
+    max_rating: float = Query(0, ge=0, le=5),
+    unrated: bool = False,
     lang: str = "",
     hide_downloaded: bool = False,
     hide_viewed: bool = False,
@@ -142,6 +145,9 @@ async def get_feed(
         days=days,
         tag=tag.strip()[:40],
         maker=maker.strip()[:80],
+        min_rating=min_rating,
+        max_rating=max_rating,
+        unrated=unrated,
         lang=lang if lang in ("zh", "src") else "",
     )
     # 游标：拿最后一条的排序键做下一页的起点。无限滚动用游标，不再用 page/offset，

@@ -38,6 +38,10 @@ export type Torrent = {
   source_kind?: string | null;
   category_id: string | null;
   category_name: string | null;
+  /** JavDB 详情页抓到的标签（"高清"、"中出"…）；非番号站来源是空数组 */
+  tags?: string[];
+  /** 片商（JavDB 详情页的「賣片商」） */
+  maker?: string | null;
   code?: string | null;
   code_key?: string | null;
   variants?: number;

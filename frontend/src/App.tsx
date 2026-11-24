@@ -50,6 +50,8 @@ function Shell() {
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [refreshToken, setRefreshToken] = useState(0);
   const [justAdded, setJustAdded] = useState<string | null>(null);
+  // 详情弹窗里点标签：关掉弹窗，把 tag 交给 FeedPage（n 每次自增，重复点同一个也生效）
+  const [tagJump, setTagJump] = useState<{ tag: string; n: number } | null>(null);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   // 记住每个 tab 的滚动位置：切回来还在原处，不会跳回顶部
   const scrollMem = useRef<Record<string, number>>({});
@@ -333,6 +335,7 @@ function Shell() {
             busy={busy}
             refreshToken={refreshToken}
             onStats={setTotal}
+            tagJump={tagJump}
             active={tab === "feed"}
           />
         </div>
@@ -379,6 +382,11 @@ function Shell() {
           busy={busy.has(selected.infohash)}
           onClose={() => setSelected(null)}
           onDownload={download}
+          onTagClick={(tag) => {
+            setSelected(null);
+            setTagJump((prev) => ({ tag, n: (prev?.n ?? 0) + 1 }));
+            go("feed");
+          }}
           index={Math.max(0, navList.findIndex((x) => x.infohash === selected.infohash))}
           total={navList.length}
           onPrev={

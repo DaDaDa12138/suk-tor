@@ -909,6 +909,8 @@ JavDB 有个 `/tags` 页面，看起来像「标签总览」，但匿名访问�
   `western` / `fc2` / `anime`），所以「有碼 / 無碼」是分类而不是标签；
 - `GET /api/feed?tag=巨乳&category=censored` 组合筛选；`GET /api/javdb/facets` 回本地分面
   （`categories` / `tags` / `makers` 各带 count）；
+- 按评分筛：`GET /api/feed?min_rating=4`（只要 4 分以上）、`?min_rating=4&max_rating=4.5`（区间）、
+  `?unrated=1`（只看还没抓到分的）；详情弹窗里点标签会回填 `?tag=`，见 7.76；
 - `POST /api/javdb/backfill?limit=60` 给老条目补标签：取 `tags IS NULL` 的 JavDB 行，匿名抓详情页，
   每批 60 条、相邻请求间隔 1 秒、并发 4。本地 426 条跑了 10 批；远端 577 条跑了 15 批。
   `refresh_source()` 抓到新条目后也会顺手补 12 条。
@@ -3170,3 +3172,116 @@ httpx 的连接池里躺着到旧节点的 keepalive 连接，复用它们只会
 （`calls == ["http://127.0.0.1:17901", "http://127.0.0.1:17901"]`），换不到节点时
 第二次是直连（`calls == ["http://127.0.0.1:17901", None]`）。全套 **353 passed**。
 
+
+### 7.76 库里有 325 种标签、5431 条评分，界面上一个都看不见
+
+这一节回答三个「为什么明明有数据却用不上」的问题。
+
+**① 标签：抓到了、接口返回了、前端没渲染。**
+
+先查了一遍覆盖率：
+
+| 分类 | 行数 | 有 tags | 说明 |
+| --- | --- | --- | --- |
+| `censored`（JavDB 有码） | 2396 | **2396（100%）** | 详情页抓全了 |
+| `uncensored` | 100 | 12 | 大部分详情页匿名 302 到登录页 |
+| `2_2`（Real Life · Videos） | 12181 | 282 | nyaa 源，没有详情页可抓 |
+| `western` / `ranking` / `fc2` | 105 | 90 | 抓到一部分 |
+
+全库 325 种不同标签、251 家片商。Top 20 是「高清 2483 / 單體作品 1881 /
+LTX破解 1798 / ED2K 1709 / 字幕 1062 / 中出 892 / 巨乳 892 …」。
+
+再查接口：`backend/app/api/feed.py` 的条目序列化里 **`tags` 和 `maker` 一直都在**
+（第 39-40 行）。也就是说数据、接口都没问题。
+
+问题在 `frontend/src/components/DetailModal.tsx`（512 行）：**`tags` 和 `maker` 一次都没出现**。
+标签唯一露面是 `FeedPage.tsx` 的筛选 chip，而且只取前 18 个。
+
+改法：
+
+- `frontend/src/types.ts` 的 `Torrent` 补 `tags?: string[]` / `maker?: string | null`
+  （类型落后于接口，是这次才发现的）
+- `DetailModal.tsx` 的 `<dl class="stats">` 加「片商」一行，下面加整块标签区域，
+  每个标签是一个按钮，点一下由 `onTagClick` 交给 `App.tsx`
+- `App.tsx` 拿到标签后关掉弹窗、把 `{tag, n}` 塞进 `tagJump` 传给 `FeedPage`；
+  `FeedPage` 用一条 `useEffect` 监听它（`n` 每次自增，重复点同一个标签也生效）
+- 筛选 chip 从 18 个放到 30 个，多出来的收进「更多标签 +N」
+
+**为什么用 `n` 自增而不是直接传字符串**：用户点了「高清」之后又点「全部」清掉筛选，
+如果只比对字符串，下一次重渲染这条 effect 又会把「高清」塞回去。
+
+**② 评分：能排序，不能筛。**
+
+`backend/app/repo_list.py` 早就有 `sort == "rating"`
+（`COALESCE(cr.score, -1) DESC, COALESCE(cr.votes, 0) DESC`），但全链路
+（`repo_list.py` / `api/feed.py` / `FeedPage.tsx` / `types.ts`）grep 不到任何
+`min_rating`——「按评分排」有，「只看 4 分以上」没有。
+
+加三个参数：`min_rating` / `max_rating` / `unrated`。注意 `cr` 这个 JOIN
+本来就在（排序用的就是它），所以不新增表：
+
+```python
+if min_rating > 0:
+    where.append("COALESCE(cr.score, -1) >= ?")
+    params.append(float(min_rating))
+if unrated:
+    where.append("cr.score IS NULL")
+```
+
+它们必须进 `row_level` 表达式，否则会走「物化 is_primary」的快路径、把整组筛空的
+情况漏掉（7.67 ③ 踩过这个坑）。
+
+前端是一个下拉（放在「源」条尾部、跟站点下拉同一行，不多占首屏高度）：全部 / ★4.5 以上 /
+★4 以上 / ★3.5 以上 / 未评分。`minRating` 存进 `FeedState`，URL 参数 `minr`；
+`-1` 是约定值，表示「只看还没评分的」（翻译成 `unrated=1`）。
+
+**这里走过一次弯路**：一开始做的是四个 chip，放在 JavDB 分类条里——结果只有 JavDB 源
+视图能看到它。评分是按番号 `JOIN code_ratings` 来的，**跟种子来自哪个源毫无关系**，
+nyaa 的分类视图也该能筛。挪成「源」条尾部的下拉之后三种视图都有了（实测 `?src=12` /
+`?category=censored` / 首页都能筛）。
+
+**③ 手机上的「已读至此」为什么老被点成「下载」。**
+
+`frontend/src/styles.css` 的 640px 段原来是这么排的：
+
+```
+第一行： 详情 | 下载          ← 下载是 primary，粉红高亮
+第二行： 已读至此（整行）      ← min-height: 28px, font-size: 10.5px
+间距： 6px
+```
+
+「已读至此」是**又矮又小的那颗，紧贴着高亮的「下载」**。手指点小目标容易偏到相邻的
+大目标上，而两者的后果完全不对等：已读点错只是少看一张卡，下载点错会真的把种子
+发给 qBittorrent——`onDownload` 直接调 `api.download`，没有任何确认。
+
+改成两行、按后果分：
+
+```
+第一行： 详情 | 已读至此      ← 两颗都是可逆的，各占一半，高 34px
+第二行： 下载（整行）          ← 不可逆的操作独自一行，高 38px
+间距： 8px
+```
+
+再加一道确认：`TorrentCard.tsx` 里 `confirming` 状态，**只在窄屏**（`matchMedia("(max-width: 640px)")`）
+生效——第一次点按钮变「确认下载？」（橙色 + 呼吸动画），3 秒自动复位，第二次点才真发。
+已经下过的条目（`dl` 有值）不再问，因为它本身就是「再发一次」。
+
+**实测（`localhost:5180`，本地库 4840 行）**：
+
+| 检查 | 结果 |
+| --- | --- |
+| 详情弹窗标签 | 7 个（高清 / 熟女 / 已婚婦女 / 巨乳 / 大屁股 / 單體作品 / 中出）+ 片商 DAHLIA |
+| 点「高清」 | URL `?…&tag=高清`，chip 高亮，列表 48 卡 |
+| 筛选 chip 数量 | 30 个 + 「更多标签 +30」 |
+| `★4 以上` | `src=12` 视图 48 → **35** 卡，卡片分数 4.59 / 4.51 / 4.42 |
+| 不筛 / `★4 以上` / `未评分` | 后端 `total` 3987 / **479** / **3426**，48 条里带分的 20 / **48** / **0** |
+| 三种视图 | `?src=12` / `?category=censored` / 首页 都能看到评分下拉 |
+| 刷新后 | 下拉仍是刚才选的那档（URL `minr=4` / `minr=-1`） |
+| 移动端 390×844 排布 | 详情 (27,701,72×34) · 已读 (107,701,72×34) · 下载 (27,743,**152×38**) |
+| 移动端第一次点下载 | 文案变「确认下载？」，**请求 0 次** |
+| 第二次点 | `POST /api/downloads` **1 次** |
+
+**测试。** `backend/tests/test_api.py` 两条：`test_feed_min_rating_filters_unrated_rows`
+（`SIRO5715` 打 4.6 分 → `min_rating=4` 只剩它、`min_rating=4.9` 筛空、不加条件其它条目还在）
+与 `test_feed_unrated_only_skips_rows_with_score`（`unrated=1` 时它消失、无评分的还在）。
+全套 **355 passed**。
