@@ -111,6 +111,11 @@ CREATE TABLE IF NOT EXISTS rules (
     start_paused INTEGER,
     dry_run      INTEGER DEFAULT 0,
     max_per_run  INTEGER DEFAULT 3,
+    want_tags    TEXT DEFAULT '',
+    exclude_tags TEXT DEFAULT '',
+    want_maker   TEXT DEFAULT '',
+    min_score    REAL DEFAULT 0,
+    min_votes    INTEGER DEFAULT 0,
     created_at   INTEGER,
     last_match   INTEGER
 );

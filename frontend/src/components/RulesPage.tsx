@@ -13,6 +13,11 @@ type Draft = {
   minGb: string;
   maxGb: string;
   minSeeders: string;
+  wantTags: string;
+  excludeTags: string;
+  wantMaker: string;
+  minScore: string;
+  minVotes: string;
   maxPerRun: string;
   category: string;
   savepath: string;
@@ -29,6 +34,11 @@ const EMPTY: Draft = {
   minGb: "",
   maxGb: "",
   minSeeders: "",
+  wantTags: "",
+  excludeTags: "",
+  wantMaker: "",
+  minScore: "",
+  minVotes: "",
   maxPerRun: "3",
   category: "",
   savepath: "",
@@ -46,6 +56,11 @@ function toDraft(rule: Rule): Draft {
     minGb: rule.min_size ? String(+(rule.min_size / GB).toFixed(2)) : "",
     maxGb: rule.max_size ? String(+(rule.max_size / GB).toFixed(2)) : "",
     minSeeders: rule.min_seeders ? String(rule.min_seeders) : "",
+    wantTags: rule.want_tags ?? "",
+    excludeTags: rule.exclude_tags ?? "",
+    wantMaker: rule.want_maker ?? "",
+    minScore: rule.min_score ? String(rule.min_score) : "",
+    minVotes: rule.min_votes ? String(rule.min_votes) : "",
     maxPerRun: String(rule.max_per_run ?? 0),
     category: rule.category,
     savepath: rule.savepath,
@@ -68,6 +83,11 @@ function toBody(draft: Draft): Partial<Rule> {
     min_size: Math.round(num(draft.minGb) * GB),
     max_size: Math.round(num(draft.maxGb) * GB),
     min_seeders: Math.round(num(draft.minSeeders)),
+    want_tags: draft.wantTags.trim(),
+    exclude_tags: draft.excludeTags.trim(),
+    want_maker: draft.wantMaker.trim(),
+    min_score: Number(draft.minScore) > 0 ? Number(draft.minScore) : 0,
+    min_votes: Math.round(num(draft.minVotes)),
     max_per_run: Math.round(num(draft.maxPerRun)),
     category: draft.category.trim(),
     savepath: draft.savepath.trim(),
@@ -205,6 +225,11 @@ export function RulesPage() {
                     {rule.min_seeders ? (
                       <span className="chip chip-seed">▲≥ {rule.min_seeders}</span>
                     ) : null}
+                    {rule.want_tags ? <span className="chip chip-tag">#{rule.want_tags}</span> : null}
+                    {rule.exclude_tags ? <span className="chip chip-tag">≠#{rule.exclude_tags}</span> : null}
+                    {rule.want_maker ? <span className="chip chip-tag">{rule.want_maker}</span> : null}
+                    {rule.min_score ? <span className="chip chip-score">★≥ {rule.min_score}</span> : null}
+                    {rule.min_votes ? <span className="chip chip-score">{rule.min_votes} 人评过</span> : null}
                     <span className="chip">每轮 ≤ {rule.max_per_run || "∞"}</span>
                     {rule.last_match ? (
                       <span className="muted small">上次命中 {relative(rule.last_match)}</span>
@@ -363,6 +388,35 @@ function RuleEditor({
           <input value={draft.minSeeders} onChange={(e) => set("minSeeders", e.target.value)} placeholder="0" inputMode="numeric" />
         </label>
         <label>
+          要的番号标签
+          <input
+            value={draft.wantTags}
+            onChange={(e) => set("wantTags", e.target.value)}
+            placeholder="高清,中出（任一命中就算）"
+          />
+        </label>
+        <label>
+          不要的番号标签
+          <input value={draft.excludeTags} onChange={(e) => set("excludeTags", e.target.value)} placeholder="破解" />
+        </label>
+        <label>
+          片商
+          <input value={draft.wantMaker} onChange={(e) => set("wantMaker", e.target.value)} placeholder="S1 / MOODYZ（包含即算）" />
+        </label>
+        <label>
+          最低评分
+          <input
+            value={draft.minScore}
+            onChange={(e) => set("minScore", e.target.value)}
+            placeholder="4.0（还没抓到分的不算）"
+            inputMode="decimal"
+          />
+        </label>
+        <label>
+          最少评分人数
+          <input value={draft.minVotes} onChange={(e) => set("minVotes", e.target.value)} placeholder="0" inputMode="numeric" />
+        </label>
+        <label>
           每轮最多下载
           <input value={draft.maxPerRun} onChange={(e) => set("maxPerRun", e.target.value)} placeholder="3" inputMode="numeric" />
         </label>
@@ -375,7 +429,7 @@ function RuleEditor({
           <input value={draft.savepath} onChange={(e) => set("savepath", e.target.value)} placeholder="留空=用全局设置" />
         </label>
         <label>
-          标签
+          qB 标签
           <input value={draft.tags} onChange={(e) => set("tags", e.target.value)} placeholder="留空=用全局设置" />
         </label>
         <label>

@@ -189,6 +189,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute(ddl)
     if "release_at" not in sc_cols:
         conn.execute("ALTER TABLE site_codes ADD COLUMN release_at INTEGER")
+    rcols = {r["name"] for r in conn.execute("PRAGMA table_info(rules)")}
+    for name, ddl in (
+        ("want_tags", "ALTER TABLE rules ADD COLUMN want_tags TEXT DEFAULT ''"),
+        ("exclude_tags", "ALTER TABLE rules ADD COLUMN exclude_tags TEXT DEFAULT ''"),
+        ("want_maker", "ALTER TABLE rules ADD COLUMN want_maker TEXT DEFAULT ''"),
+        ("min_score", "ALTER TABLE rules ADD COLUMN min_score REAL DEFAULT 0"),
+        ("min_votes", "ALTER TABLE rules ADD COLUMN min_votes INTEGER DEFAULT 0"),
+    ):
+        if name not in rcols:
+            conn.execute(ddl)
     if "title_zh" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN title_zh TEXT")
     if "title_zh_status" not in cols:

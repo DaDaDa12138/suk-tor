@@ -192,3 +192,92 @@ async def test_rule_delivery_error_is_recorded_not_raised(fresh_db, monkeypatch)
     assert result[0]["action"] == "error"
     assert "qBittorrent 挂了" in str(result[0]["detail"])
     assert rules.recent_hits()[0]["action"] == "error"
+
+
+# ---- 标签 / 片商 / 评分条件（2026-11-24l 起） -------------------------------
+
+def test_want_tags_needs_any_hit():
+    r = rule(want_tags="高清,中出")
+    assert rules.matches(item(tags="|高清|巨乳|"), r)
+    assert rules.matches(item(tags="|中出|"), r)
+    assert not rules.matches(item(tags="|巨乳|"), r)
+    assert not rules.matches(item(tags=""), r)
+
+
+def test_want_tags_accepts_other_separators():
+    """库里的写法是 |a|b|，但手填的规则可能写逗号或空格，两种都认。"""
+    assert rules.matches(item(tags="高清,巨乳"), rule(want_tags="巨乳"))
+    assert rules.matches(item(tags="高清 巨乳"), rule(want_tags="巨乳"))
+
+
+def test_exclude_tags_blocks_whole_word():
+    """排除标签跟筛选标签一样是**整词**匹配：写「破解」不会顺手挡掉「無碼破解」。"""
+    assert not rules.matches(item(tags="|無碼破解|"), rule(exclude_tags="無碼破解"))
+    assert rules.matches(item(tags="|無碼破解|"), rule(exclude_tags="破解"))
+    assert rules.matches(item(tags="|高清|"), rule(exclude_tags="破解"))
+
+
+def test_want_maker_is_substring_match():
+    assert rules.matches(item(maker="S1 NO.1 STYLE"), rule(want_maker="s1"))
+    assert not rules.matches(item(maker="MOODYZ"), rule(want_maker="S1"))
+    assert not rules.matches(item(maker=None), rule(want_maker="S1"))
+
+
+def test_min_score_skips_unrated_and_low():
+    r = rule(min_score=4)
+    assert rules.matches(item(score=4.6, votes=100), r)
+    assert not rules.matches(item(score=3.9, votes=100), r)
+    assert not rules.matches(item(score=None, votes=0), r)
+
+
+def test_min_votes_skips_thin_samples():
+    r = rule(min_votes=50)
+    assert rules.matches(item(score=4.8, votes=120), r)
+    assert not rules.matches(item(score=4.8, votes=3), r)
+
+
+def test_tag_rule_does_not_need_pattern():
+    """只配标签、不配番号时，等价于「所有带这个标签的新种子」。"""
+    assert rules.matches(item(title="随便什么标题", tags="|高清|"), rule(want_tags="高清"))
+    assert not rules.matches(item(title="随便什么标题", tags="|巨乳|"), rule(want_tags="高清"))
+
+
+def test_meta_of_fills_tags_maker_and_score():
+    now = int(time.time())
+    repo.upsert_items([
+        {"infohash": "e" * 40, "title": "[FHD] SSIS-858 テスト", "size_bytes": 5 * 1024**3,
+         "seeders": 12, "published_at": now, "view_url": "https://javdb.com/v/x",
+         "tags": "|高清|中出|", "maker": "S1 NO.1 STYLE"},
+    ])
+    with db.session() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO code_ratings(code_key, score, votes, status, at)"
+            " VALUES ('SSIS858', 4.7, 210, 'ok', ?)", (now,)
+        )
+    meta = rules._meta_of(["e" * 40])
+    assert set(meta) == {"e" * 40}
+    assert rules._tag_set(meta["e" * 40]["tags"]) == {"高清", "中出"}
+    assert meta["e" * 40]["maker"] == "S1 NO.1 STYLE"
+    assert meta["e" * 40]["score"] == 4.7
+    assert meta["e" * 40]["votes"] == 210
+    with db.session() as conn:
+        conn.execute("DELETE FROM code_ratings WHERE code_key='SSIS858'")
+        conn.execute("DELETE FROM torrents WHERE infohash=?", ("e" * 40,))
+    repo.rebuild_primary()
+
+
+def test_save_rule_persists_the_five_new_columns():
+    saved = rules.save_rule({
+        "name": "只要高清中出", "want_tags": "高清,中出", "exclude_tags": "破解",
+        "want_maker": "S1", "min_score": 4.2, "min_votes": 50,
+    })
+    try:
+        assert saved["want_tags"] == "高清,中出"
+        assert saved["exclude_tags"] == "破解"
+        assert saved["want_maker"] == "S1"
+        assert float(saved["min_score"]) == 4.2
+        assert int(saved["min_votes"]) == 50
+        again = rules.get_rule(saved["id"])
+        assert again is not None and again["want_tags"] == "高清,中出"
+    finally:
+        rules.delete_rule(saved["id"])

@@ -705,6 +705,18 @@ button {
   color: #9fe6b8;
   background: rgba(74, 222, 128, 0.1);
   border-color: rgba(74, 222, 128, 0.2);
+}
+
+/* 规则卡片上的「标签 / 片商 / 评分」条件，与做种数区分开 */
+.chip-tag {
+  color: #b9c8ff;
+  background: rgba(120, 150, 255, 0.1);
+  border-color: rgba(120, 150, 255, 0.22);
+}
+.chip-score {
+  color: #ffd28a;
+  background: rgba(255, 190, 90, 0.1);
+  border-color: rgba(255, 190, 90, 0.22);
 }.card-actions {
   display: flex;
   flex-direction: column;

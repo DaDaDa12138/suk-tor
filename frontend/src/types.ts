@@ -239,6 +239,11 @@ export type Rule = {
   start_paused: boolean | null;
   dry_run: boolean;
   max_per_run: number;
+  want_tags: string;
+  exclude_tags: string;
+  want_maker: string;
+  min_score: number;
+  min_votes: number;
   created_at?: number;
   last_match?: number | null;
 };

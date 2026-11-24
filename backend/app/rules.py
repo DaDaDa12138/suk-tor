@@ -26,11 +26,13 @@ logger = logging.getLogger(__name__)
 FIELDS = (
     "name", "enabled", "priority", "pattern", "exclude", "min_size", "max_size",
     "min_seeders", "category", "savepath", "tags", "start_paused", "dry_run", "max_per_run",
+    "want_tags", "exclude_tags", "want_maker", "min_score", "min_votes",
 )
 
 _SQL_COLS = """
     id, name, enabled, priority, pattern, exclude, min_size, max_size, min_seeders,
-    category, savepath, tags, start_paused, dry_run, max_per_run, created_at, last_match
+    category, savepath, tags, start_paused, dry_run, max_per_run,
+    want_tags, exclude_tags, want_maker, min_score, min_votes, created_at, last_match
 """
 
 
@@ -101,6 +103,54 @@ def _tokens(text: str | None) -> list[str]:
     return [t for t in re.split(r"[\s,，;；]+", (text or "").strip()) if t]
 
 
+def _tag_set(raw: str | None) -> set[str]:
+    """把 `torrents.tags` 拆成小写集合。
+
+    库里的写法是 `|高清|巨乳|`（竖线包裹，见 README「标签是怎么存的」），
+    但历史数据和手填的规则都可能写成逗号或空格分隔，所以两种都认。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return set()
+    if text.startswith("|"):
+        parts = text.strip("|").split("|")
+    else:
+        parts = re.split(r"[\s,，;；|]+", text)
+    return {p.strip().lower() for p in parts if p.strip()}
+
+
+def _meta_of(infohashes: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """批量取「规则要用、但不在 torrents 主表查询里」的字段：标签、片商、评分。
+
+    为什么要有这一步：`apply_new()` 拿到的是刚入库的种子，标签和片商要等
+    `sites.backfill_meta()` 补、评分要等 `ratings` 抓 —— 那一刻 item 上通常一个都没有。
+    不补的话「按标签/评分自动下载」等于永远不命中。
+    """
+    hashes = [h for h in infohashes if h]
+    if not hashes:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    with db.session() as conn:
+        for i in range(0, len(hashes), 400):
+            chunk = hashes[i:i + 400]
+            marks = ", ".join("?" * len(chunk))
+            rows = conn.execute(
+                f"""SELECT t.infohash, t.tags, t.maker, cr.score, cr.votes
+                    FROM torrents t
+                    LEFT JOIN code_ratings cr ON cr.code_key = t.code_key
+                    WHERE t.infohash IN ({marks})""",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                out[row["infohash"]] = {
+                    "tags": row["tags"],
+                    "maker": row["maker"],
+                    "score": row["score"],
+                    "votes": row["votes"],
+                }
+    return out
+
+
 def matches(item: dict[str, Any], rule: dict[str, Any]) -> bool:
     """单条规则是否命中该种子。纯函数，无 IO。"""
     title = (item.get("title") or "").lower()
@@ -118,6 +168,28 @@ def matches(item: dict[str, Any], rule: dict[str, Any]) -> bool:
     for token in _tokens(rule.get("exclude")):
         if token.lower() in title:
             return False
+
+    # 标签 / 片商 / 评分：都是「有值才判」，没配就当没这条条件
+    have_tags = _tag_set(item.get("tags"))
+    want_tags = {t.lower() for t in _tokens(rule.get("want_tags"))}
+    if want_tags and not (want_tags & have_tags):
+        return False
+    for token in _tokens(rule.get("exclude_tags")):
+        if token.lower() in have_tags:
+            return False
+
+    want_maker = (rule.get("want_maker") or "").strip().lower()
+    if want_maker and want_maker not in (item.get("maker") or "").lower():
+        return False
+
+    min_score = float(rule.get("min_score") or 0)
+    if min_score:
+        score = item.get("score")
+        if score is None or float(score) < min_score:
+            return False
+    min_votes = int(rule.get("min_votes") or 0)
+    if min_votes and int(item.get("votes") or 0) < min_votes:
+        return False
 
     tokens = _tokens(rule.get("pattern"))
     if not tokens:
@@ -221,12 +293,15 @@ async def apply_new(hashes: list[str]) -> list[dict[str, Any]]:
     already = set(repo.downloaded_hashes())
     budget: dict[int, int] = {}
     results: list[dict[str, Any]] = []
+    metas = _meta_of(hashes)
 
     for infohash in hashes:
         row = repo.get(infohash)
         if not row:
             continue
-        rule = match_rule(dict(row), rules)
+        item = dict(row)
+        item.update(metas.get(infohash) or {})
+        rule = match_rule(item, rules)
         if not rule:
             continue
         limit = int(rule.get("max_per_run") or 0)
@@ -274,5 +349,11 @@ def preview(rule: dict[str, Any], limit: int = 20) -> dict[str, Any]:
             """SELECT infohash, title, size_bytes, seeders, leechers, code_key, published_at
                FROM torrents ORDER BY published_at DESC LIMIT 500"""
         ).fetchall()
-    hits = [dict(r) for r in rows if matches(dict(r), rule)]
+    metas = _meta_of([r["infohash"] for r in rows])
+    items = []
+    for row in rows:
+        item = dict(row)
+        item.update(metas.get(row["infohash"]) or {})
+        items.append(item)
+    hits = [item for item in items if matches(item, rule)]
     return {"matched": len(hits), "sample": hits[:limit], "scanned": len(rows)}

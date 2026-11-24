@@ -3285,3 +3285,50 @@ nyaa 的分类视图也该能筛。挪成「源」条尾部的下拉之后三种
 （`SIRO5715` 打 4.6 分 → `min_rating=4` 只剩它、`min_rating=4.9` 筛空、不加条件其它条目还在）
 与 `test_feed_unrated_only_skips_rows_with_score`（`unrated=1` 时它消失、无评分的还在）。
 全套 **355 passed**。
+
+### 7.77 自动下载规则：从「只看体积和做种」到「按标签、片商、评分」
+
+7.76 把标签和评分搬到了界面上，但**自动下载**这条链路一直没用上它们。
+`backend/app/rules.py` 的 `matches()` 当时只看五件事：体积上下限、最少做种、排除词、匹配词。
+库里 325 种标签、251 家片商、5431 条评分，一个都没进过判定。
+
+**加了五个条件**（`rules` 表五列 + 表单五个输入 + 规则卡片五个 chip）：
+
+| 字段 | 含义 | 匹配方式 |
+| --- | --- | --- |
+| `want_tags` | 要的番号标签 | 逗号/空格分隔，**任一命中**即通过 |
+| `exclude_tags` | 不要的番号标签 | 任一命中即否决 |
+| `want_maker` | 片商 | 子串包含（写 `S1` 能命中 `S1 NO.1 STYLE`） |
+| `min_score` | 最低 JavDB 评分 | `>=`，**还没抓到分的不算命中** |
+| `min_votes` | 最少评分人数 | `>=`，防止 3 个人打 5 分就下单 |
+
+标签是**整词**匹配：`torrents.tags` 存成 `|高清|巨乳|`，写「破解」不会顺手挡掉「無碼破解」，
+写「巨乳」也不会被「爆乳」带出来。`_tag_set()` 同时认竖线、逗号、空格三种写法，
+因为手填的规则和库里的历史数据格式不一定一致。
+
+**这里有个必须踩过才知道的坑**：规则在 `feed.refresh_source()` 里对新条目求值时，
+**标签和评分通常还是空的**——标签要等 `sites.backfill_meta()` 事后补，评分要等
+`ratings` 后台抓。直接拿 `repo.get(infohash)` 那一行去 `matches()`，`want_tags` 和
+`min_score` 永远不命中，规则看着配了却一条都不下。
+
+所以 `apply_new()` 先批量补一次：
+
+```python
+metas = _meta_of(hashes)          # 一条 SQL 补齐 tags / maker / score / votes
+for infohash in hashes:
+    item = dict(repo.get(infohash))
+    item.update(metas.get(infohash) or {})
+    rule = match_rule(item, rules)
+```
+
+`_meta_of()` 按 400 个一批 `WHERE infohash IN (…)` + `LEFT JOIN code_ratings`，
+不逐个查。`preview()`（「看看会下哪些」）走同一条路，所以预览结果和真跑一致。
+
+**实测（本地库 4840 行）**：规则 `want_tags=高清,中出` / `exclude_tags=破解` /
+`want_maker=S1` / `min_score=4.0` / `min_votes=30` → 最近 500 条里命中 **5** 条，
+样本 `SNOS462`（`|ED2K|高清|巨乳|…|LTX破解|`，`S1 NO.1 STYLE`，4.4 分）、
+`SNOS471`（4.2）、`SNOS442`（4.35）。注意 `LTX破解` 没有被 `exclude_tags=破解` 挡掉——
+整词匹配的预期行为。
+
+测试：`backend/tests/test_rules.py` 新增 9 条（任一命中、三种分隔符、整词排除、
+片商子串、评分与人数下限、`_meta_of` 补字段、五列落库）。全套 **364 passed**。
