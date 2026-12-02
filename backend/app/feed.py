@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, net, repo, settings_store, sources
+from . import config, mem, net, repo, settings_store, sources
 
 logger = logging.getLogger(__name__)
 
@@ -531,6 +531,8 @@ async def refresh_all() -> dict[str, Any]:
             await asyncio.to_thread(repo.rebuild_primary)
         except Exception as exc:  # noqa: BLE001 - 重算失败不能影响轮询
             logger.warning("rebuild_primary failed: %s", exc)
+        # 窗口排序会临时占几十 MB，跑完把空闲堆还给内核（不影响 SQLite 自己的页缓存）
+        await asyncio.to_thread(mem.trim)
         return {"ok": all(r["ok"] for r in results) if results else False,
                 "results": results, "new": len(new_hashes), "backfill": backfills}
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 
-from . import (config, covers, db, feed, notify, observability, repo, sources, translate_worker,
+from . import (config, covers, db, feed, mem, notify, observability, repo, sources, translate_worker,
                translator, videofilter)
 
 START = time.time()
@@ -42,6 +42,12 @@ def render() -> str:
 
     metric("suk_uptime_seconds", "counter", "进程运行时长")
     value("suk_uptime_seconds", round(time.time() - START, 1))
+
+    process = mem.snapshot()
+    metric("suk_process_rss_bytes", "gauge", "Python 进程当前 RSS")
+    value("suk_process_rss_bytes", int(process["rss_mb"] * 1024 * 1024))
+    metric("suk_process_hwm_bytes", "gauge", "Python 进程历史峰值 RSS")
+    value("suk_process_hwm_bytes", int(process["hwm_mb"] * 1024 * 1024))
 
     metric("suk_torrents", "gauge", "库里的种子数")
     value("suk_torrents", stats.get("total", 0), 'state="all"')

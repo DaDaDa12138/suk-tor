@@ -210,6 +210,7 @@ async def daily_loop(interval: int = 6 * 3600) -> None:
             last = int(settings_store.get("db.last_maintenance") or 0)
             if time.time() - last > 86400 and int(settings_store.get("db.retain_days") or 0) > 0:
                 await asyncio.to_thread(run)
+            await asyncio.to_thread(mem.trim)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

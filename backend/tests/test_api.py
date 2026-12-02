@@ -807,3 +807,34 @@ def test_site_view_presents_site_title_and_url_not_nyaa():
             conn.execute("DELETE FROM site_codes WHERE source_id=?", (sid,))
             conn.execute("DELETE FROM source_items WHERE source_id=?", (sid,))
             conn.execute("DELETE FROM torrents WHERE infohash=?", (h,))
+
+
+def test_site_view_folds_versions_and_keeps_ledger_fields():
+    """站点视图折叠后仍要带台账字段，且不能把同一番号的两个版本都列出来。"""
+    from app import sources
+
+    src = sources.save_source({"name": "JD 折叠源", "kind": "javdb", "params": {"scope": "censored"}})
+    sid = src["id"]
+    h1, h2 = "8" * 40, "9" * 40
+    try:
+        repo.upsert_items(
+            [
+                _item(h1, "JUR-916 4K 版本", size=8 * 1024**3, seeders=10),
+                _item(h2, "JUR-916 720p 版本", size=2 * 1024**3, seeders=99),
+            ],
+            source_id=sid,
+        )
+        body = call("GET", f"/api/feed?source_id={sid}&limit=5").json()
+        rows = [i for i in body["items"] if i["infohash"] in (h1, h2)]
+        assert body["total"] == 1
+        assert len(rows) == 1
+        assert rows[0]["infohash"] == h2
+        assert rows[0]["variants"] == 2
+        for key in ("download_progress", "code_status", "downloaded"):
+            assert key in rows[0]
+    finally:
+        sources.delete_source(sid)
+        with db.session() as conn:
+            conn.execute("DELETE FROM site_codes WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM source_items WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM torrents WHERE infohash IN (?, ?)", (h1, h2))

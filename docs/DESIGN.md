@@ -3664,3 +3664,15 @@ nyaa 的 `published_at` 是上传时刻，标「发布」；番号站优先取 `
 
 镜像 tag 与源码 tag 使用同一个版本号（如 `2026-12-02e` / `v2026-12-02e`），
 回滚时源码与镜像都能定位到同一份代码。
+
+### 7.86 站点视图查询、内存与前端状态：把「结构问题」拆开（2026-12-03a）
+
+**站点视图 90ms → 33ms。** 慢在窗口函数 `ROW_NUMBER() OVER (PARTITION BY code_key ORDER BY ...)` 先把整行 `t.*`（含 payload、简介等大字段）物化一遍，再折叠。改成窄窗口：子查询只取 `rowid/infohash/code_key/source_id` 与排序键，折叠出前 48 个 `rowid` 后再 `JOIN torrents` 取大字段。窗口里每行从几 KB 降到几十字节，p95 从 111ms 降到 49ms。默认视图与 `all_versions` 不走窄路径，数字不变。
+
+**源归属用 JOIN 而不是 EXISTS。** `WHERE EXISTS(SELECT 1 FROM source_items ...)` 每行一次探测；改成 `JOIN source_items si ON si.infohash=t.infohash AND si.source_id=?`，一次索引查找同时完成过滤与取数。
+
+**内存：先确认来源，再动手。** 生产 python 312MB / HWM 345MB，但 maps 里没有 onnx/numpy/opencv，`ddddocr` 在镜像里 import 失败（缺 cv2），所以 OCR 不是常驻来源。heap 77MB，另有 48/45/45MB 匿名映射——glibc arena 在封面解码这类重活后不归还。对策是 `MALLOC_ARENA_MAX=2`、`MALLOC_TRIM_THRESHOLD_=131072`，并在封面 worker 每 50 张、`rebuild_primary()` 后、每日维护时调 `malloc_trim(0)`。重启后 10 分钟稳定 145MB 左右，`/api/metrics` 新增 RSS/HWM 两个 gauge，`/api/health` 的 `process` 段可直接看。
+
+**FeedPage 1143 → 581 行。** 43 个 `useState` 里，筛选条件归 `useFeedFilters`（防抖、URL/localStorage 回写、popstate 还原），列表分页归 `useFeedPagination`（游标、序号作废旧请求、静默合并只插新、筛选签名变化清空回顶）。`FeedToolbar` 拿走整块工具栏与筛选面板。回调通过 ref 保持稳定，避免父组件内联箭头函数让首屏 effect 反复触发。
+
+**测试从「能跑」到「能改」。** vitest 加 jsdom + Testing Library，新增 `useFeedFilters` 4 个、`useFeedPagination` 4 个、`FeedPage` 2 个（首屏参数、筛选面板勾选后重新请求），共 45 个。GitHub Actions 两个 workflow：`ci.yml` 跑 pytest/vitest/tsc/build，`release.yml` 在 `v*` tag 上构建并推送镜像。

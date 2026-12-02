@@ -16,6 +16,7 @@ from . import (
     gallery,
     javdb_auth,
     maintenance,
+    mem,
     notify,
     peers,
     repo,
@@ -42,6 +43,7 @@ async def snapshot(probe_qbit: bool = False) -> dict[str, Any]:
         "maintenance": maintenance.status(),
         "translate": translate_worker.status(),
         "workers": config.WORKERS,
+        "process": mem.snapshot(),
         "worker": {
             "feed": feed.status(),
             "covers": covers.status(),

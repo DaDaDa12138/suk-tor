@@ -15,7 +15,7 @@ from urllib.parse import unquote, urljoin, urlparse
 from PIL import Image
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, detail, net, repo, security, settings_store
+from . import config, detail, mem, net, repo, security, settings_store
 
 logger = logging.getLogger(__name__)
 
@@ -550,6 +550,10 @@ async def _worker(index: int) -> None:
         finally:
             _queued.discard(infohash)
             queue.task_done()
+            # 封面解码是 Pillow 的 C 分配：一轮下来 glibc 往往攒着几十 MB 空洞。
+            # 每 50 张归还一次，RSS 曲线不会一路往上爬。
+            if DONE and DONE % 50 == 0:
+                await asyncio.to_thread(mem.trim)
         await asyncio.sleep(0.15)
 
 

@@ -1,5 +1,7 @@
 # Suk
 
+[![CI](https://github.com/DaDaDa12138/suk-tor/actions/workflows/ci.yml/badge.svg)](https://github.com/DaDaDa12138/suk-tor/actions/workflows/ci.yml)
+
 Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLite，前端 React 19 + Vite。
 
 ## 功能
@@ -76,7 +78,7 @@ HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
 scripts/verify.sh nick404/suk:2026-12-02e               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-02e` / `v2026-12-02e`）。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-03a` / `v2026-12-03a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 

@@ -18,7 +18,9 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
     SUK_DATA_DIR=/data \
     SUK_HOST=0.0.0.0 \
-    SUK_PORT=8787
+    SUK_PORT=8787 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072
 WORKDIR /app
 
 # onnxruntime（ddddocr 的依赖）要 libgomp1，opencv-headless 要 libglib2.0-0。

@@ -1,7 +1,7 @@
 // tsconfig 里没有 node 类型，这里只用到 process.env 的几个键，声明一下即可
 declare const process: { env: Record<string, string | undefined> };
 
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
 // dev compose 里前端和后端是两个容器，代理目标换成服务名；本机直接 pnpm dev 时走 127.0.0.1
@@ -22,6 +22,10 @@ export default defineConfig({
       "/covers": { target: proxyTarget, changeOrigin: true },
       "/gallery": { target: proxyTarget, changeOrigin: true },
     },
+  },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["./src/test/setup.ts"],
   },
   build: {
     outDir: "dist",
