@@ -754,3 +754,56 @@ def test_upsert_keeps_site_scope_apart_from_nyaa_category() -> None:
     with db.session() as conn:
         conn.execute("DELETE FROM torrents WHERE infohash IN (?,?)", ("a1" * 20, "b2" * 20))
     repo.rebuild_primary()
+
+
+def test_site_view_presents_site_title_and_url_not_nyaa():
+    """JavDB 视图里不能出现 nyaa 的标题与链接。
+
+    同一个 infohash 可能先在 nyaa 入库，source_items 记的是「本源看到的那一份」。
+    列表序列化必须用 source_items 的 title/url 覆盖 torrents 行的首见值。
+    """
+    import time as _time
+
+    from app import db, repo, sources
+
+    src = sources.save_source({"name": "JD 归属源", "kind": "javdb", "params": {"scope": "censored"}})
+    sid = src["id"]
+    h = "7" * 40
+    now = int(_time.time())
+    try:
+        nyaa_item = _item(h, "[FHD] JUR-915 nyaa 标题", size=4 * 1024**3, seeders=5)
+        nyaa_item["view_url"] = "https://sukebei.nyaa.si/view/4753514"
+        repo.upsert_items([nyaa_item])
+        jd_item = dict(nyaa_item)
+        jd_item["title"] = "JUR-915 JavDB 标题"
+        jd_item["view_url"] = "https://javdb.com/v/abc123"
+        repo.upsert_items([jd_item], source_id=sid)
+
+        body = call("GET", f"/api/feed?source_id={sid}&limit=5").json()
+        row = next(i for i in body["items"] if i["infohash"] == h)
+        assert row["title"] == "JUR-915 JavDB 标题"
+        assert row["view_url"] == "https://javdb.com/v/abc123"
+        assert row["source_kind"] == "javdb"
+
+        # 不带源筛选时仍是首见来源的链接
+        plain = call("GET", "/api/feed?limit=50").json()
+        assert next(i for i in plain["items"] if i["infohash"] == h)["view_url"].startswith(
+            "https://sukebei.nyaa.si/"
+        )
+
+        # 老映射没有 url 时，至少回落到 JavDB 搜索页，不把人带回 nyaa
+        with db.session() as conn:
+            conn.execute(
+                "UPDATE source_items SET url=NULL, title=NULL WHERE source_id=? AND infohash=?",
+                (sid, h),
+            )
+        fallback = call("GET", f"/api/feed?source_id={sid}&limit=5").json()
+        assert next(i for i in fallback["items"] if i["infohash"] == h)["view_url"].startswith(
+            "https://javdb.com/search"
+        )
+    finally:
+        sources.delete_source(sid)
+        with db.session() as conn:
+            conn.execute("DELETE FROM site_codes WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM source_items WHERE source_id=?", (sid,))
+            conn.execute("DELETE FROM torrents WHERE infohash=?", (h,))

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, asset } from "../api";
+import { PageHeader } from "./PageHeader";
 import { bytes, eta, percent, speed, stateLabel } from "../format";
 import type { DownloadItem } from "../types";
 import { useToast } from "../ui";
@@ -10,6 +11,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [tick, setTick] = useState(0);
+  const [filter, setFilter] = useState<"all" | "active" | "done" | "paused">("all");
 
   const load = useCallback(async () => {
     try {
@@ -51,43 +53,129 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
     }
   };
 
+  const isPaused = (item: DownloadItem) =>
+    (item.state ?? "").startsWith("paused") || (item.state ?? "").startsWith("stopped");
+  const isDone = (item: DownloadItem) => (item.progress ?? 0) >= 1;
+  const counts = {
+    all: items.length,
+    active: items.filter((item) => !isPaused(item) && !isDone(item)).length,
+    done: items.filter(isDone).length,
+    paused: items.filter(isPaused).length,
+  };
+  const visible = items.filter((item) => {
+    if (filter === "active") return !isPaused(item) && !isDone(item);
+    if (filter === "done") return isDone(item);
+    if (filter === "paused") return isPaused(item);
+    return true;
+  });
+
+  const bulk = async (label: string, fn: (infohash: string) => Promise<unknown>, list: DownloadItem[]) => {
+    if (!list.length) return;
+    try {
+      await Promise.all(list.map((item) => fn(item.infohash)));
+      toast("ok", `${label}（${list.length} 个）`);
+      setTick((value) => value + 1);
+    } catch (err) {
+      toast("err", (err as Error).message);
+    }
+  };
+
   if (loading && items.length === 0) {
     return <div className="page"><p className="muted">读取 qBittorrent 任务…</p></div>;
   }
 
   return (
-    <div className="page">
-      <div className="toolbar">
-        <h2 className="section-title">下载任务</h2>
-        <span className="muted small">每 3 秒刷新 · 共 {items.length} 个</span>
-        <button
-          className="ghost-btn"
-          onClick={() =>
-            act("已重新排队，30 秒内完成过滤", async () => {
-              const res = await api.filterAll();
-              if (!res.requeued) throw new Error("没有需要重新过滤的任务");
-            })
-          }
-        >
-          重新套用过滤
-        </button>
-        <button className="ghost-btn" onClick={() => setTick((v) => v + 1)}>
-          立即刷新
-        </button>
-      </div>
+    <div className="page downloads">
+      <PageHeader
+        title="下载任务"
+        subtitle={`每 3 秒刷新 · 共 ${items.length} 个 · 进行中 ${counts.active}`}
+        actions={
+          <>
+            <button
+              className="ghost-btn"
+              onClick={() => void bulk("已全部暂停", (hash) => api.stop(hash), visible.filter((item) => !isPaused(item) && !isDone(item)))}
+              disabled={!counts.active}
+            >
+              全部暂停
+            </button>
+            <button
+              className="ghost-btn"
+              onClick={() => void bulk("已全部继续", (hash) => api.start(hash), visible.filter(isPaused))}
+              disabled={!counts.paused}
+            >
+              全部继续
+            </button>
+            <button
+              className="ghost-btn"
+              title="把下载器里未完成的视频文件重新套用过滤规则"
+              onClick={() =>
+                act("已重新排队，30 秒内完成过滤", async () => {
+                  const res = await api.filterAll();
+                  if (!res.requeued) throw new Error("没有需要重新过滤的任务");
+                })
+              }
+            >
+              重新套用过滤
+            </button>
+            <button className="icon-btn" title="立即刷新" onClick={() => setTick((v) => v + 1)}>
+              ↻
+            </button>
+          </>
+        }
+      />
 
-      {error ? <p className="error">{error}</p> : null}
+      {error ? (
+        <div className="feed-error" role="alert">
+          <span>{error}</span>
+          <button className="ghost-btn" onClick={() => void load()}>
+            重试
+          </button>
+        </div>
+      ) : null}
+
+      {items.length > 0 ? (
+        <div className="dl-filters" role="group" aria-label="任务状态筛选">
+          {([
+            ["all", "全部", counts.all],
+            ["active", "进行中", counts.active],
+            ["done", "已完成", counts.done],
+            ["paused", "暂停", counts.paused],
+          ] as const).map(([key, label, count]) => (
+            <button
+              key={key}
+              className={`dl-filter${filter === key ? " active" : ""}`}
+              aria-pressed={filter === key}
+              onClick={() => setFilter(key)}
+            >
+              {label}
+              <span className="cat-count">{count}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       {items.length === 0 && !error ? (
-        <div className="empty">还没有任务，去种子库点「下载」试试</div>
+        <div className="empty-state">
+          <p>还没有任务</p>
+          <p className="muted small">去种子库点「下载」，任务会出现在这里。</p>
+        </div>
+      ) : null}
+      {items.length > 0 && visible.length === 0 ? (
+        <div className="empty-state">
+          <p>没有「{filter === "active" ? "进行中" : filter === "done" ? "已完成" : "暂停"}」的任务</p>
+          <button className="ghost-btn" onClick={() => setFilter("all")}>
+            查看全部
+          </button>
+        </div>
       ) : null}
 
       <div className="download-list">
-        {items.map((item) => {
-          const paused = (item.state ?? "").startsWith("paused") || (item.state ?? "").startsWith("stopped");
-          const done = (item.progress ?? 0) >= 1;
+        {visible.map((item) => {
+          const paused = isPaused(item);
+          const done = isDone(item);
+          const bad = (item.state ?? "").startsWith("error") || (item.state ?? "").startsWith("missingFiles");
           return (
-            <div className="download" key={item.infohash}>
+            <div className={`download${bad ? " is-error" : paused ? " is-paused" : done ? " is-done" : ""}`} key={item.infohash}>
               <img
                 className={`download-thumb${blur ? " masked" : ""}`}
                 src={asset(`covers/${item.infohash}.webp`)}
@@ -108,7 +196,10 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
               </div>
 
               <div className="progress">
-                <div className="progress-fill" style={{ width: percent(item.progress) }} />
+                <div
+                  className={`progress-fill${bad ? " bad" : paused ? " paused" : done ? " done" : ""}`}
+                  style={{ width: percent(item.progress) }}
+                />
               </div>
 
               <div className="download-meta">
@@ -180,13 +271,19 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
                 )}
                 <button
                   className="ghost-btn danger"
-                  onClick={() => act("已移除任务", () => api.remove(item.infohash, false))}
+                  onClick={() => {
+                    if (!window.confirm(`从 qBittorrent 移除任务（保留文件）？\n${item.name ?? item.infohash}`)) return;
+                    void act("已移除任务", () => api.remove(item.infohash, false));
+                  }}
                 >
                   移除
                 </button>
                 <button
                   className="ghost-btn danger"
-                  onClick={() => act("已移除任务与文件", () => api.remove(item.infohash, true))}
+                  onClick={() => {
+                    if (!window.confirm(`删除任务并删除已下载文件？不可恢复。\n${item.name ?? item.infohash}`)) return;
+                    void act("已移除任务与文件", () => api.remove(item.infohash, true));
+                  }}
                 >
                   删除文件
                 </button>

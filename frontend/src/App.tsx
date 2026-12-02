@@ -18,7 +18,7 @@ const RulesPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import("./components/SettingsPage").then((mod) => ({ default: mod.SettingsPage })),
 );
-import { ToastHost, useToast } from "./ui";
+import { ErrorBoundary, Menu, ToastHost, useToast } from "./ui";
 
 type Tab = "feed" | "downloads" | "rules" | "settings";
 
@@ -41,6 +41,8 @@ function Shell() {
   const [blur, setBlur] = useState(true);
   const [pageSize, setPageSize] = useState(48);
   const [settings, setSettings] = useState<SettingsMap>({});
+  // 设置页有未保存改动时，切 tab / 关页面都要拦一下
+  const [settingsDirty, setSettingsDirty] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [selected, setSelected] = useState<Torrent | null>(null);
   // 详情弹窗里的「上一条/下一条」需要知道当前列表顺序
@@ -59,14 +61,28 @@ function Shell() {
   const go = useCallback(
     (next: Tab) => {
       if (next === tab) return;
+      if (tab === "settings" && settingsDirty && !window.confirm("设置还没保存，确定离开？")) {
+        return;
+      }
       scrollMem.current[tab] = window.scrollY;
       setTab(next);
+      if (tab === "settings") setSettingsDirty(false);
       requestAnimationFrame(() => window.scrollTo(0, scrollMem.current[next] ?? 0));
     },
-    [tab],
+    [tab, settingsDirty],
   );
 
   // 当前 tab 也写进 URL，刷新后不会跳回种子库
+  useEffect(() => {
+    const names: Record<Tab, string> = {
+      feed: "种子库",
+      downloads: "下载任务",
+      rules: "自动下载",
+      settings: "设置",
+    };
+    document.title = `${names[tab]} · Suk`;
+  }, [tab]);
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (tab === "feed") params.delete("tab");
@@ -138,13 +154,6 @@ function Shell() {
 
   const download = useCallback(
     async (item: Torrent): Promise<boolean> => {
-      if (item.code_downloaded && !item.downloaded) {
-        const code = item.code || "这个番号";
-        const ok = window.confirm(
-          `${code} 已经下载过（同番号的其它版本）。\n\n再发一次会把「${item.title.slice(0, 60)}」重新加到 qBittorrent。\n确定要重复下载吗？`,
-        );
-        if (!ok) return false;
-      }
       setBusy((prev) => new Set(prev).add(item.infohash));
       try {
         const result = await api.download(item.infohash);
@@ -244,14 +253,17 @@ function Shell() {
 
   return (
     <div className="app">
+      <a className="skip-link" href="#main">
+        跳到内容
+      </a>
       <header className="topbar">
-        <div className="brand" onClick={() => go("feed")}>
+        <button type="button" className="brand" onClick={() => go("feed")} aria-label="回到种子库">
           <span className="logo">S</span>
           <div>
             <strong>Suk</strong>
             <span className="muted small">视频种子索引</span>
           </div>
-        </div>
+        </button>
 
         <nav className="tabs">
           <button className={tab === "feed" ? "active" : ""} onClick={() => go("feed")}>
@@ -282,25 +294,25 @@ function Shell() {
                     ? `同步于 ${clock(feedOk)}`
                     : "等待同步"}
           </span>
-          <button
-            className="ghost-btn"
-            onClick={() => setBlur((value) => !value)}
-            title="切换封面遮罩"
-          >
-            {blur ? "已遮罩" : "未遮罩"}
-          </button>
-          {auth.required ? (
-            <button
-              className="ghost-btn"
-              title={`已登录：${auth.user ?? auth.username}`}
-              onClick={async () => {
-                await api.logout().catch(() => undefined);
-                setAuth({ ...auth, authenticated: false, user: null });
-              }}
-            >
-              退出
+          <Menu title="更多操作">
+            <button type="button" className="menu-item" onClick={() => setBlur((value) => !value)}>
+              <span>{blur ? "取消封面遮罩" : "模糊封面"}</span>
+              <kbd>{blur ? "已开" : "已关"}</kbd>
             </button>
-          ) : null}
+            {auth.required ? (
+              <button
+                type="button"
+                className="menu-item"
+                onClick={async () => {
+                  await api.logout().catch(() => undefined);
+                  setAuth({ ...auth, authenticated: false, user: null });
+                }}
+              >
+                <span>退出登录</span>
+                <kbd>{auth.user ?? auth.username}</kbd>
+              </button>
+            ) : null}
+          </Menu>
         </div>
       </header>
 
@@ -316,7 +328,8 @@ function Shell() {
         </div>
       ) : null}
 
-      <main>
+      <main id="main">
+        <ErrorBoundary key={tab} label="页面">
         {/* 常驻挂载：切走再回来时列表、已加载页数和滚动位置都还在，不用重新拉一遍 */}
         <div className={tab === "feed" ? "" : "pane-hidden"}>
           <FeedPage
@@ -349,9 +362,10 @@ function Shell() {
         ) : null}
         {tab === "settings" ? (
           <Suspense fallback={<div className="page"><p className="muted">加载设置…</p></div>}>
-            <SettingsPage onSaved={applySettings} />
+            <SettingsPage onSaved={applySettings} onDirtyChange={setSettingsDirty} />
           </Suspense>
         ) : null}
+        </ErrorBoundary>
       </main>
 
       {/* 手机上顶部标签栏换成底部固定导航，拇指够得着 */}
@@ -428,7 +442,8 @@ function Shell() {
 
       <footer className="foot">
         <span>
-          数据来自 sukebei.nyaa.si · 仅索引 RSS 元数据 · {String(settings["qbit.url"] ?? "")}
+          数据来自 sukebei.nyaa.si · 仅索引 RSS 元数据
+          {settings["qbit.url"] ? ` · ${String(settings["qbit.url"])}` : ""}
         </span>
       </footer>
     </div>

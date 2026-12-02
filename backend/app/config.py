@@ -50,6 +50,8 @@ DEFAULT_RSS = f"{SITE}/?page=rss&c=2_2&f=2"
 MIN_FETCH_DELAY = 1.5
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 HTTP_TIMEOUT = 20.0
+# 每个 SQLite 连接的页缓存上限（MB）。上限不是预分配；调小可换内存。
+SQLITE_CACHE_MB = max(2, min(256, int(os.environ.get("SUK_SQLITE_CACHE_MB", "32"))))
 
 for _d in (DATA_DIR, COVER_DIR, GALLERY_DIR, DOWNLOAD_DIR, LOG_DIR):
     _d.mkdir(parents=True, exist_ok=True)

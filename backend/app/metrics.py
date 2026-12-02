@@ -118,6 +118,16 @@ def render() -> str:
     metric("suk_http_requests_total", "counter", "按状态码分类的请求数")
     for bucket in ("2xx", "3xx", "4xx", "5xx"):
         value("suk_http_requests_total", http["requests"].get(bucket, 0), f'status="{bucket}"')
+    metric("suk_http_route_requests_total", "counter", "按路由模板统计的请求数")
+    for label, stat in http.get("routes", {}).items():
+        method, _, route = label.partition(" ")
+        value("suk_http_route_requests_total", stat["count"],
+              f'method="{_esc(method)}",route="{_esc(route)}"')
+    metric("suk_http_route_seconds_sum", "counter", "按路由模板统计的耗时之和（秒）")
+    for label, stat in http.get("routes", {}).items():
+        method, _, route = label.partition(" ")
+        value("suk_http_route_seconds_sum", stat["seconds"],
+              f'method="{_esc(method)}",route="{_esc(route)}"')
     metric("suk_http_slow_requests_total", "counter", "耗时超过 1 秒的请求数")
     value("suk_http_slow_requests_total", http["slow"])
     metric("suk_http_request_seconds_sum", "counter", "所有请求耗时之和（秒）")

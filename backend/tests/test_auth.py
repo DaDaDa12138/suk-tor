@@ -151,3 +151,64 @@ def test_session_token_cannot_be_forged(account) -> None:
     cookie = login().cookies.get(auth.SESSION_COOKIE)
     body, _, _sig = cookie.partition(".")
     assert call("GET", "/api/feed", cookies={auth.SESSION_COOKIE: f"{body}.deadbeef"}).status_code == 401
+
+
+def _call_from(host: str, method: str, path: str, **kwargs) -> httpx.Response:
+    async def run() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app, client=(host, 4321))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            return await c.request(method, path, **kwargs)
+
+    return asyncio.run(run())
+
+
+def _cookie_secure(res: httpx.Response) -> bool:
+    for value in res.headers.get_list("set-cookie"):
+        if value.startswith(f"{auth.SESSION_COOKIE}="):
+            return "secure" in value.lower()
+    return False
+
+
+def test_cookie_secure_behind_trusted_proxy(account) -> None:
+    res = _call_from(
+        "127.0.0.1",
+        "POST",
+        "/api/auth/login",
+        json={"username": USER, "password": PASS},
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert res.status_code == 200
+    assert _cookie_secure(res) is True
+
+
+def test_cookie_not_secure_for_untrusted_peer(account) -> None:
+    res = _call_from(
+        "8.8.8.8",
+        "POST",
+        "/api/auth/login",
+        json={"username": USER, "password": PASS},
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert res.status_code == 200
+    assert _cookie_secure(res) is False
+
+
+def test_forwarded_for_ignored_from_untrusted_peer(account) -> None:
+    auth.reset_limits()
+    for i in range(auth.MAX_FAILS):
+        res = _call_from(
+            "8.8.8.8",
+            "POST",
+            "/api/auth/login",
+            json={"username": USER, "password": "bad"},
+            headers={"x-forwarded-for": f"10.0.0.{i}"},
+        )
+        assert res.status_code == 401
+    locked = _call_from(
+        "8.8.8.8",
+        "POST",
+        "/api/auth/login",
+        json={"username": USER, "password": PASS},
+        headers={"x-forwarded-for": "10.0.0.99"},
+    )
+    assert locked.status_code == 429

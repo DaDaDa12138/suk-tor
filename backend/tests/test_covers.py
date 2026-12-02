@@ -190,3 +190,40 @@ def test_host_of_decodes_percent_encoded_host():
     assert covers._host_of("https://s315.gifyu.com/x.jpg") == "s315.gifyu.com"
     assert covers._host_of("https://%73%33%31%35.gifyu.com/x.jpg") == "s315.gifyu.com"
     assert covers._host_of("") == ""
+
+
+def test_score_prefers_portrait_over_larger_landscape():
+    # 600×404 的 DVD 包装图面积 242k，300×400 正封只有 120k；旧逻辑选前者
+    assert covers._score(300, 400) > covers._score(600, 404)
+    assert covers._score(600, 900) > covers._score(600, 600)
+    assert covers._score(160, 90)[0] < 0  # 横幅广告
+    assert covers._score(120, 400)[0] < 0  # 窄条
+
+
+def test_process_skips_banner_image_shared_by_many_codes(monkeypatch):
+    db.init_db()
+    with db.session() as conn:
+        conn.execute("DELETE FROM torrents")
+    _seed("7" * 40, "![a](https://img.example/ad.png) ![b](https://img.example/real.jpg)")
+
+    # 广告图更大、也是竖版，按面积会先被选中；只有 banner_hash 能拦下来
+    ad, real = _img((500, 800)), _img((400, 600))
+    ad_digest = covers._normalize(ad)[3]
+
+    async def fake(url: str):
+        return (ad, url) if "ad" in url else (real, url)
+
+    monkeypatch.setattr(covers, "_fetch_candidate", fake)
+    monkeypatch.setattr(covers.repo, "banner_hash", lambda digest, **kw: digest == ad_digest)
+    assert asyncio.run(covers.process("7" * 40)) == "ok"
+    assert repo.get("7" * 40)["cover_url"].endswith("real.jpg")
+
+
+def test_accept_image_reports_banner_only(monkeypatch):
+    """候选全是广告图时要能区分于「网络失败」，好让调用方标 none。"""
+    import asyncio
+    ad = _img((500, 800))
+    ranked = [(3, 400000, ad, "https://x/ad.jpg")]
+    monkeypatch.setattr(covers.repo, "banner_hash", lambda digest, **kw: True)
+    best, banner_only = asyncio.run(covers._accept_image(ranked, "8" * 40))
+    assert best is None and banner_only is True

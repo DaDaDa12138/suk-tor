@@ -86,7 +86,7 @@ def payload_sibling_cover(payload_key: str | None, infohash: str) -> dict[str, A
         return None
     with db.session() as conn:
         row = conn.execute(
-            """SELECT infohash, cover_path, cover_url, cover_w, cover_h FROM torrents
+            """SELECT infohash, cover_path, cover_url, cover_w, cover_h, cover_hash FROM torrents
                 WHERE payload_key = ? AND infohash != ? AND cover_status = 'ok'
                   AND cover_path IS NOT NULL AND cover_path != ''
                 ORDER BY seeders DESC, size_bytes DESC LIMIT 1""",

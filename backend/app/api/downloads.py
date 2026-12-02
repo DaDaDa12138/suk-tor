@@ -193,10 +193,66 @@ async def apply_filter(infohash: str) -> dict[str, Any]:
     return {"ok": True, "result": result}
 
 
+def _sync_ledger(rows: list[dict[str, Any]], local: list[str], found: set[str]) -> set[str]:
+    """把 qBittorrent 快照对到本地台账；返回最新的「本地已下过」集合。
+
+    在 ``asyncio.to_thread`` 里跑，内部全是同步 SQLite 调用。
+
+    关键点：qBittorrent 可能在完成瞬间就把任务删掉（种子自动清理），
+    所以进度必须每一轮都落库；任务消失时用最后一次进度判断是
+    「下完了」还是「刚添加就被删」。
+    """
+    local_set = set(local)
+    completed: list[str] = []
+    known = repo.known_hashes(h for h in found if h not in local_set)
+    progress: list[tuple[str, float]] = []
+    last_progress: dict[str, float] = {}
+    for row in rows:
+        h = (row.get("hash") or "").lower()
+        if not h:
+            continue
+        value = float(row.get("progress") or 0)
+        last_progress[h] = value
+        if h in local_set:
+            progress.append((h, value))
+            if value >= 0.999:
+                completed.append(h)
+        elif h in known:
+            # 用户在 qBittorrent 里手动加过、但本站没记过：补一条，首页才能标「已添加」
+            done = value >= 0.999
+            if repo.adopt_download(
+                h,
+                savepath=str(row.get("save_path") or ""),
+                category=str(row.get("category") or ""),
+                status="completed" if done else "added",
+            ):
+                local_set.add(h)
+                progress.append((h, value))
+        elif value >= 0.999:
+            # 不是本站发起的任务也要记进度：用户在 qB 里放进来、完成后再删，
+            # 至少能补一条「已下载」而不是完全看不见。
+            progress.append((h, value))
+    if progress:
+        repo.set_download_progress(progress)
+    if completed:
+        notify.mark_completed_many(completed)
+    now = time.time()
+    stale = [h for h in local if h not in found and now - _recent.get(h, 0) > 120]
+    if stale:
+        # 本轮的快照里已经没有这些任务了：进度只能查上一轮落库的值
+        saved = repo.download_progress(stale)
+        done = [h for h in stale if max(last_progress.get(h, 0), saved.get(h, 0)) >= 0.999]
+        gone = [h for h in stale if h not in done]
+        if done:
+            notify.mark_completed_many(done)
+        if gone:
+            repo.mark_removed_many(gone)
+    return local_set
+
+
 @router.get("/api/downloads")
 async def list_downloads(request: Request) -> Response:
     local = repo.downloaded_hashes()
-    local_set = set(local)
     category = str(settings_store.get("qbit.category") or "")
     key = settings_store.qbit_credentials()
     now = time.time()
@@ -212,26 +268,8 @@ async def list_downloads(request: Request) -> Response:
         _cache.update({"key": key, "at": now, "rows": rows})
 
     found = {(row.get("hash") or "").lower() for row in rows}
-    now = time.time()
-    # 顺带把「已经下完」的任务落库：后台 watcher 每 60 秒才看一次，
-    # 这里看到 progress=1 就先标记，免得用户刚下完就删任务、永远拿不到「已下载」。
-    for row in rows:
-        h = (row.get("hash") or "").lower()
-        if h in local_set and (row.get("progress") or 0) >= 0.999:
-            notify.mark_completed(h)
-        elif h not in local_set and repo.get(h):
-            # 用户在 qBittorrent 里手动加过、但本站没记过：补一条，首页才能标「已添加」
-            done = (row.get("progress") or 0) >= 0.999
-            if repo.adopt_download(
-                h,
-                savepath=str(row.get("save_path") or ""),
-                category=str(row.get("category") or ""),
-                status="completed" if done else "added",
-            ):
-                local_set.add(h)
-    for h in local:
-        if h not in found and now - _recent.get(h, 0) > 120:
-            repo.mark_removed(h)
+    # 本地台账对账涉及多次 SQLite 读写，放到线程池，别卡事件循环
+    local_set = await asyncio.to_thread(_sync_ledger, rows, local, found)
 
     # 只要「本项目下过的」或「设置里那个分类」的任务；qBittorrent 里别人的任务不显示
     rows = [

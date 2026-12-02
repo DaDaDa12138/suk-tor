@@ -46,7 +46,11 @@ export const FEED_DEFAULTS: FeedState = {
   flt: "",
   days: 0,
   tag: "",
-  showDl: false,
+  // 默认展示已下载的：否则后端按 hide_downloaded 整条过滤，封面上的
+  // 「已下载」徽标根本没机会出现，用户会以为下载没被记住。
+  // v3：v2 时期布尔默认值写错（Boolean(undefined)=false），已把 showDl=false
+  // 持久化进老用户的 localStorage；换 key 让这批人回到「显示已下载」的默认。
+  showDl: true,
   viewed: false,
   cols: 0,
   lang: "zh",
@@ -55,7 +59,7 @@ export const FEED_DEFAULTS: FeedState = {
   minRating: 0,
 };
 
-const STORAGE_KEY = "suk.feed.filters";
+const STORAGE_KEY = ["suk", "feed", "filters", "v3"].join(".");
 const SORTS = new Set(["date", "added", "rating", "seeders", "leechers", "size"]);
 const SIZES = new Set([0, 1024 ** 3, 3 * 1024 ** 3, 5 * 1024 ** 3, 10 * 1024 ** 3]);
 
@@ -84,17 +88,17 @@ export function readFeedState(): FeedState {
     sort: SORTS.has(sort) ? sort : FEED_DEFAULTS.sort,
     seeders: Math.max(0, Math.floor(seeders)),
     size: SIZES.has(size) ? size : FEED_DEFAULTS.size,
-    cover: params.has("cover") ? params.get("cover") === "1" : Boolean(stored.cover),
+    cover: params.has("cover") ? params.get("cover") === "1" : stored.cover ?? FEED_DEFAULTS.cover,
     src: Math.floor(num(params.get("src"), stored.src ?? 0)),
     cat: params.get("cat") ?? stored.cat ?? FEED_DEFAULTS.cat,
     tag: params.get("tag") ?? stored.tag ?? FEED_DEFAULTS.tag,
     flt: params.get("flt") ?? stored.flt ?? FEED_DEFAULTS.flt,
     days: Math.floor(num(params.get("days"), stored.days ?? 0)),
-    showDl: params.has("showdl") ? params.get("showdl") === "1" : Boolean(stored.showDl),
-    allVer: params.has("allver") ? params.get("allver") === "1" : Boolean(stored.allVer),
+    showDl: params.has("showdl") ? params.get("showdl") === "1" : stored.showDl ?? FEED_DEFAULTS.showDl,
+    allVer: params.has("allver") ? params.get("allver") === "1" : stored.allVer ?? FEED_DEFAULTS.allVer,
     minYear: params.has("year") ? Number(params.get("year")) || 0 : Number(stored.minYear) || 0,
     minRating: params.has("minr") ? Number(params.get("minr")) || 0 : Number(stored.minRating) || 0,
-    viewed: params.has("hideviewed") ? params.get("hideviewed") === "1" : Boolean(stored.viewed),
+    viewed: params.has("hideviewed") ? params.get("hideviewed") === "1" : stored.viewed ?? FEED_DEFAULTS.viewed,
     cols: [1, 2, 3, 4, 5, 6].includes(Number(params.get("cols") ?? stored.cols))
       ? Number(params.get("cols") ?? stored.cols)
       : 0,

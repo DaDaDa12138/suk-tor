@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { asset } from "../api";
 import type { Torrent } from "../types";
-import { bytes, dateOnly, dateTime, quality, relative } from "../format";
+import { bytes, compactDateTime, dateOnly, dateTime, quality, relative } from "../format";
 import { codeLabel } from "./VersionsModal";
 
 export type DownloadBadge = { badge: string; button: string; hint: string; soft?: boolean };
@@ -21,21 +21,38 @@ export function downloadBadge(item: {
   downloaded: boolean;
   download_status?: string | null;
   download_finished_at?: number | null;
+  download_progress?: number | null;
   code_downloaded?: boolean;
+  code_status?: string | null;
 }): DownloadBadge | null {
+  const progress = item.download_progress ?? 0;
+  const done = item.download_status === "completed" || progress >= 0.999;
   if (!item.downloaded) {
-    // 自己没下过，但同番号的别的版本下过——半透明标一下，避免重复下载
-    return item.code_downloaded
-      ? { badge: "⚠ 同番号已下过", button: "仍要下载", hint: "这个番号的其它版本已经下载过，别重复下", soft: true }
-      : null;
-  }
-  if (item.download_status === "completed") {
-    return { badge: "✓ 已下载", button: "✓ 已下载", hint: "已经下载完成，点一下可以再发一次" };
+    // 自己没下过，但同番号的别的版本下过——半透明标一下，避免重复下载。
+    // qB 下完会自动删任务，所以不能只看 download_log，还要看番号台账。
+    if (!item.code_downloaded && item.code_status !== "completed") return null;
+    return {
+      badge: item.code_status === "completed" || item.code_downloaded ? "⚠ 同番号已下过" : "⚠ 同番号下过",
+      button: "仍要下载",
+      hint: "这个番号的其它版本已经下载过，别重复下",
+      soft: true,
+    };
   }
   if (item.download_status === "removed") {
-    return item.download_finished_at
+    // 任务已被 qB 清掉：finished_at 或进度 100% 都算下完，否则只能说「添加过」。
+    return done || item.download_finished_at
       ? { badge: "✓ 已下载过", button: "再次下载", hint: "下载过，任务已从 qBittorrent 移除" }
       : { badge: "✓ 已添加过", button: "再次下载", hint: "加过，任务已从 qBittorrent 移除" };
+  }
+  if (done) {
+    return { badge: "✓ 已下载", button: "✓ 已下载", hint: "已经下载完成，点一下可以再发一次" };
+  }
+  if (progress > 0) {
+    return {
+      badge: `⬇ ${Math.floor(progress * 100)}%`,
+      button: "下载中",
+      hint: "qBittorrent 正在下载，点一下可以再发一次",
+    };
   }
   return { badge: "✓ 已添加", button: "✓ 已添加", hint: "已在 qBittorrent 里，点一下可以再发一次" };
 }
@@ -47,10 +64,10 @@ export function TorrentCard({
   onOpen,
   onDownload,
   onCode,
-  onReadUpTo,
   flash,
   lang = "zh",
   siteView = false,
+  priority = false,
 }: {
   item: Torrent;
   blur: boolean;
@@ -58,60 +75,83 @@ export function TorrentCard({
   onOpen: (item: Torrent) => void;
   onDownload: (item: Torrent) => void;
   onCode?: (item: Torrent) => void;
-  /** 「已读至此」：这一张及以上都算看过，下次不再显示 */
-  onReadUpTo?: (item: Torrent) => void;
   flash?: boolean;
   lang?: "zh" | "src";
   siteView?: boolean;
+  /** 首屏前几张：图片提前抓、不延迟解码 */
+  priority?: boolean;
 }) {
-  // 手机上「下载」紧挨着「已读至此」，误点会直接把种子发给 qBittorrent。
-  // 点一次进入确认态（3 秒后自动复位），再点一次才真的发送；桌面单击照旧。
-  const [confirming, setConfirming] = useState(false);
-  useEffect(() => {
-    if (!confirming) return;
-    const timer = window.setTimeout(() => setConfirming(false), 3000);
-    return () => window.clearTimeout(timer);
-  }, [confirming]);
-
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
+  // 文件被清理脚本换掉/维护任务删掉时，浏览器会拿着旧 URL 404；
+  // 显示破图标比显示占位块更像「坏了」，这里兜一层。
+  const [imgFailed, setImgFailed] = useState(false);
 
   const masked = blur && !revealed;
   const res = quality(item.title);
   const showZh = lang !== "src" && Boolean(item.title_zh);
   const pendingZh = lang !== "src" && !item.title_zh && item.title_zh_status === "pending";
   const dl = downloadBadge(item);
+  // 横版图（DVD 封底、截图站整页图）塞进 2:3 的卡片会被 object-fit: cover
+  // 裁掉大半，只剩中间一条；这类图改成完整显示。
+  const wide = Boolean(item.cover_w && item.cover_h && item.cover_w / item.cover_h > 1.2);
 
   return (
     <article
       className={`card${item.downloaded ? " added" : ""}${!item.downloaded && item.code_downloaded ? " sibling" : ""}${flash ? " flash" : ""}`}
     >
       <div
-        className={`cover${masked ? " masked" : ""}${item.cover ? "" : " empty"}`}
+        className={`cover${masked ? " masked" : ""}${item.cover ? "" : " empty"}${wide ? " wide" : ""}`}
+        style={
+          wide && item.cover_w && item.cover_h
+            ? ({ "--cover-ratio": `${item.cover_w} / ${item.cover_h}` } as CSSProperties)
+            : undefined
+        }
         onClick={() => onOpen(item)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onOpen(item);
+          }
+        }}
+        role="button"
+        tabIndex={0}
+        aria-label={`查看详情：${item.title}`}
       >
-        {item.cover ? (
+        {item.cover && !imgFailed && wide ? (
+          <div
+            className="cover-blur"
+            aria-hidden
+            style={{ backgroundImage: `url(${asset(item.cover)})` }}
+          />
+        ) : null}
+        {item.cover && !imgFailed ? (
           <img
-            className={`cover-main${imgLoaded ? " loaded" : ""}`}
+            className={`cover-main${wide ? " wide" : ""}${imgLoaded ? " loaded" : ""}`}
             src={asset(item.cover)}
             alt=""
-            loading="lazy"
+            loading={priority ? "eager" : "lazy"}
+            decoding="async"
+            fetchPriority={priority ? "high" : "auto"}
             onLoad={() => setImgLoaded(true)}
+            onError={() => setImgFailed(true)}
           />
         ) : (
           <div
-            className={`cover-empty ${item.cover_status ?? ""}`}
-            style={item.cover_status === "none" ? { background: tileGradient(item.infohash) } : undefined}
+            className={`cover-empty ${imgFailed ? "missing" : item.cover_status ?? ""}`}
+            style={{ background: tileGradient(item.infohash) }}
           >
             <span className="cover-empty-icon">
               {item.cover_status === "pending" ? "◌" : "▦"}
             </span>
             <span className="cover-empty-text">
-              {item.cover_status === "pending"
-                ? "封面抓取中…"
-                : item.cover_status === "missing"
-                  ? "封面抓取失败"
-                  : "无封面"}
+              {imgFailed
+                ? "封面待重抓"
+                : item.cover_status === "pending"
+                  ? "封面抓取中…"
+                  : item.cover_status === "missing"
+                    ? "封面抓取失败"
+                    : "无封面"}
             </span>
           </div>
         )}
@@ -129,6 +169,11 @@ export function TorrentCard({
         ) : null}
 
         <div className="cover-badges">
+          {item.upcoming ? (
+            <span className="badge badge-upcoming" title="发行日期在未来，暂时没有可用资源">
+              未发售
+            </span>
+          ) : null}
           {dl ? (
             <span className={`badge badge-done${dl.soft ? " soft" : ""}`}>{dl.badge}</span>
           ) : null}
@@ -149,6 +194,16 @@ export function TorrentCard({
             <b>★</b>
             {item.rating.toFixed(1)}
             {item.rating_votes ? <em>{item.rating_votes}</em> : null}
+          </span>
+        ) : null}
+
+        {item.download_progress && item.download_progress > 0 && item.download_progress < 1 ? (
+          <span
+            className="cover-progress"
+            aria-hidden
+            title={`下载进度 ${Math.floor(item.download_progress * 100)}%`}
+          >
+            <span style={{ width: `${Math.min(100, item.download_progress * 100)}%` }} />
           </span>
         ) : null}
 
@@ -179,6 +234,18 @@ export function TorrentCard({
         ) : (
           <p className="title-src muted">{pendingZh ? "标题翻译中…" : ""}</p>
         )}
+
+        {(() => {
+          // 种子发布时间：nyaa 的 published_at 就是上传时刻；番号站优先用站点发售日。
+          const published = item.source_kind === "nyaa" ? item.published_at : (item.site_release_at || item.published_at);
+          if (!published) return null;
+          return (
+            <div className="card-meta" title={`${dateTime(published)} ${item.source_kind === "nyaa" ? "发布" : "发行"}（上海时间）`}>
+              <span className="card-pub">{compactDateTime(published)}</span>
+              <span className="card-meta-label">{item.source_kind === "nyaa" ? "发布" : "发行"}</span>
+            </div>
+          );
+        })()}
 
         <div className="card-stats">
           <span className="chip chip-size" title="视频大小">
@@ -220,37 +287,13 @@ export function TorrentCard({
             <button className="ghost-btn" onClick={() => onOpen(item)}>
               详情
             </button>
-            {onReadUpTo ? (
-              <button
-                className="ghost-btn read-btn"
-                title="这一张和它上面的种子都算看过：下次打开不再显示，本地封面也一起删掉"
-                onClick={() => onReadUpTo(item)}
-              >
-                已读至此
-              </button>
-            ) : null}
             <button
-              className={`primary-btn${dl ? " is-done" : ""}${confirming ? " is-confirming" : ""}`}
+              className={`primary-btn${dl ? " is-done" : ""}`}
               disabled={busy}
-              title={confirming ? "再点一次才会真的发给 qBittorrent" : dl?.hint}
-              onClick={() => {
-                // 已经下过/在下载里的不再问（按钮本身就是「再发一次」，不是误触高发区）
-                if (dl || busy) {
-                  onDownload(item);
-                  return;
-                }
-                const narrow =
-                  typeof window !== "undefined" &&
-                  window.matchMedia("(max-width: 640px)").matches;
-                if (narrow && !confirming) {
-                  setConfirming(true);
-                  return;
-                }
-                setConfirming(false);
-                onDownload(item);
-              }}
+              title={dl?.hint}
+              onClick={() => onDownload(item)}
             >
-              {confirming ? "确认下载？" : busy ? "添加中…" : dl ? dl.button : "下载"}
+              {busy ? "添加中…" : dl ? dl.button : "下载"}
             </button>
           </div>
         </div>

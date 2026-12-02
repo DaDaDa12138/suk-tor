@@ -219,3 +219,35 @@ def test_refresh_source_skips_downloaded_code(monkeypatch):
             conn.execute("DELETE FROM download_log")
             conn.execute("DELETE FROM downloaded_codes")
             conn.execute("DELETE FROM ingest_skips")
+
+
+def test_nyaa_pages_fetch_until_short_page(monkeypatch):
+    """一页满 75 条就继续翻页，短页停；重复 infohash 只留一条。"""
+    from app import db, feed, settings_store
+
+    db.init_db()
+    settings_store.set_many({"feed.nyaa_pages": 3})
+
+    def entry(index: int, hash_hex: str) -> str:
+        return f"""<item><title>t{index}</title>
+          <link>https://sukebei.nyaa.si/download/{index}.torrent</link>
+          <guid>https://sukebei.nyaa.si/view/{index}</guid>
+          <nyaa:seeders>1</nyaa:seeders><nyaa:leechers>0</nyaa:leechers>
+          <nyaa:infoHash>{hash_hex}</nyaa:infoHash>
+          <nyaa:categoryId>2_2</nyaa:categoryId><nyaa:size>1 GiB</nyaa:size>
+          <pubDate>Mon, 24 Nov 2026 00:00:00 +0000</pubDate></item>"""
+
+    page1 = "".join(entry(i, f"{i:040x}") for i in range(75))
+    page2 = entry(90, f"{90:040x}") + entry(91, f"{0:040x}")  # 第二条与第一页重复
+    calls: list[str] = []
+
+    async def fake_get(url, **_kw):
+        calls.append(url)
+        body = page1 if "p=" not in url else page2
+        xml = f'<?xml version="1.0"?><rss version="2.0" xmlns:nyaa="https://sukebei.nyaa.si/xmlns/nyaa"><channel>{body}</channel></rss>'
+        return xml.encode(), "application/xml", url
+
+    monkeypatch.setattr(feed.net, "get", fake_get)
+    got = __import__("asyncio").run(feed._fetch_nyaa_pages("https://sukebei.nyaa.si/?page=rss"))
+    assert len(calls) == 2 and "p=2" in calls[1]
+    assert len(got) == 76

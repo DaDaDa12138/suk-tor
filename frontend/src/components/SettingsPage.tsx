@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { SettingsMap } from "../types";
 import { Spinner, useToast } from "../ui";
 import { SettingsNav } from "../settings/nav";
+import { PageHeader } from "./PageHeader";
 import { EMPTY, fromSettings, type Form } from "../settings/types";
 import { QbitPanel } from "../settings/panels/QbitPanel";
 import { MaintenancePanel } from "../settings/panels/MaintenancePanel";
@@ -20,8 +21,10 @@ import { DiskPanel } from "../settings/panels/DiskPanel";
 
 export function SettingsPage({
   onSaved,
+  onDirtyChange,
 }: {
   onSaved: (settings: SettingsMap) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const toast = useToast();
   const [form, setForm] = useState<Form>(EMPTY);
@@ -30,12 +33,31 @@ export function SettingsPage({
   const [account, setAccount] = useState("admin");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  // 载入时的快照：和当前表单逐字段比较，判断有没有未保存的改动
+  const saved = useRef<string>("");
+  const dirty = !loading && JSON.stringify(form) !== saved.current;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   useEffect(() => {
     api
       .settings()
       .then(({ settings }) => {
-        setForm(fromSettings(settings));
+        const next = fromSettings(settings);
+        setForm(next);
+        saved.current = JSON.stringify(next);
         setApiKeySet(Boolean(settings["qbit.api_key_set"]));
         setAccount(String(settings["auth.username"] ?? "admin"));
         setPasswordSet(Boolean(settings["qbit.password_set"]));
@@ -89,6 +111,7 @@ export function SettingsPage({
       set("apiKey", "");
       setPasswordSet(Boolean(result.settings["qbit.password_set"]));
       setApiKeySet(Boolean(result.settings["qbit.api_key_set"]));
+      saved.current = JSON.stringify({ ...form, password: "", apiKey: "" });
       toast("ok", "设置已保存");
     } catch (err) {
       toast("err", (err as Error).message);
@@ -106,10 +129,15 @@ export function SettingsPage({
   }
 
   return (
-    <div className="page narrow">
-      <SettingsNav />
-
-      <DiskPanel />
+    <div className="page settings">
+      <PageHeader
+        title="设置"
+        subtitle="下载器、抓取、封面、代理与账号。改动不会自动保存。"
+      />
+      <div className="settings-layout">
+        <SettingsNav />
+        <div className="settings-content">
+          <DiskPanel />
 
       <QbitPanel
         form={form}
@@ -160,14 +188,16 @@ export function SettingsPage({
 
       <UiPanel form={form} set={set} />
 
-      <NotifyPanel form={form} set={set} />
+          <NotifyPanel form={form} set={set} />
+        </div>
+      </div>
 
-      <div className="save-bar">
+      <div className={`save-bar${dirty ? " dirty" : ""}`}>
         <span className="hint">
-          配置保存在本地 SQLite，密码加密后落盘；保存后立即生效。
+          {dirty ? "有未保存的修改，离开这一页会丢失。" : "配置保存在本地 SQLite，密码加密后落盘；保存后立即生效。"}
         </span>
-        <button className="primary-btn" onClick={save} disabled={saving}>
-          {saving ? "保存中…" : "保存设置"}
+        <button className="primary-btn" onClick={save} disabled={saving || !dirty}>
+          {saving ? "保存中…" : dirty ? "保存修改" : "已保存"}
         </button>
       </div>
     </div>

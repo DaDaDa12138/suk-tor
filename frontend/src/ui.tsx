@@ -1,9 +1,13 @@
 import {
+  Component,
   createContext,
   useCallback,
   useContext,
   useEffect,
+  useId,
+  useRef,
   useState,
+  type ErrorInfo,
   type ReactNode,
 } from "react";
 
@@ -57,29 +61,67 @@ export function Modal({
   /** 固定外框：标题区高度恒定、内容区内部滚动，翻上/下一条时按钮不会上下跳 */
   fixed?: boolean;
 }) {
+  const box = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+
   useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusables = () =>
+      Array.from(
+        box.current?.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      ).filter((el) => el.offsetParent !== null);
+
+    const first = focusables()[0];
+    if (first) first.focus();
+    else box.current?.focus();
+
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const list = focusables();
+      if (!list.length) {
+        event.preventDefault();
+        return;
+      }
+      const head = list[0];
+      const tail = list[list.length - 1];
+      if (event.shiftKey && document.activeElement === head) {
+        event.preventDefault();
+        tail.focus();
+      } else if (!event.shiftKey && document.activeElement === tail) {
+        event.preventDefault();
+        head.focus();
+      }
     };
     document.addEventListener("keydown", onKey);
     document.body.style.overflow = "hidden";
     return () => {
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = "";
+      previous?.focus();
     };
   }, [onClose]);
 
   return (
     <div className="overlay" onMouseDown={onClose}>
       <div
+        ref={box}
+        tabIndex={-1}
         className={`modal${wide ? " modal-wide" : ""}${fixed ? " modal-fixed" : ""}`}
         onMouseDown={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
       >
         <header className="modal-head">
           <div className="modal-head-text">
-            <h2>{title}</h2>
+            <h2 id={titleId}>{title}</h2>
             {subtitle ? <p className="muted small">{subtitle}</p> : null}
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="关闭">
@@ -99,4 +141,85 @@ export function Spinner({ label }: { label?: string }) {
       {label ? <span className="muted">{label}</span> : null}
     </div>
   );
+}
+
+/** 单页应用里的兜底：某个面板抛错时保住外壳，给一个刷新入口而不是白屏。 */
+/** 顶栏溢出菜单：遮罩、退出这类低频动作收在这里。 */
+export function Menu({
+  label = "⋯",
+  title = "更多",
+  children,
+}: {
+  label?: string;
+  title?: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: PointerEvent) => {
+      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <div className="menu-wrap" ref={wrap}>
+      <button
+        type="button"
+        className="icon-btn menu-trigger"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={title}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {label}
+      </button>
+      {open ? (
+        <div className="menu-pop" role="menu" onClick={() => setOpen(false)}>
+          {children}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export class ErrorBoundary extends Component<
+  { children: ReactNode; label?: string },
+  { error: Error | null }
+> {
+  state = { error: null as Error | null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("panel crashed", this.props.label, error, info.componentStack);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="empty">
+        <p>{this.props.label ?? "这一块"}加载失败：{this.state.error.message}</p>
+        <button className="btn" onClick={() => this.setState({ error: null })}>
+          重试
+        </button>
+        <button className="btn ghost" onClick={() => window.location.reload()}>
+          刷新页面
+        </button>
+      </div>
+    );
+  }
 }

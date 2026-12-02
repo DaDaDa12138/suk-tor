@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS torrents (
     viewed_at      INTEGER,
     cover_w        INTEGER,
     cover_h        INTEGER,
+    cover_hash     TEXT,
     files_json     TEXT,
     detail_at      INTEGER,
     first_seen     INTEGER NOT NULL,
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS torrents (
 );
 CREATE INDEX IF NOT EXISTS idx_torrents_pub   ON torrents(published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_torrents_cover ON torrents(cover_status, cover_attempts);
+-- 同一张图被大量不同番号复用 = 站点广告图，选图时按 content hash 拒掉
 -- 列表默认按番号折叠：同一番号只留做种最多的那条，窗口函数要按这个顺序取
 CREATE INDEX IF NOT EXISTS idx_torrents_code_rank ON torrents(code_key, seeders DESC, size_bytes DESC);
 
@@ -75,6 +77,7 @@ CREATE TABLE IF NOT EXISTS download_log (
     status    TEXT NOT NULL,
     error     TEXT,
     finished_at INTEGER,
+    progress  REAL DEFAULT 0,
     only_video  INTEGER DEFAULT 0,
     filtered_at INTEGER
 );
@@ -189,6 +192,10 @@ CREATE TABLE IF NOT EXISTS source_items (
     source_id INTEGER NOT NULL,
     infohash  TEXT NOT NULL,
     first_at  INTEGER,
+    -- 本源看到的那份标题 / 详情页：同一个种子可能先在 nyaa 入库，
+    -- 站点视图要用本源自己的标题与链接，不能把 nyaa 的地址带过去。
+    title     TEXT,
+    url       TEXT,
     PRIMARY KEY (source_id, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);

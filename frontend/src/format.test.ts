@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bytes, eta, percent, quality, speed, stateLabel } from "./format";
+import { bytes, compactDateTime, eta, percent, quality, speed, stateLabel } from "./format";
 
 describe("bytes", () => {
   it("按 1024 进位，小单位保留一位小数", () => {
@@ -68,5 +68,16 @@ describe("stateLabel", () => {
     expect(stateLabel("stalledUP")).toBe("空闲做种");
     expect(stateLabel("somethingElse")).toBe("somethingElse");
     expect(stateLabel(undefined)).toBe("未知");
+  });
+});
+
+describe("compactDateTime", () => {
+  it("按上海时区输出两位年 + 月日时分", () => {
+    // 2026-12-02 14:31:00 +08:00
+    expect(compactDateTime(1796193060)).toBe("26-12-02 14:31");
+  });
+
+  it("空时间给破折号", () => {
+    expect(compactDateTime(0)).toBe("—");
   });
 });

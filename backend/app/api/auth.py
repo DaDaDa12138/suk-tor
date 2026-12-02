@@ -63,6 +63,7 @@ async def login(request: Request, body: LoginBody) -> Response:
         token,
         max_age=auth.SESSION_TTL,
         httponly=True,
+        secure=auth.https_request(request),
         samesite="lax",
         path="/",
     )

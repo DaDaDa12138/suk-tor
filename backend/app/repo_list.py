@@ -345,8 +345,12 @@ def list_torrents(
                        (SELECT d.finished_at FROM download_log d
                          WHERE d.infohash = x.infohash AND d.finished_at IS NOT NULL
                          ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS download_finished_at,
+                       (SELECT MAX(COALESCE(d.progress, 0)) FROM download_log d
+                         WHERE d.infohash = x.infohash) AS download_progress,
                        EXISTS(SELECT 1 FROM downloaded_codes dc
                                WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_downloaded,
+                       (SELECT dc.status FROM downloaded_codes dc
+                         WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_status,
                        (SELECT COUNT(*) FROM torrents v
                          WHERE v.code_key IS NOT NULL AND v.code_key = x.code_key) AS variants,
                        (SELECT s.kind FROM sources s WHERE s.id = x.source_id) AS source_kind
@@ -357,6 +361,22 @@ def list_torrents(
         # 站点视图：分类按来源口径显示（有碼/無碼），别把 nyaa 的「Real Life - Videos」带进来；
         # 位次/更新也一律用本源的 site_codes——同一个种子可能先在 nyaa 入库，
         # torrents.site_rank_at 是「nyaa 那行」的时间，拿它当「站点更新」就串味了。
+        hashes = [r["infohash"] for r in rows]
+        site_meta: dict[str, dict[str, Any]] = {}
+        site_kind = None
+        if hashes:
+            with db.session() as conn:
+                marks = ",".join("?" for _ in hashes)
+                for r in conn.execute(
+                    f"SELECT infohash, title, url FROM source_items "
+                    f"WHERE source_id = ? AND infohash IN ({marks})",
+                    [code_source_id, *hashes],
+                ):
+                    site_meta[r["infohash"]] = {"title": r["title"], "url": r["url"]}
+                kind_row = conn.execute(
+                    "SELECT kind FROM sources WHERE id = ?", (code_source_id,)
+                ).fetchone()
+                site_kind = kind_row["kind"] if kind_row else None
         rows = [
             {
                 **dict(r),
@@ -365,6 +385,9 @@ def list_torrents(
                 "source_scope": r["source_scope"],
                 "site_rank": r["_sc_rank"] if r["_sc_rank"] is not None else r["site_rank"],
                 "site_rank_at": r["_sc_rank_at"] if r["_sc_rank_at"] is not None else r["site_rank_at"],
+                "site_title": (site_meta.get(r["infohash"]) or {}).get("title"),
+                "site_url": (site_meta.get(r["infohash"]) or {}).get("url"),
+                "site_kind": site_kind,
             }
             for r in rows
         ]

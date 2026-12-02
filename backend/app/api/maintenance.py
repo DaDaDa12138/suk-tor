@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -11,14 +12,15 @@ router = APIRouter()
 
 @router.get("/api/maintenance")
 async def get_stats() -> dict[str, Any]:
-    return maintenance.stats()
+    return await asyncio.to_thread(maintenance.stats)
 
 
 @router.post("/api/maintenance/run")
 async def run_now(body: dict[str, Any] | None = None) -> dict[str, Any]:
     body = body or {}
     days = body.get("retain_days")
-    return maintenance.run(
+    return await asyncio.to_thread(
+        maintenance.run,
         None if days is None else int(days),
         vacuum=bool(body.get("vacuum", True)),
         dry_run=bool(body.get("dry_run", False)),
@@ -27,7 +29,7 @@ async def run_now(body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 @router.get("/api/backup")
 async def list_backups() -> dict[str, Any]:
-    return maintenance.backup_list()
+    return await asyncio.to_thread(maintenance.backup_list)
 
 
 @router.post("/api/backup")
@@ -36,7 +38,8 @@ async def create_backup(body: dict[str, Any] | None = None) -> dict[str, Any]:
     keep = body.get("keep")
     media = body.get("media")
     try:
-        return maintenance.run_backup(
+        return await asyncio.to_thread(
+            maintenance.run_backup,
             None if keep is None else int(keep),
             None if media is None else bool(media),
         )
@@ -52,7 +55,7 @@ async def verify_backup(body: dict[str, Any]) -> dict[str, Any]:
     if not name:
         raise HTTPException(status_code=400, detail="缺少备份文件名")
     try:
-        return maintenance.verify_backup(name)
+        return await asyncio.to_thread(maintenance.verify_backup, name)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"找不到备份：{name}") from exc
     except ValueError as exc:

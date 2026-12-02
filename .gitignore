@@ -16,3 +16,7 @@ frontend/dist/
 .DS_Store
 .idea/
 .vscode/
+
+# local artifacts
+runs/
+.playwright-cli/

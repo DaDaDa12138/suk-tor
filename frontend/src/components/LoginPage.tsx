@@ -11,6 +11,7 @@ export function LoginPage({ onDone }: { onDone: (username: string) => void }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [show, setShow] = useState(false);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -22,6 +23,8 @@ export function LoginPage({ onDone }: { onDone: (username: string) => void }) {
       onDone(result.username ?? username.trim());
     } catch (err) {
       setError((err as Error).message);
+      // 失败后清空密码：留在框里既没用，也容易被下一个人看到
+      setPassword("");
     } finally {
       setBusy(false);
     }
@@ -45,22 +48,37 @@ export function LoginPage({ onDone }: { onDone: (username: string) => void }) {
         </label>
         <label className="lock-field">
           <span>密码</span>
-          <input
-            type="password"
-            value={password}
-            autoComplete="current-password"
-            placeholder="默认 adminadmin"
-            onChange={(event) => setPassword(event.target.value)}
-          />
+          <div className="pw-wrap">
+            <input
+              type={show ? "text" : "password"}
+              value={password}
+              autoComplete="current-password"
+              placeholder="输入密码"
+              onChange={(event) => setPassword(event.target.value)}
+            />
+            <button
+              type="button"
+              className="pw-toggle"
+              aria-pressed={show}
+              aria-label={show ? "隐藏密码" : "显示密码"}
+              onClick={() => setShow((value) => !value)}
+            >
+              {show ? "隐藏" : "显示"}
+            </button>
+          </div>
         </label>
 
-        {error ? <div className="lock-error">{error}</div> : null}
+        {error ? (
+          <div className="lock-error" role="alert">
+            {error}
+          </div>
+        ) : null}
 
         <button className="primary-btn" disabled={busy || !username.trim() || !password}>
           {busy ? "登录中…" : "登录"}
         </button>
         <p className="muted small lock-hint">
-          首次使用默认账号 <code>admin</code> / <code>adminadmin</code>，登录后在「设置 → 账号安全」里改掉。
+          会话保存在 HttpOnly Cookie 里，前端不保存密码。忘记密码需要到服务器上重置。
         </p>
       </form>
     </div>

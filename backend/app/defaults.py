@@ -84,6 +84,7 @@ DEFAULTS: dict[str, Any] = {
     "feed.interval_sec": 600,
     "feed.max_items": 300,
     "feed.javdb_interval_sec": 3600,
+    "feed.nyaa_pages": 2,
     "feed.skip_downloaded": True,
     "feed.skip_log_days": 30,
     # JavDB 列表里老片会被「补种 / 中字 / 无码破解」重新顶到第一页：设了年份就只收这年之后的
@@ -112,6 +113,10 @@ DEFAULTS: dict[str, Any] = {
     "auth.password_hash": "",
     "auth.session_epoch": 0,
     "auth.token": "",
+    # auto：按请求协议决定；always/never 供反代或纯 HTTP 内网强制
+    "auth.cookie_secure": "auto",
+    # auto：只有来自 loopback/私网的对端才信任 X-Forwarded-For / -Proto
+    "auth.trust_proxy": "auto",
     "javdb.username": "",
     "javdb.password_enc": "",
     "javdb.cookie_enc": "",

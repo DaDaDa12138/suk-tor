@@ -209,8 +209,15 @@ def upsert_items(
         # 多对多：同一个种子被「最新 / 榜单 / 标签页」都抓到时要能同时出现在各自源里
         with db.session() as conn:
             conn.executemany(
-                "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at) VALUES (?,?,?)",
-                [(source_id, item["infohash"], now) for item in items],
+                """INSERT INTO source_items(source_id, infohash, first_at, title, url)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(source_id, infohash) DO UPDATE SET
+                     title = COALESCE(excluded.title, source_items.title),
+                     url   = COALESCE(excluded.url, source_items.url)""",
+                [
+                    (source_id, item["infohash"], now, item.get("title"), item.get("view_url"))
+                    for item in items
+                ],
             )
     if source_id:
         ranked = []
@@ -415,6 +422,23 @@ def get(infohash: str) -> dict[str, Any] | None:
     return data
 
 
+def known_hashes(hashes: Iterable[str]) -> set[str]:
+    """这一批 infohash 里哪些在 torrents 表里（下载页对账用，避免逐条 get）。"""
+    clean = _clean_hashes(hashes)
+    out: set[str] = set()
+    if not clean:
+        return out
+    with db.session() as conn:
+        for start in range(0, len(clean), 400):
+            chunk = clean[start:start + 400]
+            marks = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"SELECT infohash FROM torrents WHERE infohash IN ({marks})", chunk
+            ).fetchall()
+            out.update(str(r["infohash"]) for r in rows)
+    return out
+
+
 def save_detail(infohash: str, *, desc_text: str, files: list[dict[str, str]],
                 magnet: str | None, submitter: str | None) -> None:
     with db.session() as conn:
@@ -427,13 +451,15 @@ def save_detail(infohash: str, *, desc_text: str, files: list[dict[str, str]],
 
 
 def set_cover(infohash: str, *, url: str | None, path: str | None, status: str,
-              width: int | None = None, height: int | None = None) -> None:
+              width: int | None = None, height: int | None = None,
+              cover_hash: str | None = None) -> None:
     with db.session() as conn:
         conn.execute(
             """UPDATE torrents SET cover_url=?, cover_path=?, cover_status=?,
-                   cover_w=COALESCE(?, cover_w), cover_h=COALESCE(?, cover_h)
+                   cover_w=COALESCE(?, cover_w), cover_h=COALESCE(?, cover_h),
+                   cover_hash=COALESCE(?, cover_hash)
                WHERE infohash=?""",
-            (url, path, status, width, height, infohash),
+            (url, path, status, width, height, cover_hash, infohash),
         )
 
 
@@ -499,6 +525,25 @@ def reset_covers() -> list[str]:
             "WHERE cover_status IN ('missing','none')"
         )
     return [r["infohash"] for r in rows]
+
+
+def repend_covers(hashes: Iterable[str]) -> int:
+    """把指定封面打回 pending（修封面脚本用：广告图/横版图重抓）。"""
+    items = _clean_hashes(hashes)
+    if not items:
+        return 0
+    total = 0
+    with db.session() as conn:
+        for start in range(0, len(items), 400):
+            chunk = items[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"UPDATE torrents SET cover_status='pending', cover_attempts=0 "
+                f"WHERE infohash IN ({marks})",
+                chunk,
+            )
+            total += cur.rowcount
+    return total
 
 
 def pending_covers(limit: int = 200) -> list[str]:
@@ -608,18 +653,134 @@ def log_download(infohash: str, *, qbit_hash: str | None, savepath: str, categor
         )
 
 
-def mark_removed(infohash: str) -> None:
+def _clean_hashes(hashes: Iterable[str]) -> list[str]:
+    """去重、转小写、丢掉空值；批量 SQL 的参数上限是 999，调用方按 400 分批。"""
+    return sorted({str(h or "").lower() for h in hashes if h})
+
+
+def complete_downloads(infohash: Iterable[str], *, finished_at: int | None = None) -> int:
+    """把一批任务标成「已下载完成」，返回真正从 added/exists 迁移的行数。
+
+    这里刻意不走 ``record_code``：完成不是一次新的下载，不能累加 ``times``，
+    也不能刷新 ``last_at``——否则下载页每 3 秒轮询一次，台账每天被写上万次，
+    首页 facets 的 ``MAX(last_at)`` 缓存会一直失效。
+    """
+    hashes = _clean_hashes(infohash)
+    if not hashes:
+        return 0
+    now = int(finished_at or time.time())
+    marks = ",".join("?" * len(hashes))
     with db.session() as conn:
-        conn.execute(
-            "UPDATE download_log SET status='removed' WHERE infohash=? AND status IN ('added','completed')",
-            (infohash,),
+        cur = conn.execute(
+            f"""UPDATE download_log SET status='completed', finished_at=?
+                 WHERE infohash IN ({marks}) AND status IN ('added','exists')""",
+            (now, *hashes),
         )
-        # 台账不删：下过就一直挡着（blocked 保持 1），要重下得在设置页手动解除
+        # 即使 download_log 早已是 completed，也把台账补到 completed（幂等）。
         conn.execute(
-            """UPDATE downloaded_codes SET status='removed', last_at=?
-                WHERE code_key IN (SELECT code_key FROM torrents WHERE infohash=?)""",
-            (int(time.time()), infohash),
+            f"""UPDATE downloaded_codes
+                   SET status='completed', finished_at=COALESCE(?, finished_at)
+                 WHERE status <> 'completed'
+                   AND (infohash IN ({marks})
+                        OR code_key IN (SELECT code_key FROM torrents WHERE infohash IN ({marks})))""",
+            (now, *hashes, *hashes),
         )
+        return cur.rowcount or 0
+
+
+def mark_removed(infohash: str) -> None:
+    mark_removed_many([infohash])
+
+
+def mark_removed_many(infohash: Iterable[str], *, removed_at: int | None = None) -> int:
+    """把一批任务标成 removed。台账不删：下过就一直挡着，要重下得手动解除。
+
+    **不写 ``downloaded_codes.last_at``**：隐藏条件用 ``last_at < hide_before``
+    （打开列表的时间），qBittorrent 自动清理任务时把 last_at 刷成 now，会让
+    本该隐藏的番号在会话中途重新冒出来，下一次刷新又消失——列表忽隐忽现的根因。
+    """
+    hashes = _clean_hashes(infohash)
+    if not hashes:
+        return 0
+    marks = ",".join("?" * len(hashes))
+    with db.session() as conn:
+        cur = conn.execute(
+            f"""UPDATE download_log SET status='removed'
+                 WHERE infohash IN ({marks}) AND status IN ('added','completed')""",
+            hashes,
+        )
+        conn.execute(
+            f"""UPDATE downloaded_codes SET status='removed'
+                 WHERE status <> 'removed'
+                   AND (infohash IN ({marks})
+                        OR code_key IN (SELECT code_key FROM torrents WHERE infohash IN ({marks})))""",
+            (*hashes, *hashes),
+        )
+        return cur.rowcount or 0
+
+
+def set_download_progress(pairs: Iterable[tuple[str, float]]) -> None:
+    """记录 qBittorrent 任务进度（单事务批量写，只增不减）。
+
+    任务被 qB 自动清理后就再也查不到 progress 了；没有这一步，
+    「下完 → 自动删任务」永远只能显示「已添加过」。``pairs`` 是 (infohash, 0..1)。
+    """
+    rows = [(float(p), str(h or "").lower()) for h, p in pairs if h]
+    if not rows:
+        return
+    with db.session() as conn:
+        conn.executemany(
+            "UPDATE download_log SET progress=MAX(COALESCE(progress, 0), ?) WHERE infohash=?",
+            rows,
+        )
+
+
+def download_progress(infohash: Iterable[str]) -> dict[str, float]:
+    """取这些 hash 已落库的最大进度；任务已从 qB 消失时用它判「下完没有」。"""
+    hashes = _clean_hashes(infohash)
+    if not hashes:
+        return {}
+    out: dict[str, float] = {}
+    with db.session() as conn:
+        for start in range(0, len(hashes), 400):
+            chunk = hashes[start : start + 400]
+            marks = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"""SELECT infohash, MAX(COALESCE(progress, 0)) AS p
+                      FROM download_log WHERE infohash IN ({marks})
+                     GROUP BY infohash""",
+                chunk,
+            ).fetchall()
+            out.update({r["infohash"]: float(r["p"] or 0) for r in rows})
+    return out
+
+
+def set_cover_hash_many(pairs: Iterable[tuple[str, str]]) -> int:
+    """给存量封面补 cover_hash（修图脚本用；文件本身没变，只是补上内容摘要）。"""
+    rows = [(str(digest), str(h or "").lower()) for h, digest in pairs if h and digest]
+    if not rows:
+        return 0
+    with db.session() as conn:
+        conn.executemany("UPDATE torrents SET cover_hash=? WHERE infohash=?", rows)
+    return len(rows)
+
+
+def banner_hash(cover_hash: str, *, min_codes: int = 5) -> bool:
+    """同一张图被足够多个不同番号复用 → 视为站点广告图。"""
+    if not cover_hash:
+        return False
+    with db.session() as conn:
+        row = conn.execute(
+            """SELECT COUNT(DISTINCT COALESCE(code_key, 'h:' || infohash)) AS n
+                 FROM torrents WHERE cover_hash=?""",
+            (cover_hash,),
+        ).fetchone()
+    return bool(row and row["n"] >= min_codes)
+
+
+def finish_code_for(infohash: str, *, finished_at: int | None = None) -> None:
+    """单个 infohash 的完成写入（下载详情页等只处理一条时用）。"""
+    complete_downloads([infohash], finished_at=finished_at)
 
 
 def reconcile_downloads(present: set[str]) -> dict:

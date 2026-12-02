@@ -75,6 +75,12 @@ export function dateTime(timestamp: number): string {
   return dateTimeFmt.format(new Date(timestamp * 1000)).replace(/\//g, "-");
 }
 
+/** 卡片用紧凑时间：26-12-02 14:31（上海，2 位年） */
+export function compactDateTime(timestamp: number): string {
+  if (!timestamp) return "—";
+  return `${dateOnly(timestamp).slice(2)} ${clock(timestamp).slice(6, 11)}`;
+}
+
 /** 短时间：11-07 19:24:07（上海） */
 export function clock(timestamp: number | null | undefined): string {
   if (!timestamp) return "从未";

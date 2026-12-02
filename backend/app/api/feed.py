@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import time
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel
@@ -14,12 +17,21 @@ router = APIRouter()
 
 def serialize(row: dict[str, Any]) -> dict[str, Any]:
     cover_ok = row.get("cover_status") == "ok"
+    site_kind = row.get("site_kind")
+    site_url = row.get("site_url")
+    view_url = site_url or row["view_url"]
+    if site_kind == "javdb" and not site_url:
+        # 老数据没存本源详情页：至少不要把人带回 nyaa。
+        # 有些标题解析不出番号（MURIKURI 这类），退到标题首词搜索。
+        term = row.get("code") or row.get("code_key") or (str(row.get("title") or "").split() or [""])[0]
+        if term:
+            view_url = f"https://javdb.com/search?q={quote(term)}&f=all"
     return {
         "infohash": row["infohash"],
-        "title": row["title"],
+        "title": row.get("site_title") or row["title"],
         "title_zh": row.get("title_zh"),
         "title_zh_status": row.get("title_zh_status") or "pending",
-        "view_url": row["view_url"],
+        "view_url": view_url,
         "size_bytes": row.get("size_bytes") or 0,
         "seeders": row.get("seeders") or 0,
         "leechers": row.get("leechers") or 0,
@@ -27,7 +39,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "published_at": row.get("published_at") or 0,
         # 「我们第一次见到它」的时间：JavDB 会新收录很老的片，前端用它算「收录多久前」
         "first_seen": row.get("first_seen") or row.get("published_at") or 0,
-        "source_kind": row.get("source_kind"),
+        "source_kind": site_kind or row.get("source_kind"),
         # 番号站列表页的位次与抓取时间：首页按它还原站点顺序，卡片用它算「更新多久前」
         "site_rank": row.get("site_rank"),
         "site_rank_at": row.get("site_rank_at"),
@@ -43,7 +55,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "trusted": bool(row.get("trusted")),
         "remake": bool(row.get("remake")),
         # 相对路径：子路径部署（<base href="/suk/">）时也能取到图
-        "cover": f"covers/{row['infohash']}.webp" if cover_ok else None,
+        "cover": f"covers/{row['infohash']}.webp?v={(row.get('cover_hash') or '')[:8]}" if cover_ok else None,
         "cover_status": row.get("cover_status") or "pending",
         "code": row.get("code"),
         "code_key": row.get("code_key"),
@@ -61,8 +73,14 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         # added / exists = 在 qBittorrent 里；completed = 下完了；removed = 加过但后来删了
         "download_status": row.get("download_status"),
         "download_finished_at": row.get("download_finished_at"),
+        # qB 自动清理任务后，这是「到底下完没有」的唯一证据（0..1）
+        "download_progress": float(row.get("download_progress") or 0) or None,
         # 同一番号的其它版本下过（4K 下过、720p 也会亮标）
         "code_downloaded": bool(row.get("code_downloaded")),
+        # 番号维度台账的最终状态：completed / added / removed
+        "code_status": row.get("code_status"),
+        # JavDB 的预售条目：发行日期在未来，展示层标一下，别让人以为时间错了
+        "upcoming": bool(row.get("published_at") and row["published_at"] > int(time.time()) + 86400),
         # 点开过详情页（首页可据此隐藏已浏览）
         "viewed": bool(row.get("viewed_at")),
         "cover_w": row.get("cover_w"),
@@ -123,75 +141,81 @@ async def get_feed(
     cursor: str = "",
     hide_before: int = Query(0, ge=0),
 ) -> Response:
-    # 番号站的源按「站点视图」（site_codes）筛：番号先被别的源收录，也要能在这里看到，
-    # 否则首页永远缺一块，看起来就像「没有更新」。
-    code_source_id = 0
-    if source_id:
-        from .. import sources as sources_mod
+    def _work() -> Response:
+        # 番号站的源按「站点视图」（site_codes）筛：番号先被别的源收录，也要能在这里看到，
+        # 否则首页永远缺一块，看起来就像「没有更新」。
+        code_source_id = 0
+        if source_id:
+            from .. import sources as sources_mod
 
-        src = sources_mod.get_source(source_id)
-        if src and (src.get("kind") or "nyaa") == "javdb":
-            code_source_id = source_id
-    rows, total = repo.list_torrents(
-        page=page, limit=limit, query=q.strip(), sort=sort,
-        code_source_id=code_source_id,
-        category=category, scope=scope, min_seeders=min_seeders, cover=cover,
-        min_size=min_size, max_size=max_size, code=code.strip(), source_id=source_id,
-        hide_downloaded=hide_downloaded,
-        hide_viewed=hide_viewed,
-        include_downloaded=include_downloaded,
-        all_versions=all_versions,
-        min_year=min_year,
-        cursor=cursor,
-        hide_before=hide_before,
-        filter_id=filter if filter in ("0", "1", "2") else "",
-        days=days,
-        tag=tag.strip()[:40],
-        maker=maker.strip()[:80],
-        min_rating=min_rating,
-        max_rating=max_rating,
-        unrated=unrated,
-        lang=lang if lang in ("zh", "src") else "",
-    )
-    # 游标：拿最后一条的排序键做下一页的起点。无限滚动用游标，不再用 page/offset，
-    # 抓取插入新条目时也不会让后面的页重复或漏条。
-    next_cursor = ""
-    if rows and len(rows) >= limit:
-        last = rows[-1]
-        next_cursor = json.dumps([last.get("_k1"), last.get("_k2"), last.get("_rid")])
-    payload = {
-        "items": [serialize(r) for r in rows],
-        "total": total,
-        "page": page,
-        "pages": max(1, (total + limit - 1) // limit),
-        "next_cursor": next_cursor,
-    }
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    etag = _etag_for(body)
-    headers = {
-        "ETag": etag,
-        # 每次都回来问一句，但内容没变就只有 304 的头
-        "Cache-Control": "no-cache",
-    }
-    if _etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(status_code=304, headers=headers)
-    return Response(content=body, media_type="application/json", headers=headers)
+            src = sources_mod.get_source(source_id)
+            if src and (src.get("kind") or "nyaa") == "javdb":
+                code_source_id = source_id
+        rows, total = repo.list_torrents(
+            page=page, limit=limit, query=q.strip(), sort=sort,
+            code_source_id=code_source_id,
+            category=category, scope=scope, min_seeders=min_seeders, cover=cover,
+            min_size=min_size, max_size=max_size, code=code.strip(), source_id=source_id,
+            hide_downloaded=hide_downloaded,
+            hide_viewed=hide_viewed,
+            include_downloaded=include_downloaded,
+            all_versions=all_versions,
+            min_year=min_year,
+            cursor=cursor,
+            hide_before=hide_before,
+            filter_id=filter if filter in ("0", "1", "2") else "",
+            days=days,
+            tag=tag.strip()[:40],
+            maker=maker.strip()[:80],
+            min_rating=min_rating,
+            max_rating=max_rating,
+            unrated=unrated,
+            lang=lang if lang in ("zh", "src") else "",
+        )
+        # 游标：拿最后一条的排序键做下一页的起点。无限滚动用游标，不再用 page/offset，
+        # 抓取插入新条目时也不会让后面的页重复或漏条。
+        next_cursor = ""
+        if rows and len(rows) >= limit:
+            last = rows[-1]
+            next_cursor = json.dumps([last.get("_k1"), last.get("_k2"), last.get("_rid")])
+        payload = {
+            "items": [serialize(r) for r in rows],
+            "total": total,
+            "page": page,
+            "pages": max(1, (total + limit - 1) // limit),
+            "next_cursor": next_cursor,
+        }
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = _etag_for(body)
+        headers = {
+            "ETag": etag,
+            # 每次都回来问一句，但内容没变就只有 304 的头
+            "Cache-Control": "no-cache",
+        }
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=body, media_type="application/json", headers=headers)
+
+    return await asyncio.to_thread(_work)
 
 
 @router.get("/api/codes/{code_key}")
 async def get_code(code_key: str) -> dict[str, Any]:
     """同一番号的所有版本（按体积从大到小）。"""
-    from ..numbering import normalize_query
+    def _work() -> dict[str, Any]:
+        from ..numbering import normalize_query
 
-    key = normalize_query(code_key) or code_key.strip().upper()
-    rows = repo.versions(key)
-    if not rows:
-        raise HTTPException(status_code=404, detail="code not found")
-    return {
-        "code": rows[0].get("code") or key,
-        "code_key": key,
-        "items": [serialize(row) for row in rows],
-    }
+        key = normalize_query(code_key) or code_key.strip().upper()
+        rows = repo.versions(key)
+        if not rows:
+            raise HTTPException(status_code=404, detail="code not found")
+        return {
+            "code": rows[0].get("code") or key,
+            "code_key": key,
+            "items": [serialize(row) for row in rows],
+        }
+
+    return await asyncio.to_thread(_work)
 
 
 @router.get("/api/torrents/{infohash}")
@@ -267,12 +291,17 @@ async def read_upto(body: ReadUptoBody) -> dict[str, Any]:
     clean = [h.strip().lower() for h in body.hashes if h and len(h.strip()) == 40][:2000]
     if not clean:
         raise HTTPException(status_code=400, detail="hashes 不能为空")
-    viewed = repo.mark_viewed_many(clean)
-    purged = 0
-    freed = 0
-    if body.purge_covers:
-        # 封面是本机磁盘上的 webp，几百张就是几十 MB；既然不再显示，顺手删掉
-        purged, freed = covers.purge(clean)
+
+    def _work() -> tuple[int, int, int]:
+        viewed = repo.mark_viewed_many(clean)
+        purged = 0
+        freed = 0
+        if body.purge_covers:
+            # 封面是本机磁盘上的 webp，几百张就是几十 MB；既然不再显示，顺手删掉
+            purged, freed = covers.purge(clean)
+        return viewed, purged, freed
+
+    viewed, purged, freed = await asyncio.to_thread(_work)
     return {"ok": True, "viewed": viewed, "purged": purged, "freed_bytes": freed}
 
 

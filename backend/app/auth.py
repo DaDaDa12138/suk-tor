@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import secrets
@@ -97,9 +98,23 @@ def ensure_defaults() -> None:
 # ---------------------------------------------------------------- 会话
 
 
+_SIGN_CACHE: tuple[tuple[int, int], bytes] | None = None
+
+
 def _sign_key() -> bytes:
-    raw = config.SECRET_PATH.read_bytes() if config.SECRET_PATH.exists() else b"suk"
-    return hashlib.sha256(raw + b"suk.session.v1").digest()
+    global _SIGN_CACHE
+    path = config.SECRET_PATH
+    try:
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+    except FileNotFoundError:
+        stamp = (-1, -1)
+    if _SIGN_CACHE is not None and _SIGN_CACHE[0] == stamp:
+        return _SIGN_CACHE[1]
+    raw = path.read_bytes() if path.exists() else b"suk"
+    key = hashlib.sha256(raw + b"suk.session.v1").digest()
+    _SIGN_CACHE = (stamp, key)
+    return key
 
 
 def _b64(data: bytes) -> str:
@@ -182,11 +197,51 @@ def check(request: Request) -> bool:
 # ---------------------------------------------------------------- 登录限速
 
 
+def _peer_host(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+def _trust_proxy(request: Request) -> bool:
+    """是否信任这个对端发来的 X-Forwarded-*。
+
+    auto 只信任 loopback/私网：生产容器的对端是 OpenResty（172.x），成立；
+    如果 8787 直接被公网访问，对端是公网 IP，伪造的 XFF 不会进限速键。
+    """
+    mode = str(settings_store.get("auth.trust_proxy", "auto") or "auto")
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    host = _peer_host(request)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host in ("localhost",)
+    return ip.is_loopback or ip.is_private
+
+
+def https_request(request: Request) -> bool:
+    """给 set_cookie 用：反代后面的 HTTPS 也要判成安全连接。"""
+    mode = str(settings_store.get("auth.cookie_secure", "auto") or "auto")
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    if request.url.scheme == "https":
+        return True
+    if _trust_proxy(request):
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+    return False
+
+
 def _client_key(request: Request) -> str:
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
+    if _trust_proxy(request):
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return _peer_host(request) or "unknown"
 
 
 def locked_for(request: Request) -> int:

@@ -115,6 +115,10 @@ export type FeedQuery = {
   sort: string;
   min_seeders: number;
   min_size?: number;
+  max_size?: number;
+  code?: string;
+  maker?: string;
+  max_rating?: number;
   days?: number;
   tag?: string;
   cover: string;
@@ -173,6 +177,10 @@ export const api = {
     if (query.sort) params.set("sort", query.sort);
     if (query.min_seeders) params.set("min_seeders", String(query.min_seeders));
     if (query.min_size) params.set("min_size", String(query.min_size));
+    if (query.max_size) params.set("max_size", String(query.max_size));
+    if (query.code) params.set("code", query.code);
+    if (query.maker) params.set("maker", query.maker);
+    if (query.max_rating) params.set("max_rating", String(query.max_rating));
     if (query.days) params.set("days", String(query.days));
     if (query.tag) params.set("tag", query.tag);
     if (query.include_downloaded) params.set("include_downloaded", "1");
@@ -186,7 +194,7 @@ export const api = {
     if (query.cover && query.cover !== "any") params.set("cover", query.cover);
     if (query.source_id) params.set("source_id", String(query.source_id));
     if (query.category) params.set("category", query.category);
-  if (query.scope) params.set("scope", query.scope);
+    if (query.scope) params.set("scope", query.scope);
     if (query.filter && query.filter !== "0") params.set("filter", query.filter);
     return req<FeedResponse>(`/api/feed?${params.toString()}`);
   },

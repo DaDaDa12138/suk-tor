@@ -67,6 +67,7 @@ EDITABLE: dict[str, type] = {
     "feed.skip_log_days": int,
     "feed.javdb_min_year": int,
     "feed.javdb_interval_sec": int,
+    "feed.nyaa_pages": int,
     "translate.enabled": bool,
     "translate.provider": str,
     "translate.endpoint": str,
@@ -128,6 +129,9 @@ def _validate(key: str, value: Any) -> Any:
         return max(60, min(86400, int(value)))
     if key == "feed.javdb_interval_sec":
         return max(1800, min(86400, int(value)))
+    if key == "feed.nyaa_pages":
+        # sukebei RSS 一页 75 条；页数越多抓取越全，但也越慢
+        return max(1, min(3, int(value)))
     if key == "feed.max_items":
         # 0 = 只抓 RSS；正数 = 用列表页往回补到这个条数
         return max(0, min(5000, int(value)))

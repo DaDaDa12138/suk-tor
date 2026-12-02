@@ -277,9 +277,6 @@ export function DetailModal({
           ) : null}
 
           <div className="detail-actions">
-            <button className="ghost-btn" disabled={translating} onClick={() => void translateTitle()}>
-              {translating ? "翻译中…" : titleZh ? "重新翻译标题" : "翻译标题"}
-            </button>
             <button
               className={`primary-btn wide${item.downloaded ? " is-done" : ""}`}
               disabled={busy}
@@ -306,9 +303,15 @@ export function DetailModal({
             <button className="ghost-btn wide" onClick={copy} disabled={!magnet}>
               复制磁力链接
             </button>
-            <a className="ghost-btn wide center" href={item.view_url} target="_blank" rel="noreferrer">
-              打开原页面
+          </div>
+
+          <div className="detail-links">
+            <a href={item.view_url} target="_blank" rel="noreferrer">
+              打开原页面 ↗
             </a>
+            <button className="link-btn" disabled={translating} onClick={() => void translateTitle()}>
+              {translating ? "翻译中…" : titleZh ? "重新翻译标题" : "翻译标题"}
+            </button>
           </div>
         </div>
 
@@ -412,7 +415,22 @@ export function DetailModal({
           ) : null}
 
           <div className="hash-row">
+            <span className="hash-label">infohash</span>
             <code>{item.infohash}</code>
+            <button
+              className="icon-btn small"
+              title="复制 infohash"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(item.infohash);
+                  toast("ok", "infohash 已复制");
+                } catch {
+                  toast("err", "复制失败");
+                }
+              }}
+            >
+              ⧉
+            </button>
           </div>
 
           {loading ? <Spinner label="读取详情…" /> : null}

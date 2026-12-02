@@ -31,7 +31,7 @@ name: suk
 
 services:
   suk:
-    image: nick404/suk:latest
+    image: ${SUK_IMAGE:-nick404/suk:latest}
     container_name: suk
     restart: unless-stopped
     init: true
@@ -57,6 +57,11 @@ mkdir -p /opt/suk/data
 cd /opt/suk && docker compose up -d
 curl -s localhost:18787/api/health
 ```
+
+> **2026-11-25 修**：远端 compose 曾把 image 写死成 `nick404/suk:2026-11-24n`，
+> 升级脚本 retag `latest` 后 `compose up` 仍然重建同一个旧 tag，容器健康检查也照样通过，
+> 结果「升级成功」但跑的是旧镜像。现在 image 必须是 `${SUK_IMAGE:-nick404/suk:latest}`；
+> `scripts/upgrade.sh` 也会比对运行中容器的 Image ID 与目标 tag 的 ID，不一致按失败回滚。
 
 ## 3. 反向代理（1Panel OpenResty）
 
@@ -505,3 +510,73 @@ ssh root@HOST "docker pull nick404/suk@sha256:92eed27d37f7… && \
 
 **以后的做法**：每次 push 完把 digest 记下来，部署时对比本地与远端的 image ID；
 不一致就按 digest 拉。`/tmp/remote_deploy.sh` 只做「同名 tag 首次上线」，重建同名 tag 时不够用。
+
+## 13. 发布脚本（2026-11 起）
+
+本地只负责构建、测试和版本验证；生产容器只在远端运行。四个脚本把这条线固定下来：
+
+```bash
+# 1) 本地：跑测试、构建镜像、推日期 tag
+scripts/ci.sh
+scripts/release.sh 2026-11-25a          # PUSH=0 只构建不推；PLATFORM=linux/arm64 交叉构建
+
+# 2) 本地：升级远端（默认 HOST=root@203.0.113.10 SSH_PORT=22）
+scripts/upgrade.sh 2026-11-25a
+
+# 3) 出问题时回滚到 .suk-previous
+scripts/rollback.sh
+
+# 4) 上线前/发布前的本地冒烟（临时数据目录，不碰 ./data）
+scripts/verify.sh nick404/suk:2026-11-25a
+```
+
+`upgrade.sh` 的顺序是**先 `docker pull $IMAGE:$TAG`，再 `docker tag $IMAGE:$TAG $IMAGE:latest`，
+最后 `docker compose up -d --force-recreate`**，然后每 3 秒查一次 health，90 秒不健康就打印最后 80 行日志
+并自动回滚到 `.suk-previous` 里的 tag。这样绕开了第 10 节记录的「`pull latest` 拿到旧 manifest」的坑，
+也不用修改远端的 compose 文件。
+
+发布记录：远端 `/opt/suk/.suk-image` 是当前成功版本，`/opt/suk/.suk-previous` 是上一版。
+两个文件都只在容器健康之后才写，失败回滚不会污染它们。
+
+本地 `docker-compose.yml` 的 image 现在是 `${SUK_IMAGE:-nick404/suk:latest}`，本地想固定版本时：
+
+```bash
+SUK_IMAGE=nick404/suk:2026-11-25a docker compose up -d --force-recreate
+```
+
+注意本地 compose 带 `SUK_WORKERS=0`：本地容器不会跑 RSS/封面/翻译循环，别拿它当生产预演；
+生产行为只在远端验证。
+
+## 14. 封面/列表修复后的存量处理（2026-11-25b 起）
+
+`2026-11-25b` 起封面改为竖版优先 + 同图去重（≥5 个番号复用视为广告），
+列表合并、「已读至此」、筛选回顶、虚拟块 key 也一并修了。新抓的封面自动走新逻辑，
+**存量图需要重抓一次**——尤其是被 484/464 个番号复用的广告图：
+
+```bash
+# 先看有多少候选，不改库
+docker exec suk env PYTHONPATH=/app/backend python3 /app/scripts/repair_covers.py --dry-run
+
+# 只修广告图（推荐先跑这个；横版 DMM 包装图会被跳过）
+docker exec suk env PYTHONPATH=/app/backend python3 /app/scripts/repair_covers.py --only banners --limit 500
+
+# 全量广告图（约 2–3k 条，3 并发，按网络情况几到十几分钟）
+docker exec suk env PYTHONPATH=/app/backend nohup python3 /app/scripts/repair_covers.py --only banners \
+  > /tmp/repair-covers.log 2>&1 &
+```
+
+脚本会先删掉旧 `.webp` 并把 `cover_status` 打回 `pending`，再走 `covers.process()`；
+`--only landscape` 会跳过 `cover_url LIKE '%dmm.co.jp%'` 的行，因为 DMM 的 `pl.jpg`
+本身就是横版包装图，重抓仍是同一张。
+
+重抓期间封面 worker 与脚本可能同时处理同一条，`process()` 会覆写同一文件，无害；
+但建议先 `docker compose stop` 只停 worker 不现实，直接跑即可，失败条目下一轮会再试。
+
+### 14.1 番号补封面（2026-11-25j 起）
+
+```bash
+docker exec -d suk sh -c "python /app/scripts/repair_covers.py --only javdb --limit 2000 > /data/javdb-cover.log 2>&1"
+```
+
+只处理 `cover_status in ('none','missing')` 且带番号的行。JavDB 搜索页必须带
+`javdb.cookie_enc` 里那份 Cookie，否则 403；脚本内部串行、每条间隔 2s。

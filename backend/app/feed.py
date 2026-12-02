@@ -289,6 +289,39 @@ def item_code_key(item: dict[str, Any]) -> str | None:
     return normalize_query(str(item.get("code") or ""))
 
 
+async def _fetch_nyaa_pages(url: str) -> list[dict[str, Any]]:
+    """按 feed.nyaa_pages 抓 1–3 页 RSS，按 infohash 去重。
+
+    sukebei 一页最多 75 条；只抓第一页的话，两次轮询之间新种一多就漏，
+    而漏掉的条目不会因为「后来变热」自动补回来（抓取是按发布时间倒序的）。
+    """
+    try:
+        pages = int(settings_store.get("feed.nyaa_pages", 2) or 2)
+    except (TypeError, ValueError):
+        pages = 2
+    pages = max(1, min(3, pages))
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for page in range(1, pages + 1):
+        page_url = url if page == 1 else f"{url}{'&' if '?' in url else '?'}p={page}"
+        # 硬超时：httpx 的 timeout 管不到 getaddrinfo（本机是 fake-IP 代理，DNS 偶尔会卡住），
+        # 没有这层保护的话一次卡住的解析会把整个轮询循环永久挂死。
+        body, _ctype, _final = await asyncio.wait_for(
+            net.get(page_url, delay=1.0), timeout=config.HTTP_TIMEOUT * 2 + 10
+        )
+        batch = parse_rss(body.decode("utf-8", errors="replace"))
+        for item in batch:
+            key = str(item.get("infohash") or "").lower()
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            items.append(item)
+        if len(batch) < 75:
+            break
+    return items
+
+
 async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     url = source.get("url") or config.DEFAULT_RSS
     name = source.get("name") or url
@@ -297,12 +330,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     blocked = repo.code_blocked_set() if settings_store.get("feed.skip_downloaded") else set()
     try:
         if kind == "nyaa":
-            # 硬超时：httpx 的 timeout 管不到 getaddrinfo（本机是 fake-IP 代理，DNS 偶尔会卡住），
-            # 没有这层保护的话一次卡住的解析会把整个轮询循环永久挂死。
-            body, _ctype, _final = await asyncio.wait_for(
-                net.get(url, delay=1.0), timeout=config.HTTP_TIMEOUT * 2 + 10
-            )
-            items = parse_rss(body.decode("utf-8", errors="replace"))
+            items = await _fetch_nyaa_pages(url)
         else:
             from . import sites
 
@@ -500,7 +528,7 @@ async def refresh_all() -> dict[str, Any]:
         # 折叠物化：seeders 每轮刷新都会变，「同番号留哪一条」会漂移，这里重算一次。
         # 1.4 万行约 150ms，十分钟一轮，不挡请求路径（首页只读 is_primary）。
         try:
-            repo.rebuild_primary()
+            await asyncio.to_thread(repo.rebuild_primary)
         except Exception as exc:  # noqa: BLE001 - 重算失败不能影响轮询
             logger.warning("rebuild_primary failed: %s", exc)
         return {"ok": all(r["ok"] for r in results) if results else False,

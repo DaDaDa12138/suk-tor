@@ -130,7 +130,8 @@ def _targets(limit: int) -> list[str]:
             JOIN sources s ON s.id = t.source_id
             WHERE s.kind != 'nyaa'
               AND (COALESCE(t.peers_at, 0) = 0 OR t.peers_at < ?)
-            ORDER BY COALESCE(t.peers_at, 0) ASC, t.published_at DESC
+            ORDER BY (COALESCE(t.seeders, 0) = 0) DESC,
+                     COALESCE(t.peers_at, 0) ASC, t.published_at DESC
             LIMIT ?
             """,
             (cutoff, limit),
@@ -167,7 +168,7 @@ async def sync_qbit() -> int:
     return updated
 
 
-async def refresh_once(limit: int = 400) -> int:
+async def refresh_once(limit: int = 800) -> int:
     global LAST_RUN, UPDATED, ERROR
     hashes = _targets(limit)
     updated = 0

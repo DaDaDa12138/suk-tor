@@ -3384,3 +3384,268 @@ UPDATE torrents SET source_scope = NULL
 `?source_id=12`（JavDB 源）→ 114 条（`censored` 与 `ranking` 混排，符合该源的采集口径）。
 测试 `test_upsert_keeps_site_scope_apart_from_nyaa_category` 同时断言
 「`censored` 写进 `source_scope`」与「`2_2` 只留在 `category_id`」，全套 **365 passed**。
+
+### 7.79 一次「完成」不该算一次下载：台账批处理与发布流水线
+
+下载页每 3 秒轮询一次 qBittorrent。原实现里，凡是 `progress >= 0.999` 且本地台账已有的任务，
+每轮都调一次 `notify.mark_completed()`：先无条件 `record_code_for()`，而 `record_code` 的 UPSERT
+会 `times = times + 1`、`last_at = now`。结果是——**同一个任务在 qBittorrent 里挂一天，台账就被写了两万多次**，
+`times` 毫无意义，`last_at` 一直变；首页 facets 的缓存键里正好有 `MAX(last_at)`（`api/categories.py`），
+30 秒的缓存实际每 5 秒就失效一次。
+
+改法是把「完成」当成状态迁移，不是一次新下载：
+
+- `repo.complete_downloads(hashes)`：一条 `UPDATE download_log ... WHERE status IN ('added','exists')`
+  加一条 `UPDATE downloaded_codes SET status='completed', finished_at=COALESCE(...)`，
+  **不碰 `times` / `last_at`**，返回真正迁移的行数，天然幂等。
+- `repo.known_hashes()`：400 一批查存在性，替掉下载页逐条 `repo.get()`。
+- `repo.mark_removed_many()`：删除/消失同样一次写完。
+- `notify.mark_completed_many()` 与 `api/downloads.py:_sync_ledger()` 把一轮对账压成 1–2 条写语句；
+  qBittorrent 列表本身仍有 5 秒缓存，前端 3 秒轮询只读缓存。
+- 下载页对账、维护统计/清理/VACUUM、备份、feed 重建一律 `asyncio.to_thread`；`/api/feed` 与
+  `/api/codes/{key}` 的整段同步查询也挪进线程，避免 10–46ms 的 DB 读卡住事件循环。
+
+顺带修掉的几处小账：
+
+- `settings_store.get_all()` 每次全表 SELECT + 逐行 `json.loads`，`health.snapshot()` 一次要读 16 遍
+  （实测 10.4ms 里约 8ms 花在这）。现在有进程内快照，`set_many()` 主动失效；`_fernet()` 按
+  `(mtime, size)` 缓存密钥，`auth._sign_key()` 同理。
+- `/covers`、`/gallery`、`/assets` 之前只有 ETag/Last-Modified，每张封面都要一次 304 往返。
+  现在 `/assets` 是 `immutable` 一年，封面/图集 24 小时 + `stale-while-revalidate`；首页 HTML 仍然 `no-store`。
+- 会话 Cookie 在反代后加了 `Secure`（`auth.cookie_secure=auto`，看 `X-Forwarded-Proto`），
+  并且只信任 loopback/私网对端发来的 `X-Forwarded-For`（`auth.trust_proxy=auto`）。
+- SQLite 页缓存从默认 2MB 提到 32MB（`SUK_SQLITE_CACHE_MB` 可调）：本机 `min_size=2G`
+  慢路径 39.9ms → 33.6ms（约 -16%），`all_versions` 之外的列表不受影响。
+
+发布脚本（生产只在远端跑，本地只构建/验证）：
+
+| 脚本 | 用途 |
+| --- | --- |
+| `scripts/release.sh TAG` | 构建并推送 `nick404/suk:TAG` + `latest`，打印远端 digest |
+| `scripts/upgrade.sh TAG` | SSH 到生产：显式 `pull TAG` → 本地 retag `latest` → `compose up` → 等健康检查，失败自动回滚 |
+| `scripts/rollback.sh` | 回到 `.suk-previous` 记录的上一版 |
+| `scripts/verify.sh [IMAGE]` | 本地临时数据目录起容器，验健康检查、安全头、首页与列表路由 |
+| `scripts/bench_feed.py` | 直接量 `list_torrents + serialize` 的 p50/p95，容器内可跑 |
+
+`docker-compose.yml` 的镜像改成 `${SUK_IMAGE:-nick404/suk:latest}`，本地与远端可以用同一个文件、
+不同的环境变量。`upgrade.sh` 坚持「先按日期 tag 拉、再 retag latest」，因为直接 `pull latest`
+拿到旧 manifest 的事故已经发生过一次（见 `docs/DEPLOY-REMOTE.md` 第 7 节）。
+
+仍未做：`FeedPage.tsx` 的 hook 拆分（43 个 `useState`）需要先有组件级交互测试，
+而仓库目前只有纯函数测试；这一项继续留在待办里，不用「拆了但没测」换行数。
+
+### 7.80 列表稳定性、下载徽标与封面：三个「看不见的错位」
+
+这一轮修的三个问题都不是性能，而是「状态变了、视图没跟上」。
+
+**滚动时旧内容回到顶部。** 静默刷新（`AUTO_REFRESH_MS = 60s`）原来是
+`[...result.items, ...prev.filter(不在 result 里)]`：服务端第一页的组成一旦变化
+（`hide_viewed` 因为「已读至此」开启而过滤掉前几条），`prev` 里已经在屏幕上的条目
+就会被搬到列表最前。现在 `mergeTopItems()` 只把**新** infohash 插到最前，已有条目的
+相对顺序不动；用户已经离开顶部（`scrollY > 200`）时连插入都延后，只挂一条
+「有 N 条新内容」的 sticky 横幅，点了才回顶并入。
+
+**「已读至此」把列表抽空。** 旧实现标记后立刻 `setItems(filter)` + `setTotal(-n)`，
+还顺手打开「隐藏已浏览」。列表从 48 条变成 30 条，滚动位置、游标、`loaded` 全部对不上，
+下一次触底拿到的第 N 页其实接在旧数据后面。现在只把 `viewed` 置真，不删条目、不改总数；
+隐藏与否交给筛选条件自己决定。
+
+**筛选变了但滚动没回顶。** 回顶 effect 的依赖漏了 `hideViewed` / `showDownloaded`，
+换筛选后列表从第一页重来、视口却停在上一屏底部。现在回顶和清列表在同一个分支里，
+依赖统一走 `filterSig`。
+
+**虚拟块的 key。** `key={index}` 意味着「序号 3」永远是同一块；前面插入一条后，
+块内容整体换掉而组件不重建，高度缓存还停在旧值，往回滚就会跳。现在 key 取块首
+infohash，高度按 id 记在 `Map` 里。
+
+**下载徽标为什么总是「已添加过」。** qBittorrent 下完会按 seed 规则自动删任务，
+而进度只在任务列表里能读到：任务一消失，`download_log.status` 往往是 `removed`，
+`finished_at` 也没观测到。于是：
+- `download_log.progress` 落库（`set_download_progress`，只增不减），下载页每轮把
+  `progress` 写进去，任务被删后它是唯一的完成证据；
+- `downloaded_codes.last_at` 不再在 `mark_removed_many` 里刷新——它同时是
+  「隐藏已下载」的时间边界，刷新会让本应隐藏的番号在会话中途冒出来；
+- 前端默认 `showDl = true`（存储键升到 `suk.feed.filters.v2`），否则后端整条过滤，
+  徽标根本没机会出现。徽标状态：`completed`/`progress >= 0.999` → 已下载；
+  `removed` + 完成证据 → 已下载过；剩余 → 已添加过；`0 < progress < 1` → 百分比。
+
+**封面为什么是广告和封底。** 旧 `_best_image()` 按像素面积取最大，只排除 <8000 面积。
+600×404 的 DMM 包装图面积 242k，一定压过 300×400 的正封（120k）；300×250 的
+candy.ai / dating 广告也轻松过门槛，同一张图被 484 个番号复用。现在：
+- `_score()` 竖版优先（`h/w >= 1.2` tier 3，方图 tier 2，横图 tier 1）；
+- `cover_hash` 落库，`repo.banner_hash()` 发现同一张图被 ≥5 个番号复用就跳过；
+- 前端对 `cover_w / cover_h > 1.2` 的图用 `object-fit: contain`，不再裁掉大半。
+
+存量用 `scripts/repair_covers.py` 重抓（只打回 pending 再走正常流程）：
+
+```bash
+PYTHONPATH=backend python3 scripts/repair_covers.py --dry-run
+PYTHONPATH=backend python3 scripts/repair_covers.py --only banners --limit 500
+```
+
+**抓取全面性。** sukebei RSS 一页最多 75 条，原来只抓第一页。新增
+`feed.nyaa_pages`（默认 2，范围 1–3），按 `?p=N` 翻页并按 infohash 去重；
+`peers` 补种优先给 `seeders = 0` 的行，单轮上限从 400 提到 800。
+补记（2026-11-25f）：`readFeedState()` 里布尔项原来写 `Boolean(stored.showDl)`，
+localStorage 里没有这个键时得到 `false`，`FEED_DEFAULTS.showDl = true` 根本没生效——
+徽标不显示的第一层原因在这里，已统一改成 `stored.x ?? FEED_DEFAULTS.x`。
+
+补记（2026-11-25j）：封面 URL 现在带 `?v=<cover_hash>`。修图脚本会把同一个
+`<infohash>.webp` 删掉重下，文件名不变而内容变了，24h 的 `max-age` 会让浏览器
+继续拿旧图——加版本参数才能真正刷新。另外 `img.onError` 会退回渐变占位块，
+不再显示破图标；`--only javdb` 用已登录 Cookie 搜 JavDB 补「DMM 没有、描述也没图」
+的番号（FC2/素人系列命中率低，普通番号约三成）。
+
+### 7.81 去掉「已读至此」，下载一次点击就发
+
+「已读至此」原本是给「扫一屏、标一屏」用的，但它紧挨下载按钮，手机上误触率
+高于使用率；而且它一次会标几百条 + 删本地封面，误触后不可逆。现在整颗按钮
+从前端移除（`/api/feed/read-upto` 接口保留，前端不再调用）。
+
+下载按钮的两道确认也一起去掉：手机端「确认下载？」二次点击、以及同番号已下过
+时的 `window.confirm`。实测这三层叠加正好是「点三次才进 qB」。现在一次点击
+直接 `POST /api/downloads`，重复下载的提示只留在卡片徽标上（「⚠ 同番号已下过」），
+不再打断操作。
+
+单列模式还有一处比例问题：横版封面塞进 2:3 容器后 `contain` 会在上下各留
+一条黑边，列数越少黑边越大。现在 `.grid.density-1 .cover.wide` 直接用图片
+自身的宽高比做容器比例（行内 `--cover-ratio`），横图铺满、不再留黑边；
+多列仍保持 2:3 的统一卡片高度。
+
+### 7.82 细节层：让状态自己说话（2026-12-01c）
+
+这一轮不加功能，只把「用户要自己猜」的地方补上。
+
+**筛选摘要。** 手机上的「筛选 · 1」曾经常亮：`activeFilterCount` 把默认开启的
+`showDownloaded` 也算进去了。现在筛选摘要只有一个来源 `feedFilters.activeFilters()`，
+只列非默认项，`showDl` / `viewed` 这类反向开关按「关掉才算筛选」处理。摘要条上的
+每个 chip 可单独点掉，末尾「清空筛选」一次回默认；空态里也放了同一个入口。
+
+**列表三态。** 首屏失败、加载更多失败、空结果以前共用一条 `error`，加载更多一失败
+会把已经加载出来的卡片顶掉。现在 `moreError` 独立，底部只显示「加载失败 · 重试」；
+首屏错误带重试按钮；骨架屏改成真实 `.cover` 结构，不再用 `gridRowEnd: span 26`
+撑高度。
+
+**卡片信息。** 后端早就下发了 `upcoming` 和 `download_progress`，卡片现在分别显示
+「未发售」徽标和封面底部进度条；下载中不再只有一个静止的「已添加」。
+
+**下载页。** 加 `all/active/done/paused` 分段筛选（带计数）、全部暂停/继续、
+删除文件与移除任务前确认；进度条按 paused/done/bad 换色，行本身也带状态色。
+以前 3 秒轮询里一个失败任务就能让整页看起来像坏了。
+
+**设置页。** 表单与载入快照逐字段比较得出 `dirty`，保存条吸底并变粉；
+未保存时切 tab / 关页面都会被拦一次。以前改完设置点别的 tab，改动直接丢。
+
+**全局。** 顶栏品牌区从 `div` 改成按钮（键盘可达），加 skip link、按 tab 改
+`document.title`、页脚只在配置了 qB 地址时显示；登录页错误加 `role=alert`、
+密码可显示/隐藏、失败后清空输入。
+
+**响应式与可访问性。** `:root` 补 `--ok/--warn/--danger/--focus/...` 六个令牌；
+全局 `:focus-visible` 粉圈；`prefers-reduced-motion` 下关闭动画与位移；
+900px 的固定两列改成 760px 以下才固定两列，900px 平板回到 auto-fill 三列
+（实测 3×274px，一屏能看到完整一行卡片）。移动端「评分」下拉不再被
+`.site-select{order:-1}` 顶到「源」标签后面。
+
+验证：`pytest` 389 passed、`vitest` 33 tests、`tsc --noEmit` 干净、
+`npm run build` 成功；Playwright 在 1400/900/390 三档截图无 pageerror，
+chip 增删与设置页 dirty 拦截均按预期。
+
+### 7.83 视觉基线：先统一语言，再谈细节（2026-12-02a）
+
+上一轮补的是「状态」，这一轮补的是「秩序」。`styles.css` 里有 15 种字号、64 种
+padding 组合、84 种背景色、19 种阴影、4 段重复的 640px 媒体查询——每个页面都
+能看，但放在一起不像一套东西。
+
+**先立 token。** `:root` 现在有间距（4/8/12/16/20/24/32）、字号（11/12/14/15/18/22）、
+圆角（8/12/16）、控件高度（30/34/38）、中性 5 阶、语义色（accent/ok/warn/danger）
+和两级阴影。页面不再各自发明 13px/17px/9.5px；正文统一 14px，辅助 11–12px。
+
+**顶栏。** 固定 56px 三区布局，900px 不再换行；「遮罩 / 退出」收进 `⋯` 菜单
+（点外关闭、Esc 关闭、`aria-expanded`）。品牌副标题在手机上隐藏，导航改由底部
+tab 承担。
+
+**页宽与页头。** 列表 1560、下载 1200、规则 1040、设置 1100；新增 `PageHeader`
+（标题 / 说明 / 动作），下载、规则、设置三页共用，右侧不再留 500px 空白。
+
+**列表。** 工具栏只留搜索 + 排序 + 做种 + 体积 + 时间 + 「筛选」；年份、列数、
+显示已下载、所有版本、隐藏已浏览、标题语言、抓取、复制链接都进弹出层。桌面是
+锚定面板，手机是底部 sheet（遮罩 + 吸底「完成」），手机上只保留排序，其余全在
+sheet 里，避免横向滚动条里藏半个控件。筛选 chip 仍可单条撤销。
+
+**卡片。** 标题 13.5px 两行、元信息 11px、底部操作收成一行（时间在左，详情/下载
+在右）；「已添加」从绿色发光 + 顶部条改成一条绿边；hover 抬升只在有鼠标的设备
+生效。
+
+**详情。** 左栏 300px 粘性封面 + 「发送 / 复制」并排，打开原页面与翻译降为文字
+链接；3×3 描边统计盒改为两列 key-value 行；infohash 收进带标签和复制按钮的一行；
+图集从 120px 竖图改为 140px 方图。
+
+**下载 / 规则 / 设置 / 登录。** 下载行 48px 缩略图、4px 进度条、状态筛选与计数；
+规则页用页头 + 卡片；设置页改 180px 竖向粘性目录（≤900px 变横向滚动 + 右侧渐隐），
+保存条吸底但页面留 150px，不再盖住最后一个字段；登录卡片统一 token，且删掉了
+「默认 adminadmin」这段已经过期的提示。
+
+验证：`pytest` 389 passed、`vitest` 33 tests、`tsc --noEmit` 干净、
+`npm run build` 成功；Playwright 在 1400/900/390 三档遍历列表、筛选 sheet、详情、
+下载、规则、设置，无 pageerror、无横向溢出；`/` 聚焦搜索、chip 增删、设置页
+dirty 拦截均按预期。
+
+### 7.84 横版封面不再留边：宁可裁，不要带（2026-12-02b）
+
+生产库 18,034 张可用封面里有 14,524 张是横图（80%）：600×404 6,537、
+600×402 1,571、600×338 1,265……来源多是 DVD 封底和第三方站的整页截图，
+不是 2:3 海报。
+
+卡片是 2:3 的竖格，横图 `object-fit: contain` 必然在上下留两条边。上一版用
+同一张图放大模糊去填，但 `.cover-main.wide` 的 `background:#0b0b0f` 是不透明的，
+把模糊层整个盖住，线上看到的仍是纯黑边；即使去掉底色，模糊填色在深色封面上
+依旧像两条带子，边缘还有明显接缝。
+
+这一版改成 `object-fit: cover` + `object-position: center 32%`：横图铺满卡片，
+按中心裁掉左右，信息流里不再出现任何横向留白。代价是 DVD 封底两侧的文字会被
+裁掉，但缩略图的第一眼是「一张完整的封面」，不是「一张被黑边夹住的图」；详情
+弹窗仍显示完整原图。单列模式继续按图片自身比例铺满，不受影响。
+
+顺带修了 `.reveal`（显示/隐藏封面）被 `.cover-main` 盖住、鼠标点不到的问题：
+`.reveal` 补 `z-index:4`，`.cover-badges` 补 `z-index:3`。
+
+验证：`vitest` 33 tests、`tsc --noEmit` 干净、`npm run build` 成功；本地用
+600×404 的 GAS-549 封底与 300×400 竖图对比截图，横图无留白、竖图不变；
+Playwright 点击第一张卡片的「显示」后 `masked` 从 7 降到 6。
+
+### 7.85 卡片上补一行「发布时间」（2026-12-02c）
+
+种子库卡片以前只在底部显示一个相对时间（「3 小时前」），而且 `.card-time`
+在 ≤760px 被 `display:none` 直接隐藏——手机上完全看不到发布时间，桌面也只能
+看到「多久前」，看不到具体是哪天。
+
+现在标题下面固定一行：`26-12-01 21:16 发布`（上海时区，两位年，等宽数字）。
+nyaa 的 `published_at` 是上传时刻，标「发布」；番号站优先取 `site_release_at`
+（站点发售日），标「发行」。`title` 里保留完整时间 `2026-12-01 21:16:00`。
+
+桌面底部的相对时间保留，用来快速判断新鲜度；手机底部仍然隐藏，但标题下的
+绝对时间不受影响。新增 `format.compactDateTime()` 与两个单测。
+
+### 7.86 JavDB 视图里的 nyaa 链接：归属对了，展示没跟上（2026-12-02d）
+
+现象：在种子库把源切到「JavDB · 有码新片」，卡片仍然链到
+`sukebei.nyaa.si/view/...`，看起来像抓串了源。
+
+数据层其实没有串：同一个 infohash 可能先在 nyaa 入库，之后 JavDB 列表里也
+出现同一条磁力，`source_items` 会同时记下 `(nyaa, hash)` 与 `(javdb, hash)`。
+问题在展示层——`torrents.view_url` 只存「第一次见到它的源」，JavDB 视图直接
+把它序列化出去，于是标题和链接都是 nyaa 的。
+
+修复：
+
+- `source_items` 增加 `title`、`url`，入库时按源记下「本源看到的那一份」；
+- `repo_list` 的站点视图按 `(source_id, infohash)` 取回本源标题/链接；
+- `serialize()` 在站点视图里用它们覆盖 `title` / `view_url`，并把
+  `source_kind` 覆盖成本源类型（卡片因此显示「发行」而不是 nyaa 的「发布」）；
+- 老映射没有 url 时回落到 `https://javdb.com/search?q=<番号>`，至少不会把
+  人带回 nyaa；
+- 迁移时从 `code_ratings.url` 回填一批历史详情页（生产 6,652 条 JavDB 映射里
+  补回 6,415 条，剩 237 条走搜索页兜底）。
+
+验证：新增 `test_site_view_presents_site_title_and_url_not_nyaa`（本源标题/链接、
+无源视图仍用首见链接、缺 url 时回落搜索页）；pytest 390 passed。

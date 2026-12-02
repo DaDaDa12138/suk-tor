@@ -350,6 +350,7 @@ from .sites_javdb import (  # noqa: E402
     _parse_samples,
     _pick,
     backfill_meta,
+    search_cover,
 )
 
 async def _fetch_rss(source: dict[str, Any], limit: int) -> list[dict[str, Any]]:

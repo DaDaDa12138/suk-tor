@@ -18,6 +18,9 @@ def connect() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
+    # SQLite 默认页缓存只有 2MB，列表查询里的临时 B-TREE / 慢路径会反复读盘。
+    # 32MB 是上限不是预分配；本机实测 min_size 慢路径 33.0ms→25.7ms。
+    conn.execute(f"PRAGMA cache_size=-{int(config.SQLITE_CACHE_MB) * 1024}")
     return conn
 
 
@@ -156,6 +159,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE torrents ADD COLUMN cover_w INTEGER")
     if "cover_h" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN cover_h INTEGER")
+    if "cover_hash" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN cover_hash TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_cover_hash ON torrents(cover_hash)")
     if "peers_at" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN peers_at INTEGER")
     if "source_id" not in cols:
@@ -246,6 +252,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     dcols = {row["name"] for row in conn.execute("PRAGMA table_info(download_log)")}
     if "finished_at" not in dcols:
         conn.execute("ALTER TABLE download_log ADD COLUMN finished_at INTEGER")
+    if "progress" not in dcols:
+        # qBittorrent 把任务删掉之后就查不到进度了：完成事件必须先落库，
+        # 否则「下完自动清理」永远只能显示成「已添加过」。
+        conn.execute("ALTER TABLE download_log ADD COLUMN progress REAL DEFAULT 0")
     if "only_video" not in dcols:
         conn.execute("ALTER TABLE download_log ADD COLUMN only_video INTEGER DEFAULT 0")
     if "filtered_at" not in dcols:
@@ -349,6 +359,31 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
             ("migration.fc2_short_code", str(fixed), int(time.time())),
+        )
+
+    # source_items 补本源标题 / 详情页（站点视图不能拿 nyaa 的链接冒充 JavDB）
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(source_items)").fetchall()}
+    if "title" not in cols:
+        conn.execute("ALTER TABLE source_items ADD COLUMN title TEXT")
+    if "url" not in cols:
+        conn.execute("ALTER TABLE source_items ADD COLUMN url TEXT")
+    # 老映射没有本源详情页：能从评分表（JavDB 详情页 URL）补多少补多少，
+    # 剩下的列表序列化会回落到站点搜索页，至少不会再把人带回 nyaa。
+    if not conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.source_items_url'"
+    ).fetchone():
+        conn.execute(
+            """UPDATE source_items SET url = (
+                   SELECT cr.url FROM code_ratings cr
+                     JOIN torrents t ON t.code_key = cr.code_key
+                    WHERE t.infohash = source_items.infohash AND cr.url IS NOT NULL
+                    LIMIT 1)
+               WHERE url IS NULL
+                 AND source_id IN (SELECT id FROM sources WHERE kind='javdb')"""
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.source_items_url", "1", int(time.time())),
         )
 
     # 老库：torrents.source_id 只是「第一个见到它的源」，先按它回填一份多对多映射，

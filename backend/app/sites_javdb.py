@@ -15,6 +15,7 @@ import json
 import re
 import time
 from typing import Any
+from urllib.parse import quote
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
@@ -504,3 +505,43 @@ def _date_ts_or_none(text: str) -> int | None:
 def _date_to_ts(text: str) -> int:
     """`2026-10-06` → UTC 秒（按 JST/上海所在的东八区当天 0 点算，足够排序用）。"""
     return _date_ts_or_none(text) or int(time.time())
+
+async def search_cover(code: str) -> str | None:
+    """按番号在 JavDB 搜索页找第一张封面（只读搜索页，不进详情）。
+
+    用于补抓「DMM 没有、描述里也没有图」的番号（FC2、素人系列大多属于这类）。
+    搜索结果第一屏就有 ``div.item div.cover img``，一次请求就够，节奏按
+    ``_JD_LIST_DELAY`` 走——JavDB 对高频抓取会 ban 账号。
+    """
+    code = (code or "").strip()
+    if not code:
+        return None
+    url = f"{_JD_BASE}/search?q={quote(code)}&f=all"
+    from . import javdb_auth  # 延迟导入：javdb_auth → sources → sites 会绕回来
+
+    headers = dict(_JD_HEADERS)
+    cookie = javdb_auth.stored_cookie()
+    if cookie:
+        # 没 Cookie 的搜索页 403；正式源的 Cookie 是带 Cloudflare 放行的那一份
+        headers["Cookie"] = cookie
+    try:
+        # 搜索补图是「一条一条慢慢补」的后台活，别跟列表抓取共用 2s 节奏：
+        # 2026-11-25 批量补封面时把账号刷进了临时停用，恢复要 24h。
+        body, _ctype, _final = await net.get(url, delay=max(5.0, _JD_LIST_DELAY), headers=headers)
+    except Exception:  # noqa: BLE001 - 单条失败不能拖垮整批补抓
+        return None
+    tree = HTMLParser(body)
+    want = code.upper().replace("_", "-")
+    for item in tree.css("div.item"):
+        title_node = item.css_first("div.video-title")
+        if title_node is None:
+            continue
+        if want not in title_node.text().upper().replace("_", "-"):
+            continue
+        img = item.css_first("div.cover img") or item.css_first("img")
+        src = (img.attributes.get("src") or "") if img is not None else ""
+        if src.startswith("//"):
+            return "https:" + src
+        if src.startswith("http"):
+            return src
+    return None

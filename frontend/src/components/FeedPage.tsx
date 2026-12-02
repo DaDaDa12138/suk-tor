@@ -7,6 +7,8 @@ import { useToast } from "../ui";
 import { bytes } from "../format";
 import { feedShareUrl, readFeedState, writeFeedState, type FeedState } from "../urlState";
 import { feedQueryFrom, feedStateToInputs } from "../feedQuery";
+import { mergeTopItems, shouldDeferMerge } from "../feedList";
+import { activeFilters } from "../feedFilters";
 
 const DAYS = [
   { value: 0, label: "全部时间" },
@@ -47,9 +49,19 @@ const SORTS = [
  * 单卡位置算起来很脆；按块测量高度、整块卸载既保住滚动位置，又不用管断点。
  * 占位高度用 ResizeObserver 实测，回滚上来时不会跳。
  */
-function VirtualBlock({ children }: { children: ReactNode }) {
+function VirtualBlock({
+  id,
+  initialHeight,
+  onHeight,
+  children,
+}: {
+  id: string;
+  initialHeight: number;
+  onHeight: (id: string, height: number) => void;
+  children: ReactNode;
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
-  const [height, setHeight] = useState(0);
+  const [height, setHeight] = useState(initialHeight);
   const [active, setActive] = useState(true);
 
   useEffect(() => {
@@ -68,17 +80,21 @@ function VirtualBlock({ children }: { children: ReactNode }) {
     if (!el || !active) return;
     const ro = new ResizeObserver((entries) => {
       const next = Math.round(entries[0]?.contentRect.height ?? 0);
-      if (next > 0) setHeight(next);
+      if (next > 0) {
+        setHeight(next);
+        onHeight(id, next);
+      }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [active]);
+  }, [active, id, onHeight]);
 
   return (
     <div
       ref={ref}
       className="feed-block"
       style={active ? undefined : { height: height || 900 }}
+      data-block-id={id}
       data-virtualized={active ? "0" : "1"}
     >
       {active ? children : null}
@@ -120,12 +136,17 @@ export function FeedPage({
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
   const [initial] = useState(readFeedState);
   const [items, setItems] = useState<Torrent[]>([]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const [pendingNew, setPendingNew] = useState(0);
   const [total, setTotal] = useState(0);
   const [pages, setPages] = useState(0);
   const [loaded, setLoaded] = useState(0); // 已加载到第几页
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
+  // 加载更多失败单独记：已经加载出来的内容不能被一条错误顶掉
+  const [moreError, setMoreError] = useState("");
   const [query, setQuery] = useState(initial.q);
   const [debounced, setDebounced] = useState(initial.q.trim());
   const [sort, setSort] = useState(initial.sort);
@@ -190,10 +211,31 @@ export function FeedPage({
   }, []);
 
   const firstQuery = useRef(true);
-  const firstFilter = useRef(true);
   const seq = useRef(0); // 每次重置 +1，晚到的响应直接丢掉
   const loadingRef = useRef(false);
   const sentinel = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    // 桌面习惯：按 / 直接搜，Esc 清空并退出输入框。
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      if (event.key === "/" && !typing) {
+        event.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (event.key === "Escape" && document.activeElement === searchRef.current) {
+        if (query) setQuery("");
+        else searchRef.current?.blur();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [query]);
 
   useEffect(() => {
     // 首次挂载不要覆盖从 URL 还原的搜索词
@@ -299,8 +341,8 @@ export function FeedPage({
     async (silent = false) => {
       const id = ++seq.current;
       if (!silent) setLoading(true);
-      // 新的一次「打开列表」：从现在起才隐藏已下载的，之前点过下载的仍留着
-      hideBeforeRef.current = Math.floor(Date.now() / 1000);
+      // hideBefore 在会话开始时定一次：每次 loadFirst 都刷新它，会让「加载期间
+      // 点过下载」的条目在下一次刷新后突然消失，滚动位置和 total 一起跳。
       cursorRef.current = "";
       setDone(false);
       try {
@@ -344,8 +386,9 @@ export function FeedPage({
       setLoaded((value) => value + 1);
       onStats(result.total);
       setError("");
+      setMoreError("");
     } catch (err) {
-      if (id === seq.current) setError((err as Error).message);
+      if (id === seq.current) setMoreError((err as Error).message);
     } finally {
       if (id === seq.current) {
         loadingRef.current = false;
@@ -354,16 +397,21 @@ export function FeedPage({
     }
   }, [fetchPage, loading, loaded, done, onStats]);
 
-  // 静默刷新只合并第一页的新条目，不动已经滚出来的旧内容
+  // 静默刷新只把「新」条目插到最前，绝不重排已有内容；用户已经滚离顶部时
+  // 先挂横幅，等人回顶或点横幅再并入，避免正在看的卡片被顶走。
   const mergeTop = useCallback(async () => {
     const id = seq.current;
     try {
       const result = await fetchPage(1);
       if (id !== seq.current) return;
-      setItems((prev) => {
-        const seen = new Set(result.items.map((item) => item.infohash));
-        return [...result.items, ...prev.filter((item) => !seen.has(item.infohash))];
-      });
+      const merged = mergeTopItems(itemsRef.current, result.items);
+      if (merged.added > 0) {
+        if (shouldDeferMerge(window.scrollY, merged.added)) {
+          setPendingNew((value) => value + merged.added);
+        } else {
+          setItems(merged.items);
+        }
+      }
       setTotal(result.total);
       setPages(result.pages);
       onStats(result.total);
@@ -371,6 +419,12 @@ export function FeedPage({
       /* 静默刷新失败不打扰用户，下一轮再试 */
     }
   }, [fetchPage, onStats]);
+
+  const applyPending = useCallback(() => {
+    setPendingNew(0);
+    window.scrollTo({ top: 0 });
+    void loadFirst(true);
+  }, [loadFirst]);
 
   // 下载成功：只把这张卡（以及同番号的其它版本）改成「已添加」，
   // 不走 loadFirst()——那会把列表截回第一页，滚动位置跟着乱跳。
@@ -396,39 +450,6 @@ export function FeedPage({
 
   // 筛选条件变了就先清空列表：否则新数据回来之前，旧卡片还挂在屏幕上，
   // 点开的详情会拿着上一套筛选的列表做「下一条」，翻出来的是不该出现的条目。
-  /** 「已读至此」：这一张 + 它上面的全部标成已浏览，顺手删本地封面。
-   *
-   * 为什么不是按位置切：列表可能折叠过（同番号只留一条）、被筛选过，
-   * 位置对服务端没意义，只有 infohash 能对上。标记完顺手打开「隐藏已浏览」，
-   * 下次打开这一页就不用再滚过同一批了（想找回取消勾选即可）。
-   */
-  const readUpTo = useCallback(
-    async (target: Torrent) => {
-      const index = items.findIndex((x) => x.infohash === target.infohash);
-      if (index < 0) return;
-      const chunk = items.slice(0, index + 1);
-      const hashes = chunk.map((x) => x.infohash);
-      const gone = new Set(hashes);
-      try {
-        const result = await api.readUpTo(hashes);
-        setItems((prev) => prev.filter((x) => !gone.has(x.infohash)));
-        setTotal((t) => Math.max(0, t - chunk.length));
-        if (!hideViewed) setHideViewed(true);
-        const size =
-          result.freed_bytes >= 1024 * 1024
-            ? `${(result.freed_bytes / 1024 / 1024).toFixed(1)} MB`
-            : `${Math.round(result.freed_bytes / 1024)} KB`;
-        toast(
-          "ok",
-          `已读 ${chunk.length} 条${result.purged ? `，清掉 ${result.purged} 张封面（${size}）` : ""} · 已开启「隐藏已浏览」`,
-        );
-      } catch (err) {
-        toast("err", (err as Error).message || "标记失败");
-      }
-    },
-    [items, hideViewed, toast],
-  );
-
   const filterSig = `${debounced}|${sort}|${minSeeders}|${minSize}|${days}|${coverOnly}|${showDownloaded}|${hideViewed}|${sourceId}|${cat}|${catFilter}|${tag}|${allVersions}|${minYear}`;
   const lastSig = useRef(filterSig);
 
@@ -440,6 +461,10 @@ export function FeedPage({
       setLoaded(0);
       setTotal(0);
       setPages(0);
+      setPendingNew(0);
+      // 筛选一变列表就从第一页重新开始，滚动位置必须一起回顶，
+      // 否则停在上一屏底部会看到空白，接着触底又把旧筛选的下一页拼进来。
+      window.scrollTo({ top: 0 });
     }
     void loadFirst();
   }, [activated, loadFirst, reloadKey, refreshToken, filterSig]);
@@ -489,15 +514,6 @@ export function FeedPage({
     };
   }, [mergeTop, active]);
 
-  // 换筛选条件时回到顶部，否则停在上一屏的底部会看到空白
-  useEffect(() => {
-    if (firstFilter.current) {
-      firstFilter.current = false;
-      return;
-    }
-    window.scrollTo({ top: 0 });
-  }, [debounced, sort, minSeeders, minSize, coverOnly, sourceId, cat]);
-
   // 触底加载：提前 800px 就开始要下一页，滚到底时基本已经接上了
   useEffect(() => {
     const el = sentinel.current;
@@ -532,8 +548,6 @@ export function FeedPage({
 
   // 已加载的条目按块切开，交给 VirtualBlock 决定哪块真正挂载
   // 上层（详情弹窗）翻到下一条时要知道还能不能继续拉，以及拉完后的最新列表
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
   const moreRef = useRef<() => Promise<void>>(async () => undefined);
   const hasMoreRef = useRef(false);
   hasMoreRef.current = loaded > 0 && loaded < pages;
@@ -550,26 +564,47 @@ export function FeedPage({
     });
   }, [onFeedApi]);
 
+  const blockHeights = useRef(new Map<string, number>());
+  const rememberHeight = useCallback((id: string, height: number) => {
+    blockHeights.current.set(id, height);
+  }, []);
+
+  // 块的 id 取块首 infohash：用序号当 key 的话，前面插入/删除一条会让同一序号
+  // 对应的内容整体换掉，高度缓存和挂载状态全对不上，回滚时就会跳。
   const blocks = useMemo(() => {
-    const out: Torrent[][] = [];
-    for (let i = 0; i < items.length; i += pageSize) out.push(items.slice(i, i + pageSize));
+    const out: { id: string; rows: Torrent[] }[] = [];
+    for (let i = 0; i < items.length; i += pageSize) {
+      const rows = items.slice(i, i + pageSize);
+      out.push({ id: rows[0]?.infohash || `block-${i}`, rows });
+    }
     return out;
   }, [items, pageSize]);
 
   const reachedEnd = loaded > 0 && loaded >= pages;
-  const activeFilterCount = [
-    sort !== "date",
-    minSeeders > 0,
-    minSize > 0,
-    days > 0,
-    coverOnly,
-    showDownloaded,
-    allVersions,
-    hideViewed,
-    sourceId > 0,
-    cat !== "",
-    tag !== "",
-  ].filter(Boolean).length;
+  // 摘要只列「和默认值不同」的项；默认展示已下载不该算一条筛选。
+  const filterNames = useMemo(
+    () => ({
+      source: sources.find((item) => item.id === sourceId)?.name,
+      category: cats.find((item) => item.id === cat)?.name,
+    }),
+    [sources, sourceId, cats, cat],
+  );
+  const chips = useMemo(() => activeFilters(feedFilters, filterNames), [feedFilters, filterNames]);
+  const applyFilterPatch = useCallback((patch: Partial<FeedState>) => {
+    if (patch.sort !== undefined) setSort(patch.sort);
+    if (patch.seeders !== undefined) setMinSeeders(patch.seeders);
+    if (patch.size !== undefined) setMinSize(patch.size);
+    if (patch.days !== undefined) setDays(patch.days);
+    if (patch.minYear !== undefined) setMinYear(patch.minYear);
+    if (patch.minRating !== undefined) setMinRating(patch.minRating);
+    if (patch.cover !== undefined) setCoverOnly(patch.cover);
+    if (patch.src !== undefined) setSourceId(patch.src);
+    if (patch.cat !== undefined) setCat(patch.cat);
+    if (patch.tag !== undefined) setTag(patch.tag);
+    if (patch.allVer !== undefined) setAllVersions(patch.allVer);
+    if (patch.showDl !== undefined) setShowDownloaded(patch.showDl);
+    if (patch.viewed !== undefined) setHideViewed(patch.viewed);
+  }, []);
 
   // 分类条只对 sukebei 有意义：混入 Knaben / TPB / 通用 RSS 时，它们的
   // category_id 不是 1_1 / 2_2 这套编号，硬显示会多出「5001000」这种看不懂的 chip。
@@ -672,9 +707,13 @@ export function FeedPage({
         <div className="search">
           <span className="search-icon">⌕</span>
           <input
+            ref={searchRef}
+            type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索标题 / infohash"
+            placeholder="搜索标题 / infohash（按 / 聚焦）"
+            aria-label="搜索标题或 infohash"
+            enterKeyHint="search"
             spellCheck={false}
           />
           {query ? (
@@ -684,157 +723,57 @@ export function FeedPage({
           ) : null}
         </div>
 
-        <button
-          className="ghost-btn filter-toggle"
-          onClick={() => setFiltersOpen((value) => !value)}
-          aria-expanded={filtersOpen}
-        >
-          筛选{activeFilterCount ? ` · ${activeFilterCount}` : ""}
-        </button>
+        <div className="toolbar-primary">
+          <select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="排序">
+            {SORTS.map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.value === "added" && isJavdb ? "站点最新" : item.label}
+              </option>
+            ))}
+          </select>
 
-        <div className={`toolbar-filters${filtersOpen ? " open" : ""}`}>
-        <select value={sort} onChange={(event) => setSort(event.target.value)}>
-          {SORTS.map((item) => (
-            <option key={item.value} value={item.value}>
-              {item.value === "added" && isJavdb ? "站点最新" : item.label}
-            </option>
-          ))}
-        </select>
+          <select
+            value={minSeeders}
+            onChange={(event) => setMinSeeders(Number(event.target.value))}
+            aria-label="做种数"
+          >
+            <option value={0}>全部做种</option>
+            <option value={1}>≥ 1 做种</option>
+            <option value={5}>≥ 5 做种</option>
+            <option value={10}>≥ 10 做种</option>
+            <option value={20}>≥ 20 做种</option>
+          </select>
 
-        <select
-          value={minSeeders}
-          onChange={(event) => setMinSeeders(Number(event.target.value))}
-        >
-          <option value={0}>全部做种</option>
-          <option value={1}>≥ 1 做种</option>
-          <option value={5}>≥ 5 做种</option>
-          <option value={10}>≥ 10 做种</option>
-          <option value={20}>≥ 20 做种</option>
-        </select>
+          <select value={minSize} onChange={(event) => setMinSize(Number(event.target.value))} aria-label="体积">
+            {SIZES.map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.label}
+              </option>
+            ))}
+          </select>
 
-        <select
-          value={days}
-          onChange={(event) => setDays(Number(event.target.value))}
-          title="只显示最近一段时间发布的种子"
-        >
-          {DAYS.map((item) => (
-            <option key={item.value} value={item.value}>
-              {item.label}
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={minYear}
-          onChange={(event) => setMinYear(Number(event.target.value))}
-          title="按发售年份过滤：JavDB 的『站点最新』里会混进被补种的老片"
-        >
-          <option value={0}>全部年份</option>
-          <option value={2026}>2026 年后</option>
-          <option value={2025}>2025 年后</option>
-          <option value={2024}>2024 年后</option>
-          <option value={2022}>2022 年后</option>
-        </select>
-
-        <select value={minSize} onChange={(event) => setMinSize(Number(event.target.value))}>
-          {SIZES.map((item) => (
-            <option key={item.value} value={item.value}>
-              {item.label}
-            </option>
-          ))}
-        </select>
-
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={coverOnly}
-            onChange={(event) => setCoverOnly(event.target.checked)}
-          />
-          只看有封面
-        </label>
-
-        <label className="check" title="默认不显示下过的番号（含同番号其它版本）；勾上就全部显示">
-          <input
-            type="checkbox"
-            checked={showDownloaded}
-            onChange={(event) => setShowDownloaded(event.target.checked)}
-          />
-          显示已下载
-        </label>
-
-        <label className="check" title="同一个番号的 4K / 中字 / 720p 各显示一张卡；默认只留做种最多的一条，其余在详情里看「版本」">
-          <input
-            type="checkbox"
-            checked={allVersions}
-            onChange={(event) => setAllVersions(event.target.checked)}
-          />
-          所有版本
-        </label>
-
-        <label className="check" title="点开过详情页的种子，下次不再显示">
-          <input
-            type="checkbox"
-            checked={hideViewed}
-            onChange={(event) => setHideViewed(event.target.checked)}
-          />
-          隐藏已浏览
-        </label>
-
-        <select
-          value={cols}
-          onChange={(event) => setCols(Number(event.target.value))}
-          title={narrow ? "手机上每行显示几张（1 列 = 封面最大）" : "每行显示几张卡片（自动 = 按窗口宽度）"}
-        >
-          <option value={0}>列数：自动</option>
-          {narrow ? (
-            <>
-              <option value={1}>列数：1（大封面）</option>
-              <option value={2}>列数：2</option>
-            </>
-          ) : (
-            <>
-              <option value={4}>列数：4</option>
-              <option value={5}>列数：5</option>
-              <option value={6}>列数：6</option>
-            </>
-          )}
-        </select>
-
-        <button
-          className="ghost-btn"
-          title={lang === "zh" ? "当前显示中文标题（鼠标悬停可看原文）" : "当前只显示原文标题"}
-          onClick={() => setLang(lang === "zh" ? "src" : "zh")}
-        >
-          {lang === "zh" ? "标题：中文" : "标题：原文"}
-        </button>
-
-        <button className="ghost-btn" onClick={refreshFeed}>
-          抓取最新
-        </button>
-
-        <button
-          className="ghost-btn"
-          title="复制当前筛选的分享链接"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(
-                feedShareUrl({
-                  q: query, sort, seeders: minSeeders, size: minSize,
-                  cover: coverOnly, src: sourceId, cat, flt: catFilter, days, tag,
-                  showDl: showDownloaded, viewed: hideViewed, cols, lang, allVer: allVersions, minYear,
-                  minRating,
-                }),
-              );
-              toast("ok", "链接已复制，打开就是当前筛选");
-            } catch {
-              toast("err", "复制失败，可以直接复制地址栏");
-            }
-          }}
-        >
-          复制链接
-        </button>
-
+          <select
+            value={days}
+            onChange={(event) => setDays(Number(event.target.value))}
+            title="只显示最近一段时间发布的种子"
+            aria-label="发布时间"
+          >
+            {DAYS.map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.label}
+              </option>
+            ))}
+          </select>
         </div>
+
+          <button
+            className={`ghost-btn filter-toggle${filtersOpen ? " active" : ""}`}
+            onClick={() => setFiltersOpen((value) => !value)}
+            aria-expanded={filtersOpen}
+            aria-controls="filter-sheet"
+          >
+            筛选{chips.length ? ` · ${chips.length}` : ""}
+          </button>
 
         {total > 0 ? (
           <span className="toolbar-summary muted small" title="已加载条目合计">
@@ -843,16 +782,249 @@ export function FeedPage({
         ) : null}
       </div>
 
-      {error ? <p className="error">{error}</p> : null}
+      {filtersOpen ? (
+        <>
+          <button
+            type="button"
+            className="filter-backdrop"
+            aria-label="关闭筛选"
+            onClick={() => setFiltersOpen(false)}
+          />
+          <div className="filter-sheet" id="filter-sheet" role="dialog" aria-label="更多筛选">
+            <header className="filter-sheet-head">
+              <strong>更多筛选</strong>
+              <button className="icon-btn" aria-label="关闭" onClick={() => setFiltersOpen(false)}>
+                ✕
+              </button>
+            </header>
+
+            <div className="filter-grid">
+              <label>
+                <span>排序</span>
+                <select value={sort} onChange={(event) => setSort(event.target.value)}>
+                  {SORTS.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.value === "added" && isJavdb ? "站点最新" : item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                <span>做种数</span>
+                <select
+                  value={minSeeders}
+                  onChange={(event) => setMinSeeders(Number(event.target.value))}
+                >
+                  <option value={0}>全部做种</option>
+                  <option value={1}>≥ 1 做种</option>
+                  <option value={5}>≥ 5 做种</option>
+                  <option value={10}>≥ 10 做种</option>
+                  <option value={20}>≥ 20 做种</option>
+                </select>
+              </label>
+
+              <label>
+                <span>体积</span>
+                <select value={minSize} onChange={(event) => setMinSize(Number(event.target.value))}>
+                  {SIZES.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                <span>发布时间</span>
+                <select value={days} onChange={(event) => setDays(Number(event.target.value))}>
+                  {DAYS.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                <span>年份</span>
+                <select
+                  value={minYear}
+                  onChange={(event) => setMinYear(Number(event.target.value))}
+                  title="按发售年份过滤：JavDB 的『站点最新』里会混进被补种的老片"
+                >
+                  <option value={0}>全部年份</option>
+                  <option value={2026}>2026 年后</option>
+                  <option value={2025}>2025 年后</option>
+                  <option value={2024}>2024 年后</option>
+                  <option value={2022}>2022 年后</option>
+                </select>
+              </label>
+
+              <label>
+                <span>列数</span>
+                <select
+                  value={cols}
+                  onChange={(event) => setCols(Number(event.target.value))}
+                  title={narrow ? "手机上每行显示几张（1 列 = 封面最大）" : "每行显示几张卡片（自动 = 按窗口宽度）"}
+                >
+                  <option value={0}>自动</option>
+                  {narrow ? (
+                    <>
+                      <option value={1}>1 列</option>
+                      <option value={2}>2 列</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value={4}>4 列</option>
+                      <option value={5}>5 列</option>
+                      <option value={6}>6 列</option>
+                    </>
+                  )}
+                </select>
+              </label>
+            </div>
+
+            <div className="filter-checks">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={coverOnly}
+                  onChange={(event) => setCoverOnly(event.target.checked)}
+                />
+                只看有封面
+              </label>
+
+              <label className="check" title="默认不显示下过的番号（含同番号其它版本）；勾上就全部显示">
+                <input
+                  type="checkbox"
+                  checked={showDownloaded}
+                  onChange={(event) => setShowDownloaded(event.target.checked)}
+                />
+                显示已下载
+              </label>
+
+              <label
+                className="check"
+                title="同一个番号的 4K / 中字 / 720p 各显示一张卡；默认只留做种最多的一条，其余在详情里看「版本」"
+              >
+                <input
+                  type="checkbox"
+                  checked={allVersions}
+                  onChange={(event) => setAllVersions(event.target.checked)}
+                />
+                所有版本
+              </label>
+
+              <label className="check" title="点开过详情页的种子，下次不再显示">
+                <input
+                  type="checkbox"
+                  checked={hideViewed}
+                  onChange={(event) => setHideViewed(event.target.checked)}
+                />
+                隐藏已浏览
+              </label>
+            </div>
+
+            <div className="filter-actions">
+              <button
+                className="ghost-btn"
+                title={lang === "zh" ? "当前显示中文标题（鼠标悬停可看原文）" : "当前只显示原文标题"}
+                onClick={() => setLang(lang === "zh" ? "src" : "zh")}
+              >
+                {lang === "zh" ? "标题：中文" : "标题：原文"}
+              </button>
+              <button className="ghost-btn" onClick={refreshFeed}>
+                抓取最新
+              </button>
+              <button
+                className="ghost-btn"
+                title="复制当前筛选的分享链接"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(
+                      feedShareUrl({
+                        q: query, sort, seeders: minSeeders, size: minSize,
+                        cover: coverOnly, src: sourceId, cat, flt: catFilter, days, tag,
+                        showDl: showDownloaded, viewed: hideViewed, cols, lang, allVer: allVersions, minYear,
+                        minRating,
+                      }),
+                    );
+                    toast("ok", "链接已复制，打开就是当前筛选");
+                  } catch {
+                    toast("err", "复制失败，可以直接复制地址栏");
+                  }
+                }}
+              >
+                复制链接
+              </button>
+              <button className="primary-btn" onClick={() => setFiltersOpen(false)}>
+                完成
+              </button>
+            </div>
+          </div>
+        </>
+      ) : null}
+
+      {chips.length ? (
+        <div className="filter-chips" aria-label="当前筛选">
+          {chips.map((chip) => (
+            <button
+              key={chip.key}
+              type="button"
+              className="filter-chip"
+              onClick={() => applyFilterPatch(chip.patch)}
+              aria-label={`移除筛选：${chip.label}`}
+              title={`移除：${chip.label}`}
+            >
+              <span>{chip.label}</span>
+              <span className="filter-chip-x" aria-hidden>
+                ×
+              </span>
+            </button>
+          ))}
+          <button
+            type="button"
+            className="filter-clear"
+            onClick={() =>
+              applyFilterPatch({
+                sort: "date",
+                seeders: 0,
+                size: 0,
+                days: 0,
+                minYear: 0,
+                minRating: 0,
+                cover: false,
+                src: 0,
+                cat: "",
+                tag: "",
+                allVer: false,
+                showDl: true,
+                viewed: false,
+              })
+            }
+          >
+            清空筛选
+          </button>
+        </div>
+      ) : null}
+
+      {error ? (
+        <div className="feed-error" role="alert">
+          <span>{error}</span>
+          <button className="ghost-btn" onClick={() => void loadFirst(true)}>
+            重试
+          </button>
+        </div>
+      ) : null}
 
       {sources.length > 1 ? (
-        <div className="src-bar" role="tablist" aria-label="订阅源">
+        <div className="src-bar" role="group" aria-label="订阅源">
           <span className="src-label">源</span>
           <button
             className={`src-chip${sourceId === 0 ? " active" : ""}`}
             onClick={() => pickSource(0)}
-            role="tab"
-            aria-selected={sourceId === 0}
+            aria-pressed={sourceId === 0}
           >
             全部
             {total ? <span className="cat-count">{total}</span> : null}
@@ -864,8 +1036,7 @@ export function FeedPage({
                 key={source.id}
                 className={`src-chip${sourceId === source.id ? " active" : ""}${source.enabled ? "" : " off"}`}
                 onClick={() => pickSource(source.id)}
-                role="tab"
-                aria-selected={sourceId === source.id}
+                aria-pressed={sourceId === source.id}
                 title={source.url}
               >
                 {source.name}
@@ -878,8 +1049,7 @@ export function FeedPage({
             <button
               className={`src-chip${isJavdb ? " active" : ""}`}
               onClick={() => pickSource(isJavdb ? sourceId : jdSources[0].id)}
-              role="tab"
-              aria-selected={isJavdb}
+              aria-pressed={isJavdb}
               title="JavDB：最新 / 榜单 / 标签页"
             >
               JavDB
@@ -944,7 +1114,7 @@ export function FeedPage({
 
       {isJavdb ? (
         <div className="cat-wrap">
-          <div className="cat-bar" role="tablist" aria-label="JavDB 分类">
+          <div className="cat-bar" role="group" aria-label="JavDB 分类">
             <button
               className={`cat-chip${!cat && !tag ? " active" : ""}`}
               onClick={() => {
@@ -952,8 +1122,7 @@ export function FeedPage({
                 setTag("");
                 window.scrollTo({ top: 0 });
               }}
-              role="tab"
-              aria-selected={!cat && !tag}
+              aria-pressed={!cat && !tag}
             >
               全部
             </button>
@@ -966,8 +1135,7 @@ export function FeedPage({
                   setTag("");
                   window.scrollTo({ top: 0 });
                 }}
-                role="tab"
-                aria-selected={cat === item.key && !tag}
+                aria-pressed={cat === item.key && !tag}
                 title={`JavDB ${item.label}`}
               >
                 {item.label}
@@ -982,8 +1150,7 @@ export function FeedPage({
                   setTag(tag === item.tag ? "" : item.tag ?? "");
                   window.scrollTo({ top: 0 });
                 }}
-                role="tab"
-                aria-selected={tag === item.tag}
+                aria-pressed={tag === item.tag}
                 title={`标签：${item.tag}`}
               >
                 #{item.tag}
@@ -1003,12 +1170,11 @@ export function FeedPage({
         </div>
       ) : showCats ? (
       <div className="cat-wrap">
-      <div className="cat-bar" role="tablist" aria-label="分类">
+      <div className="cat-bar" role="group" aria-label="分类">
         <button
           className={`cat-chip${cat === "" ? " active" : ""}`}
           onClick={() => chooseCat("")}
-          role="tab"
-          aria-selected={cat === ""}
+          aria-pressed={cat === ""}
         >
           全部{allCount ? <span className="cat-count">{allCount}</span> : null}
         </button>
@@ -1017,8 +1183,7 @@ export function FeedPage({
             key={item.id}
             className={`cat-chip${cat === item.id ? " active" : ""}${item.count ? "" : " blank"}`}
             onClick={() => chooseCat(item.id)}
-            role="tab"
-            aria-selected={cat === item.id}
+            aria-pressed={cat === item.id}
             title={item.id}
           >
             {item.name}
@@ -1047,12 +1212,20 @@ export function FeedPage({
       </div>
       ) : null}
 
+      {pendingNew > 0 ? (
+        <button type="button" className="new-items-banner" onClick={applyPending}>
+          有 {pendingNew} 条新内容 · 回顶查看
+        </button>
+      ) : null}
+
       <div className={`feed${loading ? " loading" : ""}`}>
         {loading && items.length === 0 ? (
           <div className="grid skeleton-grid">
             {Array.from({ length: 12 }).map((_, index) => (
-              <div className="card skeleton" key={index} style={{ gridRowEnd: "span 26" }}>
-                <div className="sk-cover" />
+              <div className="card skeleton" key={index}>
+                <div className="cover">
+                  <div className="sk-cover" />
+                </div>
                 <div className="sk-body">
                   <span className="sk-line" />
                   <span className="sk-line short" />
@@ -1062,9 +1235,14 @@ export function FeedPage({
           </div>
         ) : null}
         {blocks.map((block, index) => (
-          <VirtualBlock key={index}>
+          <VirtualBlock
+            key={block.id}
+            id={block.id}
+            initialHeight={blockHeights.current.get(block.id) ?? 900}
+            onHeight={rememberHeight}
+          >
             <div className={`grid${cols ? ` density-${cols}` : ""}`}>
-              {block.map((item) => (
+              {block.rows.map((item, i) => (
                 <TorrentCard
                   key={item.infohash}
                   item={item}
@@ -1074,9 +1252,9 @@ export function FeedPage({
                   onOpen={(picked) => onOpen(picked, items)}
                   onDownload={onDownload}
                   onCode={setVersions}
-                  onReadUpTo={readUpTo}
                   lang={lang}
                   siteView={isJavdb}
+                  priority={index === 0 && i < 8}
                 />
               ))}
             </div>
@@ -1085,6 +1263,14 @@ export function FeedPage({
         {!loading && items.length === 0 ? (
           <div className="empty-state">
             <p>{cat ? `「${cats.find((item) => item.id === cat)?.label ?? cat}」还没有入库的种子` : "没有匹配的种子"}</p>
+            {chips.length ? (
+              <button className="ghost-btn" onClick={() => applyFilterPatch({
+                sort: "date", seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
+                cover: false, src: 0, cat: "", tag: "", allVer: false, showDl: true, viewed: false,
+              })}>
+                清空筛选
+              </button>
+            ) : null}
             {cat ? (
               <>
                 <p className="muted small">
@@ -1106,8 +1292,16 @@ export function FeedPage({
       {items.length > 0 ? (
         <div className="feed-foot">
           {loadingMore ? <span>正在加载…</span> : null}
+          {moreError && !loadingMore ? (
+            <>
+              <span className="error">加载失败：{moreError}</span>
+              <button className="ghost-btn" onClick={() => void loadMore()}>
+                重试
+              </button>
+            </>
+          ) : null}
           {reachedEnd ? <span>已经到底了 · 共 {total} 条</span> : null}
-          {!reachedEnd && !loadingMore ? (
+          {!reachedEnd && !loadingMore && !moreError ? (
             <button className="ghost-btn" onClick={() => void loadMore()}>
               加载更多
             </button>

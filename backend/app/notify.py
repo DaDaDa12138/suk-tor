@@ -170,16 +170,17 @@ def _watch_list() -> list[str]:
 
 
 def mark_completed(infohash: str) -> None:
-    now = int(time.time())
-    with db.session() as conn:
-        conn.execute(
-            "UPDATE download_log SET status='completed', finished_at=? WHERE infohash=? AND status IN ('added','exists')",
-            (now, infohash),
-        )
-    # 台账里也标完成：首页的「已下载」和时间都读它
+    """单个任务完成：只迁移状态，不累加台账次数（批量走 mark_completed_many）。"""
     from . import repo
 
-    repo.record_code_for(infohash, status="completed", finished_at=now)
+    repo.complete_downloads([infohash])
+
+
+def mark_completed_many(hashes: list[str]) -> int:
+    """批量标记完成；一次事务，返回 download_log 里真正迁移的行数。"""
+    from . import repo
+
+    return repo.complete_downloads(hashes)
 
 
 async def check_completed() -> int:
@@ -193,7 +194,7 @@ async def check_completed() -> int:
     from . import qbit
 
     client = qbit.client_from_settings()
-    fired = 0
+    done: list[tuple[str, str, int]] = []
     try:
         info = await client.info(hashes=hashes)
     except Exception as exc:  # noqa: BLE001
@@ -204,17 +205,32 @@ async def check_completed() -> int:
         await client.close()
 
     by_hash = {(i.get("hash") or "").lower(): i for i in info}
+    progress: list[tuple[str, float]] = []
     for infohash in hashes:
         item = by_hash.get(infohash.lower())
         if not item:
             continue
-        if float(item.get("progress") or 0) < 1:
+        value = float(item.get("progress") or 0)
+        progress.append((infohash, value))
+        if value < 0.999:
             continue
-        mark_completed(infohash)
-        fired += 1
-        DONE_COUNT += 1
-        await notify_done(str(item.get("name") or infohash), infohash, int(item.get("size") or 0))
-    return fired
+        done.append(
+            (infohash, str(item.get("name") or infohash), int(item.get("size") or 0))
+        )
+
+    from . import repo
+
+    if progress:
+        # 进度先落库：任务被 qBittorrent 自动清掉之后，这是唯一的完成证据
+        repo.set_download_progress(progress)
+    if not done:
+        return 0
+    # 先批量落库，再逐条通知：通知失败不影响台账
+    mark_completed_many([infohash for infohash, _, _ in done])
+    DONE_COUNT += len(done)
+    for infohash, name, size in done:
+        await notify_done(name, infohash, size)
+    return len(done)
 
 
 def status() -> dict[str, Any]:

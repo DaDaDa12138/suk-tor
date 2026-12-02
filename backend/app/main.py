@@ -167,8 +167,13 @@ async def _timing_middleware(request, call_next):
     started = observability.now()
     response = await call_next(request)
     elapsed = observability.now() - started
-    observability.record(request.method, request.url.path, response.status_code, elapsed)
+    route = getattr(request.scope.get("route"), "path", "") or ""
+    observability.record(request.method, request.url.path, response.status_code, elapsed, route)
     response.headers["X-Response-Time"] = f"{elapsed * 1000:.0f}ms"
+    # 低风险安全头；CSP 等前端资源确认后再单独加
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
     return response
 
 
@@ -226,13 +231,48 @@ async def ui_config() -> dict[str, Any]:
     }
 
 
+class CachedStaticFiles(StaticFiles):
+    """给静态资源补 Cache-Control：Starlette 只发 etag/last-modified。"""
+
+    def __init__(self, *args, cache_control: str, **kwargs):
+        self.cache_control = cache_control
+        super().__init__(*args, **kwargs)
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers.setdefault("cache-control", self.cache_control)
+        return response
+
+
 config.ensure_dirs()
-app.mount("/covers", StaticFiles(directory=str(config.COVER_DIR)), name="covers")
-app.mount("/gallery", StaticFiles(directory=str(config.GALLERY_DIR)), name="gallery")
+app.mount(
+    "/covers",
+    CachedStaticFiles(
+        directory=str(config.COVER_DIR),
+        cache_control="public, max-age=86400, stale-while-revalidate=604800",
+    ),
+    name="covers",
+)
+app.mount(
+    "/gallery",
+    CachedStaticFiles(
+        directory=str(config.GALLERY_DIR),
+        cache_control="public, max-age=86400, stale-while-revalidate=604800",
+    ),
+    name="gallery",
+)
 
 dist = config.FRONTEND_DIST
 if (dist / "assets").is_dir():
-    app.mount("/assets", StaticFiles(directory=str(dist / "assets")), name="assets")
+    app.mount(
+        "/assets",
+        CachedStaticFiles(
+            directory=str(dist / "assets"),
+            cache_control="public, max-age=31536000, immutable",
+        ),
+        name="assets",
+    )
 
 
 @app.get("/{full_path:path}", include_in_schema=False)

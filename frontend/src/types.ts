@@ -59,6 +59,8 @@ export type Torrent = {
   /** ok / missing（站点没给分）/ error（抓失败） / null（没抓过） */
   rating_status?: string | null;
   trusted: boolean;
+  /** 规则判定的重制/合集标记 */
+  remake?: boolean;
   cover: string | null;
   cover_status: "pending" | "ok" | "missing" | string;
   downloaded: boolean;
@@ -67,10 +69,18 @@ export type Torrent = {
   download_finished_at?: number | null;
   /** 同一番号的其它版本下过（4K 下过，720p 也算） */
   code_downloaded?: boolean;
+  /** 番号台账状态（completed/removed）；qB 清任务后仍靠它显示「同番号下过」 */
+  code_status?: "completed" | "removed" | string | null;
+  /** qB 任务进度 0..1，持久化在 download_log；任务被删后这是唯一完成证据 */
+  download_progress?: number | null;
+  /** 发售日在未来（预发布），列表里单独提示 */
+  upcoming?: boolean;
   viewed?: boolean;
   cover_w?: number | null;
   cover_h?: number | null;
   source_id?: number | null;
+  /** 来源可见范围（source_scope）：all / 具体来源筛选用 */
+  source_scope?: string | null;
 };
 
 export type Category = {

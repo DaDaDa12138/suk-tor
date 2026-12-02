@@ -35,6 +35,7 @@ export function SettingsNav() {
         <button
           key={`${index}-${title}`}
           className={`cat-chip${index === active ? " active" : ""}`}
+          aria-current={index === active ? "true" : undefined}
           onClick={() => els.current[index]?.scrollIntoView({ behavior: "smooth", block: "start" })}
           title={title}
         >

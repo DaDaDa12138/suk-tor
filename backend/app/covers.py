@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import logging
 import os
@@ -175,7 +176,7 @@ def _og_image(page: str, base: str = "") -> str | None:
     return _pick_image(tree, base)
 
 
-def _normalize(raw: bytes) -> tuple[bytes, int, int]:
+def _normalize(raw: bytes) -> tuple[bytes, int, int, str]:
     img = Image.open(io.BytesIO(raw))
     img.load()
     if img.mode in ("RGBA", "LA", "P"):
@@ -188,7 +189,10 @@ def _normalize(raw: bytes) -> tuple[bytes, int, int]:
     img.thumbnail((600, 900), Image.LANCZOS)
     out = io.BytesIO()
     img.save(out, format="WEBP", quality=82, method=4)
-    return out.getvalue(), img.width, img.height
+    data = out.getvalue()
+    # content hash：同一张广告图会被成百上千个番号复用，入库前用它挡掉
+    digest = hashlib.sha1(data).hexdigest()
+    return data, img.width, img.height, digest
 
 
 # 图片站熔断：同一个 host 连续失败到阈值就先拉黑一段时间，
@@ -279,9 +283,31 @@ async def _fetch_candidate(url: str) -> tuple[bytes, str] | None:
     return None
 
 
-async def _best_image(urls: list[str], infohash: str) -> tuple[int, bytes, str] | None:
-    """按实际像素面积挑最大的一张；DMM 的占位图（约 19KB）直接跳过。"""
-    best: tuple[int, bytes, str] | None = None
+_MIN_SIDE = 200
+
+
+def _score(width: int, height: int) -> tuple[int, int]:
+    """选图打分：正片（竖版）优先，其次接近方图，最后才是横版包装图。
+
+    以前直接按像素面积取最大，600×404 的 DMM 包装图面积 242k，
+    必然压过 300×400 的正封（120k），于是列表里全是横版 DVD 封底。
+    """
+    if width < _MIN_SIDE or height < _MIN_SIDE:
+        return (-1, 0)
+    ratio = height / width
+    if ratio >= 1.2:
+        tier = 3
+    elif ratio >= 1.0:
+        tier = 2
+    else:
+        tier = 1
+    return (tier, width * height)
+
+
+async def _best_image(urls: list[str], infohash: str) -> list[tuple[int, int, bytes, str]]:
+    """按「正片优先」排序返回所有候选，交给调用方逐张做广告图判定。"""
+    ranked: list[tuple[int, int, bytes, str]] = []
+    seen: set[str] = set()
     for url in urls:
         try:
             result = await asyncio.wait_for(
@@ -297,16 +323,19 @@ async def _best_image(urls: list[str], infohash: str) -> tuple[int, bytes, str] 
             continue  # DMM 没有这个番号时会给一张 19378 字节的灰图
         try:
             with Image.open(io.BytesIO(raw)) as probe:
-                area = probe.width * probe.height
+                width, height = probe.size
         except Exception:  # noqa: BLE001 - broken image, try next
             continue
-        if area < 8_000:  # 90×90 以下基本是图标/水印
+        tier, area = _score(width, height)
+        if tier < 0:
             continue
-        if best is None or area > best[0]:
-            best = (area, raw, final_url)
-        if area >= 600 * 900:
-            break
-    return best
+        key = hashlib.sha1(raw).hexdigest()
+        if key in seen:
+            continue
+        seen.add(key)
+        ranked.append((tier, area, raw, final_url))
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return ranked
 
 
 
@@ -314,6 +343,8 @@ async def _best_image(urls: list[str], infohash: str) -> tuple[int, bytes, str] 
 def _copy_from_sibling(row: dict[str, Any]) -> bool:
     """把同 payload 兄弟行的封面文件复制过来。成功返回 True。"""
     src = repo.payload_sibling_cover(row.get("payload_key"), row["infohash"])
+    if src and repo.banner_hash(str(src.get("cover_hash") or "")):
+        return False  # 兄弟行自己就是广告图，别复制
     if not src:
         return False
     src_name = str(src.get("cover_path") or "")
@@ -346,10 +377,33 @@ def _copy_from_sibling(row: dict[str, Any]) -> bool:
         status="ok",
         width=int(src.get("cover_w") or 0),
         height=int(src.get("cover_h") or 0),
+        cover_hash=str(src.get("cover_hash") or "") or None,
     )
     return True
 
 
+
+
+async def _accept_image(
+    ranked: list[tuple[int, int, bytes, str]], infohash: str
+) -> tuple[tuple[bytes, int, int, str, str] | None, bool]:
+    """按序逐张规范化；同一张图被 >=5 个番号复用就认定是广告，跳过。
+
+    返回 ``(best, banner_only)``。``banner_only`` 为真表示候选全都因为
+    「多番号同图」被判成广告——这种行应当直接标 none，而不是无限 pending。
+    """
+    tried = 0
+    for _tier, _area, raw, final_url in ranked:
+        tried += 1
+        try:
+            webp, width, height, digest = await asyncio.to_thread(_normalize, raw)
+        except Exception:  # noqa: BLE001 - 坏图换下一张
+            continue
+        if repo.banner_hash(digest):
+            logger.info("skip banner cover for %s: %s", infohash[:12], digest[:12])
+            continue
+        return (webp, width, height, digest, final_url), False
+    return None, bool(ranked) and tried == len(ranked)
 
 
 async def process(infohash: str) -> str:
@@ -367,7 +421,10 @@ async def process(infohash: str) -> str:
         return "ok"
 
     # 1) 番号能对上 DMM 就直接取官方封面：一次请求、不用抓详情页，比描述里的图还准
-    best = await _best_image(dmm_urls(row.get("code")), infohash)
+    best, banners = await _accept_image(await _best_image(dmm_urls(row.get("code")), infohash), infohash)
+    if best is None and banners:
+        repo.set_cover_status(infohash, "none")
+        return "none"
     if best is None:
         # 2) 退回描述里的图（Sukebei 的看图页、Knaben 的截图站都走这条路）
         if row.get("desc_text") is None:
@@ -377,22 +434,21 @@ async def process(infohash: str) -> str:
             # 描述里根本没有图（很多发布者只写文字，详情页也没有图）：标 none，别让它一直 pending
             repo.set_cover_status(infohash, "none")
             return "none"
-        best = await _best_image(candidates[:3], infohash)
+        best, banners = await _accept_image(await _best_image(candidates[:3], infohash), infohash)
+        if best is None and banners:
+            repo.set_cover_status(infohash, "none")
+            return "none"
 
     if best is None:
         return repo.fail_cover(infohash)
 
-    _area, raw, final_url = best
-    try:
-        webp, width, height = await asyncio.to_thread(_normalize, raw)
-    except Exception:  # noqa: BLE001
-        return repo.fail_cover(infohash)
+    webp, width, height, digest, final_url = best
     path = config.COVER_DIR / f"{infohash}.webp"
     path.write_bytes(webp)
     # 只存文件名：data/ 目录整体搬家（备份、Docker 卷）后绝对路径会失效，
     # 之前就是因为存了绝对路径，拷贝一份库到别处清理时删掉了原库的封面。
     repo.set_cover(infohash, url=final_url, path=path.name, status="ok",
-                   width=width, height=height)
+                   width=width, height=height, cover_hash=digest)
     return "ok"
 
 

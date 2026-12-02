@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
+import { PageHeader } from "./PageHeader";
 import { bytes, dateTime, relative } from "../format";
 import type { Rule, RuleHit, RulePreview } from "../types";
 import { Modal, Spinner, useToast } from "../ui";
@@ -164,16 +165,11 @@ export function RulesPage() {
 
   return (
     <div className="page narrow">
-      <section className="panel">
-        <header className="panel-head">
-          <div>
-            <h2>自动下载规则</h2>
-            <p className="muted small">
-              新种子进库后按顺序匹配，命中即发送到 qBittorrent。只作用于新出现的种子，
-              不会把历史条目一次性拉下来。
-            </p>
-          </div>
-          <div className="rule-actions">
+      <PageHeader
+        title="自动下载规则"
+        subtitle="新种子进库后按顺序匹配，命中即发送到 qBittorrent。只作用于新出现的种子，不会把历史条目一次性拉下来。"
+        actions={
+          <>
             <button className="ghost-btn" onClick={() => void scan()}>
               扫描历史
             </button>
@@ -183,9 +179,11 @@ export function RulesPage() {
             >
               新建规则
             </button>
-          </div>
-        </header>
+          </>
+        }
+      />
 
+      <section className="panel rules-panel">
         {rules === null ? <Spinner label="加载规则…" /> : null}
 
         {rules?.length === 0 ? (

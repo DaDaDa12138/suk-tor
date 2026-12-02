@@ -165,11 +165,14 @@ def build_config() -> str:
         f"    interval: {interval}",
         "    path: ./providers/sub.yaml",
         "    proxy: DIRECT",
+        # 这段不能删：mihomo 的 /providers/.../healthcheck 接口依赖它存在，
+        # 删掉后接口直接返回 204 但不测任何节点，Suk 的节点测活会全判死。
+        # 自动周期拉到 24h，实际由 proxy_pool 的 sweep 按需触发。
         "    health-check:",
         "      enable: true",
         "      lazy: true",
         f"      url: {_q(health_url())}",
-        f"      interval: {max(300, sweep_hours() * 3600)}",
+        "      interval: 86400",
     ]
     if node_filter:
         lines.append(f"    filter: {_q(node_filter)}")
@@ -219,7 +222,14 @@ def _spawn() -> bool:
             stdout=out,
             stderr=subprocess.STDOUT,
             cwd=str(CORE_DIR),
-            env={**os.environ, "SAFE_PATHS": ""},
+            env={
+                **os.environ,
+                "SAFE_PATHS": "",
+                # Go 默认 GOGC=100 且用 MADV_FREE 还页，峰值过去后 RSS 也长期挂着。
+                # 384MiB 是软上限（活堆只有几十 MB），配合 madvdontneed 让空闲页立刻归还。
+                "GOMEMLIMIT": "384MiB",
+                "GODEBUG": "madvdontneed=1",
+            },
         )
     except OSError as exc:  # 二进制没有执行权限之类
         _last_exit = f"启动失败：{exc}"
