@@ -71,8 +71,8 @@ scripts/ci.sh
 
 ```bash
 TAG=2026-12-02e PUSH=1 scripts/release.sh 2026-12-02e   # 构建并推送镜像
-scripts/upgrade.sh 2026-12-02e                          # 远端拉取、重建、健康检查、失败回滚
-scripts/rollback.sh                                     # 回到上一个版本
+HOST=root@your-server scripts/upgrade.sh 2026-12-02e     # 远端拉取、重建、健康检查、失败回滚
+HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
 scripts/verify.sh nick404/suk:2026-12-02e               # 本地冒烟
 ```
 

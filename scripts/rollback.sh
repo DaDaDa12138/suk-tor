@@ -2,7 +2,7 @@
 # 回滚到上一次成功升级的 tag（.suk-previous 由 upgrade.sh 写入）。
 # 用法：scripts/rollback.sh
 set -euo pipefail
-HOST=${HOST:-root@203.0.113.10}
+HOST=${HOST:?请设置 HOST=user@server}
 SSH_PORT=${SSH_PORT:-22}
 IMAGE=${IMAGE:-nick404/suk}
 

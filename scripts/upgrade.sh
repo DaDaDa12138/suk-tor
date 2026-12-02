@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 
 IMAGE=${IMAGE:-nick404/suk}
 TAG=${1:-}
-HOST=${HOST:-root@203.0.113.10}
+HOST=${HOST:?请设置 HOST=user@server}
 SSH_PORT=${SSH_PORT:-22}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-90}
 

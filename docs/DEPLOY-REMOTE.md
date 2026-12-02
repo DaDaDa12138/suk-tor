@@ -520,8 +520,8 @@ ssh root@HOST "docker pull nick404/suk@sha256:92eed27d37f7… && \
 scripts/ci.sh
 scripts/release.sh 2026-11-25a          # PUSH=0 只构建不推；PLATFORM=linux/arm64 交叉构建
 
-# 2) 本地：升级远端（默认 HOST=root@203.0.113.10 SSH_PORT=22）
-scripts/upgrade.sh 2026-11-25a
+# 2) 本地：升级远端（HOST 必填，SSH_PORT 默认 22）
+HOST=root@your-server scripts/upgrade.sh 2026-11-25a
 
 # 3) 出问题时回滚到 .suk-previous
 scripts/rollback.sh
