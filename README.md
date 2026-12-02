@@ -3649,3 +3649,18 @@ nyaa 的 `published_at` 是上传时刻，标「发布」；番号站优先取 `
 
 验证：新增 `test_site_view_presents_site_title_and_url_not_nyaa`（本源标题/链接、
 无源视图仍用首见链接、缺 url 时回落搜索页）；pytest 390 passed。
+
+### 7.87 源码仓库与发布同步（2026-12 起）
+
+源码：<https://github.com/DaDaDa12138/suk-tor>（`main`）。
+
+每次发布按同一顺序走，保证「源码 tag / 镜像 tag / GitHub Release」三者对齐：
+
+1. 本地跑 `pytest`、`vitest`、`tsc --noEmit`、`npm run build`；
+2. `git add -A && git commit`，`git push origin main`；
+3. `git tag -a v<版本> -m "<版本>: <一句话>" && git push origin v<版本>`；
+4. `gh release create v<版本> --title "<版本>" --notes "<变更摘要>"`；
+5. `TAG=<版本> PUSH=1 scripts/release.sh <版本>`，再 `scripts/upgrade.sh <版本>`。
+
+镜像 tag 与源码 tag 使用同一个版本号（如 `2026-12-02e` / `v2026-12-02e`），
+回滚时源码与镜像都能定位到同一份代码。
