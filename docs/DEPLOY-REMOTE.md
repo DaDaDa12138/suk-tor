@@ -189,13 +189,13 @@ print('ok')
 ## 7. 运维备注（2026-11 实测）
 
 - **本机 IP 被 fail2ban 封掉时**：`ssh 203.0.113.10` 会直接 `kex_exchange_identification: Connection closed by remote host`
-  （TCP 能连上，但握手前就被断开）。此时可走跳板机 `uhi`（`~/.ssh/config` 里已配）：
+  （TCP 能连上，但握手前就被断开）。此时走跳板机（`~/.ssh/config` 里配好 `jump`）：
 
   ```bash
-  ssh -J jump "sshpass -p '<密码>' ssh -p 22 root@203.0.113.10 'cd /opt/suk && docker compose up -d --force-recreate'"
+  ssh -J jump root@203.0.113.10 'cd /opt/suk && docker compose up -d --force-recreate'
   ```
 
-  跳板机上没有 sshpass 时先 `apt-get install -y sshpass`。等封禁过期（或让用户在面板里解封）再直连。
+  或者等封禁过期、在面板里解封后再直连。
 
 - **`docker compose pull` 可能拿到旧 manifest**：远端拉 `latest` 时曾一直返回上一个 digest（Docker Hub 侧缓存/镜像源所致），
   表现为「pull 成功但前端 bundle 没变」。可靠的写法是**推一个日期 tag 并显式拉它**：

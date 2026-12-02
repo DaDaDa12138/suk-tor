@@ -12,8 +12,8 @@ services:
       # qBittorrent 若跑在宿主机上，容器里用 host.docker.internal（Linux 需下面 extra_hosts）
       SUK_DATA_DIR: /data
       TZ: Asia/Shanghai
-      # 本机只做开发/测试：不跑 RSS 轮询、封面、翻译等后台循环，避免和远端生产重复抓取
-      SUK_WORKERS: "0"
+      # 1 = 跑 RSS 轮询、封面、翻译等后台循环；本地只做前端调试时设 0
+      SUK_WORKERS: "${SUK_WORKERS:-1}"
     volumes:
       - ./data:/data
     extra_hosts:
