@@ -121,7 +121,7 @@ def upsert_items(
             code, code_key = parse_code(item["title"]) or (None, None)
             thash = title_hash(item["title"])
             exists = conn.execute(
-                "SELECT 1 FROM torrents WHERE infohash=?", (item["infohash"],)
+                "SELECT title FROM torrents WHERE infohash=?", (item["infohash"],)
             ).fetchone()
             if not exists:
                 new_hashes.append(item["infohash"])
@@ -155,8 +155,12 @@ def upsert_items(
                     ),
                 )
             else:
+                # title 单独更新：FTS5 的 AFTER UPDATE OF title 触发器只要 SET 里
+                # 提到 title 就会删/插一遍 trigram 索引。抓取每轮都会更新 seeders，
+                # 但标题几乎不变；把 title 拆出去后，常态轮询不再重写 FTS。
+                same_title = (exists["title"] or "") == (item["title"] or "")
                 conn.execute(
-                    """UPDATE torrents SET title=?, seeders=?, leechers=?, completed=?, last_seen=?,
+                    """UPDATE torrents SET seeders=?, leechers=?, completed=?, last_seen=?,
                            code=COALESCE(?, code), code_key=COALESCE(?, code_key),
                            desc_text=COALESCE(desc_text, ?),
                            tags=COALESCE(?, tags), maker=COALESCE(?, maker),
@@ -168,27 +172,23 @@ def upsert_items(
                            site_rank=COALESCE(?, site_rank),
                            site_rank_at=CASE WHEN ? IS NULL THEN site_rank_at ELSE ? END,
                            source_id=COALESCE(source_id, ?),
-                           title_zh=CASE WHEN COALESCE(title_src_hash,'')=? THEN title_zh ELSE NULL END,
-                           title_zh_status=CASE WHEN COALESCE(title_src_hash,'')=?
-                               THEN COALESCE(title_zh_status,'pending') ELSE 'pending' END,
-                           title_zh_attempts=CASE WHEN COALESCE(title_src_hash,'')=?
-                               THEN COALESCE(title_zh_attempts,0) ELSE 0 END,
-                           title_src_hash=?,
+                           title_src_hash=COALESCE(title_src_hash, ?),
+                           title_zh_status=COALESCE(title_zh_status, 'pending'),
+                           title_zh_attempts=COALESCE(title_zh_attempts, 0),
                            source_scope=COALESCE(?, source_scope),
                            payload_key=COALESCE(?, payload_key),
                            primary_key=COALESCE(?, primary_key),
                            sort_added=COALESCE(?, sort_added)
                        WHERE infohash=?""",
                     (
-                        item["title"], item.get("seeders", 0), item.get("leechers", 0),
+                        item.get("seeders", 0), item.get("leechers", 0),
                         item.get("completed", 0), now, code, code_key,
                         item.get("desc_text"), _tag_blob(item.get("tags")), item.get("maker"),
                         _samples_blob(item.get("samples")),
                         source_id, item.get("category_id"),
                         source_id, item.get("category_name"),
                         item.get("site_rank"), item.get("site_rank"), item.get("site_rank_at") or now,
-                        source_id,
-                        thash, thash, thash, thash,
+                        source_id, thash,
                         (item.get("category_id") or "")
                         if (item.get("category_id") or "") in ("ranking", "censored", "uncensored",
                                                               "western", "fc2", "anime")
@@ -199,6 +199,13 @@ def upsert_items(
                         item["infohash"],
                     ),
                 )
+                if not same_title:
+                    conn.execute(
+                        """UPDATE torrents SET title=?, title_src_hash=?,
+                               title_zh=NULL, title_zh_status='pending', title_zh_attempts=0
+                           WHERE infohash=?""",
+                        (item["title"], thash, item["infohash"]),
+                    )
         # 折叠物化：本批涉及的番号重算「留哪一条」。全表重算 150ms，
         # 这里只碰本批的几十个 key，毫秒级，入库后首页立刻正确。
         _refresh_primary(
@@ -213,7 +220,9 @@ def upsert_items(
                    VALUES (?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
-                     url   = COALESCE(excluded.url, source_items.url)""",
+                     url   = COALESCE(excluded.url, source_items.url)
+                   WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
+                      OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')""",
                 [
                     (source_id, item["infohash"], now, item.get("title"), item.get("view_url"))
                     for item in items
@@ -327,6 +336,21 @@ def list_torrents(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]
         )
     return rows, total
 
+
+
+def source_item_count(source_id: int) -> int:
+    """某个源在 source_items 里有多少条（补历史时的进度基准）。
+
+    这里刻意不用 list_torrents：补历史只需要「这个源已经抓了多少条」，
+    而 list_torrents 要折叠版本、再算下载过滤，23k 行时一次 30–90ms，
+    在抓取刚写完的冷缓存上会飙到 500ms，慢查询告警就是它自己打出来的。
+    """
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM source_items WHERE source_id = ?",
+            (source_id,),
+        ).fetchone()
+    return int(row["c"] if row else 0)
 
 
 def source_counts() -> dict[int, int]:
@@ -1123,13 +1147,42 @@ def clear_cover_files(hashes: Iterable[str]) -> int:
     return total
 
 
-def set_peers(infohash: str, *, seeders: int, leechers: int, completed: int = 0) -> None:
-    """回填 tracker scrape 得到的做种/下载人数（番号站入库时这两列是 0）。"""
+def set_peers_many(items: Iterable[tuple[str, int, int, int]]) -> int:
+    """批量回填 tracker 抓到的做种/下载人数。
+
+    seeders 决定同番号里显示哪一条，所以写完必须重算受影响番号的 primary；
+    逐条调用时这里是全表最热的写路径之一（peers 一轮 800 条），因此批量
+    executemany + 一次 `_refresh_primary`，不要退回逐条 UPDATE。
+    """
+    rows = [
+        (max(0, int(seeders)), max(0, int(leechers)), max(0, int(completed)),
+         int(time.time()), str(infohash))
+        for infohash, seeders, leechers, completed in items
+        if infohash
+    ]
+    if not rows:
+        return 0
+    hashes = [row[-1] for row in rows]
     with db.session() as conn:
-        conn.execute(
+        conn.executemany(
             "UPDATE torrents SET seeders = ?, leechers = ?, completed = MAX(COALESCE(completed, 0), ?), peers_at = ? WHERE infohash = ?",
-            (max(0, seeders), max(0, leechers), max(0, completed), int(time.time()), infohash),
+            rows,
         )
+        marks = ",".join("?" * len(hashes))
+        keys = [
+            r["primary_key"]
+            for r in conn.execute(
+                f"SELECT DISTINCT COALESCE(primary_key, 'h:' || infohash) AS primary_key FROM torrents WHERE infohash IN ({marks})",
+                hashes,
+            )
+        ]
+        _refresh_primary(conn, keys)
+    return len(rows)
+
+
+def set_peers(infohash: str, *, seeders: int, leechers: int, completed: int = 0) -> None:
+    """回填单个种子的做种/下载人数（小批量调用；批量走 set_peers_many）。"""
+    set_peers_many([(infohash, seeders, leechers, completed)])
 
 
 def apply_source_scope(scope: str, label: str, source_id: int) -> int:

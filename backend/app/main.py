@@ -85,6 +85,12 @@ async def lifespan(app: FastAPI):
     config.ensure_dirs()
     setup_logging()
     db.init_db()
+    # 启动时全表校一次 is_primary：正常写路径已经增量维护，这一步只兜住
+    # 历史遗留/异常退出造成的个别漂移，不放在每分钟的抓取轮询里。
+    try:
+        db.rebuild_primary()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("startup rebuild_primary failed: %s", exc)
     auth.ensure_defaults()
     sources.seed_default()
     gallery.reset_pending()
@@ -218,7 +224,8 @@ async def health(probe_qbit: bool = False) -> dict[str, Any]:
 @app.get("/api/metrics", include_in_schema=False)
 async def prometheus_metrics():
     """Prometheus 文本格式，给 scrape 用（受访问口令保护，可用 ?token=）。"""
-    return PlainTextResponse(metrics.render())
+    body = await asyncio.to_thread(metrics.render)
+    return PlainTextResponse(body)
 
 
 @app.get("/api/config")

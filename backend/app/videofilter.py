@@ -174,21 +174,24 @@ async def tick() -> int:
     RUNS += 1
     hashes = pending()
     if not hashes:
+        LAST_ERROR = None
         return 0
     limit = ad_bytes()
 
     client = qbit.client_from_settings()
     touched = 0
+    last_error: str | None = None
     try:
         for infohash in hashes:
             try:
                 result = await apply_video_filter(client, infohash, ad_max_bytes=limit)
             except Exception as exc:  # noqa: BLE001
-                LAST_ERROR = str(exc)[:200]
                 if "404" in str(exc):
-                    # 任务已经从 qBittorrent 里删掉了。标记为已处理，否则每次重启都会再撞一次 404
+                    # 任务已经从 qBittorrent 里删掉了。标记为已处理，否则每次重启都会再撞一次 404。
+                    # 这是正常竞态，不该写进健康页的错误字段里长期显示。
                     mark_filtered(infohash, "gone")
                     continue
+                last_error = str(exc)[:200]
                 # 连续失败就不停重试同一个任务了，等下次刷新再加回来
                 FAILED.add(infohash)
                 logger.warning("video filter %s failed: %s", infohash[:8], exc)
@@ -202,6 +205,7 @@ async def tick() -> int:
             DONE += 1
     finally:
         await client.close()
+    LAST_ERROR = last_error
     return touched
 
 

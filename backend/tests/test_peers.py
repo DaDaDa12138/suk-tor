@@ -44,13 +44,15 @@ def test_refresh_once_writes_peers(monkeypatch):
     monkeypatch.setattr(peers, "scrape", fake_scrape)
     monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
     written = {}
-    monkeypatch.setattr(
-        peers.repo,
-        "set_peers",
-        lambda infohash, *, seeders, leechers, completed=0: written.update(
-            {"infohash": infohash, "seeders": seeders, "leechers": leechers, "completed": completed}
-        ),
-    )
+
+    def fake_set_many(items):
+        rows = list(items)
+        written.update(
+            {"infohash": rows[0][0], "seeders": rows[0][1], "leechers": rows[0][2], "completed": rows[0][3]}
+        )
+        return len(rows)
+
+    monkeypatch.setattr(peers.repo, "set_peers_many", fake_set_many)
     assert asyncio.run(peers.refresh_once()) == 1
     assert written == {"infohash": "bb" * 20, "seeders": 12, "leechers": 5, "completed": 99}
 
@@ -97,10 +99,11 @@ def test_sync_qbit_writes_swarm_numbers(monkeypatch):
             ]
 
     monkeypatch.setattr("app.qbit.client_from_settings", lambda: FakeClient())
-    monkeypatch.setattr(
-        peers.repo,
-        "set_peers",
-        lambda infohash, *, seeders, leechers, completed=0: written.append((infohash, seeders, leechers)),
-    )
+    def fake_set_many(items):
+        rows = list(items)
+        written.extend((row[0], row[1], row[2]) for row in rows)
+        return len(rows)
+
+    monkeypatch.setattr(peers.repo, "set_peers_many", fake_set_many)
     assert asyncio.run(peers.sync_qbit()) == 1
     assert written == [("ee" * 20, 21, 4)]

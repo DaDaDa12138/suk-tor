@@ -3676,3 +3676,73 @@ nyaa 的 `published_at` 是上传时刻，标「发布」；番号站优先取 `
 **FeedPage 1143 → 581 行。** 43 个 `useState` 里，筛选条件归 `useFeedFilters`（防抖、URL/localStorage 回写、popstate 还原），列表分页归 `useFeedPagination`（游标、序号作废旧请求、静默合并只插新、筛选签名变化清空回顶）。`FeedToolbar` 拿走整块工具栏与筛选面板。回调通过 ref 保持稳定，避免父组件内联箭头函数让首屏 effect 反复触发。
 
 **测试从「能跑」到「能改」。** vitest 加 jsdom + Testing Library，新增 `useFeedFilters` 4 个、`useFeedPagination` 4 个、`FeedPage` 2 个（首屏参数、筛选面板勾选后重新请求），共 45 个。GitHub Actions 两个 workflow：`ci.yml` 跑 pytest/vitest/tsc/build，`release.yml` 在 `v*` tag 上构建并推送镜像。
+
+### 7.88 全盘审查：五个真实运行 bug 与两条写放大路径（2026-12-03b）
+
+生产日志里只有三类高频告警，但顺着它们查下去，实际有五个独立的运行 bug：
+
+1. `maintenance.py` 用了 `mem.trim` 却没导入 `mem`，每 6 小时抛一次
+   `name 'mem' is not defined`；维护本身在异常前已执行，所以数据没坏，但
+   健康页永远看不到 trim 的效果。
+2. `sites_javdb.py` 的异常分支调用 `logger`，模块却从没定义 logger。只有在
+   「位次回写失败」或「评分保存失败」时才触发，平时不显形。
+3. `gallery.worker_loop` 的异常处理给 `FAILED`/`LAST_ERROR` 赋值却没写
+   `global`，图集失败时会变成 `UnboundLocalError`，真正的失败原因被吞掉。
+4. `videofilter` 把 qBittorrent 的 404（任务已被自动清理，正常竞态）写进
+   `LAST_ERROR` 后从不清理，健康页因此长期显示一条早已不存在的错误。
+5. 曾怀疑 `Dockerfile` 用 `--no-deps` 装 ddddocr 导致生产 OCR 不可用；实测
+   `javdb_auth._model()` 塞的空 `cv2` 模块足以跑 `classification()`（`ocr_ready`
+   为 false 只表示模型还没懒加载），因此不加 OpenCV，保持镜像体积不变。
+
+两条写放大：
+
+- `set_peers` 每轮把 800 条种子的 seeders 逐条 UPDATE，却不重算
+  `is_primary`；同番号代表行因此可能不是做种最多的那条（生产实测 2 行漂移）。
+  新增 `set_peers_many`：一批 `executemany`，再用 `primary_key` 索引重算
+  受影响番号；`sync_qbit` 也改走批量。
+- `feed` 每轮结束后全表重算 `is_primary`：22k 行时先写 0 再写回，约 500ms
+  写事务，恰好卡住同时进来的首页只读查询（日志里 500–700ms 的慢查询）。
+  改成临时表选赢家、只更新状态变化的行，并且不再每轮跑；启动时校准一次，
+  写入路径继续增量维护。
+
+审查还补了两处前端行为：筛选面板现在支持 Escape 关闭（此前只能点遮罩，
+键盘用户会被透明遮罩挡住卡片）；只有一页结果时 `loadFirst` 直接置 `done`，
+不再等触底后多请求一次 page=2。
+
+验证：pytest 399 passed；vitest 45；`tsc --noEmit` 干净；build 成功；
+本地 Playwright 1400/390 无
+pageerror、无横向溢出，滚动 96 条无重复，切换排序后回到第一页 48 条。
+
+### 7.89 慢查询的最后一层：补历史在数「列表」，而不是数「条目」（2026-12-03d）
+
+7.88 去掉了每轮全表 `rebuild_primary`，但生产仍每 10 分钟出现一次
+`slow query list_torrents 489–544 ms (q='' sort=date page=1 limit=1)`，
+时间点紧跟在 feed 日志之后。
+
+`SUK_SQL_TRACE=1` 把一次默认查询拆开：count 84ms、rows 0.8ms——`limit=1`
+只省了取行，省不掉 count。继续追调用方，`feed.backfill()` 里的 `total()`
+才是元凶：
+
+```python
+_rows, count = repo.list_torrents(page=1, limit=1, source_id=...)
+```
+
+补历史只需要知道「这个源已经抓了多少条」，却走了一遍带版本折叠、下载过滤、
+`source_items` JOIN 的列表查询。抓取刚写完，页缓存是冷的，30–90ms 就放大到
+500ms，慢查询告警是 feed 自己打出来的，不是用户请求被写锁挡住。
+
+修复：
+
+- 新增 `repo.source_item_count(source_id)`：`SELECT COUNT(*) FROM source_items
+  WHERE source_id=?`，走 `(source_id, infohash)` 主键，0.1ms 量级；
+- `feed.backfill()` 改用它，补历史进度按「源条目数」算，不再碰列表查询；
+- `repo_list` 的默认 count 增加 `fast` 分支：没有行级条件时
+  `COUNT(*) ... AND is_primary=1`，利用「每个番号恰好一行主行」，不再
+  `GROUP BY` 扫全表；`hide_downloaded` 补进 `row_level`，避免行级过滤被误判；
+- `upsert_items` 把标题更新从每轮字段 UPDATE 里拆出来：只有标题真的变了才写
+  `title`，避免 `torrents_fts_au` 每轮重建 trigram；`source_items` 的 UPSERT
+  也跳过 title/url 没变化的行。
+
+本地 22k 副本：`upsert_items` 144 行从 18–25ms 降到稳定 10ms；
+`list_torrents(limit=1)` 的 count 从 84ms 降到 30ms（默认过滤仍要按番号挡
+已下载），补历史那条查询降到 0.1ms。pytest 400 passed。

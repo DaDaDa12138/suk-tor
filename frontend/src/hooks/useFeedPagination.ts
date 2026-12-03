@@ -78,6 +78,8 @@ export function useFeedPagination({
         setTotal(result.total);
         setPages(result.pages);
         setLoaded(1);
+        // 只有一页时不要等触底再拿 page=2 才发现没有下一页
+        setDone(!result.next_cursor);
         setError("");
         statsRef.current(result.total);
       } catch (err) {

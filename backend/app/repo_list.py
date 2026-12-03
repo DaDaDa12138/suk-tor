@@ -306,7 +306,7 @@ def list_torrents(
         or tag or maker or min_rating or max_rating or unrated
         or lang or days or min_year or filter_id
         or source_id or code_source_id
-        or (cover and cover != "any") or hide_viewed
+        or (cover and cover != "any") or hide_viewed or hide_downloaded
     )
     fast = not all_versions and not row_level
     rn_col = ""
@@ -338,6 +338,14 @@ def list_torrents(
         if all_versions:
             total = conn.execute(
                 f"SELECT COUNT(*) AS c FROM ({src}) x", join_params + params
+            ).fetchone()["c"]
+        elif fast:
+            # 默认首页没有行级条件（下载过滤是按番号整条挡的），而 is_primary
+            # 保证每个番号恰好一行：直接数主行即可；GROUP BY 版要扫全表建临时
+            # 分组，23k 行约 30–90ms，抓取写入期间会被放大到 500ms。
+            total = conn.execute(
+                f"SELECT COUNT(*) AS c FROM torrents t{join}{clause} AND t.is_primary = 1",
+                join_params + params,
             ).fetchone()["c"]
         else:
             # 折叠模式下总数 = 过滤后的番号数（没有番号的按 infohash 各算一条），

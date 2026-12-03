@@ -118,7 +118,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
     # 「折叠成一张卡」的物化：同番号只留做种最多的一条，其余留给详情弹窗的「版本」。
     # 原来靠窗口函数在查询期算，13907 行每次翻页都要整体排序 → 首屏 1 秒。
-    # 改成写入期维护（feed 每轮刷新后 rebuild_primary），查询直接 is_primary=1。
+    # 改成写入期维护（upsert / set_peers_many 增量重算），查询直接 is_primary=1。
     if "is_primary" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 1")
     if "primary_key" not in cols:
@@ -127,6 +127,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # 表达式没法走索引，改成真实列，由 upsert / touch_site_ranks 维护。
     if "sort_added" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN sort_added INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_primary_key ON torrents(primary_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_primary ON torrents(is_primary, published_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_primary_seen ON torrents(is_primary, first_seen DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_added ON torrents(sort_added DESC)")
@@ -471,22 +472,36 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def _rebuild_primary(conn) -> int:
-    """重算「每个番号留哪一条」。返回被标记为主行的条数。
+    """重算「每个番号留哪一条」。返回代表行的条数。
 
-    seeders 每轮刷新都会变，代表行会漂移，所以 feed 每轮结束都要跑一次；
-    全表 UPDATE 在 1.4 万行上约 150ms，放在后台循环里不挡请求。
+    原实现先 `UPDATE ... SET is_primary = 0` 全表写一遍，再写回代表行；
+    22k 行时一次约 500ms，且写锁会卡住同时在跑的只读请求（慢查询 500–700ms）。
+    现在先把赢家放进临时表，只更新「状态真的变了」的少数行：读仍然全表，
+    但不再重写 22k 个页面，写锁时间从数百毫秒降到个位数毫秒。
     """
-    conn.execute("UPDATE torrents SET is_primary = 0")
-    cur = conn.execute(
-        """UPDATE torrents SET is_primary = 1 WHERE rowid IN (
-               SELECT rowid FROM (
-                   SELECT rowid, ROW_NUMBER() OVER (
-                       PARTITION BY COALESCE(primary_key, 'h:' || infohash)
-                       ORDER BY seeders DESC, size_bytes DESC, rowid) AS rn
-                     FROM torrents)
-                WHERE rn = 1)"""
+    conn.execute("DROP TABLE IF EXISTS temp._primary_winners")
+    conn.execute("CREATE TEMP TABLE _primary_winners(rowid INTEGER PRIMARY KEY)")
+    conn.execute(
+        """INSERT INTO _primary_winners
+           SELECT rowid FROM (
+               SELECT rowid, ROW_NUMBER() OVER (
+                   PARTITION BY COALESCE(primary_key, 'h:' || infohash)
+                   ORDER BY seeders DESC, size_bytes DESC, rowid) AS rn
+                 FROM torrents)
+            WHERE rn = 1"""
     )
-    return cur.rowcount
+    winners = conn.execute("SELECT COUNT(*) AS c FROM _primary_winners").fetchone()["c"]
+    conn.execute(
+        """UPDATE torrents SET is_primary = 1
+            WHERE is_primary <> 1
+              AND rowid IN (SELECT rowid FROM _primary_winners)"""
+    )
+    conn.execute(
+        """UPDATE torrents SET is_primary = 0
+            WHERE is_primary <> 0
+              AND rowid NOT IN (SELECT rowid FROM _primary_winners)"""
+    )
+    return winners
 
 
 def rebuild_primary() -> int:

@@ -127,6 +127,7 @@ def test_backfill_fills_until_target(monkeypatch):
     db.init_db()
     with db.session() as conn:
         conn.execute("DELETE FROM torrents")
+        conn.execute("DELETE FROM source_items")
     settings_store.set_many({"feed.max_items": "5"})
 
     calls: list[str] = []
@@ -136,6 +137,11 @@ def test_backfill_fills_until_target(monkeypatch):
         return LISTING_HTML.encode(), "text/html", url
 
     monkeypatch.setattr(feed.net, "get", fake_get)
+    monkeypatch.setattr(
+        repo,
+        "list_torrents",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("backfill 不该走列表查询")),
+    )
     source = {"id": 1, "name": "Real Life - Videos", "url": "https://sukebei.nyaa.si/?page=rss&c=2_2&f=2"}
     result = asyncio.run(feed.backfill(source))
 

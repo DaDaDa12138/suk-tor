@@ -189,3 +189,24 @@ def test_duplicates_endpoint(clean) -> None:
     body = resp.json()
     assert body["summary"]["codes"] == 1
     assert body["items"][0]["payloads"] == 1
+
+
+def test_upsert_keeps_translation_when_title_unchanged(clean) -> None:
+    title = "SSIS-858 隔壁的漂亮女孩 1080p"
+    item = _item("2" * 40, title, size=5 * GB, seeders=10)
+    repo.upsert_items([item])
+    repo.set_translation(item["infohash"], "SSIS-858 隔壁的漂亮女孩", status="ok",
+                         src_hash=repo.title_hash(title))
+
+    # 抓取每轮都会改 seeders；标题没变时不能把译文和 FTS 索引重写一遍
+    repo.upsert_items([{**item, "seeders": 20}])
+    row = repo.get(item["infohash"])
+    assert row["seeders"] == 20
+    assert row["title_zh"] == "SSIS-858 隔壁的漂亮女孩"
+    assert row["title_zh_status"] == "ok"
+
+    # 标题真的变了才重置翻译，等下一轮重新翻
+    repo.upsert_items([{**item, "title": title + " 修复版", "seeders": 21}])
+    row = repo.get(item["infohash"])
+    assert row["title_zh"] is None
+    assert row["title_zh_status"] == "pending"

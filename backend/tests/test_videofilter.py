@@ -268,3 +268,25 @@ def test_vanished_torrent_stops_retrying(monkeypatch):
 
     asyncio.run(videofilter.tick())
     assert marked == [("deadbeef", "gone")]
+
+
+@pytest.mark.asyncio
+async def test_tick_clears_stale_error_when_404_is_normal(monkeypatch):
+    class Client:
+        async def close(self):
+            return None
+
+    marked = []
+    monkeypatch.setattr(videofilter, "pending", lambda limit=20: ["a" * 40])
+    monkeypatch.setattr(videofilter, "ad_bytes", lambda: 0)
+    monkeypatch.setattr(videofilter.qbit, "client_from_settings", lambda: Client())
+    monkeypatch.setattr(videofilter, "mark_filtered", lambda h, detail="": marked.append((h, detail)))
+
+    async def gone(_client, _hash, *, ad_max_bytes=0):
+        raise RuntimeError("qBittorrent GET /api/v2/torrents/files -> 404: Not Found")
+
+    monkeypatch.setattr(videofilter, "apply_video_filter", gone)
+    videofilter.LAST_ERROR = "old error"
+    assert await videofilter.tick() == 0
+    assert marked == [("a" * 40, "gone")]
+    assert videofilter.LAST_ERROR is None

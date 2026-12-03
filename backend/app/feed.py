@@ -236,8 +236,7 @@ async def backfill(source: dict[str, Any], target: int | None = None) -> dict[st
         return {"ok": True, "skipped": "no category", "pages": 0, "new": 0}
 
     def total() -> int:
-        _rows, count = repo.list_torrents(page=1, limit=1, source_id=source.get("id") or 0)
-        return int(count)
+        return repo.source_item_count(int(source.get("id") or 0))
 
     current = total()
     if current >= target:
@@ -525,12 +524,9 @@ async def refresh_all() -> dict[str, Any]:
                 await rules.apply_new(new_hashes)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("auto-download rules failed: %s", exc)
-        # 折叠物化：seeders 每轮刷新都会变，「同番号留哪一条」会漂移，这里重算一次。
-        # 1.4 万行约 150ms，十分钟一轮，不挡请求路径（首页只读 is_primary）。
-        try:
-            await asyncio.to_thread(repo.rebuild_primary)
-        except Exception as exc:  # noqa: BLE001 - 重算失败不能影响轮询
-            logger.warning("rebuild_primary failed: %s", exc)
+        # 折叠物化的 is_primary 由写入路径维护：upsert_items 和 set_peers_many
+        # 都会重算受影响的番号。这里不再每轮全表重算——22k 行时那是一次
+        # 200–500ms 的写事务，恰好卡住同时进来的首页只读查询（慢查询告警的根因）。
         # 窗口排序会临时占几十 MB，跑完把空闲堆还给内核（不影响 SQLite 自己的页缓存）
         await asyncio.to_thread(mem.trim)
         return {"ok": all(r["ok"] for r in results) if results else False,

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import logging
 import re
 import time
 from typing import Any
@@ -21,6 +22,8 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from . import config, net, repo
 from .sites_util import hex_from_btih as _hex_from_btih, to_int as _int
+
+logger = logging.getLogger(__name__)
 
 
 

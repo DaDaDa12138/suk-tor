@@ -93,6 +93,7 @@ data/                 运行数据（不入库）
 
 ## 文档
 
+- [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
 - API 文档：启动后访问 `/api/docs`。

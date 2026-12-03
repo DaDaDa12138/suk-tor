@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useEffect, type RefObject } from "react";
 import { bytes } from "../format";
 import { feedShareUrl } from "../urlState";
 import { useToast } from "../ui";
@@ -73,6 +73,18 @@ export function FeedToolbar(props: FeedToolbarProps) {
     filterOptions, fetching, onPickSource, onAddJdPreset, onChooseCat,
     onPickFilter, onFetchCategory, onRefreshFeed,
   } = props;
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setFiltersOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [filtersOpen, setFiltersOpen]);
+
   const {
     query, setQuery, sort, setSort, minSeeders, setMinSeeders, coverOnly, setCoverOnly,
     showDownloaded, setShowDownloaded, allVersions, setAllVersions, minYear, setMinYear,

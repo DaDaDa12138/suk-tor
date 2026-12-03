@@ -171,6 +171,7 @@ async def process(infohash: str, *, force: bool = False) -> str:
             try:
                 return index, await _fetch_image(url, delay)
             except Exception as exc:  # noqa: BLE001 - 单张失败不影响其它
+                global LAST_ERROR
                 LAST_ERROR = str(exc)[:200]
                 logger.debug("gallery %s: %s failed: %s", infohash[:8], index, exc)
                 return index, None
@@ -222,6 +223,7 @@ def enqueue_many(hashes: Iterable[str]) -> None:
 
 
 async def worker_loop() -> None:
+    global LAST_ERROR, FAILED
     while True:
         try:
             infohash = await asyncio.wait_for(queue.get(), timeout=5.0)

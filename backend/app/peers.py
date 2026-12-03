@@ -153,19 +153,14 @@ async def sync_qbit() -> int:
     except Exception as exc:  # noqa: BLE001
         logger.debug("peers: qbittorrent 不可用，跳过 (%s)", exc)
         return 0
-    updated = 0
+    items: list[tuple[str, int, int, int]] = []
     for row in rows:
         complete = int(row.get("num_complete") or 0)
         incomplete = int(row.get("num_incomplete") or 0)
         if complete <= 0 and incomplete <= 0:
             continue
-        repo.set_peers(
-            str(row.get("hash") or ""),
-            seeders=complete,
-            leechers=incomplete,
-        )
-        updated += 1
-    return updated
+        items.append((str(row.get("hash") or ""), complete, incomplete, 0))
+    return repo.set_peers_many(items)
 
 
 async def refresh_once(limit: int = 800) -> int:
@@ -175,20 +170,16 @@ async def refresh_once(limit: int = 800) -> int:
     for start in range(0, len(hashes), BATCH):
         chunk = hashes[start : start + BATCH]
         stats = await scrape(chunk)
-        for infohash, stat in stats.items():
-            repo.set_peers(
-                infohash,
-                seeders=stat["seeders"],
-                leechers=stat["leechers"],
-                completed=stat["completed"],
-            )
-            updated += 1
+        updated += repo.set_peers_many(
+            (infohash, stat["seeders"], stat["leechers"], stat["completed"])
+            for infohash, stat in stats.items()
+        )
         await asyncio.sleep(1.0)
     try:
         updated += await sync_qbit()
     except Exception as exc:  # noqa: BLE001
         logger.debug("peers: sync_qbit failed: %s", exc)
-    LAST_RUN = asyncio.get_event_loop().time()
+    LAST_RUN = time.time()
     UPDATED += updated
     ERROR = None
     if updated:

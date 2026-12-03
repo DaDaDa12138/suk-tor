@@ -124,3 +124,17 @@ def test_known_hashes_returns_only_existing():
     hash_ = str(SEED[0]["infohash"])
     assert repo.known_hashes([hash_, H3]) == {hash_}
     assert repo.known_hashes([]) == set()
+
+
+def test_set_peers_many_recomputes_primary_immediately():
+    low, high = "1" * 40, "2" * 40
+    repo.upsert_items([
+        {"infohash": low, "title": "ABC-001 low", "view_url": f"https://x/{low}",
+         "magnet": "", "size_bytes": 100, "seeders": 1, "published_at": 1000},
+        {"infohash": high, "title": "ABC-001 high", "view_url": f"https://x/{high}",
+         "magnet": "", "size_bytes": 100, "seeders": 2, "published_at": 1000},
+    ])
+    assert repo.get(high)["is_primary"] == 1
+    repo.set_peers_many([(low, 999, 0, 0)])
+    assert repo.get(low)["is_primary"] == 1
+    assert repo.get(high)["is_primary"] == 0

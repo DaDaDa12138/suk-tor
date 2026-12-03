@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import pytest
 
 from app import health, mem, metrics
 from app.main import app
@@ -38,3 +39,20 @@ def test_health_endpoint_is_public_and_has_process() -> None:
     response = asyncio.run(run())
     assert response.status_code == 200
     assert response.json()["process"]["rss_mb"] > 0
+
+
+@pytest.mark.asyncio
+async def test_maintenance_loop_trims_without_name_error(monkeypatch):
+    from app import maintenance
+
+    called = []
+    monkeypatch.setattr(maintenance.mem, "trim", lambda: called.append(1))
+    monkeypatch.setattr(maintenance.settings_store, "get", lambda key: 0)
+
+    async def stop(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(maintenance.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await maintenance.daily_loop()
+    assert called == [1]

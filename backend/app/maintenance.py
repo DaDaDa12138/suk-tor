@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import backup, config, db, repo, settings_store
+from . import backup, config, db, mem, repo, settings_store
 
 logger = logging.getLogger(__name__)
 

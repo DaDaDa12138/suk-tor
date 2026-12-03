@@ -5,6 +5,7 @@ selectolax==1.0.2
 pillow==13.0.0
 cryptography==50.0.2
 # JavDB 登录要过 5 位字母的图形验证码：ddddocr 的 onnx 模型 + onnxruntime
-# ddddocr 本体在 Dockerfile 里用 --no-deps 装（它声明的 opencv 我们根本用不到，省 70MB）
+# ddddocr 本体在 Dockerfile 里用 --no-deps 装（classification 路径不用 cv2，
+# javdb_auth._model() 会塞一个空 cv2 模块，省 70MB）
 onnxruntime==1.31.1
 numpy==2.5.4
