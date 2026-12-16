@@ -1,9 +1,12 @@
 """下载番号台账：查询、手动拉黑、解除、导出。"""
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import time
+import weakref
+from collections import OrderedDict
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -16,8 +19,82 @@ from ..numbering import normalize_query, parse_code
 router = APIRouter()
 
 # 版本活跃度是网络操作，同一个番号 5 分钟内复用结果，避免用户反复点按钮打 tracker。
+# 缓存有上限并按 LRU 淘汰；同一番号的并发请求合并成一次探测，全局并发也限流。
 _LIVE_TTL = 300.0
-_LIVE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_LIVE_CACHE_MAX = 64
+_LIVE_MAX_CONCURRENCY = 4
+_LIVE_CACHE: "OrderedDict[str, tuple[float, dict[str, Any]]]" = OrderedDict()
+_LIVE_INFLIGHT: dict[str, asyncio.Task] = {}
+_LIVE_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _prune_live_cache(now: float) -> None:
+    """清掉过期条目，再按 LRU 淘汰最久未使用的，保证缓存不会无限增长。"""
+    expired = [k for k, (at, _) in _LIVE_CACHE.items() if now - at >= _LIVE_TTL]
+    for k in expired:
+        _LIVE_CACHE.pop(k, None)
+    while len(_LIVE_CACHE) > _LIVE_CACHE_MAX:
+        _LIVE_CACHE.popitem(last=False)
+
+
+def _live_semaphore() -> asyncio.Semaphore:
+    """每个事件循环一个信号量（测试里不同 loop 不能共用 asyncio 原语）。"""
+    loop = asyncio.get_running_loop()
+    sem = _LIVE_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_LIVE_MAX_CONCURRENCY)
+        _LIVE_SEMAPHORES[loop] = sem
+    return sem
+
+
+async def _fetch_live(code: str, key: str) -> dict[str, Any]:
+    async with _live_semaphore():
+        rows = selector.candidate_rows(key)
+        stats = await selector.live_stats(rows)
+        now = time.time()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            stat = stats.get(row["infohash"])
+            if not stat:
+                continue
+            items.append({
+                "infohash": row["infohash"],
+                "title": row.get("title") or "",
+                "size_bytes": int(row.get("size_bytes") or 0),
+                "seeders": int(stat.get("seeders") or 0),
+                "leechers": int(stat.get("leechers") or 0),
+                "completed": int(stat.get("completed") or 0),
+                "published_at": row.get("published_at"),
+            })
+        items.sort(
+            key=lambda item: (item["seeders"], item["completed"], item["size_bytes"]),
+            reverse=True,
+        )
+        payload = {"code": code, "code_key": key, "items": items, "checked_at": int(now)}
+        _LIVE_CACHE[key] = (now, payload)
+        _LIVE_CACHE.move_to_end(key)
+        _prune_live_cache(now)
+        return payload
+
+
+def _start_live(code: str, key: str) -> asyncio.Task:
+    """同一番号只跑一个探测任务；后来者等待同一个 Future 的结果。"""
+    task = _LIVE_INFLIGHT.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch_live(code, key))
+        _LIVE_INFLIGHT[key] = task
+
+        def _cleanup(done: asyncio.Task, key: str = key) -> None:
+            if _LIVE_INFLIGHT.get(key) is done:
+                _LIVE_INFLIGHT.pop(key, None)
+            if not done.cancelled():
+                # 取走异常，避免没人等待时出现 "Task exception was never retrieved"
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+    return task
 
 
 class CodeBody(BaseModel):
@@ -47,29 +124,14 @@ async def code_live(code_key: str, refresh: int = 0) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="识别不出番号")
     code, key = parsed
     now = time.time()
+    _prune_live_cache(now)
     cached = _LIVE_CACHE.get(key)
     if not refresh and cached and now - cached[0] < _LIVE_TTL:
+        _LIVE_CACHE.move_to_end(key)
         return {**cached[1], "cached": True}
 
-    rows = selector.candidate_rows(key)
-    stats = await selector.live_stats(rows)
-    items: list[dict[str, Any]] = []
-    for row in rows:
-        stat = stats.get(row["infohash"])
-        if not stat:
-            continue
-        items.append({
-            "infohash": row["infohash"],
-            "title": row.get("title") or "",
-            "size_bytes": int(row.get("size_bytes") or 0),
-            "seeders": int(stat.get("seeders") or 0),
-            "leechers": int(stat.get("leechers") or 0),
-            "completed": int(stat.get("completed") or 0),
-            "published_at": row.get("published_at"),
-        })
-    items.sort(key=lambda item: (item["seeders"], item["completed"], item["size_bytes"]), reverse=True)
-    payload = {"code": code, "code_key": key, "items": items, "checked_at": int(now)}
-    _LIVE_CACHE[key] = (now, payload)
+    task = _start_live(code, key)
+    payload = await asyncio.shield(task)
     return {**payload, "cached": False}
 
 
