@@ -109,6 +109,18 @@ def _sort_added(item: dict[str, Any], now: int) -> int:
     return int(rank_at or now or item.get("published_at") or 0)
 
 
+def _posted_at(item: dict[str, Any], now: int, kind: str) -> int:
+    """源站上架时间：nyaa 用 RSS 的 pubDate；番号站没有发帖时间，用首次看到它的时刻。
+
+    JavDB 列表里的日期是番号发售日，老片被补种后会顶到首页；拿它当「最新发布」
+    排序会把整页顺序排成年份，而不是站点更新顺序。这里只存第一次见到的时间，
+    后续轮询不再刷新，否则每轮抓取都会把同一批条目顶到最前面。
+    """
+    if kind == "javdb":
+        return int(now)
+    return int(item.get("published_at") or now)
+
+
 def upsert_items(
     items: Iterable[dict[str, Any]], source_id: int | None = None
 ) -> list[str]:
@@ -117,6 +129,10 @@ def upsert_items(
     now = int(time.time())
     new_hashes: list[str] = []
     with db.session() as conn:
+        kind = ""
+        if source_id:
+            src = conn.execute("SELECT kind FROM sources WHERE id = ?", (source_id,)).fetchone()
+            kind = str(src["kind"] or "") if src else ""
         for item in items:
             code, code_key = parse_code(item["title"]) or (None, None)
             thash = title_hash(item["title"])
@@ -129,16 +145,17 @@ def upsert_items(
                     """INSERT INTO torrents (
                         infohash, title, view_url, torrent_url, magnet, category_id, category_name,
                         code, code_key, size_bytes, seeders, leechers, completed, published_at,
-                        trusted, remake, first_seen, last_seen, source_id, desc_text, tags, maker, samples,
-                        title_src_hash, title_zh_status, site_rank, site_rank_at, payload_key,
-                        primary_key, sort_added, source_scope)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        source_posted_at, trusted, remake, first_seen, last_seen, source_id,
+                        desc_text, tags, maker, samples, title_src_hash, title_zh_status,
+                        site_rank, site_rank_at, payload_key, primary_key, sort_added, source_scope)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         item["infohash"], item["title"], item["view_url"], item.get("torrent_url"),
                         item.get("magnet"), item.get("category_id"), item.get("category_name"),
                         code, code_key,
                         item.get("size_bytes", 0), item.get("seeders", 0), item.get("leechers", 0),
                         item.get("completed", 0), item["published_at"],
+                        _posted_at(item, now, kind),
                         1 if item.get("trusted") else 0, 1 if item.get("remake") else 0,
                         now, now, source_id, item.get("desc_text"),
                         _tag_blob(item.get("tags")), item.get("maker"), _samples_blob(item.get("samples")),
@@ -216,15 +233,16 @@ def upsert_items(
         # 多对多：同一个种子被「最新 / 榜单 / 标签页」都抓到时要能同时出现在各自源里
         with db.session() as conn:
             conn.executemany(
-                """INSERT INTO source_items(source_id, infohash, first_at, title, url)
-                   VALUES (?,?,?,?,?)
+                """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url)
+                   VALUES (?,?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url)
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
                       OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')""",
                 [
-                    (source_id, item["infohash"], now, item.get("title"), item.get("view_url"))
+                    (source_id, item["infohash"], now, _posted_at(item, now, kind),
+                     item.get("title"), item.get("view_url"))
                     for item in items
                 ],
             )
@@ -683,7 +701,7 @@ def _clean_hashes(hashes: Iterable[str]) -> list[str]:
 
 
 def complete_downloads(infohash: Iterable[str], *, finished_at: int | None = None) -> int:
-    """把一批任务标成「已下载完成」，返回真正从 added/exists 迁移的行数。
+    """把一批任务标成「已下载完成」，返回真正从 added/exists/stalled 迁移的行数。
 
     这里刻意不走 ``record_code``：完成不是一次新的下载，不能累加 ``times``，
     也不能刷新 ``last_at``——否则下载页每 3 秒轮询一次，台账每天被写上万次，
@@ -697,7 +715,7 @@ def complete_downloads(infohash: Iterable[str], *, finished_at: int | None = Non
     with db.session() as conn:
         cur = conn.execute(
             f"""UPDATE download_log SET status='completed', finished_at=?
-                 WHERE infohash IN ({marks}) AND status IN ('added','exists')""",
+                 WHERE infohash IN ({marks}) AND status IN ('added','exists','stalled')""",
             (now, *hashes),
         )
         # 即使 download_log 早已是 completed，也把台账补到 completed（幂等）。
@@ -710,6 +728,30 @@ def complete_downloads(infohash: Iterable[str], *, finished_at: int | None = Non
             (now, *hashes, *hashes),
         )
         return cur.rowcount or 0
+
+
+def active_download_hashes() -> set[str]:
+    """台账里仍在队列/下载中的 infohash（停滞哨兵用来限定作用范围）。"""
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT infohash FROM download_log WHERE status IN ('added','exists','stalled')"
+        ).fetchall()
+    return {str(r["infohash"]).lower() for r in rows}
+
+
+def mark_stalled(infohash: str, detail: str = "") -> None:
+    """把某个任务标记成停滞；只改最近一条台账，不删除历史。"""
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT rowid AS rid FROM download_log WHERE infohash=? "
+            "ORDER BY added_at DESC, rowid DESC LIMIT 1",
+            (infohash,),
+        ).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE download_log SET status='stalled', error=? WHERE rowid=?",
+                (detail[:300] or None, row["rid"]),
+            )
 
 
 def mark_removed(infohash: str) -> None:

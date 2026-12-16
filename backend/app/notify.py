@@ -164,7 +164,7 @@ def _watch_list() -> list[str]:
     with db.session() as conn:
         rows = conn.execute(
             """SELECT DISTINCT infohash FROM download_log
-               WHERE status IN ('added', 'exists')"""
+               WHERE status IN ('added', 'exists', 'stalled')"""
         ).fetchall()
     return [r["infohash"] for r in rows]
 

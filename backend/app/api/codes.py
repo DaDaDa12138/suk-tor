@@ -3,16 +3,21 @@ from __future__ import annotations
 
 import csv
 import io
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from .. import repo
+from .. import repo, selector
 from ..numbering import normalize_query, parse_code
 
 router = APIRouter()
+
+# 版本活跃度是网络操作，同一个番号 5 分钟内复用结果，避免用户反复点按钮打 tracker。
+_LIVE_TTL = 300.0
+_LIVE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 class CodeBody(BaseModel):
@@ -32,6 +37,40 @@ def _key_of(text: str) -> tuple[str, str] | None:
     if not key:
         return None
     return raw.upper(), key
+
+
+@router.get("/api/codes/{code_key}/live")
+async def code_live(code_key: str, refresh: int = 0) -> dict[str, Any]:
+    """按需探测同番号 1–20 GiB 版本的实时做种数（手动选版本用）。"""
+    parsed = _key_of(code_key)
+    if not parsed:
+        raise HTTPException(status_code=400, detail="识别不出番号")
+    code, key = parsed
+    now = time.time()
+    cached = _LIVE_CACHE.get(key)
+    if not refresh and cached and now - cached[0] < _LIVE_TTL:
+        return {**cached[1], "cached": True}
+
+    rows = selector.candidate_rows(key)
+    stats = await selector.live_stats(rows)
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        stat = stats.get(row["infohash"])
+        if not stat:
+            continue
+        items.append({
+            "infohash": row["infohash"],
+            "title": row.get("title") or "",
+            "size_bytes": int(row.get("size_bytes") or 0),
+            "seeders": int(stat.get("seeders") or 0),
+            "leechers": int(stat.get("leechers") or 0),
+            "completed": int(stat.get("completed") or 0),
+            "published_at": row.get("published_at"),
+        })
+    items.sort(key=lambda item: (item["seeders"], item["completed"], item["size_bytes"]), reverse=True)
+    payload = {"code": code, "code_key": key, "items": items, "checked_at": int(now)}
+    _LIVE_CACHE[key] = (now, payload)
+    return {**payload, "cached": False}
 
 
 @router.get("/api/downloaded-codes")

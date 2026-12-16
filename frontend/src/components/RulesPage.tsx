@@ -104,6 +104,7 @@ const ACTION_LABEL: Record<string, string> = {
   dry: "试跑命中",
   dup: "已存在",
   limit: "超出配额",
+  dead: "无活种",
   error: "失败",
 };
 

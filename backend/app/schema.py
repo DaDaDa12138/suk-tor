@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS torrents (
     leechers       INTEGER DEFAULT 0,
     completed      INTEGER DEFAULT 0,
     published_at   INTEGER NOT NULL,
+    -- 源站「发帖/上架」时间：nyaa 是 RSS pubDate；番号站没有精确发帖时间，
+    -- 用本源第一次看到它的时刻（first_seen）近似，绝不能用番号发售日。
+    source_posted_at INTEGER,
     trusted        INTEGER DEFAULT 0,
     remake         INTEGER DEFAULT 0,
     submitter      TEXT,
@@ -166,6 +169,30 @@ CREATE TABLE IF NOT EXISTS downloaded_codes (
     finished_at INTEGER,
     note        TEXT
 );
+-- 死种候补：手动发送时实时 scrape 不到做种，就先记在这里。
+-- 后台按 next_at 复检；有足够做种后自动补发到 qBittorrent。
+-- status: waiting / sent / cancelled / expired
+CREATE TABLE IF NOT EXISTS deferred_downloads (
+    infohash   TEXT PRIMARY KEY,
+    code_key   TEXT,
+    code       TEXT,
+    title      TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    source_id  INTEGER,
+    payload_key TEXT,
+    seeders    INTEGER NOT NULL DEFAULT 0,
+    leechers   INTEGER NOT NULL DEFAULT 0,
+    completed  INTEGER NOT NULL DEFAULT 0,
+    status     TEXT NOT NULL DEFAULT 'waiting',
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    first_at   INTEGER NOT NULL,
+    last_at    INTEGER NOT NULL,
+    next_at    INTEGER NOT NULL,
+    sent_at    INTEGER,
+    error      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
+
 -- 番号站在列表页看到的「番号 → 位次」。同一个番号可能先被 nyaa 收录（torrents.source_id
 -- 是 nyaa 的源），但它在 JavDB 首页仍然是最新那批；这张表把「站点视图」和「入库来源」分开。
 CREATE TABLE IF NOT EXISTS site_codes (
@@ -192,6 +219,8 @@ CREATE TABLE IF NOT EXISTS source_items (
     source_id INTEGER NOT NULL,
     infohash  TEXT NOT NULL,
     first_at  INTEGER,
+    -- 本源的上架时间：nyaa 用种子发布时刻；番号站没有精确值，用本源首次看到的时间。
+    posted_at INTEGER,
     -- 本源看到的那份标题 / 详情页：同一个种子可能先在 nyaa 入库，
     -- 站点视图要用本源自己的标题与链接，不能把 nyaa 的地址带过去。
     title     TEXT,

@@ -4,7 +4,7 @@ import type { Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, dateTime, quality, relative } from "../format";
 import { codeLabel } from "./VersionsModal";
 
-export type DownloadBadge = { badge: string; button: string; hint: string; soft?: boolean };
+export type DownloadBadge = { badge: string; button: string; hint: string; soft?: boolean; disabled?: boolean; pending?: boolean };
 
 /**
  * 「已添加」不只表示"正在下载"：下完了、乃至后来从 qBittorrent 里删掉，
@@ -24,9 +24,26 @@ export function downloadBadge(item: {
   download_progress?: number | null;
   code_downloaded?: boolean;
   code_status?: string | null;
+  deferred?: boolean;
 }): DownloadBadge | null {
+  if (item.deferred) {
+    return {
+      badge: "⏳ 已登记",
+      button: "重试",
+      hint: "手动发送时 tracker 没有做种，已登记为待补种；后台会定期复检并自动补发，也可点「重试」立即检测",
+      disabled: false,
+      pending: true,
+    };
+  }
   const progress = item.download_progress ?? 0;
   const done = item.download_status === "completed" || progress >= 0.999;
+  if (item.download_status === "stalled") {
+    return {
+      badge: "⚠ 已停滞",
+      button: "重新下载",
+      hint: "长时间无进度、无 peer，已停止让位；点一下可以重新发送",
+    };
+  }
   if (!item.downloaded) {
     // 自己没下过，但同番号的别的版本下过——半透明标一下，避免重复下载。
     // qB 下完会自动删任务，所以不能只看 download_log，还要看番号台账。
@@ -236,13 +253,18 @@ export function TorrentCard({
         )}
 
         {(() => {
-          // 种子发布时间：nyaa 的 published_at 就是上传时刻；番号站优先用站点发售日。
-          const published = item.source_kind === "nyaa" ? item.published_at : (item.site_release_at || item.published_at);
-          if (!published) return null;
+          // 默认列表按「源站上架时间」排：nyaa 是 RSS 的发布时刻；番号站没有
+          // 精确发帖时间，用首次看到它的时刻（posted_at），不能拿番号发售日排。
+          const posted = item.posted_at || (item.source_kind === "nyaa" ? item.published_at : (item.first_seen || item.published_at));
+          if (!posted) return null;
+          const label = item.source_kind === "nyaa" ? "发布" : "收录";
           return (
-            <div className="card-meta" title={`${dateTime(published)} ${item.source_kind === "nyaa" ? "发布" : "发行"}（上海时间）`}>
-              <span className="card-pub">{compactDateTime(published)}</span>
-              <span className="card-meta-label">{item.source_kind === "nyaa" ? "发布" : "发行"}</span>
+            <div className="card-meta" title={`${dateTime(posted)} ${label}（上海时间）`}>
+              <span className="card-pub">{compactDateTime(posted)}</span>
+              <span className="card-meta-label">{label}</span>
+              {item.source_kind !== "nyaa" && item.site_release_at ? (
+                <span className="card-meta-release">· 发行 {dateOnly(item.site_release_at).slice(2)}</span>
+              ) : null}
             </div>
           );
         })()}
@@ -288,8 +310,8 @@ export function TorrentCard({
               详情
             </button>
             <button
-              className={`primary-btn${dl ? " is-done" : ""}`}
-              disabled={busy}
+              className={`primary-btn${dl?.disabled || dl?.pending ? " is-pending" : dl ? " is-done" : ""}`}
+              disabled={busy || Boolean(dl?.disabled)}
               title={dl?.hint}
               onClick={() => onDownload(item)}
             >

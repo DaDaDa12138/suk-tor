@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, mem, net, repo, settings_store, sources
+from . import config, mem, net, repo, selector, settings_store, sources
 
 logger = logging.getLogger(__name__)
 
@@ -321,6 +321,19 @@ async def _fetch_nyaa_pages(url: str) -> list[dict[str, Any]]:
     return items
 
 
+def _drop_oversize(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """JavDB 入库前丢掉超过硬上限的版本，返回 (保留项, 丢弃数)。"""
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for item in items:
+        size = int(item.get("size_bytes") or 0)
+        if size > selector.HARD_MAX_BYTES:
+            dropped += 1
+            continue
+        kept.append(item)
+    return kept, dropped
+
+
 async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     url = source.get("url") or config.DEFAULT_RSS
     name = source.get("name") or url
@@ -411,6 +424,11 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                     continue
                 kept.append(item)
             items = kept
+        oversize = 0
+        if kind == "javdb":
+            # 20 GiB 以上的版本连入库都不做：JavDB 的 4K/合集种体积可以到几十 GiB，
+            # 既占队列又几乎不可能下完，留着只会污染列表和规则匹配。
+            items, oversize = _drop_oversize(items)
         new_hashes = repo.upsert_items(items, source_id=source.get("id"))
         if kind == "javdb":
             # 老条目还没标签的话，顺手补一批（详情页顺带就把「類別 / 片商」带回来了）
@@ -452,8 +470,8 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 logger.warning("translate enqueue failed: %s", exc)
         repo.save_feed_state(url, error=None, count=len(items))
         sources.mark_run(source.get("id"), count=len(items))
-        logger.info("feed %s: %d items, %d new, %d skipped", name, len(items),
-                    len(new_hashes), skipped)
+        logger.info("feed %s: %d items, %d new, %d skipped, %d oversize", name,
+                    len(items), len(new_hashes), skipped, oversize)
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
                 "skipped": skipped, "hashes": new_hashes}
     except Exception as exc:  # noqa: BLE001 - reported through feed_state

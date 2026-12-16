@@ -22,6 +22,10 @@ export type Form = {
   smallVideoMb: number;
   maxActive: number;
   globalLimit: number;
+  deferredEnabled: boolean;
+  deferredMinSeeders: number;
+  deferredInterval: number;
+  deferredDays: number;
   interval: number;
   maxItems: number;
   javdbInterval: number;
@@ -56,6 +60,10 @@ export const EMPTY: Form = {
   smallVideoMb: 200,
   maxActive: 0,
   globalLimit: 0,
+  deferredEnabled: true,
+  deferredMinSeeders: 2,
+  deferredInterval: 10,
+  deferredDays: 7,
   interval: 600,
   maxItems: 300,
   javdbInterval: 3600,
@@ -101,6 +109,10 @@ export function fromSettings(settings: SettingsMap): Form {
     smallVideoMb: num("qbit.small_video_mb", 200),
     maxActive: num("qbit.max_active", 0),
     globalLimit: num("qbit.global_dl_limit", 0),
+    deferredEnabled: bool("qbit.deferred_enabled", true),
+    deferredMinSeeders: num("qbit.deferred_min_seeders", 2),
+    deferredInterval: num("qbit.deferred_interval", 10),
+    deferredDays: num("qbit.deferred_days", 7),
     interval: num("feed.interval_sec", 600),
     maxItems: num("feed.max_items", 300),
     javdbInterval: num("feed.javdb_interval_sec", 3600),

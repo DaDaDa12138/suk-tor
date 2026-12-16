@@ -14,7 +14,7 @@ export type Source = {
   count?: number;
 };
 
-export type DownloadStatus = "added" | "exists" | "completed" | "removed";
+export type DownloadStatus = "added" | "exists" | "completed" | "removed" | "stalled";
 
 export type Torrent = {
   infohash: string;
@@ -28,6 +28,8 @@ export type Torrent = {
   leechers: number;
   completed: number;
   published_at: number;
+  /** 源站上架/发帖时间：nyaa 是 RSS 发布时刻；番号站用首次看到它的时间 */
+  posted_at?: number;
   /** 我们第一次见到这条种子的时间（JavDB 会新收录很老的片，用它算「收录多久前」） */
   first_seen?: number;
   site_rank?: number | null;
@@ -71,6 +73,8 @@ export type Torrent = {
   code_downloaded?: boolean;
   /** 番号台账状态（completed/removed）；qB 清任务后仍靠它显示「同番号下过」 */
   code_status?: "completed" | "removed" | string | null;
+  /** 手动发送撞到死种后，后台已登记候补；卡片按钮显示「已登记」 */
+  deferred?: boolean;
   /** qB 任务进度 0..1，持久化在 download_log；任务被删后这是唯一完成证据 */
   download_progress?: number | null;
   /** 发售日在未来（预发布），列表里单独提示 */
@@ -120,6 +124,24 @@ export type CodeVersions = {
   items: Torrent[];
 };
 
+export type LiveVersion = {
+  infohash: string;
+  title?: string;
+  size_bytes: number;
+  seeders: number;
+  leechers: number;
+  completed: number;
+  published_at?: number | null;
+};
+
+export type CodeLive = {
+  code: string;
+  code_key: string;
+  items: LiveVersion[];
+  checked_at: number;
+  cached: boolean;
+};
+
 export type FeedResponse = {
   items: Torrent[];
   total: number;
@@ -151,6 +173,44 @@ export type DownloadsResponse = {
   ok: boolean;
   error?: string;
   items: DownloadItem[];
+};
+
+export type DeferredItem = {
+  infohash: string;
+  code?: string | null;
+  code_key?: string | null;
+  title?: string | null;
+  size_bytes?: number;
+  seeders?: number;
+  leechers?: number;
+  completed?: number;
+  status: string;
+  attempts?: number;
+  first_at?: number;
+  last_at?: number;
+  next_at?: number;
+  error?: string | null;
+};
+
+export type DeferredStats = {
+  enabled: boolean;
+  mode?: "manual";
+  waiting: number;
+  sent: number;
+  cancelled: number;
+  expired: number;
+  due: number;
+  interval: number;
+  days: number;
+  last_run?: number;
+  last_sent?: string[];
+  error?: string | null;
+};
+
+export type DeferredResponse = {
+  ok: boolean;
+  stats: DeferredStats;
+  items: DeferredItem[];
 };
 
 export type Health = {

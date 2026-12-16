@@ -84,6 +84,10 @@ export function SettingsPage({
         "qbit.small_video_mb": form.smallVideoMb,
         "qbit.max_active": form.maxActive,
         "qbit.global_dl_limit": form.globalLimit,
+        "qbit.deferred_enabled": form.deferredEnabled,
+        "qbit.deferred_min_seeders": form.deferredMinSeeders,
+        "qbit.deferred_interval": form.deferredInterval,
+        "qbit.deferred_days": form.deferredDays,
         "feed.interval_sec": form.interval,
         "feed.max_items": form.maxItems,
         "feed.javdb_interval_sec": form.javdbInterval,
@@ -104,7 +108,7 @@ export function SettingsPage({
       };
       if (form.password.trim()) patch["qbit.password"] = form.password.trim();
       if (form.apiKey.trim()) patch["qbit.api_key"] = form.apiKey.trim();
-    patch["qbit.trackers"] = form.trackers;
+      patch["qbit.trackers"] = form.trackers;
       const result = await api.saveSettings(patch);
       onSaved(result.settings);
       set("password", "");

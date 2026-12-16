@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { ApiError, api } from "./api";
 import type { AuthStatus } from "./types";
 import { clock } from "./format";
 import type { Health, SettingsMap, Torrent } from "./types";
@@ -27,6 +27,7 @@ export type DownloadPatch = {
   infohash: string;
   status: string;
   code_key?: string | null;
+  deferred?: boolean;
   at: number;
 };
 
@@ -177,6 +178,18 @@ function Shell() {
         window.setTimeout(() => setJustAdded(null), 2400);
         return true;
       } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          // 死种已登记到后台候补：卡片要立刻变成「已登记」，不用等列表刷新。
+          setPatch({
+            infohash: item.infohash,
+            status: "deferred",
+            code_key: item.code_key ?? null,
+            deferred: true,
+            at: Date.now(),
+          });
+          toast("ok", "已登记为待补种；稍后可在下载页点「重试发送」");
+          return true;
+        }
         toast("err", (err as Error).message);
         return false;
       } finally {

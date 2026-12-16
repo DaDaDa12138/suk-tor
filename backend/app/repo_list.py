@@ -243,7 +243,13 @@ def list_torrents(
             ("t.rowid", "desc"),
         ]
     else:
-        keys = [("t.published_at", "desc"), ("t.rowid", "desc")]
+        # 「最新发布」按源站上架时间：nyaa 是 RSS 发帖时刻；番号站没有精确发帖时间，
+        # 用本源第一次看到它的时刻。published_at 对番号站是发售日，老片补种会被
+        # 排到错误的位置，不能拿来当默认排序。
+        posted = "COALESCE(si.posted_at, t.source_posted_at)" if (source_id or code_source_id) else "t.source_posted_at"
+        rank = "COALESCE(sc.site_rank, t.site_rank, 1000000)" if code_source_id else "COALESCE(t.site_rank, 1000000)"
+        # 同一批抓取里 posted 相同（番号站尤其常见），再按站点位次还原列表顺序。
+        keys = [(posted, "desc"), (rank, "asc"), ("t.rowid", "desc")]
     dirs = [d for _e, d in keys]
     while len(keys) < 3:
         keys.append(("t.rowid", dirs[-1]))
@@ -280,6 +286,7 @@ def list_torrents(
     site_cols = ""
     if code_source_id:
         site_cols = """,
+                       si.posted_at AS site_posted_at,
                        sc.category_id AS site_category_id,
                        t.source_scope AS source_scope,
                        sc.category_name AS site_category_name,
@@ -361,6 +368,7 @@ def list_torrents(
         if narrow:
             select_cols = (
                 "t2.*, x._k1 AS _k1, x._k2 AS _k2, x._rid AS _rid, "
+                "x.site_posted_at AS site_posted_at, "
                 "x.site_category_id AS site_category_id, "
                 "x.site_category_name AS site_category_name, "
                 "x._sc_rank AS _sc_rank, x._sc_rank_at AS _sc_rank_at, "
@@ -387,6 +395,8 @@ def list_torrents(
                                WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_downloaded,
                        (SELECT dc.status FROM downloaded_codes dc
                          WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_status,
+                       EXISTS(SELECT 1 FROM deferred_downloads df
+                               WHERE df.infohash = x.infohash AND df.status = 'waiting') AS deferred_waiting,
                        (SELECT COUNT(*) FROM torrents v
                          WHERE v.code_key IS NOT NULL AND v.code_key = x.code_key) AS variants,
                        (SELECT s.kind FROM sources s WHERE s.id = x.source_id) AS source_kind

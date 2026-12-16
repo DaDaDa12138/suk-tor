@@ -3,7 +3,9 @@ import type {
   SourcePresets,
   DownloadItem,
   DownloadsResponse,
+  DeferredResponse,
   CodeVersions,
+  CodeLive,
   Rule,
   RuleHit,
   RulePreview,
@@ -290,6 +292,10 @@ export const api = {
   codeVersions(codeKey: string) {
     return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}`);
   },
+  codeLive(codeKey: string, refresh = false) {
+    const q = refresh ? "?refresh=1" : "";
+    return req<CodeLive>(`/api/codes/${encodeURIComponent(codeKey)}/live${q}`);
+  },
   retryCovers() {
     return req<{ ok: boolean; requeued: number }>("/api/covers/retry", { method: "POST" });
   },
@@ -345,6 +351,12 @@ export const api = {
     return req<{ ok: boolean; new: number; skipped?: number; results: unknown[] }>("/api/refresh", {
       method: "POST",
     });
+  },
+  deferred() {
+    return req<DeferredResponse>("/api/deferred");
+  },
+  cancelDeferred(infohash: string) {
+    return req<{ ok: boolean }>(`/api/deferred/${infohash}`, { method: "DELETE" });
   },
   download(infohash: string) {
     return req<{

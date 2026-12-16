@@ -3746,3 +3746,183 @@ _rows, count = repo.list_torrents(page=1, limit=1, source_id=...)
 本地 22k 副本：`upsert_items` 144 行从 18–25ms 降到稳定 10ms；
 `list_torrents(limit=1)` 的 count 从 84ms 降到 30ms（默认过滤仍要按番号挡
 已下载），补历史那条查询降到 0.1ms。pytest 400 passed。
+
+
+### 7.90 「最新发布」到底是谁的时间：源站上架 vs 番号发售日（2026-12-04）
+
+用户反馈默认列表不是按源站发帖时间排。查下来是三套时间被混用了：
+
+- nyaa 的 `published_at` 来自 RSS `pubDate`，是真实上传时刻；
+- JavDB 列表页只有番号的发售日，`published_at` 实际是发售日；`site_rank_at`
+  是这一轮抓取的时间；`first_seen` 是第一次入库的时间；
+- 旧 `sort=date` 用 `published_at`，所以一部十年前的老片只要今天被 JavDB
+  顶上来，就会按「十年前」排到列表深处；反过来，发售日新的片会排在真正
+  刚发的种子前面。
+
+修复：新增 `torrents.source_posted_at` 与 `source_items.posted_at`。
+
+- nyaa：`source_posted_at = published_at`；
+- 番号站：`source_posted_at = first_seen`（首次看到它的时刻），
+  `source_items.posted_at = 本源第一次看到它的 `first_at``；
+- 迁移 `migration.source_posted_at` 一次性回填；新行由 `repo._posted_at()`
+  写入，`source_items` 的 `ON CONFLICT` 不刷新 `posted_at`，保持「第一次」；
+- 默认 `sort=date` 改为 `source_posted_at DESC`，同批再按站点位次、rowid；
+  站点视图用 `source_items.posted_at`；
+- 去掉前端「切到番号站就自动改成最近收录」的两处逻辑：它会把用户明确选择的
+  「最新发布」改掉，也是默认排序看起来不对的另一半原因；
+- 序列化增加 `posted_at`；卡片显示「发布/收录」，番号站额外显示「发行」；
+  详情页增加「源站上架」行。
+
+索引：`idx_torrents_posted`、`idx_torrents_primary_posted`、
+`idx_si_source_posted`。22k 生产副本迁移 337.7ms；默认查询 rows 47ms→1.5ms，
+count 23–33ms，总 26–36ms；JavDB 源视图按 posted 排序正常。
+
+新增 `backend/tests/test_z_posted_sort.py`：JavDB 发售日十年前、今天首次看到，
+nyaa 100 秒前发布，默认顺序 JavDB 在前。pytest 401 passed。
+
+### 7.91 JavDB 下载失败率高：不是「新种」的问题，是「没得选」和「没有 tracker」（2026-12-07）
+
+用户反馈从 JavDB 发到 qB 的种子失败率很高。查下来不是单一原因：
+
+- JavDB 详情页给的是裸磁力 `magnet:?xt=...&dn=...`，没有 `tr=`；`feed.build_magnet`
+  只服务 nyaa/RSS 路径，JavDB 直接把站点磁力存进库。qB 加种后只能靠 DHT，
+  新种在 DHT 里还没扩散，表现就是「一直 0 个 peer」；
+- 旧 `rules.apply_new` 按**每个新 infohash** 逐条发送，同番号的 4K/中字/720p
+  各发一遍；哪条先入库就发哪条，完全不看当前做种数；
+- JavDB 的 `seeders` 入库时是 0，`peers` 的 scrape 也只覆盖一部分条目，
+  规则命中时没有「发送前确认」。
+
+修复分三层：
+
+1. **入库前硬过滤**：JavDB 超过 20 GiB 的版本在 `feed._drop_oversize` 直接丢掉，
+   不写 `torrents`，也不进规则匹配；15 GiB 以下优先。
+2. **同番号聚合选优**：新增 `backend/app/selector.py`。对同 `code_key` 的候选
+   （1–20 GiB；没有番号的 JavDB 行按 `h:<infohash>` 单独成组）做一次实时 scrape，只保留 `seeders >= 1` 的候选，按
+   `(seeders, completed, 是否 ≤15 GiB, size, published_at)` 排序；`rules.apply_new`
+   对 JavDB 按番号分组，只把排名第一的活种交给 qB。没有活种时记 `dead`，
+   不发。
+3. **补 tracker**：`rules._magnet_for` 与 `api/downloads.py` 对 JavDB 裸磁力
+   调用 `feed.build_magnet`，补上公共 tracker；不改 infohash，不影响已有任务。
+   手动下载同样先实时 scrape，没有活种返回 409，不再把死种交给 qB；
+   超过 20 GiB 返回 400。
+
+另外，选择只看**这一轮 scrape 到的结果**，不再拿库里的旧 `seeders` 兜底：
+上次还活着、现在已经死的种子不会被重新发出去。
+
+验证：新增 `backend/tests/test_selector.py`（体积边界、活种排序、同番号只发一条、
+全死不发）与 `test_feed.py::test_javdb_oversize_versions_are_dropped_before_upsert`；
+pytest 410 passed。生产副本抽样：KTB124 19 GiB 仍有 29 个做种；ABW153 当前所有候选 scrape 均为 0，
+按新逻辑不会发送。
+
+### 7.92 队列只有一条时，先解决「堵住」而不是继续选种（2026-12-07）
+
+生产 qB 的 `max_active_downloads=1`、`max_active_torrents=3` 不变，39 个任务里
+37 个在 `queuedDL`，唯一 active 的那个 0 进度、0 peer。此时继续优化选种没有
+意义：后面的活种根本轮不到。
+
+新增 `backend/app/stallguard.py`：
+
+- 只看 `qbit.category`（生产 `suk`）里的 `downloading/metaDL/stalledDL`；
+- 进度连续 30 分钟没有增长、`num_complete + num_incomplete == 0`、`dlspeed == 0`
+  才 `torrents/stop`，不删除任务；
+- 停止后写 `download_log.status='stalled'`，前端卡片标「⚠ 已停滞」，用户可手动恢复；
+- `qbit.stall_minutes` 默认 30，0 = 关闭；设置页可改；
+- 每轮最多停 3 个，避免一次抖动把队列清空。
+
+另外新增 `GET /api/codes/{code_key}/live`：对同番号 1–20 GiB 候选实时 scrape，
+返回 seeders/leechers/completed；版本弹窗点「检测活跃度」后按实测做种排序并标
+「推荐」，缓存 5 分钟。这样手动发送前至少能看见当前谁真的活着。
+
+验证：`backend/tests/test_stallguard.py` 3 个、`test_api.py::test_code_live_sorts_by_live_seeders`、
+`test_ledger.py::test_stalled_task_can_still_complete_after_manual_restart`；
+pytest 415 passed；vitest 45；tsc 干净；build 通过。
+
+### 7.93 死种不丢弃：候补表 + 定期复检 + 活跃后补发（2026-12-08）
+
+上一版对 JavDB 裸磁力做发送前实时 scrape，没活种直接 409。问题是「现在没活种」
+不等于「永远没有」：老种可能过几天重新有人做种，用户却已经看不到这条请求了。
+
+新增 `backend/app/deferred.py` 与表 `deferred_downloads`：
+
+- 手动发送时实时 scrape 不到做种，先把 infohash、番号、标题、体积、payload_key
+  落表，返回 409 并说明「已登记候补」；不再直接丢掉。
+- 后台 `deferred.loop` 每 60 秒扫一次到期记录，用 `selector.live_stats` 重新
+  scrape；只有 `seeders >= qbit.deferred_min_seeders`（默认 2）才补发。
+- 补发前再做一次同番号已下载、qB 已有任务/同 payload 去重；补发时补公共
+  tracker，记 `download_log` 与 `downloaded_codes`，然后标记 `sent`。
+- 仍无活种则按 2 倍退避重排，最长 6 小时；超过 `qbit.deferred_days`（默认 7 天）
+  或体积不在 1–20 GiB 的记录标记 `expired`。
+- 每轮最多补发 2 条，避免一次性把 qB 队列灌满。
+- 设置页 qB 面板可开关、调做种阈值、复检间隔与保留天数。
+- 下载页新增「待补种」面板：显示当前做种、复检次数、下次时间，可立即复检或取消。
+
+接口：`GET /api/deferred`、`DELETE /api/deferred/{infohash}`、
+`POST /api/deferred/{infohash}/retry`；`/api/health` 增加 `deferred` 统计。
+
+验证：`backend/tests/test_deferred.py` 3 个（到期、活跃补发、死种退避）、
+`test_downloads_javdb.py` 断言 409 后已登记；pytest 418 passed；vitest 45；
+tsc 干净；build 通过。
+
+### 7.94 死种候补的可见性：列表按钮直接显示「已登记」（2026-12-08）
+
+候补表有了，但列表页原来仍显示「下载」，用户会以为没登记、反复点。现在：
+
+- `repo_list` 的外层查询给每行带一个 `deferred_waiting`（`deferred_downloads.status='waiting'`），
+  `serialize()` 输出 `deferred`；
+- `TorrentCard.downloadBadge()` 看到 `deferred` 就返回「⏳ 已登记 / 已登记」并禁用按钮，
+  hint 说明后台会定期复检；
+- 手动发送返回 409 时，`App` 不只 toast，还给当前卡片打 `deferred` 补丁，
+  不重拉列表、不跳滚动位置；
+- 同番号其它版本不会被误标成「已登记」，只有用户实际点过的那一条。
+
+### 7.95 撤销自动 qB 操作：只保留「用户点击下载」（2026-12-10，后由 7.96 收窄）
+
+需求很明确：除了用户在页面点「下载」把种子推给 qBittorrent，后端不要再
+自己改 qB 的状态；前端下载任务页仍然可以只读轮询、显示进度。
+
+移除的自动写入点：
+
+- `stallguard`：不再有「连续 N 分钟无进度就 stop」的后台循环；`stallguard.py`
+  与对应设置项、测试一并删除。历史 `download_log.status='stalled'` 仍能显示。
+- `deferred`：保留死种候补表，但删除 `tick/loop/_send_one`，不再自动补发。
+  下载页的「待补种」改为手动「重试发送」，点击后走 `POST /api/downloads`，
+  仍然先实时 scrape，确认有做种才加种。
+- `videofilter`：不再启动 `video-filter` 循环，也不再提供 `/filter-all` 与
+  `/{infohash}/filter` 手动过滤接口；qB 面板里的「只下视频 / 过滤广告视频」
+  设置一并移除，避免 UI 承诺一个不会执行的行为。
+- `rules`：`AUTO_DELIVER=False`。规则仍会匹配、写 `rule_hits`，但 `_deliver`
+  直接返回 `dry`，不会创建 qB 客户端，也不会加种。
+- `main`：启动时不再调用 `qbit.apply_global_limits()`；后台循环从 14 个减到 11 个。
+
+保留的显式用户操作：手动发送、暂停/继续/删除、单任务限速、设置页保存。
+这些都必须由用户点击触发；没有任何定时器会在后台写 qB。
+
+前端：
+
+- 列表卡片上的「已登记」不再是禁用按钮，改为「重试」；点击会重新检测并发送。
+- 下载页「待补种」文案明确写「不会自动发送」，按钮为「重试发送」。
+- 发送成功后清掉卡片的 `deferred` 标记，避免成功后仍显示「已登记」。
+
+验证：pytest 416 passed；vitest 46；`tsc --noEmit` 干净；build 通过。
+
+### 7.96 恢复自动过滤与自动补发（2026-12-10）
+
+7.95 的「全部自动操作都撤销」执行得过宽。按实际需要收窄为：
+
+- **自动停止不恢复**：`stallguard` 仍然删除，qB 队列不会被后台 stop。
+- **自动过滤恢复**：`videofilter.filter_loop` 重新挂到 `main`，每 30 秒处理
+  新任务；`/api/downloads/filter-all`、`/{infohash}/filter` 恢复；qB 面板
+  恢复「只下视频 / 过滤小体积广告 / 阈值」。
+- **自动补发恢复**：`deferred.py` 恢复 `tick/loop/_send_one`，`main` 重新挂
+  `deferred.loop`；候补到期后用 `selector.live_stats` 复检，做种数达到
+  `qbit.deferred_min_seeders` 才自动加种；2 倍退避、最长 6 小时、最多同时
+  补发 2 条。下载页仍保留手动「重试发送」。
+- **规则仍不自动投递**：`AUTO_DELIVER=False`，避免规则扫描把历史库里的
+  种子重新灌进 qB。
+- **启动仍不推送 qB 偏好**：`qbit.apply_global_limits()` 不在 lifespan 调用；
+  只有设置页显式保存限速/并发时才写 qB。
+- 设置恢复 `qbit.deferred_enabled/min_seeders/interval/days`，以及
+  `only_video/drop_small_videos/small_video_mb/max_active/global_dl_limit`。
+
+验证：`test_deferred.py` 3 个（到期、活跃补发、无活种退避）通过；
+pytest 417；vitest 46；tsc 干净。

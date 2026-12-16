@@ -106,7 +106,7 @@ export function FeedPage({
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
   const feedApi = useFeedFilters(undefined, tagJump);
   const {
-    query, setQuery, debounced, sort, setSort, minSeeders, minSize, coverOnly,
+    query, setQuery, debounced, sort, minSeeders, minSize, coverOnly,
     showDownloaded, allVersions, minYear, hideViewed, cols, days, sourceId, setSourceId,
     catFilter, setCatFilter, cat, setCat, tag, setTag, lang, feedFilters, applyFilterPatch,
   } = feedApi;
@@ -375,27 +375,12 @@ export function FeedPage({
     }
   };
 
-  // 点分类：本地没数据就当场去抓一轮，省得再点一次按钮
-  // 直接打开带 ?src= 的链接（或刷新后还原）时也要切到「最近收录」：
-  // 只在该源第一次生效时切一次，之后用户手动改回「最新发布」不会被反复覆盖。
-  const autoSorted = useRef<number | null>(null);
-  useEffect(() => {
-    const active = sources.find((item) => item.id === sourceId);
-    if (!active || autoSorted.current === sourceId) return;
-    autoSorted.current = sourceId;
-    if ((active.kind ?? "nyaa") !== "nyaa" && sort === "date") setSort("added");
-  }, [sources, sourceId, sort]);
-
   const pickSource = (next: number) => {
     if (next === sourceId) return;
     const target = sources.find((item) => item.id === next);
     // 分类只属于 Sukebei：切到别的源时把分类清掉，否则会拿着 2_2 去筛 Knaben
     if (next && target && (target.kind ?? "nyaa") !== "nyaa") {
       setCat("");
-      // 番号站的「最新」是收录时间，不是发行日期：不切排序的话会看到一堆老片
-      setSort("added");
-    } else if (sort === "added") {
-      setSort("date");
     }
     setTag("");
     setSourceId(next);
@@ -409,7 +394,6 @@ export function FeedPage({
       const { items } = await api.sources();
       setSources(items);
       setSourceId(source.id);
-      setSort("added");
       setCat("");
       setTag("");
       toast("ok", `已添加「${preset.name}」`);

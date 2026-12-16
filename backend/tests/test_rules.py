@@ -78,6 +78,12 @@ class FakeClient:
         return None
 
 
+@pytest.fixture(autouse=True)
+def _legacy_auto_delivery(monkeypatch) -> None:
+    """这些用例验证旧的投递分支；生产默认 AUTO_DELIVER=False。"""
+    monkeypatch.setattr(rules, "AUTO_DELIVER", True)
+
+
 @pytest.fixture()
 def fresh_db() -> None:
     db.init_db()
@@ -106,6 +112,26 @@ async def test_apply_new_delivers_matching_item(fresh_db, monkeypatch) -> None:
     assert fake.added and "1111" in fake.added[0]
     hits = rules.recent_hits()
     assert hits and hits[0]["action"] == "added" and hits[0]["rule_name"] == "追 SIRO"
+
+
+@pytest.mark.asyncio
+async def test_auto_delivery_is_off_by_default(fresh_db, monkeypatch) -> None:
+    repo.upsert_items([
+        {
+            "infohash": "9" * 40, "title": "+++ SIRO-5799 abc", "view_url": "https://x/view/9",
+            "magnet": "magnet:?xt=urn:btih:" + "9" * 40, "size_bytes": 3 * 1024**3,
+            "seeders": 10, "published_at": int(time.time()),
+        },
+    ])
+    rules.save_rule({"name": "追 SIRO", "pattern": "SIRO"})
+    monkeypatch.setattr(rules, "AUTO_DELIVER", False)
+    fake = FakeClient()
+    monkeypatch.setattr(rules.qbit, "client_from_settings", lambda: fake)
+
+    result = await rules.apply_new(["9" * 40])
+
+    assert [r["action"] for r in result] == ["dry"]
+    assert fake.added == []
 
 
 @pytest.mark.asyncio

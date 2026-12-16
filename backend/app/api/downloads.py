@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from .. import feed, notify, qbit, repo, settings_store, videofilter
+from .. import deferred, feed, notify, qbit, repo, selector, settings_store, videofilter
 
 router = APIRouter()
 
@@ -103,7 +103,16 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
         else bool(settings.get("qbit.only_video"))
     )
 
-    magnet = row.get("magnet") or feed.build_magnet(row["infohash"], row["title"])
+    magnet = row.get("magnet") or ""
+    javdb = row.get("source_kind") == "javdb"
+    if javdb:
+        # 20 GiB 以上不发送；JavDB 的裸磁力补公共 tracker，否则 qB 只能靠 DHT。
+        if int(row.get("size_bytes") or 0) > selector.HARD_MAX_BYTES:
+            raise HTTPException(status_code=400, detail="该种子超过 20 GiB，已拒绝发送")
+        if not magnet or "tr=" not in magnet:
+            magnet = feed.build_magnet(row["infohash"], row["title"])
+    if not magnet:
+        magnet = feed.build_magnet(row["infohash"], row["title"])
     client = shared_client()
 
     # 发送前先去重：qBittorrent 收下重复的种子不会报错，但会把同一份数据再下一遍。
@@ -118,6 +127,7 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
         )
         # 台账照样记一笔：用户确实要过这个番号，只是这份文件已经有了
         repo.record_code_for(row["infohash"], status="exists")
+        deferred.mark(row["infohash"], "sent", error=reason)
         return {
             "ok": True,
             "infohash": row["infohash"],
@@ -126,6 +136,17 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
             "reason": reason,
             "duplicate_of": (mate or {}).get("infohash"),
         }
+
+    if javdb:
+        # 发送前确认一次：没有做种的裸磁力不再交给 qB，避免任务列表里堆死种。
+        stats = await selector.live_stats([row])
+        stat = stats.get(row["infohash"])
+        if not stat or int(stat.get("seeders") or 0) < selector.MIN_LIVE_SEEDERS:
+            deferred.enqueue(row, error="手动发送时 tracker 无做种")
+            raise HTTPException(
+                status_code=409,
+                detail="当前 tracker 未发现可用做种，已登记候补；后台会定期复检，活跃后自动发送",
+            )
 
     try:
         await client.ensure_category(category, savepath)
@@ -146,6 +167,7 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
     )
     # 台账：按番号记一笔（只记番号，重复发送只累加次数）
     repo.record_code_for(row["infohash"], status="added")
+    deferred.mark(row["infohash"], "sent", error="手动发送成功")
     _recent[row["infohash"]] = time.time()
     invalidate_cache()
     return {
@@ -191,6 +213,28 @@ async def apply_filter(infohash: str) -> dict[str, Any]:
         videofilter.mark_filtered(infohash.lower(), result)
     invalidate_cache()
     return {"ok": True, "result": result}
+
+
+@router.get("/api/deferred")
+async def list_deferred(status: str = "waiting", limit: int = 100) -> dict[str, Any]:
+    """死种候补列表：默认只看等待复检的，status 传空串看全部。"""
+    return {
+        "ok": True,
+        "stats": deferred.stats(),
+        "items": deferred.list_rows(status, limit),
+    }
+
+
+@router.delete("/api/deferred/{infohash}")
+async def cancel_deferred(infohash: str) -> dict[str, Any]:
+    deferred.cancel(infohash.lower())
+    return {"ok": True, "infohash": infohash.lower()}
+
+
+@router.post("/api/deferred/{infohash}/retry")
+async def retry_deferred(infohash: str) -> dict[str, Any]:
+    deferred.retry(infohash.lower())
+    return {"ok": True, "infohash": infohash.lower()}
 
 
 def _sync_ledger(rows: list[dict[str, Any]], local: list[str], found: set[str]) -> set[str]:

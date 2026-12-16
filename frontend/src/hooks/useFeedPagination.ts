@@ -6,6 +6,7 @@ export type DownloadPatch = {
   infohash: string;
   status: string;
   code_key?: string | null;
+  deferred?: boolean;
   at: number;
 };
 
@@ -158,8 +159,11 @@ export function useFeedPagination({
     if (!patch) return;
     setItems((prev) =>
       prev.map((item) => {
+        if (patch.deferred) {
+          return item.infohash === patch.infohash ? { ...item, deferred: true } : item;
+        }
         if (item.infohash === patch.infohash) {
-          return { ...item, downloaded: true, download_status: patch.status as Torrent["download_status"], code_downloaded: true };
+          return { ...item, deferred: false, downloaded: true, download_status: patch.status as Torrent["download_status"], code_downloaded: true };
         }
         if (patch.code_key && item.code_key === patch.code_key) {
           return { ...item, code_downloaded: true };

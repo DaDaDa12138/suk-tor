@@ -356,6 +356,14 @@ export function DetailModal({
                 {item.site_release_at ? dateOnly(item.site_release_at) : dateTime(item.published_at)}
               </dd>
             </div>
+            {item.posted_at && Math.abs(item.posted_at - item.published_at) > 3600 ? (
+              <div>
+                <dt>源站上架</dt>
+                <dd title="默认列表按这个时间排序：nyaa 是发布时刻；番号站没有精确发帖时间，用首次看到的时刻">
+                  {dateTime(item.posted_at)}
+                </dd>
+              </div>
+            ) : null}
             {item.site_release_at && Math.abs(item.site_release_at - item.published_at) > 3600 ? (
               <div>
                 <dt>种子发布</dt>

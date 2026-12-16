@@ -838,3 +838,52 @@ def test_site_view_folds_versions_and_keeps_ledger_fields():
             conn.execute("DELETE FROM site_codes WHERE source_id=?", (sid,))
             conn.execute("DELETE FROM source_items WHERE source_id=?", (sid,))
             conn.execute("DELETE FROM torrents WHERE infohash IN (?, ?)", (h1, h2))
+
+
+def test_code_live_sorts_by_live_seeders(monkeypatch) -> None:
+    from app.api import codes as codes_api
+
+    monkeypatch.setattr(codes_api, "_key_of", lambda text: ("ABC-001", "ABC001"))
+    monkeypatch.setattr(
+        codes_api.selector,
+        "candidate_rows",
+        lambda key: [
+            {"infohash": "1" * 40, "title": "small", "size_bytes": 2 * 1024**3,
+             "published_at": NOW},
+            {"infohash": "2" * 40, "title": "big", "size_bytes": 8 * 1024**3,
+             "published_at": NOW},
+        ],
+    )
+
+    async def stats(rows):
+        return {
+            "1" * 40: {"seeders": 20, "leechers": 1, "completed": 3},
+            "2" * 40: {"seeders": 5, "leechers": 2, "completed": 9},
+        }
+
+    monkeypatch.setattr(codes_api.selector, "live_stats", stats)
+    body = call("GET", "/api/codes/ABC-001/live?refresh=1").json()
+    assert [item["infohash"] for item in body["items"]] == ["1" * 40, "2" * 40]
+    assert body["items"][0]["seeders"] == 20
+    assert body["items"][0]["size_bytes"] == 2 * 1024**3
+
+
+def test_feed_marks_deferred_waiting() -> None:
+    h = "a" * 40
+    with db.session() as conn:
+        conn.execute("DELETE FROM deferred_downloads WHERE infohash=?", (h,))
+        conn.execute(
+            """INSERT INTO deferred_downloads(
+                   infohash, code_key, code, title, size_bytes, status, attempts,
+                   first_at, last_at, next_at, error)
+               VALUES(?,?,?,?,?,'waiting',0,?,?,?,?)""",
+            (h, "FC2-PPV-5004007", "FC2-PPV-5004007", "deferred", 5 * 1024**3,
+             NOW, NOW, NOW + 600, "dead"),
+        )
+    try:
+        body = call("GET", "/api/feed?limit=100&all_versions=1").json()
+        item = next(row for row in body["items"] if row["infohash"] == h)
+        assert item["deferred"] is True
+    finally:
+        with db.session() as conn:
+            conn.execute("DELETE FROM deferred_downloads WHERE infohash=?", (h,))

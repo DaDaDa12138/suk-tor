@@ -18,7 +18,7 @@ import re
 import time
 from typing import Any, Iterable
 
-from . import db, notify, qbit, repo, settings_store
+from . import db, notify, qbit, repo, selector, settings_store
 from .numbering import normalize_query
 
 logger = logging.getLogger(__name__)
@@ -240,8 +240,16 @@ def recent_hits(limit: int = 50) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+# 2026-12 策略：规则只做匹配与记录，不再自动向 qBittorrent 加种。
+# 只有用户在页面点「下载」才会写 qB；这里保留常量是为了让测试能显式打开
+# 旧的投递路径，生产默认永远为 False。
+AUTO_DELIVER = False
+
+
 async def _deliver(item: dict[str, Any], rule: dict[str, Any]) -> tuple[str, str]:
     """把一条种子交给 qBittorrent；返回 (action, detail)。"""
+    if not AUTO_DELIVER:
+        return "dry", "自动发送已关闭，仅记录命中"
     settings = settings_store.get_all()
     savepath = str(rule.get("savepath") or settings.get("qbit.savepath") or "")
     category = str(rule.get("category") or settings.get("qbit.category") or "")
@@ -257,7 +265,7 @@ async def _deliver(item: dict[str, Any], rule: dict[str, Any]) -> tuple[str, str
     try:
         if category:
             await client.ensure_category(category, savepath or None)
-        magnet = repo.magnet_for(item["infohash"]) or ""
+        magnet = _magnet_for(item)
         added = await client.add(
             magnet,
             savepath=savepath or None,
@@ -282,6 +290,98 @@ async def _deliver(item: dict[str, Any], rule: dict[str, Any]) -> tuple[str, str
         await client.close()
 
 
+def _magnet_for(item: dict[str, Any]) -> str:
+    """取磁力；JavDB 的裸链补上公共 tracker。
+
+    JavDB 详情页给的是 `magnet:?xt=...&dn=...`，没有 `tr=`。只靠 DHT 时 qB
+    经常连不上人，尤其是新种。补上 feed 里的公共 tracker 后，qB 至少能通过
+    tracker 拿到 peer 列表；这不改变 infohash，也不影响已存在的任务。
+    """
+    magnet = repo.magnet_for(str(item.get("infohash") or "")) or ""
+    if not magnet or item.get("source_kind") != "javdb" or "tr=" in magnet:
+        return magnet
+    from . import feed
+
+    return feed.build_magnet(
+        str(item["infohash"]), str(item.get("title") or item["infohash"])
+    )
+
+
+async def _apply_javdb(
+    groups: dict[str, list[dict[str, Any]]],
+    rules: list[dict[str, Any]],
+    already: set[str],
+    budget: dict[int, int],
+) -> list[dict[str, Any]]:
+    """同番号聚合：先实时 scrape，再把唯一最优的活种交给 qB。"""
+    candidates: dict[str, list[dict[str, Any]]] = {}
+    for key, items in groups.items():
+        rows = selector.candidate_rows(key)
+        candidates[key] = rows or items
+
+    flat: dict[str, dict[str, Any]] = {}
+    for rows in candidates.values():
+        for row in rows:
+            flat[str(row["infohash"])] = row
+    metas = _meta_of(flat)
+    for infohash, row in flat.items():
+        row.update(metas.get(infohash) or {})
+    stats = await selector.live_stats(flat.values())
+    for infohash, row in flat.items():
+        stat = stats.get(infohash)
+        if stat:
+            # 规则里的 min_seeders 必须按实时值判断，否则库里是 0 的 JavDB
+            # 条目会被「≥5 个做种」这类条件直接挡掉。
+            row["seeders"] = stat["seeders"]
+            row["leechers"] = stat["leechers"]
+            row["completed"] = stat["completed"]
+
+    results: list[dict[str, Any]] = []
+    for key, items in groups.items():
+        # 这里不能用新条目的库内 seeders 预判规则：JavDB 入库时就是 0，
+        # 带 min_seeders 的规则会误判成「不匹配」。规则放到实时 stats 之后再套。
+        fallback_rule = next((r for item in items if (r := match_rule(item, rules))), None)
+        title = str((items[0].get("title") if items else "") or key)
+        if repo.code_downloaded(key):
+            rid = fallback_rule["id"] if fallback_rule else 0
+            log_hit(rid, items[0]["infohash"], title, "dup", "同番号已下过")
+            results.append({"infohash": items[0]["infohash"], "rule": fallback_rule["name"] if fallback_rule else "",
+                            "action": "dup", "title": title})
+            continue
+
+        ranked = selector.rank(candidates.get(key, []), stats)
+        if not ranked:
+            detail = "没有 1–20GiB 且当前有做种的候选"
+            rid = fallback_rule["id"] if fallback_rule else 0
+            log_hit(rid, items[0]["infohash"], title, "dead", detail)
+            results.append({"infohash": items[0]["infohash"], "rule": fallback_rule["name"] if fallback_rule else "",
+                            "action": "dead", "detail": detail, "title": title})
+            continue
+
+        for row in ranked:
+            rule = match_rule(row, rules)
+            if not rule:
+                continue
+            limit = int(rule.get("max_per_run") or 0)
+            if limit and budget.get(rule["id"], 0) >= limit:
+                log_hit(rule["id"], row["infohash"], row["title"], "limit", f"本轮已达上限 {limit}")
+                results.append({"infohash": row["infohash"], "rule": rule["name"], "action": "limit"})
+                break
+            if row["infohash"] in already:
+                continue
+            budget[rule["id"]] = budget.get(rule["id"], 0) + 1
+            action, detail = await _deliver(dict(row), rule)
+            log_hit(rule["id"], row["infohash"], row["title"], action, detail)
+            logger.info("rule %s -> %s %s (%s)", rule["name"], action, row["infohash"][:8], detail)
+            results.append({"infohash": row["infohash"], "rule": rule["name"], "action": action,
+                            "detail": detail, "title": row["title"]})
+            if action == "added":
+                already.add(row["infohash"])
+                await notify.notify_new([dict(row)], rule["name"])
+            break
+    return results
+
+
 async def apply_new(hashes: list[str]) -> list[dict[str, Any]]:
     """对新入库的种子跑一遍规则。返回每条的处理结果，异常不外抛。"""
     if not hashes:
@@ -295,34 +395,53 @@ async def apply_new(hashes: list[str]) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     metas = _meta_of(hashes)
 
+    items: list[dict[str, Any]] = []
     for infohash in hashes:
         row = repo.get(infohash)
         if not row:
             continue
         item = dict(row)
         item.update(metas.get(infohash) or {})
+        items.append(item)
+
+    # JavDB 同番号往往有多个版本：先按番号聚合，统一探测活跃度，只发最优的一条。
+    groups: dict[str, list[dict[str, Any]]] = {}
+    plain: list[dict[str, Any]] = []
+    for item in items:
+        if item.get("source_kind") == "javdb":
+            # 没有番号的 JavDB 行也要走选种：用 h:<infohash> 单独成组，
+            # 至少能做体积过滤和实时活种检查，不能退回「直接发裸磁力」。
+            key = str(item.get("code_key") or f"h:{item['infohash']}").upper()
+            groups.setdefault(key, []).append(item)
+        else:
+            plain.append(item)
+    if groups:
+        results.extend(await _apply_javdb(groups, rules, already, budget))
+
+    for item in plain:
+        infohash = str(item["infohash"])
         rule = match_rule(item, rules)
         if not rule:
             continue
         limit = int(rule.get("max_per_run") or 0)
         if limit and budget.get(rule["id"], 0) >= limit:
-            log_hit(rule["id"], infohash, row["title"], "limit", f"本轮已达上限 {limit}")
+            log_hit(rule["id"], infohash, item["title"], "limit", f"本轮已达上限 {limit}")
             results.append({"infohash": infohash, "rule": rule["name"], "action": "limit"})
             continue
         if infohash in already:
-            log_hit(rule["id"], infohash, row["title"], "dup")
+            log_hit(rule["id"], infohash, item["title"], "dup")
             results.append({"infohash": infohash, "rule": rule["name"], "action": "dup"})
             continue
 
         budget[rule["id"]] = budget.get(rule["id"], 0) + 1
-        action, detail = await _deliver(dict(row), rule)
-        log_hit(rule["id"], infohash, row["title"], action, detail)
+        action, detail = await _deliver(dict(item), rule)
+        log_hit(rule["id"], infohash, item["title"], action, detail)
         logger.info("rule %s -> %s %s (%s)", rule["name"], action, infohash[:8], detail)
         results.append({"infohash": infohash, "rule": rule["name"], "action": action,
-                        "detail": detail, "title": row["title"]})
+                        "detail": detail, "title": item["title"]})
         if action == "added":
             already.add(infohash)
-            await notify.notify_new([dict(row)], rule["name"])
+            await notify.notify_new([dict(item)], rule["name"])
     return results
 
 

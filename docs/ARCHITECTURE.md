@@ -17,7 +17,7 @@ sites.fetch ──► repo.upsert_items ──► SQLite (data/suk.db, WAL)
         │
         ▼
 FastAPI (/api/feed, /api/bootstrap, /api/downloads …)
-        │  单进程 uvicorn，12 个 _supervise 后台循环
+        │  单进程 uvicorn，14 个 _supervise 后台循环
         ▼
 React 19 SPA（Vite，/assets 长缓存）+ /covers、/gallery 静态文件
         │
@@ -29,7 +29,7 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 
 | 层 | 主要文件 | 职责 |
 | --- | --- | --- |
-| 入口/生命周期 | `backend/app/main.py` | 初始化 DB、鉴权、源、封面队列；启动/监督 12 个循环；中间件、静态文件、SPA fallback |
+| 入口/生命周期 | `backend/app/main.py` | 初始化 DB、鉴权、源、封面队列；启动/监督 13 个循环；中间件、静态文件、SPA fallback |
 | API | `backend/app/api/*.py` | 86 条路由；参数校验、鉴权、序列化、ETag |
 | 领域 | `feed.py`、`covers.py`、`gallery.py`、`sites*.py`、`rules.py`、`ratings.py`、`translate_worker.py` | 抓取、封面、图集、规则、评分、翻译 |
 | 数据 | `repo*.py`、`db.py`、`schema.py`、`settings_store.py` | SQL、迁移、物化列、设置缓存 |
@@ -48,10 +48,14 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 2. **折叠是写入期物化。** `primary_key`（番号或 `h:infohash`）决定同组只显示一条；`is_primary` 由 `upsert_items` 与 `set_peers_many` 增量维护，启动时全表校准一次。
 3. **台账只追加事实。** 完成/移除用批量 `complete_downloads` / `mark_removed_many`，不改 `downloaded_codes.times`、`last_at`；否则每次轮询都像「又下载了一次」，并让分面缓存持续失效。
 4. **封面是异步队列。** `covers.process` 选图（竖版优先、跨番号广告图过滤）→ Pillow 转 WebP → 写 `cover_path/cover_hash`；失败有 attempts/重试上限。
+5. **时间字段各司其职。** `published_at` 对 nyaa 是 RSS 发帖时刻，对番号站是番号发售日；`source_posted_at` 是「源站上架时间」（nyaa 等于 `published_at`，番号站取首次看到它的 `first_seen`）；`site_rank_at` 是最近一次抓取位次的时间；`first_seen` 是首次入库。默认 `sort=date` 按 `source_posted_at`，不能用发售日排序，否则老片补种会被顶到首页。
+6. **JavDB 下载先选种再发送。** `selector.py` 把同番号 1–20 GiB 的版本聚合，实时 scrape 后只保留当前有做种的候选，按做种数/完成数取最优；手动发送时在裸磁力上补公共 tracker。规则路径只记录命中，不自动发送。20 GiB 以上在 `feed.refresh_source` 入库前就丢弃。
+7. **手动选版本可实测。** `GET /api/codes/{code_key}/live` 按需 scrape 同番号 1–20 GiB 候选，返回实时 seeders/leechers/completed；前端版本弹窗点「检测活跃度」后按实测做种排序并标推荐，缓存 5 分钟。
+8. **qB 写入边界。** 自动停止已移除；保留两类自动写入：`videofilter` 自动 skip 非视频/广告文件，`deferred` 在候补种子重新出现足够做种后自动补发。规则路径仍然只匹配记录、不自动加种，启动时也不推送 qB 偏好。前端下载页只读轮询 qB 状态并显示进度。
 
 ## 2. 运行循环
 
-`SUK_WORKERS=1`（默认）时启动：feed、cover、gallery、done-watcher、peers、javdb-auth、video-filter、maintenance、backup、ratings、proxy-core、translate。每个都套 `_supervise`，循环退出或抛异常会退避重启；`SUK_WORKERS=0` 只提供页面/API。
+`SUK_WORKERS=1`（默认）时启动：feed、cover、gallery、done-watcher、peers、javdb-auth、video-filter、maintenance、backup、ratings、proxy-core、translate、deferred。每个都套 `_supervise`，循环退出或抛异常会退避重启；`SUK_WORKERS=0` 只提供页面/API。
 
 | 循环 | 周期 | 失败表现 |
 | --- | --- | --- |
@@ -60,8 +64,9 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 | covers/gallery | 队列驱动 | 失败标 `failed`，超过 attempts 不再重试 |
 | maintenance | 6 小时检查，24 小时执行 | 清理旧行/封面，VACUUM 可选 |
 | backup | 30 分钟检查，按小时数执行 | sqlite backup API + tar，保留份数/字节上限 |
-| video-filter | 30 秒 | 404 视为任务已被 qB 删除，属正常竞态 |
+| video-filter | 30 秒 | 自动 skip 非视频/小体积广告文件；404 视为任务已被 qB 删除 |
 | translate | 30 秒 | 429 暂停/冷却，单条失败标 failed |
+| deferred | 60 秒 | 复检死种候补，做种数达到阈值后自动补发；2 倍退避，最长 6 小时 |
 
 ## 3. 本次审查发现并修复的问题
 

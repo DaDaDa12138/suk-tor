@@ -19,9 +19,9 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from . import health as health_mod
-from . import (auth, config, covers, db, feed, gallery, javdb_auth, maintenance, metrics, net, notify, ratings,
-               observability, peers, proxy_pool, proxycore, qbit, repo, settings_store, sources, translate_worker, translator,
-               videofilter)
+from . import (auth, config, covers, db, deferred, feed, gallery, javdb_auth, maintenance, metrics, net,
+               notify, ratings, observability, peers, proxy_pool, proxycore, repo, settings_store,
+               sources, translate_worker, translator, videofilter)
 from .api import bootstrap as bootstrap_api
 from .api import auth as auth_api
 from .api import javdb as javdb_api
@@ -131,17 +131,14 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_supervise("proxy-core", proxycore.core_loop), name="proxy-core"),
             asyncio.create_task(_supervise("translate-worker", translate_worker.worker_loop),
                                 name="translate-worker"),
+            asyncio.create_task(_supervise("deferred", deferred.loop), name="deferred"),
         ]
     else:
         logger.warning("background workers disabled (SUK_WORKERS=0): 只提供页面与 API，不主动抓取")
     app.state.tasks = tasks
     for task in tasks:
         task.add_done_callback(_task_done)
-    # 限速/并发数是 qBittorrent 侧的状态，进程重启后要重新推一遍
-    try:
-        await asyncio.wait_for(qbit.apply_global_limits(), timeout=15)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("apply global qBittorrent limits failed: %s", exc)
+    # 按 2026-12 的策略：除用户点击下载外，不在后台改 qBittorrent 的任何状态。
     logger.info("suk started on http://%s:%s", config.HOST, config.PORT)
     try:
         yield

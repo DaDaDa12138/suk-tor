@@ -155,42 +155,35 @@ export function QbitPanel({
         添加后暂停（stopped 状态，手动开始）
       </label>
 
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={form.onlyVideo}
-          onChange={(event) => set("onlyVideo", event.target.checked)}
-        />
-        只下载视频文件（自动跳过 jpg / url / nfo 等附件，字幕保留）
-      </label>
-
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={form.dropSmallVideos}
-          onChange={(event) => set("dropSmallVideos", event.target.checked)}
-        />
-        过滤小体积广告视频（夹在正片里的推广 mp4）
-      </label>
-
-      <div className="form-grid">
-        <label className="span-2">
+      <div className="form-grid" style={{ marginTop: 18 }}>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={form.onlyVideo}
+            onChange={(event) => set("onlyVideo", event.target.checked)}
+          />
+          只下载视频文件（自动过滤 jpg / nfo / url 等）
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={form.dropSmallVideos}
+            onChange={(event) => set("dropSmallVideos", event.target.checked)}
+          />
+          过滤小体积广告视频
+        </label>
+        <label>
           <span>广告视频阈值（MB）</span>
           <input
-            className="short"
             type="number"
-            min={0}
-            max={5000}
+            min={1}
+            max={4096}
             value={form.smallVideoMb}
             onChange={(event) => set("smallVideoMb", Number(event.target.value))}
           />
-          <em>同时满足「小于该体积」和「小于最大视频的 2%」才会跳过，避免误伤 FC2 的多段正片；0 = 只按比例</em>
         </label>
-      </div>
-
-      <div className="form-grid">
         <label>
-          <span>最大同时下载数</span>
+          <span>最大同时下载（0 = 不改）</span>
           <input
             type="number"
             min={0}
@@ -198,19 +191,57 @@ export function QbitPanel({
             value={form.maxActive}
             onChange={(event) => set("maxActive", Number(event.target.value))}
           />
-          <em>0 = 不修改 qBittorrent 现有设置</em>
         </label>
-
         <label>
-          <span>全局限速（MB/s）</span>
+          <span>全局下载限速 MB/s（0 = 不限）</span>
           <input
             type="number"
             min={0}
-            step="0.5"
+            max={10000}
             value={form.globalLimit}
             onChange={(event) => set("globalLimit", Number(event.target.value))}
           />
-          <em>0 = 不限速；保存后立即生效</em>
+        </label>
+      </div>
+
+      <div className="form-grid" style={{ marginTop: 18 }}>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={form.deferredEnabled}
+            onChange={(event) => set("deferredEnabled", event.target.checked)}
+          />
+          死种候补自动补发
+        </label>
+        <label>
+          <span>候补做种阈值</span>
+          <input
+            type="number"
+            min={1}
+            max={20}
+            value={form.deferredMinSeeders}
+            onChange={(event) => set("deferredMinSeeders", Number(event.target.value))}
+          />
+        </label>
+        <label>
+          <span>复检间隔（分钟）</span>
+          <input
+            type="number"
+            min={1}
+            max={1440}
+            value={form.deferredInterval}
+            onChange={(event) => set("deferredInterval", Number(event.target.value))}
+          />
+        </label>
+        <label>
+          <span>候补保留（天）</span>
+          <input
+            type="number"
+            min={1}
+            max={30}
+            value={form.deferredDays}
+            onChange={(event) => set("deferredDays", Number(event.target.value))}
+          />
         </label>
       </div>
 

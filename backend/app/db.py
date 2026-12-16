@@ -179,6 +179,23 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE torrents ADD COLUMN site_rank INTEGER")
     if "site_rank_at" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN site_rank_at INTEGER")
+    if "source_posted_at" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN source_posted_at INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_torrents_posted ON torrents(source_posted_at DESC)"
+    )
+    # 默认列表：is_primary=1 + 按源站上架时间倒序。没有这条复合索引时
+    # SQLite 会先按 source_posted_at 扫再逐行过滤主行，23k 行约 50ms。
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_torrents_primary_posted "
+        "ON torrents(is_primary, source_posted_at DESC)"
+    )
+    si_cols = {r["name"] for r in conn.execute("PRAGMA table_info(source_items)")}
+    if "posted_at" not in si_cols:
+        conn.execute("ALTER TABLE source_items ADD COLUMN posted_at INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_si_source_posted ON source_items(source_id, posted_at DESC)"
+    )
     sc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(site_codes)")}
     if "category_id" not in sc_cols:
         conn.execute("ALTER TABLE site_codes ADD COLUMN category_id TEXT")
@@ -418,6 +435,34 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
             ("migration.site_release_at", "1", int(time.time())),
+        )
+
+    # 源站「发帖时间」：nyaa 的 published_at 就是上传时刻；番号站列表只有
+    # 番号发售日（published_at），没有发帖时间，只能用它第一次被本源看到的时刻。
+    # 绝不能用 published_at 当默认排序：老片被补种后会因为「发售日很新/很老」
+    # 排到错误的位置。回填只跑一次，之后新行由 upsert 写入。
+    if not conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.source_posted_at'"
+    ).fetchone():
+        conn.execute(
+            """UPDATE torrents SET source_posted_at = CASE
+                   WHEN source_id IN (SELECT id FROM sources WHERE kind = 'javdb')
+                        THEN COALESCE(first_seen, published_at)
+                   ELSE published_at END
+               WHERE source_posted_at IS NULL"""
+        )
+        conn.execute(
+            """UPDATE source_items SET posted_at = COALESCE((
+                   SELECT CASE WHEN s.kind = 'javdb'
+                               THEN COALESCE(source_items.first_at, t.first_seen, t.published_at)
+                               ELSE t.published_at END
+                     FROM torrents t JOIN sources s ON s.id = source_items.source_id
+                    WHERE t.infohash = source_items.infohash), first_at)
+               WHERE posted_at IS NULL"""
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.source_posted_at", "1", int(time.time())),
         )
 
     # 老版本记 JavDB 位次时顺手 UPDATE 了 torrents，把 nyaa 那些行也写上了

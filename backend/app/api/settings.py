@@ -24,6 +24,10 @@ EDITABLE: dict[str, type] = {
     "gallery.enabled": bool,
     "gallery.max_images": int,
     "qbit.max_active": int,
+    "qbit.deferred_enabled": bool,
+    "qbit.deferred_min_seeders": int,
+    "qbit.deferred_interval": int,
+    "qbit.deferred_days": int,
     "qbit.global_dl_limit": float,
     "db.retain_days": int,
     "db.backup_keep": int,
@@ -321,6 +325,21 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 0)
         if value < 0 or value > 50:
             raise HTTPException(status_code=400, detail="最大同时下载数应在 0..50（0 = 不改）")
+        return value
+    if key == "qbit.deferred_min_seeders":
+        value = int(value or 0)
+        if value < 1 or value > 20:
+            raise HTTPException(status_code=400, detail="候补做种阈值应在 1..20")
+        return value
+    if key == "qbit.deferred_interval":
+        value = int(value or 0)
+        if value < 1 or value > 1440:
+            raise HTTPException(status_code=400, detail="候补复检间隔应在 1..1440 分钟")
+        return value
+    if key == "qbit.deferred_days":
+        value = int(value or 0)
+        if value < 1 or value > 30:
+            raise HTTPException(status_code=400, detail="候补保留天数应在 1..30")
         return value
     if key == "qbit.global_dl_limit":
         value = float(value or 0)

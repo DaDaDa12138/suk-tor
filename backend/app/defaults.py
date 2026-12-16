@@ -25,6 +25,10 @@ DEFAULTS: dict[str, Any] = {
     "gallery.max_images": 10,
     "qbit.small_video_mb": 200,
     "qbit.max_active": 0,
+    "qbit.deferred_enabled": True,
+    "qbit.deferred_min_seeders": 2,
+    "qbit.deferred_interval": 10,
+    "qbit.deferred_days": 7,
     "qbit.global_dl_limit": 0,
     "db.retain_days": 0,
     # 每天自动打包一份数据库+封面+图集，保留最近 N 份（0 = 关掉自动备份）

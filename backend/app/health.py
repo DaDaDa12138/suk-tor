@@ -12,6 +12,7 @@ from typing import Any
 from . import (
     config,
     covers,
+    deferred,
     feed,
     gallery,
     javdb_auth,
@@ -42,6 +43,7 @@ async def snapshot(probe_qbit: bool = False) -> dict[str, Any]:
         "gallery": gallery.status(),
         "maintenance": maintenance.status(),
         "translate": translate_worker.status(),
+        "deferred": deferred.status(),
         "workers": config.WORKERS,
         "process": mem.snapshot(),
         "worker": {

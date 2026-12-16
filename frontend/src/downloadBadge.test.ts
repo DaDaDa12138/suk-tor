@@ -36,6 +36,13 @@ describe("downloadBadge", () => {
     expect(badge?.badge).toContain("同番号");
   });
 
+  it("死种候补显示已登记，但允许手动重试", () => {
+    const badge = downloadBadge({ downloaded: false, deferred: true });
+    expect(badge?.button).toBe("重试");
+    expect(badge?.disabled).toBe(false);
+    expect(badge?.badge).toContain("已登记");
+  });
+
   it("什么都没下过就不显示", () => {
     expect(downloadBadge({ downloaded: false })).toBeNull();
   });

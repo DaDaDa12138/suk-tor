@@ -37,9 +37,14 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "leechers": row.get("leechers") or 0,
         "completed": row.get("completed") or 0,
         "published_at": row.get("published_at") or 0,
+        # 源站上架/发帖时间：默认「最新发布」排序用它，而不是番号发售日。
+        # 站点视图优先本源记录（source_items.posted_at）。
+        "posted_at": row.get("site_posted_at") or row.get("source_posted_at") or row.get("published_at") or 0,
         # 「我们第一次见到它」的时间：JavDB 会新收录很老的片，前端用它算「收录多久前」
         "first_seen": row.get("first_seen") or row.get("published_at") or 0,
         "source_kind": site_kind or row.get("source_kind"),
+        # 手动发送撞到死种后，后台已登记候补；卡片按钮显示「已登记」并禁用。
+        "deferred": bool(row.get("deferred_waiting")),
         # 番号站列表页的位次与抓取时间：首页按它还原站点顺序，卡片用它算「更新多久前」
         "site_rank": row.get("site_rank"),
         "site_rank_at": row.get("site_rank_at"),

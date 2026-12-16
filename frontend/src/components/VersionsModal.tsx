@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import type { CodeVersions, Torrent } from "../types";
+import type { CodeLive, CodeVersions, LiveVersion, Torrent } from "../types";
 import { bytes, quality, relative } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 
@@ -19,7 +19,11 @@ type VersionGroup = {
   hasCurrent: boolean;
 };
 
-function groupVersions(items: Torrent[], current: string): VersionGroup[] {
+function groupVersions(
+  items: Torrent[],
+  current: string,
+  live: Record<string, LiveVersion> | null,
+): VersionGroup[] {
   const groups = new Map<string, Torrent[]>();
   const order: string[] = [];
   for (const item of items) {
@@ -33,9 +37,10 @@ function groupVersions(items: Torrent[], current: string): VersionGroup[] {
   }
   return order.map((key) => {
     const rows = groups.get(key)!;
-    // 主行：做种最多，其次体积最大——也就是「最值得下」的那条
+    // 主行：实测做种最多（没测过就用库里的），其次体积最大
+    const seed = (item: Torrent) => live?.[item.infohash]?.seeders ?? item.seeders;
     const sorted = [...rows].sort(
-      (a, b) => b.seeders - a.seeders || b.size_bytes - a.size_bytes,
+      (a, b) => seed(b) - seed(a) || b.size_bytes - a.size_bytes,
     );
     return {
       key,
@@ -66,9 +71,14 @@ export function VersionsModal({
   // closed 记「用户手动收起过」的组，否则默认展开的组点了没反应
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [closed, setClosed] = useState<Set<string>>(new Set());
+  const [live, setLive] = useState<Record<string, LiveVersion> | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkedAt, setCheckedAt] = useState(0);
 
   useEffect(() => {
     let alive = true;
+    setLive(null);
+    setCheckedAt(0);
     api
       .codeVersions(codeKey)
       .then((result) => {
@@ -82,7 +92,39 @@ export function VersionsModal({
     };
   }, [codeKey]);
 
-  const groups = useMemo(() => (data ? groupVersions(data.items, current) : []), [data, current]);
+  const checkLive = async () => {
+    if (checking) return;
+    setChecking(true);
+    try {
+      const out: CodeLive = await api.codeLive(codeKey, true);
+      setLive(Object.fromEntries(out.items.map((item) => [item.infohash, item])));
+      setCheckedAt(out.checked_at);
+      if (!out.items.length) toast("err", "没有探测到可用的做种（1–20 GiB 范围）");
+      else toast("ok", `已探测 ${out.items.length} 个版本`);
+    } catch (err) {
+      toast("err", (err as Error).message);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const groups = useMemo(
+    () => (data ? groupVersions(data.items, current, live) : []),
+    [data, current, live],
+  );
+  const bestHash = useMemo(() => {
+    if (!live) return "";
+    let best = "";
+    let score = 0;
+    for (const item of data?.items ?? []) {
+      const seeders = live[item.infohash]?.seeders ?? 0;
+      if (seeders > score) {
+        score = seeders;
+        best = item.infohash;
+      }
+    }
+    return best;
+  }, [data, live]);
   const hidden = groups.reduce((sum, group) => sum + group.mates.length, 0);
 
   const isExpanded = (key: string, hasCurrent: boolean) =>
@@ -108,6 +150,7 @@ export function VersionsModal({
   const row = (item: Torrent, inGroup: boolean) => {
     const res = quality(item.title);
     const isCurrent = item.infohash === current;
+    const stat = live?.[item.infohash];
     return (
       <div
         key={item.infohash}
@@ -116,11 +159,17 @@ export function VersionsModal({
         <div className="version-main">
           <div className="version-title" title={item.title}>
             {res ? <span className="chip chip-res">{res}</span> : null}
+            {item.infohash === bestHash ? <span className="chip chip-live">推荐</span> : null}
             {item.title}
           </div>
           <div className="version-meta muted small">
-            {bytes(item.size_bytes)} · ▲ {item.seeders} · ▼ {item.leechers} ·{" "}
-            {relative(item.published_at)}
+            {bytes(item.size_bytes)} ·{" "}
+            {stat ? (
+              <>实测 ▲ {stat.seeders} · ▼ {stat.leechers} · ✓ {stat.completed}</>
+            ) : (
+              <>▲ {item.seeders} · ▼ {item.leechers}</>
+            )}{" "}
+            · {relative(item.published_at)}
             {isCurrent ? " · 当前查看" : ""}
           </div>
         </div>
@@ -155,6 +204,18 @@ export function VersionsModal({
     >
       {error ? <p className="error">{error}</p> : null}
       {!data && !error ? <Spinner label="加载版本列表…" /> : null}
+      {data ? (
+        <div className="versions-tools">
+          <button className="ghost-btn" onClick={checkLive} disabled={checking}>
+            {checking ? "探测中…" : "检测活跃度"}
+          </button>
+          <span className="muted small">
+            {live
+              ? `实时做种 · ${new Date(checkedAt * 1000).toLocaleTimeString()}`
+              : "库内做种可能过期；探测后按实时做种排序，并标出推荐版本"}
+          </span>
+        </div>
+      ) : null}
 
       {data ? (
         <div className="versions">

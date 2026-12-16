@@ -257,3 +257,17 @@ def test_nyaa_pages_fetch_until_short_page(monkeypatch):
     got = __import__("asyncio").run(feed._fetch_nyaa_pages("https://sukebei.nyaa.si/?page=rss"))
     assert len(calls) == 2 and "p=2" in calls[1]
     assert len(got) == 76
+
+
+def test_javdb_oversize_versions_are_dropped_before_upsert():
+    """20 GiB 以上连入库都不做；边界值 20 GiB 本身保留。"""
+    from app import selector
+
+    items = [
+        {"infohash": "a" * 40, "size_bytes": 8 * 1024**3},
+        {"infohash": "b" * 40, "size_bytes": selector.HARD_MAX_BYTES},
+        {"infohash": "c" * 40, "size_bytes": selector.HARD_MAX_BYTES + 1},
+    ]
+    kept, dropped = feed._drop_oversize(items)
+    assert [i["infohash"] for i in kept] == ["a" * 40, "b" * 40]
+    assert dropped == 1

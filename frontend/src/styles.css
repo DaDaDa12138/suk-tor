@@ -614,6 +614,17 @@ button {
   color: #86efac;
 }
 
+/* 死种候补：不是失败，也不是完成，用琥珀色把「等后台复检」说清楚 */
+.primary-btn.is-pending {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+}
+
+.primary-btn.is-pending:disabled {
+  opacity: 1;
+}
+
 .ghost-btn:disabled,
 .primary-btn:disabled {
   opacity: 0.45;
@@ -1096,6 +1107,13 @@ button {
 
 .card-meta .card-meta-label {
   opacity: 0.75;
+}
+
+.card-meta .card-meta-release {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.55;
 }
 
 .card-time {
@@ -2089,6 +2107,25 @@ button {
   vertical-align: 1px;
 }
 
+.chip-live {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
+  font-size: 10px;
+  font-weight: 700;
+  vertical-align: 1px;
+}
+.versions-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0 10px;
+  flex-wrap: wrap;
+}
+
 /* 自动下载规则 */
 .rules {
   display: flex;
@@ -2229,6 +2266,10 @@ button {
 .act-error {
   background: rgba(255, 80, 80, 0.16);
   color: #ff8a8a;
+}
+.act-dead {
+  background: rgba(255, 150, 60, 0.16);
+  color: #ffb072;
 }
 .act-limit,
 .act-dup {
@@ -3704,5 +3745,73 @@ section.panel {
   .page-head-actions .ghost-btn,
   .page-head-actions .primary-btn {
     flex: 1 1 auto;
+  }
+}
+
+/* 死种候补：只在下载页出现，避免和主任务列表抢注意力 */
+.deferred-panel {
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--panel);
+  margin-bottom: var(--s5);
+  overflow: hidden;
+}
+.deferred-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding: var(--s4) var(--s5);
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--warn) 6%, var(--panel));
+}
+.deferred-head > div {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s3);
+  flex-wrap: wrap;
+}
+.deferred-rows {
+  display: grid;
+}
+.deferred-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding: var(--s3) var(--s5);
+  border-top: 1px solid var(--line);
+}
+.deferred-row:first-child {
+  border-top: 0;
+}
+.deferred-main {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.deferred-title {
+  font-size: var(--fs-body);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deferred-error {
+  font-size: var(--fs-meta);
+  color: var(--warn);
+}
+.deferred-actions {
+  display: flex;
+  gap: var(--s2);
+  flex: none;
+}
+@media (max-width: 760px) {
+  .deferred-row {
+    align-items: stretch;
+    flex-direction: column;
+    gap: var(--s3);
+  }
+  .deferred-actions {
+    justify-content: flex-end;
   }
 }

@@ -138,3 +138,11 @@ def test_set_peers_many_recomputes_primary_immediately():
     repo.set_peers_many([(low, 999, 0, 0)])
     assert repo.get(low)["is_primary"] == 1
     assert repo.get(high)["is_primary"] == 0
+
+
+def test_stalled_task_can_still_complete_after_manual_restart():
+    h = "f" * 40
+    _seed(h, "BBB-002", "BBB002", status="stalled")
+    assert repo.complete_downloads([h], finished_at=2500) >= 1
+    assert _log(h)["status"] == "completed"
+    assert _code("BBB002")["status"] == "completed"

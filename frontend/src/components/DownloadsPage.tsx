@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, asset } from "../api";
 import { PageHeader } from "./PageHeader";
 import { bytes, eta, percent, speed, stateLabel } from "../format";
-import type { DownloadItem } from "../types";
+import type { DeferredItem, DeferredStats, DownloadItem } from "../types";
 import { useToast } from "../ui";
 
 export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean }) {
@@ -12,12 +12,21 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
   const [loading, setLoading] = useState(true);
   const [tick, setTick] = useState(0);
   const [filter, setFilter] = useState<"all" | "active" | "done" | "paused">("all");
+  const [deferred, setDeferred] = useState<DeferredItem[]>([]);
+  const [deferredStats, setDeferredStats] = useState<DeferredStats | null>(null);
 
   const load = useCallback(async () => {
     try {
-      const result = await api.downloads();
+      const [result, queue] = await Promise.all([
+        api.downloads(),
+        api.deferred().catch(() => null),
+      ]);
       setItems(result.items ?? []);
       setError(result.ok ? "" : result.error ?? "qBittorrent 不可用");
+      if (queue) {
+        setDeferred(queue.items ?? []);
+        setDeferredStats(queue.stats ?? null);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -80,7 +89,18 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
     }
   };
 
-  if (loading && items.length === 0) {
+  const retryDeferred = async (infohash: string) => {
+    try {
+      await api.download(infohash);
+      toast("ok", "已重新发送到 qBittorrent");
+    } catch (err) {
+      toast("err", (err as Error).message);
+    } finally {
+      setTick((value) => value + 1);
+    }
+  };
+
+  if (loading && items.length === 0 && deferred.length === 0) {
     return <div className="page"><p className="muted">读取 qBittorrent 任务…</p></div>;
   }
 
@@ -107,13 +127,8 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
             </button>
             <button
               className="ghost-btn"
-              title="把下载器里未完成的视频文件重新套用过滤规则"
-              onClick={() =>
-                act("已重新排队，30 秒内完成过滤", async () => {
-                  const res = await api.filterAll();
-                  if (!res.requeued) throw new Error("没有需要重新过滤的任务");
-                })
-              }
+              title="按当前「只下视频」设置重新过滤所有任务"
+              onClick={() => void act("已重新排队过滤", () => api.filterAll())}
             >
               重新套用过滤
             </button>
@@ -131,6 +146,49 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
             重试
           </button>
         </div>
+      ) : null}
+
+      {deferred.length > 0 ? (
+        <section className="deferred-panel" aria-label="待补种">
+          <header className="deferred-head">
+            <div>
+              <strong>待补种 {deferredStats?.waiting ?? deferred.length}</strong>
+              <span className="muted small">
+                后台会定期复检，活跃度达标后自动补发；也可点「重试发送」立即检测
+              </span>
+            </div>
+            <span className="muted small">{deferredStats?.expired ? `${deferredStats.expired} 条已过期` : "仅登记，不占 qB 队列"}</span>
+          </header>
+          <div className="deferred-rows">
+            {deferred.map((item) => (
+              <div className="deferred-row" key={item.infohash}>
+                <div className="deferred-main">
+                  <span className="deferred-title">{item.title || item.code || item.infohash.slice(0, 12)}</span>
+                  <span className="muted small">
+                    {item.code ? `${item.code} · ` : ""}
+                    {bytes(item.size_bytes ?? 0)} · 当前 {item.seeders ?? 0} 做种 · 第 {item.attempts ?? 0} 次复检
+                    {item.next_at ? ` · 下次 ${new Date(item.next_at * 1000).toLocaleTimeString()}` : ""}
+                  </span>
+                  {item.error ? <span className="deferred-error">{item.error}</span> : null}
+                </div>
+                <div className="deferred-actions">
+                  <button
+                    className="ghost-btn"
+                    onClick={() => void retryDeferred(item.infohash)}
+                  >
+                    重试发送
+                  </button>
+                  <button
+                    className="ghost-btn"
+                    onClick={() => void act("已取消候补", () => api.cancelDeferred(item.infohash))}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
       ) : null}
 
       {items.length > 0 ? (
