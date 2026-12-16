@@ -254,6 +254,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'nyaa'")
     if "params" not in scols:
         conn.execute("ALTER TABLE sources ADD COLUMN params TEXT NOT NULL DEFAULT '{}'")
+    # 采集源健康面板：last_ok 是最近一次成功时间，last_new 是那次新增条数。
+    # 旧库保持 NULL，面板显示「尚无记录」，不拿 last_run / last_count 假装成功。
+    if "last_ok" not in scols:
+        conn.execute("ALTER TABLE sources ADD COLUMN last_ok INTEGER")
+    if "last_new" not in scols:
+        conn.execute("ALTER TABLE sources ADD COLUMN last_new INTEGER")
     # 老库回填：从 RSS 地址里把 c= / f= 解析出来，界面上就能显示「哪个分类、哪档过滤」
     from .categories import parse_rss_url
 

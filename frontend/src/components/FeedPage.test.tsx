@@ -7,12 +7,15 @@ import type { Torrent } from "../types";
 const feed = vi.fn();
 const bootstrapMeta = vi.fn();
 const javdbFacets = vi.fn();
+const sourceHealth = vi.fn();
 
 vi.mock("../api", () => ({
   api: {
     feed: (...args: unknown[]) => feed(...args),
     bootstrapMeta: (...args: unknown[]) => bootstrapMeta(...args),
     javdbFacets: (...args: unknown[]) => javdbFacets(...args),
+    sourceHealth: (...args: unknown[]) => sourceHealth(...args),
+    retrySource: vi.fn(),
     refresh: vi.fn(),
   },
 }));
@@ -60,6 +63,24 @@ describe("FeedPage", () => {
       categories: { categories: [], filters: [] },
     });
     javdbFacets.mockReset().mockResolvedValue(null);
+    sourceHealth.mockReset().mockResolvedValue({
+      generated_at: 1_800_000_000,
+      items: [],
+      summary: { total: 0, enabled: 0, healthy: 0, attention: 0, counts: {} },
+      worker: {
+        alive: true,
+        tick_age: 5,
+        last_run: 1_799_999_990,
+        next_run_at: 1_800_000_600,
+        backoff_remaining: 0,
+        backoff_until: null,
+        running_source_id: null,
+        running_source_name: null,
+        running_since: null,
+        retrying: false,
+        error: null,
+      },
+    });
   });
 
   it("首屏渲染卡片，并把筛选参数交给接口", async () => {
@@ -103,5 +124,27 @@ describe("FeedPage", () => {
     await waitFor(() =>
       expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ hide_viewed: true }),
     );
+  });
+
+  it("点采集源状态打开健康面板", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={() => undefined}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(container.querySelector(".source-health-toggle") as HTMLElement);
+    expect(screen.getByRole("dialog", { name: "采集源状态" })).toBeInTheDocument();
+    await waitFor(() => expect(sourceHealth).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("还没有配置订阅源。")).toBeInTheDocument();
   });
 });

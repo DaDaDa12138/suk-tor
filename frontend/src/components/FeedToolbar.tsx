@@ -62,6 +62,7 @@ export type FeedToolbarProps = {
   onPickFilter: (value: string) => void;
   onFetchCategory: () => void;
   onRefreshFeed: () => void;
+  onOpenSourceHealth: () => void;
 };
 
 export function FeedToolbar(props: FeedToolbarProps) {
@@ -71,7 +72,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
     sources, jdSources, jdMissing, facets, tagsOpen, setTagsOpen,
     filtersOpen, setFiltersOpen, narrow, showCats, leaves, allCount,
     filterOptions, fetching, onPickSource, onAddJdPreset, onChooseCat,
-    onPickFilter, onFetchCategory, onRefreshFeed,
+    onPickFilter, onFetchCategory, onRefreshFeed, onOpenSourceHealth,
   } = props;
   useEffect(() => {
     if (!filtersOpen) return;
@@ -165,6 +166,15 @@ export function FeedToolbar(props: FeedToolbarProps) {
           aria-controls="filter-sheet"
         >
           筛选{chips.length ? ` · ${chips.length}` : ""}
+        </button>
+
+        <button
+          className="ghost-btn source-health-toggle"
+          onClick={onOpenSourceHealth}
+          aria-haspopup="dialog"
+          title="查看每个订阅源的抓取状态、失败原因与安全重试"
+        >
+          采集源状态
         </button>
 
         {total > 0 ? (

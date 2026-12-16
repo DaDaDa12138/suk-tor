@@ -14,6 +14,75 @@ export type Source = {
   count?: number;
 };
 
+export type SourceHealthStatus =
+  | "ok"
+  | "ok_empty"
+  | "never"
+  | "unknown"
+  | "failed"
+  | "rate_limited"
+  | "running"
+  | "disabled";
+
+export type SourceHealthItem = {
+  id: number;
+  name: string;
+  kind: SourceKind | string;
+  kind_label: string;
+  enabled: boolean;
+  status: SourceHealthStatus;
+  status_label: string;
+  last_attempt_at: number | null;
+  last_ok_at: number | null;
+  last_result: "ok" | "failed" | null;
+  last_count: number | null;
+  last_new: number | null;
+  last_error: string | null;
+  last_advice: string | null;
+  next_run_at: number | null;
+  rate_limit_remaining: number | null;
+  backoff_remaining: number | null;
+  retry_allowed: boolean;
+  retry_reason: string | null;
+  retry_after: number | null;
+};
+
+export type SourceHealthSnapshot = {
+  generated_at: number;
+  items: SourceHealthItem[];
+  summary: {
+    total: number;
+    enabled: number;
+    healthy: number;
+    attention: number;
+    counts: Record<string, number>;
+  };
+  worker: {
+    alive: boolean;
+    tick_age: number | null;
+    last_run: number | null;
+    next_run_at: number | null;
+    backoff_remaining: number;
+    backoff_until: number | null;
+    running_source_id: number | null;
+    running_source_name: string | null;
+    running_since: number | null;
+    retrying: boolean;
+    error: string | null;
+  };
+};
+
+export type SourceRetryResponse = {
+  ok: boolean;
+  started?: boolean;
+  source_id?: number;
+  name?: string;
+  code?: string;
+  error?: string;
+  detail?: string;
+  retry_after?: number;
+};
+
 export type DownloadStatus = "added" | "exists" | "completed" | "removed" | "stalled";
 
 export type Torrent = {

@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import time
+
+import httpx
+import pytest
+
+from app import db, feed, redact, sources, settings_store
+from app.main import app
+from app.schema import SCHEMA
+
+
+def reset_feed() -> None:
+    feed.RUNNING_SOURCE_ID = None
+    feed.RUNNING_SOURCE_NAME = None
+    feed.RUNNING_SINCE = 0.0
+    feed.NEXT_RUN = 0.0
+    feed.BACKOFF_UNTIL = 0.0
+    feed._RETRY_INFLIGHT = None
+    feed._RETRY_TASK = None
+    feed._LAST_MANUAL_RETRY.clear()
+    feed.LAST_TICK = 0.0
+    feed.LAST_RUN = 0.0
+    feed.RUNS = 0
+    feed.FAILS = 0
+    feed.LOOP_ERROR = None
+    feed._refresh_lock = asyncio.Lock()
+
+
+@pytest.fixture()
+def clean():
+    db.init_db()
+    with db.session() as conn:
+        conn.execute("DELETE FROM sources")
+        conn.execute("DELETE FROM torrents")
+    settings_store.set_many({"feed.url": "https://sukebei.nyaa.si/?page=rss&c=2_2&f=2"})
+    reset_feed()
+    yield
+    reset_feed()
+
+
+def call(method: str, path: str, **kw):
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.request(method, path, **kw)
+
+    return asyncio.run(run())
+
+
+def test_sanitize_error_hides_secrets_and_stack() -> None:
+    raw = """Traceback (most recent call last):
+  File "/app/feed.py", line 10, in refresh
+    raise RuntimeError("boom")
+RuntimeError: 429 Too Many Requests https://user:pass@proxy.example/sub?token=abc123 Cookie: session=supersecret; Authorization: Bearer tok_123456
+"""
+    out = redact.sanitize_error(raw)
+    assert "429" in out
+    assert "http" not in out
+    assert "supersecret" not in out
+    assert "tok_123456" not in out
+    assert "Traceback" not in out
+    assert "user:pass" not in out
+    assert len(out) <= 240
+    assert "限流" in redact.advice_for_error(raw)
+
+
+def test_mark_run_tracks_last_success_and_preserves_on_failure(clean) -> None:
+    source = sources.save_source({"name": "A", "url": "https://a.example/rss"})
+    sources.mark_run(source["id"], count=2, new=3)
+    row = sources.get_source(source["id"])
+    assert row["last_ok"] and row["last_ok"] == row["last_run"]
+    assert row["last_new"] == 3
+
+    sources.mark_run(source["id"], count=0, error="connection reset https://secret.example/sub?token=x")
+    row = sources.get_source(source["id"])
+    assert row["last_ok"] and row["last_new"] == 3
+    assert "http" not in row["last_error"]
+    assert "secret.example" not in row["last_error"]
+    assert row["last_count"] == 0
+
+
+def test_migrate_adds_health_columns_to_old_sources() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    conn.execute("ALTER TABLE sources DROP COLUMN last_ok")
+    conn.execute("ALTER TABLE sources DROP COLUMN last_new")
+    db._migrate(conn)
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
+    assert {"last_ok", "last_new"} <= cols
+
+
+def test_health_snapshot_states_and_redaction(clean) -> None:
+    disabled = sources.save_source(
+        {"name": "Disabled", "url": "https://d.example/rss", "enabled": False}
+    )
+    never = sources.save_source({"name": "Never", "url": "https://n.example/rss"})
+    ok_empty = sources.save_source({"name": "Empty", "url": "https://e.example/rss"})
+    ok = sources.save_source({"name": "OK", "url": "https://o.example/rss"})
+    failed = sources.save_source({"name": "Failed", "url": "https://f.example/rss"})
+    unknown = sources.save_source({"name": "Old", "url": "https://old.example/rss"})
+    running = sources.save_source({"name": "Running", "url": "https://r.example/rss"})
+
+    sources.mark_run(ok_empty["id"], count=0, new=0)
+    sources.mark_run(ok["id"], count=2, new=1)
+    sources.mark_run(failed["id"], count=0, error="429 Too Many Requests https://user:pass@proxy.example/sub?token=secret Cookie: sid=abc")
+    sources.mark_run(running["id"], count=0, new=0)
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE sources SET last_run=?, last_ok=NULL, last_new=NULL, last_error=NULL WHERE id=?",
+            (int(time.time()), unknown["id"]),
+        )
+
+    feed.LAST_TICK = time.time()
+    feed.RUNNING_SOURCE_ID = running["id"]
+    feed.RUNNING_SOURCE_NAME = "Running"
+    feed.RUNNING_SINCE = time.time()
+
+    body = call("GET", "/api/sources/health").json()
+    items = {item["id"]: item for item in body["items"]}
+    assert items[disabled["id"]]["status"] == "disabled"
+    assert items[never["id"]]["status"] == "never"
+    assert items[ok_empty["id"]]["status"] == "ok_empty"
+    assert items[ok["id"]]["status"] == "ok"
+    assert items[failed["id"]]["status"] == "rate_limited"
+    assert items[unknown["id"]]["status"] == "unknown"
+    assert items[running["id"]]["status"] == "running"
+    assert items[failed["id"]]["retry_allowed"] is False
+    assert "http" not in items[failed["id"]]["last_error"]
+    assert "secret" not in items[failed["id"]]["last_error"]
+    assert items[failed["id"]]["last_advice"]
+    assert body["summary"]["total"] == 7
+    for item in body["items"]:
+        assert "url" not in item
+        assert "params" not in item
+    assert "user:pass" not in str(body)
+    assert "secret" not in str(body)
+
+
+def test_health_backoff_and_next_run(clean) -> None:
+    source = sources.save_source(
+        {"name": "JavDB", "kind": "javdb", "url": "javdb://default", "params": {"scope": "censored"}}
+    )
+    sources.mark_run(source["id"], count=1, new=1)
+    now = time.time()
+    feed.LAST_TICK = now
+    feed.NEXT_RUN = now + 600
+    feed.BACKOFF_UNTIL = now + 120
+    body = call("GET", "/api/sources/health").json()
+    item = body["items"][0]
+    assert item["status"] == "rate_limited"
+    assert item["backoff_remaining"] > 0
+    assert item["rate_limit_remaining"] > 0
+    assert item["next_run_at"] >= int(now + 600)
+    assert body["worker"]["backoff_remaining"] > 0
+
+
+def test_health_javdb_interval_not_labeled_rate_limited(clean) -> None:
+    source = sources.save_source(
+        {"name": "JavDB", "kind": "javdb", "url": "javdb://default", "params": {"scope": "censored"}}
+    )
+    sources.mark_run(source["id"], count=3, new=2)
+    body = call("GET", "/api/sources/health").json()
+    item = body["items"][0]
+    assert item["status"] == "ok"
+    assert item["rate_limit_remaining"] > 0
+    assert item["retry_allowed"] is False
+    assert "JavDB" in item["retry_reason"]
+
+
+def test_health_sanitizes_source_name_and_expires_rate_limit_cooldown(clean) -> None:
+    named = sources.save_source(
+        {
+            "name": "https://user:pass@proxy.example/sub?token=abc",
+            "url": "https://n.example/rss",
+        }
+    )
+    cooled = sources.save_source({"name": "Cooled", "url": "https://c.example/rss"})
+    sources.mark_run(cooled["id"], count=0, error="429 Too Many Requests")
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE sources SET last_run=? WHERE id=?",
+            (int(time.time()) - feed.RATE_LIMIT_RETRY_COOLDOWN_SEC - 1, cooled["id"]),
+        )
+    body = call("GET", "/api/sources/health").json()
+    items = {item["id"]: item for item in body["items"]}
+    assert "http" not in items[named["id"]]["name"]
+    assert "user:pass" not in items[named["id"]]["name"]
+    assert "token" not in items[named["id"]]["name"]
+    assert items[cooled["id"]]["status"] == "failed"
+    assert items[cooled["id"]]["retry_allowed"] is True
+
+
+def test_loop_result_resets_fails_and_ignores_busy(clean) -> None:
+    feed.FAILS = 3
+    feed.LOOP_ERROR = "old"
+    feed.BACKOFF_UNTIL = time.time() + 100
+    feed._apply_result({"ok": True, "results": []})
+    assert feed.FAILS == 0
+    assert feed.LOOP_ERROR is None
+    assert feed.BACKOFF_UNTIL == 0.0
+
+    feed._apply_result({"ok": False, "results": [{"error": "429 https://x.example/secret"}]})
+    assert feed.FAILS == 1
+    assert "http" not in feed.LOOP_ERROR
+
+    feed._apply_result({"ok": False, "busy": True, "results": []})
+    assert feed.FAILS == 1
+
+
+def test_retry_blocked_during_backoff_and_javdb_interval(clean) -> None:
+    source = sources.save_source({"name": "A", "url": "https://a.example/rss"})
+    feed.BACKOFF_UNTIL = time.time() + 120
+    blocked = feed.start_retry(source["id"])
+    assert blocked["ok"] is False
+    assert blocked["code"] == "backoff"
+    assert blocked["retry_after"] > 0
+
+    reset_feed()
+    javdb = sources.save_source(
+        {"name": "J", "kind": "javdb", "url": "javdb://default", "params": {"scope": "censored"}}
+    )
+    sources.mark_run(javdb["id"], count=0, new=0)
+    blocked = feed.start_retry(javdb["id"])
+    assert blocked["ok"] is False
+    assert blocked["code"] == "rate_limited"
+    assert blocked["retry_after"] > 0
+
+    feed.BACKOFF_UNTIL = time.time() + 120
+    resp = call("POST", f"/api/sources/{source['id']}/retry")
+    assert resp.status_code == 429
+    assert resp.json()["code"] == "backoff"
+
+
+def test_retry_blocked_by_recent_rate_limit_error(clean) -> None:
+    source = sources.save_source({"name": "A", "url": "https://a.example/rss"})
+    sources.mark_run(source["id"], count=0, error="429 Too Many Requests")
+    resp = call("POST", f"/api/sources/{source['id']}/retry")
+    assert resp.status_code == 429
+    body = resp.json()
+    assert body["code"] == "rate_limited"
+    assert body["retry_after"] > 0
+
+
+def test_retry_endpoint_prevents_duplicates_and_completes(clean, monkeypatch) -> None:
+    source = sources.save_source({"name": "A", "url": "https://a.example/rss"})
+    calls: list[int] = []
+    gate = asyncio.Event()
+
+    async def fake_refresh(item: dict) -> dict:
+        calls.append(item["id"])
+        await gate.wait()
+        sources.mark_run(item["id"], count=1, new=1)
+        return {"source": item["name"], "ok": True, "items": 1, "new": 1, "hashes": []}
+
+    monkeypatch.setattr(feed, "refresh_source", fake_refresh)
+
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            first = await client.post(f"/api/sources/{source['id']}/retry")
+            second = await client.post(f"/api/sources/{source['id']}/retry")
+            gate.set()
+            await feed.wait_retry()
+            return first, second
+
+    first, second = asyncio.run(run())
+    assert first.status_code == 202
+    assert first.json()["started"] is True
+    assert second.status_code == 409
+    assert second.json()["code"] == "busy"
+    assert calls == [source["id"]]
+    row = sources.get_source(source["id"])
+    assert row["last_ok"] and row["last_new"] == 1

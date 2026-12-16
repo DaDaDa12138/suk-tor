@@ -17,7 +17,8 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 - **通知**：Webhook、Telegram、Bark。
 - **代理池**：内置 mihomo，Clash 订阅展开为 8 个本地 HTTP 槽位，失败自动冷却、换节点。
 - **标题翻译**：日文 / 英文标题自动翻成中文，DeepL / DLX / MyMemory / Google 多通道回退。
-- **可观测与维护**：`/api/metrics`、`/api/health`、备份、保留策略、FTS5 全文搜索、VACUUM。
+- **采集源状态**：种子库工具栏一键打开，按源显示启用状态、最近尝试/成功、最近结果、新增数量、下次计划与退避/限流剩余；错误脱敏并给出处理建议，支持受全局抓取锁与刷新间隔约束的单源立即检查，页面可见时低频自动刷新。
+- **可观测与维护**：`/api/metrics`、`/api/health`、`/api/sources/health`、备份、保留策略、FTS5 全文搜索、VACUUM。
 - **单用户登录**：首次启动用默认账号登录后，必须先设置新的用户名和密码才能进入应用；会话走 HttpOnly Cookie，连续失败锁定，改密后旧会话失效。脚本固定口令只接受 `X-Suk-Token` / `Authorization: Bearer` 请求头。
 
 ## 快速开始
@@ -76,16 +77,16 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-16a**（含 JavDB 版本选择、死种候补、自动过滤与源站上架时间）。
+当前正式版本：**v2026-12-17a**（新增采集源状态面板与安全单源重试；修复采集循环成功后未清零连续失败计数的问题）。
 
 ```bash
-TAG=2026-12-16a PUSH=1 scripts/release.sh 2026-12-16a   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-16a     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-17a PUSH=1 scripts/release.sh 2026-12-17a   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-17a     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-16a               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-17a               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-16a` / `v2026-12-16a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17a` / `v2026-12-17a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 
@@ -103,4 +104,5 @@ data/                 运行数据（不入库）
 - [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-17a 发布说明](docs/RELEASE-NOTES-v2026-12-17a.md)：采集源状态面板、安全单源重试与迁移说明。
 - API 文档：启动后访问 `/api/docs`。

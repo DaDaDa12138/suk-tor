@@ -4,8 +4,9 @@ import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 
-from .. import config, feed, net, sites, sources
+from .. import config, feed, net, redact, sites, source_health, sources
 
 router = APIRouter()
 
@@ -36,6 +37,12 @@ async def create_from_preset(key: str) -> dict[str, Any]:
     return {"source": created, "created": True}
 
 
+@router.get("/api/sources/health")
+async def get_source_health() -> dict[str, Any]:
+    """一次请求返回所有采集源的健康快照；不含 URL/params 等敏感配置。"""
+    return source_health.snapshot()
+
+
 @router.get("/api/sources")
 async def list_sources() -> dict[str, Any]:
     items = sources.list_sources()
@@ -58,6 +65,25 @@ async def delete_source(source_id: int) -> dict[str, Any]:
     return {"ok": True}
 
 
+@router.post("/api/sources/{source_id}/retry")
+async def retry_source(source_id: int) -> JSONResponse:
+    """异步单源重试：与轮询共用抓取锁，受全局退避与 JavDB 间隔约束。"""
+    result = feed.start_retry(source_id)
+    if result.get("ok"):
+        return JSONResponse(status_code=202, content=result)
+    error = result.get("error") or "retry blocked"
+    return JSONResponse(
+        status_code=int(result.get("http") or 409),
+        content={
+            "ok": False,
+            "code": result.get("code"),
+            "error": error,
+            "detail": error,
+            "retry_after": int(result.get("retry_after") or 0),
+        },
+    )
+
+
 @router.post("/api/sources/{source_id}/test")
 async def test_source(source_id: int) -> dict[str, Any]:
     """抓一次并解析，不落库（不改种子、不动封面队列）。"""
@@ -76,7 +102,12 @@ async def test_source(source_id: int) -> dict[str, Any]:
                 timeout=config.HTTP_TIMEOUT * 2 + 20,
             )
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)[:300]}
+        detail = str(exc) or type(exc).__name__
+        return {
+            "ok": False,
+            "error": redact.sanitize_error(detail),
+            "advice": redact.advice_for_error(detail),
+        }
     sample = [
         {"title": i["title"][:70], "size": i.get("size_bytes", 0), "seeders": i.get("seeders", 0)}
         for i in items[:3]

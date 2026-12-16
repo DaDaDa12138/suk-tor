@@ -99,7 +99,9 @@ CREATE TABLE IF NOT EXISTS sources (
     created_at       INTEGER,
     last_run         INTEGER,
     last_count       INTEGER,
-    last_error       TEXT
+    last_error       TEXT,
+    last_ok          INTEGER,
+    last_new         INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS rules (

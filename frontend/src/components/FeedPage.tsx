@@ -4,6 +4,7 @@ import type { Category, FilterOption, JavdbFacets, Source, SourcePreset, Torrent
 import { TorrentCard } from "./TorrentCard";
 import { FeedToolbar } from "./FeedToolbar";
 import { VersionsModal } from "./VersionsModal";
+import { SourceHealthPanel } from "./SourceHealthPanel";
 import { useToast } from "../ui";
 import { feedQueryFrom } from "../feedQuery";
 import { activeFilters } from "../feedFilters";
@@ -123,6 +124,7 @@ export function FeedPage({
   const [versions, setVersions] = useState<Torrent | null>(null);
   const [showTop, setShowTop] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [activated, setActivated] = useState(active);
   // 手机上「列数」只给 1/2 列（4/5/6 在窄屏只会把封面压更小）
@@ -438,6 +440,7 @@ export function FeedPage({
         onPickFilter={pickFilter}
         onFetchCategory={() => void fetchCategory(cat)}
         onRefreshFeed={refreshFeed}
+        onOpenSourceHealth={() => setHealthOpen(true)}
       />
 
       {pendingNew > 0 ? (
@@ -546,6 +549,8 @@ export function FeedPage({
           busy={busy}
         />
       ) : null}
+
+      {healthOpen ? <SourceHealthPanel onClose={() => setHealthOpen(false)} /> : null}
 
       {showTop ? (
         <button

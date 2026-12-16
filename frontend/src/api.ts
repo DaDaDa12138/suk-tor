@@ -16,6 +16,8 @@ import type {
   MaintenanceStats,
   SettingsMap,
   Source,
+  SourceHealthSnapshot,
+  SourceRetryResponse,
   TorrentDetail,
   CategoryList,
   AuthStatus,
@@ -468,6 +470,15 @@ export const api = {
       error?: string;
       sample?: { title: string; size: number; seeders: number }[];
     }>(`/api/sources/${id}/test`, { method: "POST" });
+  },
+  sourceHealth() {
+    return req<SourceHealthSnapshot>("/api/sources/health");
+  },
+  retrySource(id: number) {
+    return req<SourceRetryResponse>(`/api/sources/${id}/retry`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
   },
   setLimit(infohash: string, bps: number) {
     return req<{ ok: boolean; bps: number }>(`/api/downloads/${infohash}/limit`, {

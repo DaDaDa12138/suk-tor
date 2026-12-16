@@ -52,6 +52,7 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 6. **JavDB 下载先选种再发送。** `selector.py` 把同番号 1–20 GiB 的版本聚合，实时 scrape 后只保留当前有做种的候选，按做种数/完成数取最优；手动发送时在裸磁力上补公共 tracker。规则路径只记录命中，不自动发送。20 GiB 以上在 `feed.refresh_source` 入库前就丢弃。
 7. **手动选版本可实测。** `GET /api/codes/{code_key}/live` 按需 scrape 同番号 1–20 GiB 候选，返回实时 seeders/leechers/completed；前端版本弹窗点「检测活跃度」后按实测做种排序并标推荐，缓存 5 分钟。
 8. **qB 写入边界。** 自动停止已移除；保留两类自动写入：`videofilter` 自动 skip 非视频/广告文件，`deferred` 在候补种子重新出现足够做种后自动补发。规则路径仍然只匹配记录、不自动加种，启动时也不推送 qB 偏好。前端下载页只读轮询 qB 状态并显示进度。
+9. **采集源健康读快照，重试走同一把锁。** `sources` 增加 `last_ok` / `last_new`（旧库 NULL 表示尚无记录，不伪造成功）；`GET /api/sources/health` 一次聚合所有源，不返回 URL/params，错误经 `redact.sanitize_error` 去掉 URL、凭据、Header 与堆栈。`POST /api/sources/{id}/retry` 只启动后台单源任务，和 `feed.loop` 共用 `_refresh_lock`，受全局退避、JavDB 刷新间隔、限流冷却与手动冷却约束；重复提交返回 busy，不并发抓取。
 
 ## 2. 运行循环
 
@@ -59,7 +60,7 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 
 | 循环 | 周期 | 失败表现 |
 | --- | --- | --- |
-| feed | 10 分钟（JavDB 按源节流） | 单源失败写 `feed_state.error`，不拖垮其它源 |
+| feed | 10 分钟（JavDB 按源节流） | 单源失败写 `feed_state.error`，不拖垮其它源；成功清零连续失败计数，手动重试与轮询串行 |
 | peers | 30 分钟 | tracker 失败跳过；更新 seeders 后立即重算 primary |
 | covers/gallery | 队列驱动 | 失败标 `failed`，超过 attempts 不再重试 |
 | maintenance | 6 小时检查，24 小时执行 | 清理旧行/封面，VACUUM 可选 |

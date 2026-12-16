@@ -41,6 +41,19 @@ _UNITS = {
 
 _refresh_lock = asyncio.Lock()
 
+# 采集源状态面板使用的运行时快照。全部是单进程内状态：SUK_WORKERS 目前只有
+# 一个轮询 task，手动重试与轮询共用 _refresh_lock，因此不会并发抓取。
+RUNNING_SOURCE_ID: int | None = None
+RUNNING_SOURCE_NAME: str | None = None
+RUNNING_SINCE: float = 0.0
+NEXT_RUN: float = 0.0
+BACKOFF_UNTIL: float = 0.0
+_RETRY_INFLIGHT: int | None = None
+_RETRY_TASK: asyncio.Task | None = None
+_LAST_MANUAL_RETRY: dict[int, float] = {}
+MANUAL_RETRY_COOLDOWN_SEC = 5
+RATE_LIMIT_RETRY_COOLDOWN_SEC = 60
+
 
 def parse_size(text: str | None) -> int:
     if not text:
@@ -335,9 +348,13 @@ def _drop_oversize(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], i
 
 
 async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
+    global RUNNING_SOURCE_ID, RUNNING_SOURCE_NAME, RUNNING_SINCE
     url = source.get("url") or config.DEFAULT_RSS
     name = source.get("name") or url
     kind = source.get("kind") or "nyaa"
+    RUNNING_SOURCE_ID = source.get("id")
+    RUNNING_SOURCE_NAME = name
+    RUNNING_SINCE = time.time()
     # 已下载番号：抓取前一次性取出（约 2k 行），命中的直接不抓、不入库
     blocked = repo.code_blocked_set() if settings_store.get("feed.skip_downloaded") else set()
     try:
@@ -469,7 +486,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("translate enqueue failed: %s", exc)
         repo.save_feed_state(url, error=None, count=len(items))
-        sources.mark_run(source.get("id"), count=len(items))
+        sources.mark_run(source.get("id"), count=len(items), new=len(new_hashes))
         logger.info("feed %s: %d items, %d new, %d skipped, %d oversize", name,
                     len(items), len(new_hashes), skipped, oversize)
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
@@ -478,10 +495,17 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         # httpx 的超时/连接类异常 str() 是空的，日志会变成「failed: 」查不出是哪一步，
         # 所以没有消息时退回类名。
         detail = str(exc) or type(exc).__name__
-        logger.warning("feed %s failed: %s", name, detail)
-        repo.save_feed_state(url, error=detail[:300], count=0)
-        sources.mark_run(source.get("id"), count=0, error=detail[:300])
-        return {"source": name, "ok": False, "error": detail, "items": 0, "new": 0, "hashes": []}
+        from .redact import sanitize_error
+
+        safe_detail = sanitize_error(detail)
+        logger.warning("feed %s failed: %s", name, safe_detail)
+        repo.save_feed_state(url, error=safe_detail, count=0)
+        sources.mark_run(source.get("id"), count=0, error=safe_detail)
+        return {"source": name, "ok": False, "error": safe_detail, "items": 0, "new": 0, "hashes": []}
+    finally:
+        RUNNING_SOURCE_ID = None
+        RUNNING_SOURCE_NAME = None
+        RUNNING_SINCE = 0.0
 
 
 def _javdb_interval() -> int:
@@ -492,8 +516,8 @@ def _javdb_interval() -> int:
 
 
 async def refresh_all() -> dict[str, Any]:
-    if _refresh_lock.locked():
-        return {"ok": False, "error": "refresh already running", "results": []}
+    if _refresh_lock.locked() or _RETRY_INFLIGHT is not None:
+        return {"ok": False, "error": "refresh already running", "busy": True, "results": []}
     async with _refresh_lock:
         active = sources.list_sources(only_enabled=True)
         if not active:  # 全被关掉时退回设置里的那条，避免整个轮询空转
@@ -551,6 +575,145 @@ async def refresh_all() -> dict[str, Any]:
                 "results": results, "new": len(new_hashes), "backfill": backfills}
 
 
+
+
+def _javdb_rate_limit_remaining(source: dict[str, Any], now: float | None = None) -> int:
+    """JavDB 距下一次允许刷新还有多久；其它源为 0。"""
+    if (source.get("kind") or "nyaa") != "javdb":
+        return 0
+    last = int(source.get("last_run") or 0)
+    if not last:
+        return 0
+    now = time.time() if now is None else now
+    return max(0, int(last + _javdb_interval() - now))
+
+
+def _manual_cooldown_remaining(source_id: int, now: float | None = None) -> int:
+    last = _LAST_MANUAL_RETRY.get(source_id, 0.0)
+    if not last:
+        return 0
+    now = time.time() if now is None else now
+    if len(_LAST_MANUAL_RETRY) > 128:
+        cutoff = now - 3600
+        for key, at in list(_LAST_MANUAL_RETRY.items()):
+            if at < cutoff:
+                _LAST_MANUAL_RETRY.pop(key, None)
+    return max(0, int(last + MANUAL_RETRY_COOLDOWN_SEC - now))
+
+
+def is_busy() -> bool:
+    return _refresh_lock.locked() or _RETRY_INFLIGHT is not None
+
+
+def retry_block_reason(source: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    """手动重试的统一闸门；健康面板和重试接口共用，保证 UI 显示与接口一致。"""
+    now = time.time() if now is None else now
+    if not source.get("enabled"):
+        return {"allowed": False, "code": "disabled", "reason": "源已禁用，请先在设置页启用", "retry_after": 0}
+    if is_busy():
+        return {"allowed": False, "code": "busy", "reason": "已有抓取任务在运行，请稍后再试", "retry_after": 0}
+    backoff = max(0, int(BACKOFF_UNTIL - now)) if BACKOFF_UNTIL else 0
+    if backoff > 0:
+        return {
+            "allowed": False,
+            "code": "backoff",
+            "reason": f"全局退避中，约 {backoff} 秒后再试",
+            "retry_after": backoff,
+        }
+    jd = _javdb_rate_limit_remaining(source, now)
+    if jd > 0:
+        return {
+            "allowed": False,
+            "code": "rate_limited",
+            "reason": f"JavDB 刷新间隔未到，约 {jd} 秒后再试",
+            "retry_after": jd,
+        }
+    from .redact import is_rate_limit_error
+
+    if is_rate_limit_error(source.get("last_error") or ""):
+        last = int(source.get("last_run") or 0)
+        wait = max(0, int(last + RATE_LIMIT_RETRY_COOLDOWN_SEC - now)) if last else RATE_LIMIT_RETRY_COOLDOWN_SEC
+        if wait > 0:
+            return {
+                "allowed": False,
+                "code": "rate_limited",
+                "reason": f"源最近返回限流或风控，约 {wait} 秒后再试",
+                "retry_after": wait,
+            }
+    cooldown = _manual_cooldown_remaining(int(source.get("id") or 0), now)
+    if cooldown > 0:
+        return {
+            "allowed": False,
+            "code": "cooldown",
+            "reason": f"刚刚检查过，约 {cooldown} 秒后再试",
+            "retry_after": cooldown,
+        }
+    return {"allowed": True, "code": None, "reason": "", "retry_after": 0}
+
+
+def retry_preflight(source_id: int) -> dict[str, Any]:
+    source = sources.get_source(source_id)
+    if not source:
+        return {"ok": False, "code": "not_found", "error": "source not found", "retry_after": 0, "http": 404}
+    block = retry_block_reason(source)
+    if not block["allowed"]:
+        status_code = 429 if block["retry_after"] else 409
+        return {
+            "ok": False,
+            "code": block["code"],
+            "error": block["reason"],
+            "retry_after": block["retry_after"],
+            "http": status_code,
+        }
+    return {"ok": True, "source": source}
+
+
+def start_retry(source_id: int) -> dict[str, Any]:
+    """启动单源重试。同步完成预检并占位，异步任务与轮询共用同一把抓取锁。
+
+    不绕过全局退避、JavDB 间隔或已有抓取任务；重复提交直接返回 busy。
+    """
+    global _RETRY_INFLIGHT, _RETRY_TASK
+    pre = retry_preflight(source_id)
+    if not pre.get("ok"):
+        return pre
+    source = pre["source"]
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return {"ok": False, "code": "no_loop", "error": "当前环境无法启动后台任务", "retry_after": 0, "http": 503}
+    _RETRY_INFLIGHT = int(source_id)
+    _LAST_MANUAL_RETRY[int(source_id)] = time.time()
+
+    async def runner() -> None:
+        global _RETRY_INFLIGHT, _RETRY_TASK
+        try:
+            async with _refresh_lock:
+                await refresh_source(source)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - refresh_source 自身已兜底
+            from .redact import sanitize_error
+
+            logger.warning(
+                "manual retry %s failed: %s",
+                source.get("name"),
+                sanitize_error(str(exc) or type(exc).__name__),
+            )
+        finally:
+            _RETRY_INFLIGHT = None
+            _RETRY_TASK = None
+
+    _RETRY_TASK = loop.create_task(runner())
+    return {"ok": True, "started": True, "source_id": int(source_id), "name": source.get("name") or ""}
+
+
+async def wait_retry() -> None:
+    """测试/停机路径用：等待当前手动重试任务结束。"""
+    task = _RETRY_TASK
+    if task is not None:
+        await task
+
 _wake = asyncio.Event()
 
 # ---- heartbeat / observability -------------------------------------------
@@ -568,6 +731,8 @@ def _tick() -> None:
 
 
 def status() -> dict[str, Any]:
+    from .redact import sanitize_error
+
     now = time.time()
     return {
         "alive": bool(LAST_TICK) and (now - LAST_TICK) < 120,
@@ -575,7 +740,14 @@ def status() -> dict[str, Any]:
         "last_run": int(LAST_RUN) if LAST_RUN else None,
         "runs": RUNS,
         "fails": FAILS,
-        "error": LOOP_ERROR,
+        "error": sanitize_error(LOOP_ERROR) if LOOP_ERROR else None,
+        "running_source_id": RUNNING_SOURCE_ID,
+        "running_source_name": RUNNING_SOURCE_NAME,
+        "running_since": int(RUNNING_SINCE) if RUNNING_SINCE else None,
+        "next_run_at": int(NEXT_RUN) if NEXT_RUN else None,
+        "backoff_until": int(BACKOFF_UNTIL) if BACKOFF_UNTIL else None,
+        "backoff_remaining": max(0, int(BACKOFF_UNTIL - now)) if BACKOFF_UNTIL else 0,
+        "retrying": _RETRY_INFLIGHT is not None,
     }
 
 
@@ -609,33 +781,50 @@ def _interval() -> int:
         return 600
 
 
+
+def _apply_result(result: dict[str, Any]) -> None:
+    """把一次轮询结果写入 heartbeat 计数；busy 表示手动重试占锁，不算失败。"""
+    global LAST_RUN, RUNS, FAILS, LOOP_ERROR, BACKOFF_UNTIL
+    from .redact import sanitize_error
+
+    if result.get("busy"):
+        return
+    LAST_RUN = time.time()
+    RUNS += 1
+    if not result.get("ok"):
+        FAILS += 1
+        LOOP_ERROR = sanitize_error(
+            "; ".join(str(r.get("error")) for r in result.get("results", []) if r.get("error"))[:300]
+            or "refresh failed"
+        )
+    else:
+        # 成功即清零：否则一次失败会把之后的退避永久留在指数档上。
+        FAILS = 0
+        LOOP_ERROR = None
+        BACKOFF_UNTIL = 0.0
+
 async def loop() -> None:
     """Forever: refresh → sleep(interval) in 5s slices.
 
     每次迭代都写 heartbeat，任何异常都在这里吞掉并记日志——后台任务静默死掉
     是这类项目最典型的问题（页面看起来正常，数据却停在几小时前）。
     """
-    global LAST_RUN, RUNS, FAILS, LOOP_ERROR
+    global LAST_RUN, RUNS, FAILS, LOOP_ERROR, NEXT_RUN, BACKOFF_UNTIL
+    from .redact import sanitize_error
+
     _tick()
     await asyncio.sleep(1.0)
     while True:
+        NEXT_RUN = 0.0
         try:
             _tick()
             result = await refresh_all()
-            LAST_RUN = time.time()
-            RUNS += 1
-            if not result.get("ok"):
-                FAILS += 1
-                LOOP_ERROR = "; ".join(
-                    str(r.get("error")) for r in result.get("results", []) if r.get("error")
-                )[:300] or "refresh failed"
-            else:
-                LOOP_ERROR = None
+            _apply_result(result)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - keep the loop alive
             FAILS += 1
-            LOOP_ERROR = f"{type(exc).__name__}: {exc}"
+            LOOP_ERROR = sanitize_error(f"{type(exc).__name__}: {exc}")
             logger.exception("feed loop iteration failed")
 
         # 连续失败就退避：30 分钟里站点挂掉时别每 10 分钟硬打一次
@@ -643,6 +832,8 @@ async def loop() -> None:
         if FAILS > 0:
             delay = min(_interval() * (2 ** min(FAILS, 5)), 3600)
             logger.info("feed backoff: %ds after %d consecutive failures", delay, FAILS)
+        NEXT_RUN = time.time() + delay
+        BACKOFF_UNTIL = NEXT_RUN if FAILS > 0 else 0.0
         deadline = time.monotonic() + delay
         while True:
             _tick()

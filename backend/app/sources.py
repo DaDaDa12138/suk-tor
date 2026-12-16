@@ -122,13 +122,33 @@ def delete_source(source_id: int) -> None:
             raise HTTPException(status_code=404, detail="source not found")
 
 
-def mark_run(source_id: int | None, count: int = 0, error: str | None = None) -> None:
+def mark_run(
+    source_id: int | None,
+    count: int = 0,
+    error: str | None = None,
+    new: int | None = None,
+) -> None:
+    """记录一次抓取结果。
+
+    last_run 是最近一次尝试（成功或失败），last_ok 只在成功时更新；失败时
+    last_ok / last_new 保持上一次成功值，面板才能同时显示「最近成功」和「当前失败」。
+    """
     if source_id is None:
         return
+    now = int(time.time())
     with db.session() as conn:
+        if error:
+            from .redact import sanitize_error
+
+            conn.execute(
+                "UPDATE sources SET last_run=?, last_count=?, last_error=? WHERE id=?",
+                (now, count, sanitize_error(error), source_id),
+            )
+            return
         conn.execute(
-            "UPDATE sources SET last_run=?, last_count=?, last_error=? WHERE id=?",
-            (int(time.time()), count, error, source_id),
+            """UPDATE sources SET last_run=?, last_count=?, last_error=NULL,
+                      last_ok=?, last_new=? WHERE id=?""",
+            (now, count, now, int(new or 0), source_id),
         )
 
 
