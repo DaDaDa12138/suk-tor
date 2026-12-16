@@ -3,8 +3,8 @@ import { useState } from "react";
 import { api } from "../api";
 
 /**
- * 登录页。默认账号是 admin / adminadmin，登录后可以在设置页里改。
- * 会话走 HttpOnly cookie，前端不保存密码，也不保存令牌。
+ * 登录页。首次启动的默认账号是 admin / adminadmin；登录后如果还没改过默认凭据，
+ * 会先进入首次安全设置页强制更换用户名和密码。会话走 HttpOnly cookie，前端不保存密码。
  */
 export function LoginPage({ onDone }: { onDone: (username: string) => void }) {
   const [username, setUsername] = useState("admin");

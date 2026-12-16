@@ -1,14 +1,17 @@
 """登录 / 会话。
 
-公网部署后必须挡住陌生人：默认账号 ``admin`` / ``adminadmin``，首次启动时把
-密码哈希写进 settings，之后只能从设置页改（改密码会递增 ``auth.session_epoch``，
-旧 cookie 立刻失效）。
+公网部署后必须挡住陌生人：首次启动会创建默认账号 ``admin`` / ``adminadmin``，
+并在 settings 里持久化 ``auth.setup_required=True``；登录后必须先通过
+``POST /api/auth/setup`` 设置新的用户名和密码才能访问其他接口（改密会递增
+``auth.session_epoch``，旧 cookie 立刻失效）。旧安装如果已经改过密码，
+升级时不会被强制改密，避免锁死存量用户。
 
 会话本身是无状态签名串（``base64(payload).hmac``），不落库、不占内存；签名密钥
 由 ``data/secret.key`` 派生，所以备份/迁移时只要这个文件跟着走，登录态就还在。
 
 为什么还留着 ``auth.token``：脚本/监控想直接打 API 时，塞一个固定口令比走登录
-流程方便；它和登录态是「或」的关系，两者任意一个通过即可。
+流程方便；只接受 ``X-Suk-Token`` 请求头或 ``Authorization: Bearer``，不接受
+URL 查询参数，避免口令落进访问日志/Referer。
 """
 
 from __future__ import annotations
@@ -77,22 +80,38 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def ensure_defaults() -> None:
-    """首次启动写入默认账号；已有账号则一个字段都不动。"""
+    """首次启动写入默认账号，并持久化「是否必须完成首次安全设置」。
+
+    迁移规则（``auth.setup_required`` 不存在时按存量密码判断）：
+    - 本次新建默认密码，或密码哈希缺失 → 必须改；
+    - 旧安装仍在使用默认密码 → 必须改；
+    - 旧安装已经改过密码 → 不强制（升级后不会锁死存量用户）。
+    已有 ``auth.setup_required`` 时原样保留，重启/备份恢复后状态一致。
+    """
     data = settings_store.get_all()
     patch: dict[str, Any] = {}
     if not str(data.get("auth.username") or "").strip():
         patch["auth.username"] = DEFAULT_USERNAME
-    if not str(data.get("auth.password_hash") or "").strip():
-        patch["auth.password_hash"] = hash_password(DEFAULT_PASSWORD)
-        logger.warning(
-            "auth: 已创建默认账号 %s / %s，请登录后到设置页修改",
-            DEFAULT_USERNAME,
-            DEFAULT_PASSWORD,
-        )
+    password_hash = str(data.get("auth.password_hash") or "").strip()
+    fresh_default = False
+    if not password_hash:
+        password_hash = hash_password(DEFAULT_PASSWORD)
+        patch["auth.password_hash"] = password_hash
+        fresh_default = True
     if "auth.enabled" not in data:
         patch["auth.enabled"] = True
+    if fresh_default:
+        # 没有可用密码哈希时必须强制设置，即使旧标记被写成 False
+        patch["auth.setup_required"] = True
+    elif "auth.setup_required" not in data:
+        patch["auth.setup_required"] = bool(verify_password(DEFAULT_PASSWORD, password_hash))
     if patch:
         settings_store.set_many(patch)
+    if fresh_default:
+        # 只提示账号名，绝不把默认口令写进日志
+        logger.warning(
+            "auth: 已创建默认账号 %s，首次登录必须设置新用户名和密码", DEFAULT_USERNAME
+        )
 
 
 # ---------------------------------------------------------------- 会话
@@ -162,6 +181,21 @@ def required() -> bool:
     return bool(settings_store.get("auth.enabled", True))
 
 
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def setup_required() -> bool:
+    """是否必须先完成首次安全设置；关闭登录时不强制。"""
+    if not required():
+        return False
+    return _truthy(settings_store.get("auth.setup_required", False))
+
+
 def _presented_token(request: Request) -> str:
     header = request.headers.get("x-suk-token")
     if header:
@@ -169,7 +203,8 @@ def _presented_token(request: Request) -> str:
     auth = request.headers.get("authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.query_params.get("token") or "").strip()
+    # 不再读取 ?token=：URL 会进访问日志/Referer，脚本请改用请求头
+    return ""
 
 
 def current_user(request: Request) -> str | None:
@@ -270,16 +305,25 @@ def reset_limits() -> None:
 # ---------------------------------------------------------------- 中间件
 
 
+# 首次安全设置完成前只放行这些接口：登录、登出、状态、首屏、健康检查和 setup 本身
+SETUP_ALLOWED_PATHS = PUBLIC_PATHS | {"/api/auth/setup"}
+
+
 async def guard(request: Request, call_next):
     path = request.url.path
     if not path.startswith("/api/"):
         return await call_next(request)
     if path in PUBLIC_PATHS:
         return await call_next(request)
-    if authenticated(request):
-        return await call_next(request)
-    return JSONResponse(
-        status_code=401,
-        content={"detail": "需要登录", "auth_required": True},
-        headers={"WWW-Authenticate": "Cookie"},
-    )
+    if not authenticated(request):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "需要登录", "auth_required": True},
+            headers={"WWW-Authenticate": "Cookie"},
+        )
+    if setup_required() and path not in SETUP_ALLOWED_PATHS:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "请先完成首次安全设置", "setup_required": True},
+        )
+    return await call_next(request)

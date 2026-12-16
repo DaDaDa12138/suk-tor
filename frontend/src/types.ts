@@ -347,6 +347,8 @@ export type AuthStatus = {
   username: string;
   user: string | null;
   has_password: boolean;
+  /** 首次登录必须先设置新用户名和密码 */
+  setup_required: boolean;
 };
 
 export type SourcePreset = {

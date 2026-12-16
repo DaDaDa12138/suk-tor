@@ -52,7 +52,7 @@ export function SecurityPanel({
         <div>
           <h2>账号安全</h2>
           <p className="muted small">
-            登录用的用户名和密码。默认是 admin / adminadmin，第一次部署后建议立刻改掉。
+            登录用的用户名和密码。首次登录必须更换默认账号；之后可在这里再次修改。
           </p>
         </div>
         <button

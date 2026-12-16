@@ -530,9 +530,15 @@ export const api = {
     return req<AuthStatus>("/api/auth");
   },
   login(username: string, password: string) {
-    return req<{ ok: boolean; username: string }>("/api/auth/login", {
+    return req<{ ok: boolean; username: string; setup_required: boolean }>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password }),
+    });
+  },
+  firstRunSetup(username: string, newPassword: string) {
+    return req<{ ok: boolean; username: string; setup_required: boolean }>("/api/auth/setup", {
+      method: "POST",
+      body: JSON.stringify({ username, new_password: newPassword }),
     });
   },
   logout() {

@@ -220,7 +220,7 @@ async def health(probe_qbit: bool = False) -> dict[str, Any]:
 
 @app.get("/api/metrics", include_in_schema=False)
 async def prometheus_metrics():
-    """Prometheus 文本格式，给 scrape 用（受访问口令保护，可用 ?token=）。"""
+    """Prometheus 文本格式，给 scrape 用（受访问口令保护，口令走 X-Suk-Token 或 Bearer 请求头）。"""
     body = await asyncio.to_thread(metrics.render)
     return PlainTextResponse(body)
 

@@ -2433,6 +2433,12 @@ button {
   font-size: 12.5px;
 }
 
+.lock-success {
+  color: #7bd88f;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
 .lock-card {
   justify-items: stretch;
 }

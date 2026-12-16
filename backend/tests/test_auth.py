@@ -39,6 +39,7 @@ def account():
             "auth.password_hash": auth.hash_password(PASS, rounds=1000),
             "auth.session_epoch": 0,
             "auth.token": "",
+            "auth.setup_required": False,
         }
     )
     auth.reset_limits()
@@ -136,7 +137,10 @@ def test_fixed_token_still_works_for_scripts(account) -> None:
     assert call("GET", "/api/feed").status_code == 401
     assert call("GET", "/api/feed", headers={"x-suk-token": TOKEN}).status_code == 200
     assert call("GET", "/api/feed", headers={"authorization": f"Bearer {TOKEN}"}).status_code == 200
-    assert call("GET", "/api/feed", params={"token": TOKEN}).status_code == 200
+    # 查询参数里的口令会进访问日志/Referer，必须拒绝
+    rejected = call("GET", "/api/feed", params={"token": TOKEN})
+    assert rejected.status_code == 401
+    assert rejected.json()["auth_required"] is True
 
 
 def test_settings_never_leak_password(account) -> None:
@@ -212,3 +216,227 @@ def test_forwarded_for_ignored_from_untrusted_peer(account) -> None:
         headers={"x-forwarded-for": "10.0.0.99"},
     )
     assert locked.status_code == 429
+
+
+def _delete_auth_settings() -> None:
+    with db.session() as conn:
+        conn.execute("DELETE FROM settings WHERE key LIKE 'auth.%'")
+    settings_store.invalidate()
+
+
+def _set_legacy_account(username: str, password: str, epoch: int = 3) -> None:
+    """模拟升级前的老库：没有 auth.setup_required 这一项。"""
+    with db.session() as conn:
+        conn.execute("DELETE FROM settings WHERE key LIKE 'auth.%'")
+    settings_store.invalidate()
+    settings_store.set_many(
+        {
+            "auth.enabled": True,
+            "auth.username": username,
+            "auth.password_hash": auth.hash_password(password, rounds=1000),
+            "auth.session_epoch": epoch,
+            "auth.token": "",
+        }
+    )
+
+
+def test_fresh_install_requires_setup_without_logging_password(account, caplog) -> None:
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    _delete_auth_settings()
+    auth.ensure_defaults()
+
+    data = settings_store.get_all()
+    assert data["auth.username"] == auth.DEFAULT_USERNAME
+    assert auth.verify_password(PASS, data["auth.password_hash"])
+    assert data["auth.setup_required"] is True
+    assert auth.setup_required() is True
+    assert PASS not in caplog.text
+
+
+def test_legacy_changed_password_is_not_forced(account) -> None:
+    _set_legacy_account("owner", "strongpass123", epoch=7)
+    auth.ensure_defaults()
+
+    data = settings_store.get_all()
+    assert data["auth.username"] == "owner"
+    assert auth.verify_password("strongpass123", data["auth.password_hash"])
+    assert data["auth.setup_required"] is False
+    assert auth.setup_required() is False
+
+    good = login("strongpass123", "owner")
+    assert good.status_code == 200 and good.json()["setup_required"] is False
+    cookie = good.cookies.get(auth.SESSION_COOKIE)
+    assert call("GET", "/api/feed", cookies={auth.SESSION_COOKIE: cookie}).status_code == 200
+
+
+def test_legacy_default_password_is_forced(account) -> None:
+    _set_legacy_account(USER, PASS, epoch=1)
+    auth.ensure_defaults()
+
+    data = settings_store.get_all()
+    assert data["auth.setup_required"] is True
+    assert login().json()["setup_required"] is True
+
+
+def test_setup_flag_is_persistent_and_idempotent(account) -> None:
+    _delete_auth_settings()
+    auth.ensure_defaults()
+    auth.ensure_defaults()
+    assert settings_store.get("auth.setup_required") is True
+
+    # 显式写成 False 后重启不被默认密码重新触发
+    settings_store.set_many({"auth.setup_required": False})
+    auth.ensure_defaults()
+    assert settings_store.get("auth.setup_required") is False
+
+    # 哈希缺失时即使标记为 False 也必须强制设置
+    settings_store.set_many({"auth.password_hash": "", "auth.setup_required": False})
+    auth.ensure_defaults()
+    assert settings_store.get("auth.setup_required") is True
+    assert auth.verify_password(PASS, settings_store.get("auth.password_hash"))
+
+
+def test_setup_flag_survives_backup_restore(account) -> None:
+    _delete_auth_settings()
+    auth.ensure_defaults()
+    with db.session() as conn:
+        backup = [
+            (row["key"], row["value"])
+            for row in conn.execute("SELECT key, value FROM settings WHERE key LIKE 'auth.%'")
+        ]
+
+    cookie = login().cookies.get(auth.SESSION_COOKIE)
+    done = call(
+        "POST",
+        "/api/auth/setup",
+        cookies={auth.SESSION_COOKIE: cookie},
+        json={"username": "owner", "new_password": "newpass123"},
+    )
+    assert done.status_code == 200
+
+    # 用「首次启动后」的备份恢复：仍然要求完成设置
+    with db.session() as conn:
+        conn.execute("DELETE FROM settings WHERE key LIKE 'auth.%'")
+        conn.executemany(
+            "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            backup,
+        )
+    settings_store.invalidate()
+    auth.ensure_defaults()
+    assert settings_store.get("auth.setup_required") is True
+    assert auth.verify_password(PASS, settings_store.get("auth.password_hash"))
+
+
+def _enable_setup_required() -> None:
+    settings_store.set_many({"auth.setup_required": True})
+
+
+def test_setup_blocks_business_api_until_completed(account) -> None:
+    _enable_setup_required()
+    good = login()
+    assert good.status_code == 200 and good.json()["setup_required"] is True
+    cookie = good.cookies.get(auth.SESSION_COOKIE)
+    jars = {auth.SESSION_COOKIE: cookie}
+
+    blocked = call("GET", "/api/feed", cookies=jars)
+    assert blocked.status_code == 403
+    assert blocked.json()["setup_required"] is True
+    assert call("GET", "/api/settings", cookies=jars).status_code == 403
+    assert call(
+        "POST",
+        "/api/auth/password",
+        cookies=jars,
+        json={"current_password": PASS, "new_password": "newpass123"},
+    ).status_code == 403
+
+    boot = call("GET", "/api/bootstrap", cookies=jars)
+    assert boot.status_code == 200
+    assert boot.json()["settings"] == {}
+    assert boot.json()["auth"]["setup_required"] is True
+
+    status = call("GET", "/api/auth", cookies=jars).json()
+    assert status["authenticated"] is True and status["setup_required"] is True
+
+    # 固定口令可以登录态探测，但同样过不了设置闸门
+    settings_store.set_many({"auth.token": TOKEN})
+    assert call("GET", "/api/feed", headers={"x-suk-token": TOKEN}).status_code == 403
+
+
+def test_setup_requires_session_cookie_not_fixed_token(account) -> None:
+    _enable_setup_required()
+    settings_store.set_many({"auth.token": TOKEN})
+    res = call(
+        "POST",
+        "/api/auth/setup",
+        headers={"x-suk-token": TOKEN},
+        json={"username": "owner", "new_password": "newpass123"},
+    )
+    assert res.status_code == 401
+
+
+def test_setup_validates_input(account) -> None:
+    _enable_setup_required()
+    cookie = login().cookies.get(auth.SESSION_COOKIE)
+    jars = {auth.SESSION_COOKIE: cookie}
+    bad_bodies = [
+        ({"username": "", "new_password": "newpass123"}, "请填写新用户名"),
+        ({"username": "x" * 65, "new_password": "newpass123"}, "最多 64"),
+        ({"username": "admin", "new_password": "newpass123"}, "默认的 admin"),
+        ({"username": "owner", "new_password": "123"}, "至少 6 位"),
+        ({"username": "owner", "new_password": PASS}, "默认密码"),
+        ({"username": "ownername", "new_password": "ownername"}, "不能和用户名相同"),
+    ]
+    for body, expected in bad_bodies:
+        res = call("POST", "/api/auth/setup", cookies=jars, json=body)
+        assert res.status_code == 400, body
+        assert expected in res.json()["detail"]
+    # 校验失败不能改变状态
+    assert auth.setup_required() is True
+    assert settings_store.get("auth.username") == USER
+
+
+def test_setup_success_rotates_credentials_and_sessions(account) -> None:
+    _enable_setup_required()
+    old_cookie = login().cookies.get(auth.SESSION_COOKIE)
+    res = call(
+        "POST",
+        "/api/auth/setup",
+        cookies={auth.SESSION_COOKIE: old_cookie},
+        json={"username": "owner", "new_password": "newpass123"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body == {"ok": True, "username": "owner", "setup_required": False}
+    new_cookie = res.cookies.get(auth.SESSION_COOKIE)
+    assert new_cookie and new_cookie != old_cookie
+
+    assert auth.setup_required() is False
+    assert settings_store.get("auth.session_epoch") == 1
+    assert call("GET", "/api/feed", cookies={auth.SESSION_COOKIE: new_cookie}).status_code == 200
+    assert call("GET", "/api/feed", cookies={auth.SESSION_COOKIE: old_cookie}).status_code == 401
+
+    assert login().status_code == 401
+    fresh = login("newpass123", "owner")
+    assert fresh.status_code == 200 and fresh.json()["setup_required"] is False
+    status = call("GET", "/api/auth", cookies={auth.SESSION_COOKIE: new_cookie}).json()
+    assert status["username"] == "owner" and status["setup_required"] is False
+
+    again = call(
+        "POST",
+        "/api/auth/setup",
+        cookies={auth.SESSION_COOKIE: new_cookie},
+        json={"username": "other", "new_password": "otherpass123"},
+    )
+    assert again.status_code == 409
+
+
+def test_disabled_auth_ignores_setup_required(account) -> None:
+    _enable_setup_required()
+    settings_store.set_many({"auth.enabled": False})
+    status = call("GET", "/api/auth").json()
+    assert status["required"] is False
+    assert status["authenticated"] is True
+    assert status["setup_required"] is False
+    assert call("GET", "/api/feed").status_code == 200

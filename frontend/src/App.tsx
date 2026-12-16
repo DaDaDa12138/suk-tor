@@ -6,6 +6,7 @@ import type { Health, SettingsMap, Torrent } from "./types";
 import { DownloadsPage } from "./components/DownloadsPage";
 import { FeedPage } from "./components/FeedPage";
 import { LoginPage } from "./components/LoginPage";
+import { FirstRunSetupPage } from "./components/FirstRunSetupPage";
 
 // 详情弹窗、自动下载、设置页只在用到时才下载对应 chunk：
 // 首屏只留种子库需要的代码，弱网下能早一点看到列表。
@@ -144,6 +145,7 @@ function Shell() {
           username: "admin",
           user: null,
           has_password: true,
+          setup_required: false,
         });
       });
     return () => {
@@ -247,10 +249,45 @@ function Shell() {
     return (
       <LoginPage
         onDone={async (username) => {
-          setAuth({ ...auth, authenticated: true, user: username });
+          let state: AuthStatus;
+          try {
+            state = await api.authStatus();
+          } catch {
+            // 状态接口临时失败时先按已登录处理，后续请求会再次给出真实状态
+            state = { ...auth, authenticated: true, user: username, setup_required: false };
+          }
+          setAuth(state);
+          // 默认凭据还没换过：先停在首次安全设置页，别去拉业务数据
+          if (state.required && state.setup_required) return;
           setRefreshToken((value) => value + 1);
           api.health().then(setHealth).catch(() => undefined);
           // 登录前 bootstrap 里没有 settings（后端不给未登录的请求发），这里补一次
+          api
+            .settings()
+            .then(({ settings: values }) => {
+              setSettings(values);
+              if (typeof values["ui.blur"] === "boolean") setBlur(values["ui.blur"]);
+              if (typeof values["ui.page_size"] === "number") setPageSize(values["ui.page_size"]);
+            })
+            .catch(() => undefined);
+        }}
+      />
+    );
+  }
+
+  if (auth.required && auth.authenticated && auth.setup_required) {
+    return (
+      <FirstRunSetupPage
+        onDone={(username) => {
+          setAuth({
+            ...auth,
+            authenticated: true,
+            username,
+            user: username,
+            setup_required: false,
+          });
+          setRefreshToken((value) => value + 1);
+          api.health().then(setHealth).catch(() => undefined);
           api
             .settings()
             .then(({ settings: values }) => {

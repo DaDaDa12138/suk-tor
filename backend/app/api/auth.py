@@ -22,6 +22,11 @@ class PasswordBody(BaseModel):
     new_password: str = ""
 
 
+class SetupBody(BaseModel):
+    username: str = ""
+    new_password: str = ""
+
+
 def _status(request: Request) -> dict[str, Any]:
     user = auth.current_user(request)
     return {
@@ -30,7 +35,20 @@ def _status(request: Request) -> dict[str, Any]:
         "username": str(settings_store.get("auth.username") or auth.DEFAULT_USERNAME),
         "user": user,
         "has_password": bool(settings_store.get("auth.password_hash")),
+        "setup_required": auth.setup_required(),
     }
+
+
+def _set_session_cookie(response: Response, request: Request, token: str) -> None:
+    response.set_cookie(
+        auth.SESSION_COOKIE,
+        token,
+        max_age=auth.SESSION_TTL,
+        httponly=True,
+        secure=auth.https_request(request),
+        samesite="lax",
+        path="/",
+    )
 
 
 @router.get("/api/auth")
@@ -57,16 +75,49 @@ async def login(request: Request, body: LoginBody) -> Response:
 
     auth.note_success(request)
     token = auth.issue_session(expected_user)
-    response = JSONResponse({"ok": True, "username": expected_user})
-    response.set_cookie(
-        auth.SESSION_COOKIE,
-        token,
-        max_age=auth.SESSION_TTL,
-        httponly=True,
-        secure=auth.https_request(request),
-        samesite="lax",
-        path="/",
-    )
+    response = JSONResponse({
+        "ok": True,
+        "username": expected_user,
+        "setup_required": auth.setup_required(),
+    })
+    _set_session_cookie(response, request, token)
+    return response
+
+
+@router.post("/api/auth/setup")
+async def first_run_setup(request: Request, body: SetupBody) -> Response:
+    """首次登录强制设置新用户名和密码（只认登录态 cookie，不认固定口令）。"""
+    session = auth.session_username(request.cookies.get(auth.SESSION_COOKIE, ""))
+    if not session:
+        raise HTTPException(status_code=401, detail="需要登录")
+    if not auth.setup_required():
+        raise HTTPException(status_code=409, detail="已完成首次安全设置")
+
+    new_username = body.username.strip()
+    new_password = body.new_password.strip()
+    if not new_username:
+        raise HTTPException(status_code=400, detail="请填写新用户名")
+    if len(new_username) > 64:
+        raise HTTPException(status_code=400, detail="用户名最多 64 个字符")
+    if new_username == auth.DEFAULT_USERNAME:
+        raise HTTPException(status_code=400, detail="新用户名不能继续使用默认的 admin")
+    if len(new_password) < 6:
+        raise HTTPException(status_code=400, detail="新密码至少 6 位")
+    if new_password == auth.DEFAULT_PASSWORD:
+        raise HTTPException(status_code=400, detail="新密码不能继续使用默认密码")
+    if new_password == new_username:
+        raise HTTPException(status_code=400, detail="新密码不能和用户名相同")
+
+    epoch = int(settings_store.get("auth.session_epoch", 0) or 0) + 1
+    settings_store.set_many({
+        "auth.username": new_username,
+        "auth.password_hash": auth.hash_password(new_password),
+        "auth.setup_required": False,
+        "auth.session_epoch": epoch,
+    })
+    token = auth.issue_session(new_username)
+    response = JSONResponse({"ok": True, "username": new_username, "setup_required": False})
+    _set_session_cookie(response, request, token)
     return response
 
 

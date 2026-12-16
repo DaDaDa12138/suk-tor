@@ -57,8 +57,10 @@ async def bootstrap(request: Request) -> dict[str, Any]:
     return {
         "auth": state,
         "health": await health_mod.snapshot(),
-        # 没登录就别把设置发出去（含订阅链接、路径这些）
-        "settings": settings_store.public_settings() if state["authenticated"] else {},
+        # 没登录或还没完成首次安全设置时，别把设置发出去（含订阅链接、路径这些）
+        "settings": settings_store.public_settings()
+        if state["authenticated"] and not state["setup_required"]
+        else {},
     }
 
 
