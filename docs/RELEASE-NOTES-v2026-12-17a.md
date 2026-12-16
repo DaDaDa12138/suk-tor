@@ -33,5 +33,8 @@
 
 - 后端：`../.venv/bin/python -m pytest -q` → 444 passed。
 - 前端：`npx vitest run` → 56 passed；`npx tsc --noEmit` 通过；`pnpm run build` 通过。
-- CI：本轮推送后补充 GitHub Actions 运行链接。
-- 发布：`Release image` 工作流手动触发 `2026-12-17a`；镜像 `nick404/suk:2026-12-17a` 与 `nick404/suk:latest`，digest 发布后补充。
+- CI：[49844765429](https://github.com/DaDaDa12138/suk-tor/actions/runs/49844765429) — 成功（backend pytest、frontend test/tsc/build）。
+- 发布：[Release image 49845106863](https://github.com/DaDaDa12138/suk-tor/actions/runs/49845106863) — 成功；发布页 [v2026-12-17a](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17a)。
+- 镜像：`nick404/suk:2026-12-17a` 与 `nick404/suk:latest`。
+- Digest：`sha256:433797c0d9a09a929e7e0a71706d87589524a81805eb3d40cfc540fa47d147c3`。
+- 生产：已升级到 `2026-12-17a`，容器健康检查通过；`/api/health` 返回 `ok=true`、`workers=true`，现有 33745 条种子数据保留。`sources` 表已自动增加 `last_ok`、`last_new`，旧记录保持 NULL，面板显示「尚无记录」。
