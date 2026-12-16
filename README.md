@@ -18,7 +18,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 - **代理池**：内置 mihomo，Clash 订阅展开为 8 个本地 HTTP 槽位，失败自动冷却、换节点。
 - **标题翻译**：日文 / 英文标题自动翻成中文，DeepL / DLX / MyMemory / Google 多通道回退。
 - **可观测与维护**：`/api/metrics`、`/api/health`、备份、保留策略、FTS5 全文搜索、VACUUM。
-- **单用户登录**：HttpOnly Cookie，连续失败锁定，改密后旧会话失效。
+- **单用户登录**：首次启动用默认账号登录后，必须先设置新的用户名和密码才能进入应用；会话走 HttpOnly Cookie，连续失败锁定，改密后旧会话失效。脚本固定口令只接受 `X-Suk-Token` / `Authorization: Bearer` 请求头。
 
 ## 快速开始
 
@@ -28,7 +28,9 @@ cd suk-tor
 docker compose up -d
 ```
 
-打开 `http://localhost:8787`，默认账号 `admin` / `adminadmin`，登录后到「设置 → 账号安全」改掉。
+打开 `http://localhost:8787`，首次启动用默认账号 `admin` / `adminadmin` 登录；登录后会强制进入「首次安全设置」页，必须设置新的用户名和密码才能进入种子库、下载任务和设置。
+
+升级说明：旧安装如果已经改过默认密码，不会被强制改密；仍在使用默认密码的老安装首次登录后需要完成安全设置。固定口令不再接受 URL 里的 `?token=`，请改用 `X-Suk-Token` 或 `Authorization: Bearer` 请求头。
 
 数据都在 `./data`：SQLite、封面、图集、`secret.key`。备份这个目录即可。
 

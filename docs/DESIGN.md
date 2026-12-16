@@ -21,7 +21,7 @@
 | 自动下载 | 规则列表（开关/试跑/配额/命中记录）。匹配词支持番号与关键词、排除词、体积区间、最少做种、每轮上限、分类/路径/标签/暂停覆盖；`试跑` 先用最近 500 条看命中，`扫描历史` 显式补下最近 N 条 |
 | 通知 | 新片命中 / 下载完成推一条；Webhook（POST JSON）、Telegram Bot、Bark 三个通道任选，设置页可「发测试通知」逐通道看结果 |
 | 可观测性 | `/api/metrics` 输出 Prometheus 文本（种子/封面/轮询/下载/熔断），失败自动退避、图片站连续失败熔断 30 分钟 |
-| 登录鉴权 | 用户名 + 密码登录（默认 `admin` / `adminadmin`），会话走 HttpOnly cookie（30 天，签名里带 `session_epoch`，改密后旧会话立即失效）；连续错 5 次锁 60 秒；设置页「账号安全」可改用户名/密码。脚本仍可用可选固定口令（`X-Suk-Token` / Bearer / `?token=`）；子路径部署用 `SUK_ROOT_PATH` |
+| 登录鉴权 | 首次启动默认 `admin` / `adminadmin`，登录后必须先完成首次安全设置（更换默认用户名和密码，否则业务接口返回 403）；会话走 HttpOnly cookie（30 天，签名里带 `session_epoch`，改密后旧会话立即失效）；连续错 5 次锁 60 秒；设置页「账号安全」可再次改用户名/密码。脚本固定口令只接受 `X-Suk-Token` / `Authorization: Bearer` 请求头；子路径部署用 `SUK_ROOT_PATH` |
 | 数据维护 | 按保留天数清理老种子（下过的一律保留），连带删封面与图集 + FTS optimize + VACUUM；设置页顶部常驻**磁盘占用**（合计 + 数据库/封面/图集/日志四项明细，每 20 秒自刷新）；「重抓封面」把失败/无图的条目重新排队 |
 | 标题翻译 | 抓到的日文/英文标题自动翻成中文：卡片上中文当主标题、原文缩进一行小字，工具栏「标题：中文 / 原文」一键切换（`?lang=src` 会写进 URL 和分享链接），详情页可单条「翻译标题」。默认走 **DeepL 的免密钥通道**（服务端直连，不填 API key），也可以指向自建的 DLX / DeepLX-Serverless；按批翻译、限流自动退避；上游 429 / 5xx / 连不上时自动切到 MyMemory → Google（都不需要 key），某个通道失败后冷却 10 分钟；译过的按源标题 sha1 缓存，标题变了会自动重翻；搜索同时命中中文与原文 |
 | 自带代理池 | 设置页贴一条 Clash 订阅，镜像里自带的 mihomo 内核把它展开成 8 个本地 HTTP 槽位（`127.0.0.1:17901-17908`），抓 JavDB 时按槽位分流：某条出口被 403/429 就记账、冷却、换节点；订阅里有 600 个节点、十几种协议，不需要宿主机装任何东西，换台机器部署照样能用 |
@@ -145,7 +145,7 @@ location /suk/ {
 
 启动时加 `SUK_ROOT_PATH=/suk`（systemd 单元里加一行 `Environment=SUK_ROOT_PATH=/suk`），页面里的 `<base href="/suk/">` 与静态资源、API 请求都会自动挂到子路径下。已用前缀代理实测：48 张卡片、0 个 4xx。
 
-登录：默认账号 `admin` / `adminadmin`，登录后在「设置 → 账号安全」改掉。之后所有 `/api/*` 都要带会话 cookie。
+登录：首次启动默认账号 `admin` / `adminadmin`，登录后会强制进入首次安全设置页，必须设置新的用户名和密码才能访问业务接口。之后所有 `/api/*` 都要带会话 cookie。
 
 脚本/监控可以用可选的固定口令（设置页里没这一项，用接口写 `auth.token`）：
 
@@ -155,7 +155,7 @@ curl -X PUT http://127.0.0.1:8787/api/settings \
      -H "content-type: application/json" \
      -d '{"auth.token":"YOUR_TOKEN"}'
 curl -H "X-Suk-Token: YOUR_TOKEN" http://127.0.0.1:8787/api/feed
-curl "http://127.0.0.1:8787/api/feed?token=YOUR_TOKEN"       # 脚本里方便
+curl -H "Authorization: Bearer YOUR_TOKEN" http://127.0.0.1:8787/api/feed
 ```
 
 浏览器端靠 HttpOnly cookie（30 天），没登录时看到的是登录页而不是报错页；`/api/health` 与 `/api/auth*` 永远免鉴权，方便 HEALTHCHECK 与探活。
@@ -353,7 +353,7 @@ suk/
 | POST | `/api/torrents/{infohash}/gallery` | 把描述里的图入队（`?refresh=true` 重抓）；抓完调 `GET /api/torrents/{infohash}` 拿 `images` / `gallery_status` |
 | GET | `/gallery/{infohash}/{n}.webp` | 图集静态文件（和 `/covers` 一样由后端直接托管） |
 | POST | `/api/refresh` | 立即拉一次 RSS（库存低于 `feed.max_items` 时顺带回溯列表页，返回里 `backfill` 字段给出页数/新增/总数） |
-| GET | `/api/metrics` | Prometheus 文本指标（`text/plain`，受口令保护，可 `?token=`） |
+| GET | `/api/metrics` | Prometheus 文本指标（`text/plain`，受口令保护，口令走 `X-Suk-Token` 或 `Authorization: Bearer` 请求头） |
 | GET | `/api/maintenance` | 行数、库/封面/图集/日志体积与文件数、`data_bytes`（本项目占盘合计）、上次清理结果 |
 | POST | `/api/maintenance/run` | 清理（`retain_days` / `dry_run` / `vacuum`） |
 | POST | `/api/downloads/{hash}/limit` | 单任务限速（bps，0 = 跟随全局） |
@@ -531,14 +531,14 @@ curl -s localhost:8787/api/metrics | grep -E "suk_(torrents|feed|cover|downloads
 
 最早的版本只有一个可选的共享口令（`X-Suk-Token`），够用但不像"产品"：没有用户名、不能改、泄露了只能换。现在换成了真正的账号体系：
 
-- 首次启动 `auth.ensure_defaults()` 写入 `admin` / `adminadmin`（PBKDF2-SHA256，20 万轮，随机盐，存 `pbkdf2_sha256$rounds$salt$hash`）。
+- 首次启动 `auth.ensure_defaults()` 写入 `admin` / `adminadmin`（PBKDF2-SHA256，20 万轮，随机盐，存 `pbkdf2_sha256$rounds$salt$hash`），并持久化 `auth.setup_required=true`，强制首次登录更换默认凭据（详见 7.97）。
 - 会话是一段自签名的 `base64url(payload).hmac_sha256`，payload 里带用户名、过期时间（30 天）和 `session_epoch`；签名密钥从 `data/secret.key` 派生（`sha256(secret + b"suk.session.v1")`），所以**重启不会掉登录**、换机器（拷 data 目录）也能续上。
 - 改用户名或密码会把 `auth.session_epoch` 加 1 —— 所有旧 cookie 立刻失效，这正是"改完密码要重新登录"的实现方式，不需要维护会话表。
 - 登录限速按 IP（优先取 `X-Forwarded-For`，反代后才是真实客户端）：10 分钟内错 5 次锁 60 秒，返回 429 + `Retry-After`。
-- 固定口令（`auth.token`）仍然保留，给脚本/监控用：`curl -H "X-Suk-Token: ..."`。它和账号是两条独立通道，互不影响。
+- 固定口令（`auth.token`）仍然保留，给脚本/监控用：`curl -H "X-Suk-Token: ..."` 或 `Authorization: Bearer`。它和账号是两条独立通道，互不影响；URL 查询参数里的口令不再接受。
 - Cookie 是 `HttpOnly` + `SameSite=Lax`，`Secure` 由反代终止 TLS 时不强加（本地 HTTP 调试也能用）。
 
-**升级注意**：老实例升级后第一次启动会自动创建 `admin/adminadmin`，请立刻在「设置 → 账号安全」改掉；如果之前设过 `auth.token`，它依然有效。
+**升级注意**：老实例如果已经改过密码，升级后不会被强制改密；仍在用 `admin/adminadmin` 的老实例首次登录后必须完成首次安全设置。如果之前设过 `auth.token`，它依然有效，但只能通过请求头提交。
 
 ### 7.21 「已添加」为什么下完就消失了（已修）
 
@@ -3926,3 +3926,24 @@ tsc 干净；build 通过。
 
 验证：`test_deferred.py` 3 个（到期、活跃补发、无活种退避）通过；
 pytest 417；vitest 46；tsc 干净。
+
+### 7.97 首次登录强制安全设置与活跃度缓存治理（2026-12-16）
+
+- **首次安全设置**：`auth.ensure_defaults()` 在 settings 里持久化 `auth.setup_required`：
+  新建默认密码或密码哈希缺失时强制为 true；旧库没有该标记时，仍在用默认密码则强制、
+  已经改过密码则不强制（升级不锁死存量用户）。默认密码不再写入日志，日志只提示账号名。
+  标记随 settings 落库，重启、备份恢复后状态一致。
+- **接口闸门**：未完成设置时 `auth.guard` 对业务接口返回 403
+  `{"detail":"请先完成首次安全设置","setup_required":true}`；只放行公开路径和
+  `POST /api/auth/setup`。setup 只认登录 cookie、不接受固定口令；新用户名不能是 admin，
+  新密码至少 6 位且不能等于默认密码或用户名；成功后原子写入用户名、密码哈希、
+  `auth.setup_required=false`，递增 `auth.session_epoch` 并签发新 cookie，旧 cookie 立即失效。
+  `/api/bootstrap` 在设置完成前不返回设置。
+- **前端**：登录后 `/api/auth` 返回 `setup_required=true` 时停在「首次安全设置」页
+  （新用户名、新密码、确认密码、显示/隐藏、校验、提交中、成功态），完成后才加载业务页面。
+- **固定口令**：只接受 `X-Suk-Token` 或 `Authorization: Bearer`，移除 URL `?token=`，
+  避免口令进入访问日志/Referer；`/api/metrics` 文档同步。
+- **活跃度缓存**：`GET /api/codes/{code_key}/live` 保持 300 秒 TTL，增加 64 条上限与
+  LRU 淘汰、过期清理；同一番号并发请求合并为一次探测（single-flight），全局探测并发限制为 4；
+  `refresh=1` 也合并进行中的请求。
+- 验证：pytest 433 passed；vitest 50 passed；`tsc --noEmit` 与 `pnpm build` 通过。

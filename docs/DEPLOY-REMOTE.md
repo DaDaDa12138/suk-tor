@@ -2,6 +2,8 @@
 
 本文记录 `suk.example.com` 这套实例的实际部署方式，照抄即可复现。
 
+> 说明：本文中的 `suk.example.com`、`203.0.113.10`、SSH 端口 `22` 等均为示例占位符，请替换成自己的域名、IP 和端口。
+
 | 项 | 值 |
 | --- | --- |
 | 主机 | `203.0.113.10`，SSH 端口 `22`，Debian 13 / x86_64 / Docker 26.1.5 |
@@ -173,15 +175,21 @@ chmod +x /etc/letsencrypt/renewal-hooks/deploy/suk-tor.sh
 | 用户名 | `admin` |
 | 密码 | `adminadmin` |
 
-打开 https://suk.example.com 会先看到登录页；登录后到「设置 → 账号安全」把用户名和密码改掉（改完会自动退出，用新密码重新登录）。
+打开 https://suk.example.com 会先看到登录页。首次启动用默认账号登录后，会强制进入「首次安全设置」页，必须设置新的用户名和密码才能进入应用；旧安装如果已经改过密码，升级后不会被强制改密。
 
-忘记密码时可以在容器里直接重置：
+固定口令（`auth.token`）只接受 `X-Suk-Token` 或 `Authorization: Bearer` 请求头，不再接受 URL 里的 `?token=`。
+
+忘记密码时可以在容器里直接重置（同时关闭首次设置强制、让旧会话失效）：
 
 ```bash
 docker exec -it suk python -c "
 import sys; sys.path.insert(0, '/app/backend')
 from app import auth, settings_store
-settings_store.set_many({'auth.password_hash': auth.hash_password('newpassword')})
+settings_store.set_many({
+    'auth.password_hash': auth.hash_password('newpassword'),
+    'auth.setup_required': False,
+    'auth.session_epoch': int(settings_store.get('auth.session_epoch', 0) or 0) + 1,
+})
 print('ok')
 "
 ```
