@@ -10,7 +10,10 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 - **卡片墙**：封面、做种、体积、发布时间、番号、评分；搜索、分类、标签、片商、体积、做种、评分筛选；无限滚动与筛选记忆。
 - **一键下载**：服务端代理 qBittorrent Web API，支持分类、保存路径、标签、限速、只下视频；台账记录已下载番号，qB 清任务后仍保留状态。
 - **封面**：竖版优先选图、广告图跨番号去重、WebP 压缩、加载失败占位、横图铺满。
-- **自动下载规则**：关键词 / 番号 / 标签 / 片商 / 评分 / 体积 / 做种条件，命中后通知并可选自动加种。
+- **自动下载规则**：关键词 / 番号 / 标签 / 片商 / 评分 / 体积 / 做种条件，命中后通知并记录；规则不自动加种，下载由用户点击触发。
+- **版本选择与死种候补**：JavDB 同番号多版本按 1–20 GiB 过滤并实时探测做种，优先发送当前最成熟的活种；手动下载遇死种会登记「待补种」，后台定期复检、活跃后自动补发，也可在下载页立即「重试发送」或取消。
+- **自动过滤**：只下视频、过滤小体积广告视频，支持在下载页一键重新排队过滤全部任务。
+- **源站上架时间**：卡片与详情显示源站发布或首次收录时间，默认按源站上架排序。
 - **通知**：Webhook、Telegram、Bark。
 - **代理池**：内置 mihomo，Clash 订阅展开为 8 个本地 HTTP 槽位，失败自动冷却、换节点。
 - **标题翻译**：日文 / 英文标题自动翻成中文，DeepL / DLX / MyMemory / Google 多通道回退。
@@ -71,14 +74,16 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
+当前正式版本：**v2026-12-16a**（含 JavDB 版本选择、死种候补、自动过滤与源站上架时间）。
+
 ```bash
-TAG=2026-12-02e PUSH=1 scripts/release.sh 2026-12-02e   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-02e     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-16a PUSH=1 scripts/release.sh 2026-12-16a   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-16a     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-02e               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-16a               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-03a` / `v2026-12-03a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-16a` / `v2026-12-16a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 
