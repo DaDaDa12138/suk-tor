@@ -79,16 +79,16 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-17j**（智能发送操作记录/核对恢复/发送历史；JavDB 待复检分类、对账与原子提交；下载页、采集源状态与版本弹窗紧凑化）。
+当前正式版本：**v2026-12-17k**（在 v2026-12-17j 基础上修复旧库升级时索引先于补列创建导致启动失败；含智能发送操作记录/核对恢复/发送历史、JavDB 待复检分类与对账、紧凑工作台）。
 
 ```bash
-TAG=2026-12-17j PUSH=1 scripts/release.sh 2026-12-17j   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-17j     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-17k PUSH=1 scripts/release.sh 2026-12-17k   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-17k     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-17j               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-17k               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17j` / `v2026-12-17j`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17k` / `v2026-12-17k`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 
@@ -106,7 +106,8 @@ data/                 运行数据（不入库）
 - [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
-- [v2026-12-17j 发布说明](docs/RELEASE-NOTES-v2026-12-17j.md)：智能发送操作账本与只读核对、发送历史、JavDB 待复检分类与原子提交、紧凑工作台。
+- [v2026-12-17k 发布说明](docs/RELEASE-NOTES-v2026-12-17k.md)：修复 v2026-12-17j 旧库升级索引顺序问题；含智能发送操作账本、发送历史、JavDB 待复检分类与紧凑工作台。
+- [v2026-12-17j 发布说明](docs/RELEASE-NOTES-v2026-12-17j.md)（有缺陷，已由 v2026-12-17k 替代，勿部署）：旧库启动时索引先于补列创建。
 - [v2026-12-17i 发布说明](docs/RELEASE-NOTES-v2026-12-17i.md)：种子库智能下载、范围令牌、幂等并发边界与移动端卡片重排。
 - [v2026-12-17h 发布说明](docs/RELEASE-NOTES-v2026-12-17h.md)：版本与来源弹窗重做、优选卡片、采集源状态面板与安全单源检查。
 - [v2026-12-17g 发布说明](docs/RELEASE-NOTES-v2026-12-17g.md)：旧授权候补降级与复核统计修正。

@@ -1,5 +1,7 @@
 # Suk v2026-12-17j 发布说明
 
+> **有缺陷，已由 [v2026-12-17k](RELEASE-NOTES-v2026-12-17k.md) 替代，勿部署。** 旧库启动时 `CREATE INDEX ... selected_infohash` 先于 `ALTER TABLE` 补列执行，报 `sqlite3.OperationalError: no such column: selected_infohash`；v17k 已修复并补迁移回归测试。
+
 发布标签：`v2026-12-17j`（镜像 `nick404/suk:2026-12-17j` / `latest`）
 
 ## 新增

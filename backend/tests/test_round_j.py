@@ -383,3 +383,39 @@ def test_javdb_commit_success_cache_hit_creates_state_and_is_atomic() -> None:
     with db.session() as conn:
         assert conn.execute("SELECT 1 FROM detail_state WHERE source_id=? AND detail_key=?", (sid, "K2")).fetchone() is None
         assert conn.execute("SELECT 1 FROM detail_pending WHERE source_id=? AND detail_key=?", (sid, "K2")).fetchone() is not None
+
+def test_init_db_migrates_old_smart_operations_table(tmp_path, monkeypatch) -> None:
+    import sqlite3
+
+    old_db = tmp_path / "old.db"
+    conn = sqlite3.connect(old_db)
+    conn.executescript(
+        """
+        CREATE TABLE smart_operations (
+            request_id TEXT PRIMARY KEY,
+            user TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            code_key TEXT,
+            infohash TEXT,
+            status TEXT NOT NULL,
+            result_json TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        INSERT INTO smart_operations(request_id,user,fingerprint,mode,code_key,infohash,status,created_at,updated_at)
+        VALUES('old-1','u','fp','work','ABC001','a'*40,'done',1,2);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(db.config, "DB_PATH", old_db)
+    db.init_db()
+    with db.session() as conn:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(smart_operations)")}
+        assert {"stage", "selected_infohash", "target_json", "config_fp", "policy_version"} <= cols
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(smart_operations)")}
+        assert "idx_smart_operations_unresolved" in indexes
+        row = conn.execute("SELECT request_id, selected_infohash, policy_version FROM smart_operations WHERE request_id='old-1'").fetchone()
+        assert row["request_id"] == "old-1" and row["selected_infohash"] is None

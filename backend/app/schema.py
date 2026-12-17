@@ -247,7 +247,6 @@ CREATE TABLE IF NOT EXISTS smart_operations (
     last_error    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_smart_operations_code ON smart_operations(user, mode, code_key, updated_at);
-CREATE INDEX IF NOT EXISTS idx_smart_operations_unresolved ON smart_operations(status, code_key, selected_infohash);
 
 -- 番号站在列表页看到的「番号 → 位次」。同一个番号可能先被 nyaa 收录（torrents.source_id
 -- 是 nyaa 的源），但它在 JavDB 首页仍然是最新那批；这张表把「站点视图」和「入库来源」分开。
