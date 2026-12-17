@@ -47,7 +47,8 @@
 
 - 后端：`../.venv/bin/python -m pytest -q` → 444 passed。
 - 前端：`npx vitest run` → 78 passed；`npx tsc --noEmit` 通过；`pnpm run build` 通过。
-- CI：待发布后填入。
-- 发布：待发布后填入。
-- 镜像：`nick404/suk:2026-12-17c` 与 `nick404/suk:latest`；Digest 待发布后填入。
-- 生产：待部署后填入只读验证结果（健康、容器镜像 ID、迁移、数据量、认证与只读 qB 查询）。
+- CI：[49959269585](https://github.com/DaDaDa12138/suk-tor/actions/runs/49959269585) — 成功（backend pytest、frontend test/tsc/build）。
+- 发布：[Release image 49959500095](https://github.com/DaDaDa12138/suk-tor/actions/runs/49959500095) — 成功；发布页 [v2026-12-17c](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17c)（Latest）。
+- 镜像：`nick404/suk:2026-12-17c` 与 `nick404/suk:latest`；镜像索引 Digest `sha256:ffdcc6726db7af7c3db64c0e427c7cf79215488ca46e15d71ba8028aeb811a16`（RepoDigest `nick404/suk@sha256:ffdcc6726db7af7c3db64c0e427c7cf79215488ca46e15d71ba8028aeb811a16`）；linux/amd64 manifest `sha256:e73060fc3e361c1c9c9ff0759fe99fa8905207ed9184018da17c92b2b4e038b7`。
+- 生产：已升级到 `2026-12-17c`（`.suk-previous=2026-12-17b`），容器 `d1ba4caa3529788d02502d9da3ab86494475734e54635ba4594db4e8598bd810` 状态 healthy，运行镜像 ID `sha256:65cbd20feb0af607df965da0b41a7222bfb10c43dbbfb4fc7b305ea573700f92`；`/api/health` 返回 `ok=true`、`workers=true`，数据库 `quick_check=ok`，种子总数 33863、封面 27214、待补封面 0，feed `last_error=null`、`item_count=58`；候补 waiting=89、sent=61、expired=10、due=0，`worker_alive=true`，旧候补全部为 `legacy_review`、到期已授权数 0，升级后不会自动发送。
+- 生产只读校验：新增列与 `detail_state` 表/索引已自动迁移；未登录访问 `/api/deferred`、`/api/sources/health`、`/api/downloads` 均返回 401；部署静态资源包含「qB 实时状态（只读）」「待发送 / 种子候补」「时间未知」「首次发现」「需复核」「重新登记」等新界面文案。升级前已创建数据库恢复点 `/opt/suk/restore-points/suk-pre-2026-12-17c.db`（`quick_check=ok`）。
