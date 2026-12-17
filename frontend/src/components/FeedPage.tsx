@@ -11,7 +11,10 @@ import { torrentGroupKey } from "../feedList";
 import { activeFilters } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
 import { useFeedPagination } from "../hooks/useFeedPagination";
-import { getSmart, isSmartBusy, newRequestId, setSmart, smartResultLine, smartTarget } from "../smart";
+import {
+  getSmart, isSmartBusy, loadSmartRefs, newRequestId, rememberSmartRef,
+  setSmart, smartCodeKey, smartResultLine, smartStateFromOperation, smartTarget,
+} from "../smart";
 
 const AUTO_REFRESH_MS = 60_000;
 
@@ -90,6 +93,7 @@ export function FeedPage({
   active = true,
   onSmartDone,
   onGoDownloads,
+  user,
 }: {
   blur: boolean;
   pageSize: number;
@@ -110,6 +114,8 @@ export function FeedPage({
   onSmartDone?: (selected: SmartSelected, status: SmartResult["status"]) => void;
   /** 跳到下载页并按 hash 定位 qB 任务 */
   onGoDownloads?: (infohash?: string) => void;
+  /** 当前登录用户（只用于发送记录的本地隔离与恢复） */
+  user?: string | null;
 }) {
   const toast = useToast();
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
@@ -301,7 +307,7 @@ export function FeedPage({
       setSmart(target.key, { key: target.key, requestId, status: "checking", startedAt });
       const query = feedQueryFrom(
         { ...feedFilters, q: debounced },
-        { page: 1, limit: pageSize, scopeIsCat: isJavdb },
+        { page: 1, limit: pageSize, hideBefore: hideBeforeRef.current, scopeIsCat: isJavdb },
       );
       try {
         const scope = await api.feedScope(query, {
@@ -326,6 +332,15 @@ export function FeedPage({
           result,
           startedAt,
         });
+        rememberSmartRef({
+          request_id: requestId,
+          user,
+          key: target.key,
+          mode: target.mode,
+          code_key: smartCodeKey(item),
+          infohash: String(result.selected?.infohash || item.infohash || "").toLowerCase(),
+          created_at: startedAt,
+        });
         if (result.status === "sent" || result.status === "already_present") {
           if (result.selected) onSmartDone?.(result.selected, result.status);
           toast("ok", smartResultLine(result));
@@ -346,8 +361,29 @@ export function FeedPage({
         toast("err", knownUnsubmitted ? `未提交：${shown}` : shown);
       }
     },
-    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast],
+    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast, user],
   );
+
+  // 刷新/重新登录后只读恢复最近请求的结果；不重发、不轮询、不存 token。
+  useEffect(() => {
+    if (!active) return;
+    const refs = loadSmartRefs(user);
+    if (!refs.length) return;
+    let cancelled = false;
+    api.smartOperations({ limit: 30 }).then((res) => {
+      if (cancelled) return;
+      const byId = new Map(res.items.map((item) => [item.request_id, item]));
+      refs.forEach((ref) => {
+        const op = byId.get(ref.request_id);
+        if (!op) return;
+        const current = getSmart(ref.key);
+        if (current && (isSmartBusy(current) || current.requestId !== ref.request_id)) return;
+        const state = smartStateFromOperation(op, user);
+        if (state) setSmart(state.key, state);
+      });
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [active, user]);
 
   const refreshFeed = async () => {
     try {

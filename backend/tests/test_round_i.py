@@ -373,8 +373,10 @@ def test_a6_already_present_same_work_risk_and_uncertain(monkeypatch) -> None:
     assert fake.add_calls == 2
 
     # qB info unavailable before submit => unknown, no write.
+    # （上一段的 uncertain 记录会触发未确认保护；本段单独验证 qB 不可读分支，先清掉历史。）
     with db.session() as conn:
         conn.execute("DELETE FROM downloaded_codes")
+        conn.execute("DELETE FROM smart_operations")
     fake.info_fail = True
     token = _mint("exact", "ABC001", infohash="b" * 40)
     body = _smart({"request_id": "req-a6-info", "mode": "exact", "infohash": "b" * 40, "code_key": "ABC001", "scope_token": token}).json()

@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, asset } from "../api";
 import { PageHeader } from "./PageHeader";
 import { DeferredWorkbench, type DeferredStatusFilter } from "./DeferredWorkbench";
+import { SendHistory } from "./SendHistory";
 import { bytes, dateTime, eta, percent, speed, stateLabel } from "../format";
 import type { DeferredItem, DeferredStats, DownloadItem, SourceOption } from "../types";
 import { Modal, Spinner, useToast } from "../ui";
 
 type LiveFilter = "all" | "active" | "done" | "paused" | "error" | "waiting" | "seeding";
 type LiveSort = "added_on" | "name" | "progress" | "dlspeed";
-type Tab = "live" | "deferred";
+type Tab = "live" | "deferred" | "history";
 
 const DEFERRED_LIMIT = 50;
 const WAITING_STATES = new Set([
@@ -48,14 +49,21 @@ export function DownloadsPage({
   active,
   blur,
   focus,
+  onGoFeed,
+  onViewQbit,
 }: {
   active: boolean;
   blur: boolean;
   /** 智能下载结果跳转：按所选版本 infohash 定位 qB 任务 */
   focus?: { hash: string; n: number } | null;
+  onGoFeed?: () => void;
+  onViewQbit?: (infohash: string) => void;
 }) {
   const toast = useToast();
   const [tab, setTab] = useState<Tab>("live");
+  const [historyTotal, setHistoryTotal] = useState<number | null>(null);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
+  const [toolsOpen, setToolsOpen] = useState(false);
 
   const [items, setItems] = useState<DownloadItem[]>([]);
   const [liveError, setLiveError] = useState("");
@@ -364,8 +372,10 @@ export function DownloadsPage({
         ? "运行中"
         : "worker 未运行";
   const liveSubtitle = tab === "live"
-    ? `只读同步 · 每 5 秒刷新 · 共 ${items.length} 个 · 进行中 ${counts.active}`
-    : `本地待发送队列 · 每 20 秒刷新（检查中会加快） · 等待 ${deferredStats?.waiting ?? "…"} 条（需复核 ${deferredStats?.review ?? "…"}）`;
+    ? `只读同步 · 每 5 秒刷新 · ${items.length} 个任务`
+    : tab === "deferred"
+      ? `本地待发送 · 每 20 秒刷新 · 等待 ${deferredStats?.waiting ?? "…"}（需复核 ${deferredStats?.review ?? "…"}）`
+      : `服务端发送记录 · 只读 · 共 ${historyTotal ?? "…"} 条`;
 
   return (
     <div className="page downloads">
@@ -375,8 +385,12 @@ export function DownloadsPage({
         actions={
           <button
             className="icon-btn"
-            title={tab === "live" ? "立即刷新只读任务" : "立即刷新候补队列"}
-            onClick={() => void (tab === "live" ? loadLive() : loadDeferred())}
+            title={tab === "live" ? "立即刷新只读任务" : tab === "deferred" ? "立即刷新候补队列" : "立即刷新发送记录"}
+            onClick={() => {
+              if (tab === "live") void loadLive();
+              else if (tab === "deferred") void loadDeferred();
+              else setHistoryRefresh((value) => value + 1);
+            }}
           >
             ↻
           </button>
@@ -413,6 +427,15 @@ export function DownloadsPage({
           Suk 待发送
           <span className="cat-count">{deferredStats?.waiting ?? "…"}</span>
         </button>
+        <button
+          role="tab"
+          aria-selected={tab === "history"}
+          className={`dl-tab${tab === "history" ? " active" : ""}`}
+          onClick={() => setTab("history")}
+        >
+          发送记录
+          {historyTotal != null ? <span className="cat-count">{historyTotal}</span> : null}
+        </button>
       </div>
 
       {tab === "live" ? (
@@ -429,6 +452,15 @@ export function DownloadsPage({
             </div>
           ) : null}
 
+          <button
+            type="button"
+            className="ghost-btn dl-tools-toggle"
+            aria-expanded={toolsOpen}
+            onClick={() => setToolsOpen((value) => !value)}
+          >
+            {toolsOpen ? "收起搜索与筛选" : "搜索与筛选"}
+          </button>
+          <div className={`dl-live-tools${toolsOpen ? " is-open" : ""}`}>
           <div className="dl-live-controls">
             <input
               type="text"
@@ -479,6 +511,7 @@ export function DownloadsPage({
               </div>
             </>
           ) : null}
+          </div>
 
           {liveLoading && items.length === 0 && !liveError ? (
             <div className="empty-state">
@@ -488,7 +521,7 @@ export function DownloadsPage({
           {!liveLoading && items.length === 0 && !liveError ? (
             <div className="empty-state">
               <p>还没有任务</p>
-              <p className="muted small">种子库点「下载」并成功送入 qB 后，任务会出现在这里；做种未确认时会登记到待发送 / 种子候补。</p>
+              <p className="muted small">在种子库点「智能下载」后由服务端选择版本并送入 qB；结果可在「发送记录」查看。发送失败不会自动登记待发送，请先核对再重新选择。</p>
             </div>
           ) : null}
           {liveError && items.length === 0 ? (
@@ -573,7 +606,7 @@ export function DownloadsPage({
             })}
           </div>
         </>
-      ) : (
+      ) : tab === "deferred" ? (
         <DeferredWorkbench
           items={deferred}
           stats={deferredStats}
@@ -602,6 +635,14 @@ export function DownloadsPage({
           onRefresh={() => void loadDeferred()}
           onRetry={(item) => void retryDeferred(item)}
           onCancel={(item) => void cancelDeferred(item)}
+        />
+      ) : (
+        <SendHistory
+          active={active && tab === "history"}
+          refreshToken={historyRefresh}
+          onTotal={setHistoryTotal}
+          onViewQbit={onViewQbit}
+          onGoFeed={onGoFeed}
         />
       )}
       {requeue ? (

@@ -110,3 +110,40 @@ async def smart_download(body: SmartRequest, request: Request) -> Any:
     body.code_key = code_key
     body.infohash = infohash
     return await smart.handle_smart(body, _user(request), client)
+
+
+@router.get("/api/downloads/smart/operations")
+async def smart_operations(request: Request, limit: int = 30, offset: int = 0,
+                           status: str = "", code_key: str = "") -> Any:
+    """Read-only send history for the current user. No token or qB access needed."""
+    user = _user(request)
+    return smart.list_operations(user, limit=limit, offset=offset, status=status,
+                                 code_key=_norm_code(code_key) if code_key else "")
+
+
+@router.get("/api/downloads/smart/operations/{request_id}")
+async def smart_operation_detail(request_id: str, request: Request) -> Any:
+    item = smart.get_operation(request_id, _user(request))
+    if not item:
+        raise HTTPException(status_code=404, detail="未找到该发送记录")
+    return item
+
+
+@router.post("/api/downloads/smart/operations/{request_id}/verify")
+async def smart_operation_verify(request_id: str, request: Request) -> Any:
+    """Read-only exact-hash check; never adds, retries or creates deferred work."""
+    from . import downloads as downloads_api
+
+    user = _user(request)
+    if not smart.get_operation(request_id, user):
+        raise HTTPException(status_code=404, detail="未找到该发送记录")
+    try:
+        client = downloads_api.shared_client()
+    except Exception as exc:  # noqa: BLE001
+        return {"request_id": request_id, "status": "unavailable", "read_only": True,
+                "checked_at": int(time.time()), "target_changed": False,
+                "error": f"qBittorrent 配置不可用：{smart.redact.sanitize_error(exc, 160)}"}
+    result = await smart.verify_operation(request_id, user, client)
+    if not result:
+        raise HTTPException(status_code=404, detail="未找到该发送记录")
+    return result

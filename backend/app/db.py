@@ -703,6 +703,31 @@ def _migrate(conn: sqlite3.Connection) -> None:
             ("migration.is_primary_v1", "1", int(time.time())),
         )
 
+    # v2026-12-17j：智能发送操作账本（阶段、已选版本、目标配置指纹、只读核验）。
+    # 老库已有 smart_operations 表时逐列补齐，旧测试/旧数据不要求这些列有值。
+    op_cols = {row["name"] for row in conn.execute("PRAGMA table_info(smart_operations)")}
+    for name, ddl in (
+        ("stage", "TEXT NOT NULL DEFAULT ''"),
+        ("selected_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("selected_infohash", "TEXT"),
+        ("selected_source_id", "INTEGER"),
+        ("evidence_rev", "TEXT"),
+        ("target_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("config_fp", "TEXT"),
+        ("scope_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("summary_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("policy_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("check_at", "INTEGER"),
+        ("resolved_at", "INTEGER"),
+        ("last_error", "TEXT"),
+    ):
+        if name not in op_cols:
+            conn.execute(f"ALTER TABLE smart_operations ADD COLUMN {name} {ddl}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_smart_operations_unresolved "
+        "ON smart_operations(status, code_key, selected_infohash)"
+    )
+
     # 早期版本建过一张空的分词表 t_fts，代码从来不读它，白占 schema。
     conn.execute("DROP TABLE IF EXISTS t_fts")
 

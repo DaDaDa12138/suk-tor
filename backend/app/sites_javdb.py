@@ -248,6 +248,159 @@ JD_SCOPE_LABEL = {
 _JD_SCOPE_LABEL = JD_SCOPE_LABEL
 
 
+DETAIL_FAILURE_RESULTS = frozenset({
+    "attempt", "rate_limited", "timeout", "auth_fail", "network_error",
+    "parse_error", "persist_failed",
+})
+
+
+def detail_need_decision(state: dict[str, Any] | None, pending: dict[str, Any] | None,
+                         now: int, signal: str | None = None) -> dict[str, Any]:
+    """Classify one source-local detail need from detail_state + detail_pending.
+
+    Categories are mutually exclusive primary states; cooldown is a subset flag
+    on first/changed/due/incomplete. "unknown" means evidence is insufficient to
+    call a committed success covered, so the pending row is retained.
+    """
+    state = dict(state or {})
+    pending = dict(pending or {})
+    now = int(now)
+    cur_signal = str(signal if signal is not None else (
+        pending.get("signal_key") or state.get("attempted_signal_key") or state.get("signal_key") or ""))
+    committed = str(state.get("signal_key") or "")
+    attempted_at = int(state.get("last_attempt_at") or pending.get("last_attempt_at") or 0)
+    success_at = int(state.get("last_success_at") or 0)
+    fail_count = int(state.get("fail_count") or 0)
+    last_result = str(state.get("last_result") or "")
+    cooldown = int(state.get("cooldown_until") or 0) > now
+    next_at = int(state.get("next_recheck_at") or 0)
+    signal_changed = bool(cur_signal and committed and cur_signal != committed)
+    if not success_at:
+        category = "incomplete" if attempted_at else "first"
+    elif fail_count > 0 or (attempted_at > success_at and last_result in DETAIL_FAILURE_RESULTS):
+        category = "incomplete"
+    elif signal_changed:
+        category = "changed"
+    elif next_at <= now:
+        category = "due"
+    elif not cur_signal or not committed:
+        category = "unknown"
+    else:
+        category = "covered"
+    real = category in ("first", "changed", "due", "incomplete")
+    return {
+        "category": category,
+        "pending": real or category == "unknown",
+        "actionable": bool(real and not cooldown),
+        "cooldown": bool(cooldown),
+        "signal_changed": signal_changed,
+        "first_seen_at": int(pending.get("first_seen_at") or 0),
+    }
+
+
+_PENDING_JOIN_SELECT = """
+    SELECT p.*, s.last_attempt_at AS st_last_attempt_at,
+           s.last_success_at AS st_last_success_at,
+           s.next_recheck_at AS st_next_recheck_at,
+           s.last_result AS st_last_result, s.fail_count AS st_fail_count,
+           s.cooldown_until AS st_cooldown_until, s.signal_key AS st_signal_key,
+           s.signal_at AS st_signal_at,
+           s.attempted_signal_key AS st_attempted_signal_key,
+           s.attempted_signal_at AS st_attempted_signal_at
+      FROM detail_pending p
+      LEFT JOIN detail_state s
+        ON s.source_id=p.source_id AND s.detail_key=p.detail_key
+     WHERE p.source_id=?
+"""
+
+
+def _state_from_joined(row: Any) -> dict[str, Any]:
+    return {str(k)[3:]: row[k] for k in row.keys() if str(k).startswith("st_")}
+
+
+def _joined_pending_rows(conn: Any, source_id: int, limit: int = 5000) -> list[Any]:
+    return conn.execute(
+        _PENDING_JOIN_SELECT + " ORDER BY p.first_seen_at ASC, p.detail_key ASC LIMIT ?",
+        (source_id, int(limit)),
+    ).fetchall()
+
+
+def _pending_stats_conn(conn: Any, source_id: int, now: int) -> dict[str, int]:
+    counts = {"first": 0, "changed": 0, "due": 0, "incomplete": 0, "unknown": 0, "covered": 0}
+    cooldown = 0
+    actionable = 0
+    oldest = 0
+    age_1d = age_3d = age_7d = 0
+    for row in _joined_pending_rows(conn, source_id):
+        state = _state_from_joined(row)
+        decision = detail_need_decision(state, dict(row), now, signal=row["signal_key"])
+        cat = decision["category"]
+        counts[cat] = counts.get(cat, 0) + 1
+        if cat in ("first", "changed", "due", "incomplete"):
+            first_seen = int(row["first_seen_at"] or 0)
+            if first_seen and (oldest == 0 or first_seen < oldest):
+                oldest = first_seen
+            if decision["cooldown"]:
+                cooldown += 1
+            else:
+                actionable += 1
+            if first_seen:
+                age = now - first_seen
+                if age >= 86400:
+                    age_1d += 1
+                if age >= 3 * 86400:
+                    age_3d += 1
+                if age >= 7 * 86400:
+                    age_7d += 1
+    return {
+        "pending_total": counts["first"] + counts["changed"] + counts["due"] + counts["incomplete"],
+        "pending_first": counts["first"],
+        "pending_changed": counts["changed"],
+        "pending_due": counts["due"],
+        "pending_incomplete": counts["incomplete"],
+        "pending_unknown": counts["unknown"],
+        "pending_redundant": counts["covered"],
+        "pending_cooldown": cooldown,
+        "pending_actionable": actionable,
+        "pending_oldest_at": oldest,
+        "pending_age_1d": age_1d,
+        "pending_age_3d": age_3d,
+        "pending_age_7d": age_7d,
+    }
+
+
+def javdb_pending_stats(source_id: int | None, now: int | None = None) -> dict[str, int]:
+    """Read-only, bounded classification of the current source-local pending plan."""
+    if not source_id:
+        return {}
+    at = int(now or time.time())
+    with db.session() as conn:
+        return _pending_stats_conn(conn, int(source_id), at)
+
+
+def _schedulable_pending_rows(conn: Any, source_id: int, now: int, limit: int = 2000) -> list[Any]:
+    """Pending rows that may still be actionable, skipping covered/cooldown rows in SQL.
+
+    Filtering before LIMIT prevents a long prefix of hard-cooldown or already
+    covered metadata rows from starving later eligible backlog entries.
+    """
+    return conn.execute(
+        _PENDING_JOIN_SELECT + """
+          AND COALESCE(s.cooldown_until, 0) <= ?
+          AND NOT (
+              s.last_success_at IS NOT NULL
+              AND COALESCE(s.fail_count, 0) = 0
+              AND COALESCE(s.last_result, '') NOT IN
+                  ('attempt','rate_limited','timeout','auth_fail','network_error','parse_error','persist_failed')
+              AND s.signal_key IS NOT NULL AND p.signal_key IS NOT NULL
+              AND s.signal_key = p.signal_key
+              AND COALESCE(s.next_recheck_at, 0) > ?
+          )
+         ORDER BY p.first_seen_at ASC, p.detail_key ASC LIMIT ?
+        """,
+        (source_id, now, now, int(limit)),
+    ).fetchall()
+
 async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, cookie: str = "",
                        skip_codes: set[str] | None = None, rank_cb=None,
                        min_year: int = 0, stats_out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -314,6 +467,21 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("works_due", 0)
     stats.setdefault("pending_total", 0)
     stats.setdefault("pending_oldest_at", 0)
+    stats.setdefault("pending_first", 0)
+    stats.setdefault("pending_changed", 0)
+    stats.setdefault("pending_due", 0)
+    stats.setdefault("pending_incomplete", 0)
+    stats.setdefault("pending_unknown", 0)
+    stats.setdefault("pending_redundant", 0)
+    stats.setdefault("pending_cooldown", 0)
+    stats.setdefault("pending_actionable", 0)
+    stats.setdefault("pending_reconciled", 0)
+    stats.setdefault("pending_age_1d", 0)
+    stats.setdefault("pending_age_3d", 0)
+    stats.setdefault("pending_age_7d", 0)
+    stats.setdefault("plan_fresh", 0)
+    stats.setdefault("plan_pending", 0)
+    stats.setdefault("plan_due", 0)
 
     async def collect(use_headers: dict[str, str]) -> tuple[list[dict[str, Any]], int, list[tuple[str, int, int | None]]]:
         found: list[dict[str, Any]] = []
@@ -415,22 +583,20 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         except Exception:  # noqa: BLE001
             states = {}
 
-    # Persistent bounded pending plan: works scanned in earlier rounds but not
-    # fetched because of the budget stay here until a real detail attempt starts.
-    pending_rows: list[dict[str, Any]] = []
+    # Persistent bounded pending plan. The SQL filter skips already-covered and
+    # hard-cooldown metadata before LIMIT, so a blocked prefix cannot starve
+    # later eligible backlog rows. Classification uses the same pure helper as
+    # sync, scheduling and the health panel.
+    pending_rows: list[Any] = []
     if source_id:
         try:
             with db.session() as conn:
-                pending_rows = [dict(r) for r in conn.execute(
-                    """SELECT * FROM detail_pending
-                        WHERE source_id=? AND last_attempt_at IS NULL
-                        ORDER BY first_seen_at ASC, detail_key ASC LIMIT 2000""",
-                    (source_id,),
-                ).fetchall()]
+                pending_rows = _schedulable_pending_rows(conn, source_id, now)
         except Exception:  # noqa: BLE001
             pending_rows = []
     pending_cands: dict[str, dict[str, Any]] = {}
-    for p in pending_rows:
+    for row in pending_rows:
+        p = dict(row)
         key = str(p.get("detail_key") or "")
         if not key:
             continue
@@ -439,12 +605,15 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             "code": p.get("code") or "", "code_key": p.get("code_key") or "",
             "title": p.get("title") or "", "cover": "", "date_text": p.get("date_text") or "",
             "site_rank": p.get("site_rank"), "site_rank_at": None,
-            "signal": p.get("signal_key") or "", "pending_since": int(p.get("first_seen_at") or 0),
+            "signal": p.get("signal_key") or "",
+            "pending_since": int(p.get("first_seen_at") or 0),
+            "last_attempt_at": p.get("last_attempt_at"),
         }
     new_cands: list[dict[str, Any]] = []
     due_known: list[dict[str, Any]] = []
     signal_changed: list[dict[str, Any]] = []
     pending_due: list[dict[str, Any]] = []
+    unknown_cands: list[dict[str, Any]] = []
     for key, cand in unique.items():
         state = states.get(key)
         cooldown = int((state or {}).get("cooldown_until") or 0)
@@ -452,66 +621,142 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             # Hard server-side cooldown always beats a list signal change.
             stats["skipped_cooldown"] += 1
             continue
-        if not state or not state.get("last_attempt_at"):
-            if key in pending_cands:
+        pc = pending_cands.get(key)
+        if pc is not None:
+            cand["pending_since"] = int(pc.get("pending_since") or 0)
+        else:
+            cand["pending_since"] = now
+        decision = detail_need_decision(state, pc, now, signal=cand.get("signal"))
+        category = decision["category"]
+        if category == "covered":
+            continue
+        if decision["cooldown"]:
+            stats["skipped_cooldown"] += 1
+            continue
+        if category == "unknown":
+            unknown_cands.append(cand)
+        elif category == "first":
+            if pc is not None:
                 pending_due.append(cand)
             else:
                 new_cands.append(cand)
-            continue
-        sig = str(cand.get("signal") or "")
-        if sig and state.get("signal_key") and sig != state.get("signal_key"):
+        elif category == "changed":
             signal_changed.append(cand)
-            continue
-        next_at = int(state.get("next_recheck_at") or 0)
-        if next_at <= now:
+        elif category == "incomplete":
+            pending_due.append(cand)
+        elif category == "due":
             due_known.append(cand)
-        else:
-            stats["skipped_cooldown"] += 1
     seen_keys = set(unique)
     for key, pc in pending_cands.items():
         if key in seen_keys:
             continue
         state = states.get(key)
-        cooldown = int((state or {}).get("cooldown_until") or 0)
-        if cooldown > now:
+        decision = detail_need_decision(state, pc, now, signal=pc.get("signal"))
+        category = decision["category"]
+        if category == "covered" or decision["cooldown"]:
             continue
-        if not state or not state.get("last_attempt_at"):
+        if category == "due":
+            due_known.append(pc)
+        elif category == "unknown":
+            unknown_cands.append(pc)
+        else:
+            # first/changed/incomplete away from the current list remain backlog.
             pending_due.append(pc)
-    # Fair bounded allocation: 40% new/signal, 30% persistent pending (oldest
-    # first), 30% TTL-due known works (least recently checked first).
-    q_fresh = max(1, int(max_details * 0.4))
-    q_pending = max(1, int(max_details * 0.3))
-    q_due = max(1, max_details - q_fresh - q_pending)
+    # Fair bounded allocation: 40% new/signal, 30% persistent backlog (oldest
+    # first), 30% TTL-due known works (least recently checked first). With
+    # max_details=1/2 rotate the starting pool across rounds so backlog is not
+    # permanently crowded out by fresh works.
     fresh_pool = signal_changed + new_cands
     pending_due.sort(key=lambda c: (int(c.get("pending_since") or 0), c["detail_key"]))
     due_known.sort(key=lambda c: (int((states.get(c["detail_key"]) or {}).get("last_success_at") or 0),
                                   int((states.get(c["detail_key"]) or {}).get("last_attempt_at") or 0),
                                   c["detail_key"]))
-    plan = fresh_pool[:q_fresh] + pending_due[:q_pending] + due_known[:q_due]
-    planned_keys = {c["detail_key"] for c in plan}
-    for pool in (fresh_pool, pending_due, due_known):
-        for c in pool:
+    plan: list[dict[str, Any]] = []
+    if max_details < 3:
+        round_idx = 0
+        if source_id:
+            try:
+                with db.session() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS c FROM source_rounds WHERE source_id=?", (source_id,)
+                    ).fetchone()
+                    round_idx = int(row["c"] or 0)
+            except Exception:  # noqa: BLE001
+                round_idx = 0
+        pools = [("fresh", fresh_pool), ("pending", pending_due), ("due", due_known)]
+        rotated = pools[round_idx % 3:] + pools[:round_idx % 3]
+        for _name, pool in rotated:
             if len(plan) >= max_details:
                 break
-            if c["detail_key"] not in planned_keys:
-                plan.append(c)
-                planned_keys.add(c["detail_key"])
+            if pool:
+                plan.append(pool[0])
+        planned_keys = {c["detail_key"] for c in plan}
+        for _name, pool in rotated:
+            for c in pool:
+                if len(plan) >= max_details:
+                    break
+                if c["detail_key"] not in planned_keys:
+                    plan.append(c)
+                    planned_keys.add(c["detail_key"])
+    else:
+        q_fresh = max(1, int(max_details * 0.4))
+        q_pending = max(1, int(max_details * 0.3))
+        q_due = max(1, max_details - q_fresh - q_pending)
+        plan = fresh_pool[:q_fresh] + pending_due[:q_pending] + due_known[:q_due]
+        planned_keys = {c["detail_key"] for c in plan}
+        for pool in (fresh_pool, pending_due, due_known):
+            for c in pool:
+                if len(plan) >= max_details:
+                    break
+                if c["detail_key"] not in planned_keys:
+                    plan.append(c)
+                    planned_keys.add(c["detail_key"])
     plan = plan[:max_details]
+    planned_keys = {c["detail_key"] for c in plan}
+    fresh_keys = {c["detail_key"] for c in fresh_pool}
+    backlog_keys = {c["detail_key"] for c in pending_due}
+    due_keys = {c["detail_key"] for c in due_known}
+    stats["plan_fresh"] = sum(1 for c in plan if c["detail_key"] in fresh_keys)
+    stats["plan_pending"] = sum(1 for c in plan if c["detail_key"] in backlog_keys)
+    stats["plan_due"] = sum(1 for c in plan if c["detail_key"] in due_keys)
     stats["signal_changed"] = len(signal_changed)
     stats["works_new"] = len(new_cands)
     stats["works_signal_changed"] = len(signal_changed)
-    stats["works_due"] = len(due_known) + len(pending_due)
+    stats["works_due"] = len(due_known)
+    stats["works_unknown"] = len(unknown_cands)
     stats["details_planned"] = len(plan)
     stats["skipped_budget"] = sum(
         1 for c in fresh_pool + pending_due + due_known if c["detail_key"] not in planned_keys
     )
 
     def _pending_sync() -> None:
+        """Reconcile the pending plan with the list + committed state.
+
+        - New/changed/unknown/unfinished works are upserted (first_seen kept).
+        - Already covered successes are NOT re-added; stale covered rows are
+          deleted across the whole source, not just this list page.
+        - Attempted failures and old unattempted backlog stay eligible.
+        """
         if not source_id:
             return
         try:
             with db.session() as conn:
+                existing = {
+                    str(r["detail_key"]): int(r["first_seen_at"] or 0)
+                    for r in conn.execute(
+                        "SELECT detail_key, first_seen_at FROM detail_pending WHERE source_id=?",
+                        (source_id,),
+                    ).fetchall()
+                }
                 for key, cand in unique.items():
+                    pc = {"first_seen_at": existing.get(key, now), "signal_key": cand.get("signal") or ""}
+                    decision = detail_need_decision(states.get(key), pc, now, signal=cand.get("signal"))
+                    if decision["category"] == "covered":
+                        conn.execute(
+                            "DELETE FROM detail_pending WHERE source_id=? AND detail_key=?",
+                            (source_id, key),
+                        )
+                        continue
                     conn.execute(
                         """INSERT INTO detail_pending(source_id, detail_key, code_key, code,
                                title, view_url, date_text, site_rank, signal_key,
@@ -525,14 +770,24 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                         (source_id, key, cand.get("code_key"), cand.get("code"),
                          str(cand.get("title") or "")[:240], cand.get("view_url"),
                          cand.get("date_text"), cand.get("site_rank"),
-                         str(cand.get("signal") or "")[:240], now, now),
+                         str(cand.get("signal") or "")[:240],
+                         int(existing.get(key) or now), now),
                     )
-                row = conn.execute(
-                    """SELECT COUNT(*) AS c, MIN(first_seen_at) AS m FROM detail_pending
-                        WHERE source_id=? AND last_attempt_at IS NULL""", (source_id,),
-                ).fetchone()
-                stats["pending_total"] = int(row["c"] or 0)
-                stats["pending_oldest_at"] = int(row["m"] or 0)
+                # Reconcile every remaining pending row, including rows no longer
+                # present in the current list page: a committed success that is
+                # not signal-changed and not TTL-due must not stay in backlog.
+                removed = 0
+                for row in _joined_pending_rows(conn, source_id):
+                    decision = detail_need_decision(
+                        _state_from_joined(row), dict(row), now, signal=row["signal_key"])
+                    if decision["category"] == "covered":
+                        cur = conn.execute(
+                            "DELETE FROM detail_pending WHERE source_id=? AND detail_key=?",
+                            (source_id, row["detail_key"]),
+                        )
+                        removed += cur.rowcount or 0
+                stats["pending_reconciled"] = int(removed)
+                stats.update(_pending_stats_conn(conn, source_id, now))
         except Exception as exc:  # noqa: BLE001
             logger.warning("detail_pending sync failed: %s", exc)
 
@@ -915,47 +1170,92 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         # javdb_commit_success). A failed DB commit must not look like a fresh scrape.
         stats["_detail_success"].append({
             "detail_key": key, "code_key": cand["code_key"], "result": result, "ttl": ttl,
+            "signal": str(cand.get("signal") or ""), "signal_at": now,
+            "cache_hit": bool(cache_hit), "attempted_at": now,
         })
         out.extend(items)
     if source_id:
         try:
             with db.session() as conn:
-                row = conn.execute(
-                    """SELECT COUNT(*) AS c, MIN(first_seen_at) AS m FROM detail_pending
-                        WHERE source_id=? AND last_attempt_at IS NULL""", (source_id,),
-                ).fetchone()
-                stats["pending_total"] = int(row["c"] or 0)
-                stats["pending_oldest_at"] = int(row["m"] or 0)
+                stats.update(_pending_stats_conn(conn, source_id, now))
         except Exception:  # noqa: BLE001
             pass
 
     return out
 
 
-def javdb_commit_success(source_id: int | None, entries: list[dict[str, Any]], now: int | None = None) -> int:
-    """Mark detail_state success only after the fetched versions were committed."""
+def javdb_commit_success(source_id: int | None, entries: list[dict[str, Any]],
+                          now: int | None = None, details: dict[str, int] | None = None) -> int:
+    """Commit detail_state success + pending removal in the caller's transaction.
+
+    Must run inside the same db.atomic() as item persistence; exceptions are
+    intentionally NOT swallowed so a failed commit cannot look like success.
+    A cache hit has no new attempt row, so the upsert creates the state row and
+    commits the current list signal directly.
+    """
     if not source_id or not entries:
         return 0
     at = int(now or time.time())
-    try:
-        with db.session() as conn:
-            conn.executemany(
-                """UPDATE detail_state SET last_success_at=?, next_recheck_at=?,
-                       last_result=?, fail_count=0, cooldown_until=0,
-                       signal_key=COALESCE(attempted_signal_key, signal_key),
-                       signal_at=COALESCE(attempted_signal_at, signal_at)
-                   WHERE source_id=? AND detail_key=?""",
-                [(at, at + int(e.get("ttl") or 86400), e.get("result") or "stored",
-                  int(source_id), str(e.get("detail_key") or "")) for e in entries],
-            )
-            conn.executemany(
+    committed = outqueued = missing = 0
+    with db.session() as conn:
+        for e in entries:
+            key = str(e.get("detail_key") or "")
+            if not key:
+                continue
+            ttl = int(e.get("ttl") or 86400)
+            result = e.get("result") or "stored"
+            sig = str(e.get("signal") or "")[:240]
+            sig_at = int(e.get("signal_at") or at)
+            attempted_at = int(e.get("attempted_at") or at)
+            code_key = e.get("code_key")
+            cache_hit = bool(e.get("cache_hit"))
+            if cache_hit:
+                conn.execute(
+                    """INSERT INTO detail_state(source_id, detail_key, code_key,
+                           last_attempt_at, last_success_at, next_recheck_at, last_result,
+                           fail_count, cooldown_until, signal_key, signal_at,
+                           attempted_signal_key, attempted_signal_at)
+                       VALUES(?,?,?,NULL,?,?,?,0,0,?,?,NULL,NULL)
+                       ON CONFLICT(source_id, detail_key) DO UPDATE SET
+                           last_success_at=excluded.last_success_at,
+                           next_recheck_at=excluded.next_recheck_at,
+                           last_result=excluded.last_result,
+                           fail_count=0, cooldown_until=0,
+                           signal_key=excluded.signal_key, signal_at=excluded.signal_at""",
+                    (int(source_id), key, code_key, at, at + ttl, result, sig, sig_at),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO detail_state(source_id, detail_key, code_key,
+                           last_attempt_at, last_success_at, next_recheck_at, last_result,
+                           fail_count, cooldown_until, signal_key, signal_at,
+                           attempted_signal_key, attempted_signal_at)
+                       VALUES(?,?,?,?,?,?,?,0,0,?,?,?,?)
+                       ON CONFLICT(source_id, detail_key) DO UPDATE SET
+                           last_success_at=excluded.last_success_at,
+                           next_recheck_at=excluded.next_recheck_at,
+                           last_result=excluded.last_result,
+                           fail_count=0, cooldown_until=0,
+                           signal_key=COALESCE(detail_state.attempted_signal_key, excluded.signal_key, detail_state.signal_key),
+                           signal_at=COALESCE(detail_state.attempted_signal_at, excluded.signal_at, detail_state.signal_at),
+                           last_attempt_at=COALESCE(detail_state.last_attempt_at, excluded.last_attempt_at)""",
+                    (int(source_id), key, code_key, attempted_at, at, at + ttl, result,
+                     sig, sig_at, sig or None, sig_at),
+                )
+            committed += 1
+            cur = conn.execute(
                 "DELETE FROM detail_pending WHERE source_id=? AND detail_key=?",
-                [(int(source_id), str(e.get("detail_key") or "")) for e in entries],
+                (int(source_id), key),
             )
-        return len(entries)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("detail_state success commit failed: %s", exc)
-        return 0
+            removed = cur.rowcount or 0
+            outqueued += removed
+            if not removed:
+                missing += 1
+    if details is not None:
+        details["detail_committed"] = committed
+        details["detail_outqueued"] = outqueued
+        details["detail_missing"] = missing
+    return committed
 
 
 def javdb_commit_failed(source_id: int | None, entries: list[dict[str, Any]], now: int | None = None) -> int:

@@ -85,11 +85,13 @@ def test_javdb_parses_every_row_with_own_time_and_keeps_out_of_range(monkeypatch
     assert stats["details_success"] == 1
     sites.javdb_commit_success(sid, stats.get("_detail_success") or [])
 
-    # Second run inside TTL: known work is skipped by cooldown, no detail request.
+    # Second run inside TTL: committed success is covered, not re-added to the
+    # pending plan and not counted as cooldown-blocked work.
     stats2: dict = {}
     asyncio.run(sites.fetch("javdb", {"id": sid, "kind": "javdb", "params": {"scope": "censored", "pages": 1}}, stats_out=stats2))
     assert stats2["details_planned"] == 0
-    assert stats2["skipped_cooldown"] >= 1
+    assert stats2["pending_total"] == 0
+    assert stats2["pending_redundant"] == 0
 
     # Expire the TTL: bounded known-code recheck happens and reports counters.
     with db.session() as conn:

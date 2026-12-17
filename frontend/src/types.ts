@@ -50,8 +50,25 @@ export type SourceHealthItem = {
   rounds?: SourceRound[];
 };
 
+export type SourcePlan = {
+  pending_first: number | null;
+  pending_changed: number | null;
+  pending_due: number | null;
+  pending_incomplete: number | null;
+  pending_unknown: number | null;
+  pending_redundant: number | null;
+  pending_cooldown: number | null;
+  pending_actionable: number | null;
+  pending_total: number | null;
+  pending_oldest_at: number | null;
+  pending_age_1d?: number | null;
+  pending_age_3d?: number | null;
+  pending_age_7d?: number | null;
+};
+
 export type SourceCoverage = {
   applicable?: boolean;
+  plan?: SourcePlan | null;
   scanned: number | null;
   attempted: number | null;
   persisted: number | null;
@@ -97,6 +114,22 @@ export type SourceCoverageSummary = {
     pending_attempted: number | null;
     pending_oldest_at: number | null;
     note: string;
+    plan_known?: boolean;
+    plan?: {
+      first: number | null;
+      changed: number | null;
+      due: number | null;
+      incomplete: number | null;
+      unknown: number | null;
+      redundant: number | null;
+      cooldown: number | null;
+      actionable: number | null;
+      total: number | null;
+      age_1d: number | null;
+      age_3d: number | null;
+      age_7d: number | null;
+      oldest_at: number | null;
+    } | null;
   };
   pending_known?: boolean;
 };
@@ -966,14 +999,18 @@ export type NetRotated = {
   slots: NetSlot[];
 };
 export type SmartStatus =
+  | "in_progress"
   | "sent"
   | "already_present"
+  | "not_sent"
   | "no_eligible"
   | "no_live"
   | "unknown"
   | "evidence_changed"
   | "duplicate_review"
+  | "unresolved_conflict"
   | "scope_changed"
+  | "target_changed"
   | "busy"
   | "uncertain"
   | "failed";
@@ -997,6 +1034,11 @@ export type SmartCandidateSummary = {
   included: number;
   excluded: number;
   probed: number;
+  /** 本次拿到新鲜实测结果的候选数（与候选池大小不同） */
+  verified?: number;
+  unprobed?: number;
+  scope_total?: number;
+  scope_truncated?: boolean;
   available: number;
   unknown: number;
   truncated: boolean;
@@ -1031,4 +1073,43 @@ export type FeedScopeResponse = {
   expires_at: number;
   mode: "work" | "exact";
   target: string;
+};
+
+export type SmartOperation = {
+  request_id: string;
+  status: SmartStatus | "in_progress";
+  stage: string;
+  mode: "work" | "exact";
+  code_key: string;
+  infohash: string;
+  created_at: number;
+  updated_at: number;
+  check_at: number | null;
+  resolved_at: number | null;
+  selected?: SmartSelected | null;
+  target?: { qbit_url?: string; savepath?: string; category?: string };
+  summary?: SmartCandidateSummary | null;
+  result?: Partial<SmartResult> | null;
+  error?: string | null;
+  policy_version?: number;
+};
+
+export type SmartOperationsResponse = {
+  ok: boolean;
+  items: SmartOperation[];
+  total: number;
+  limit: number;
+  offset: number;
+};
+
+export type SmartVerifyResult = {
+  ok: boolean;
+  request_id: string;
+  infohash?: string;
+  checked_at: number;
+  read_only: boolean;
+  target_changed: boolean;
+  status: "present" | "absent" | "unavailable" | "target_changed" | "target_unverified" | "not_applicable";
+  error?: string;
+  found_present?: boolean;
 };

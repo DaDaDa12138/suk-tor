@@ -57,6 +57,7 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastGoodAt, setLastGoodAt] = useState<number | null>(null);
+  const [listFilter, setListFilter] = useState<"all" | "backlog" | "attention">("all");
   // id -> 点击「立即检查」前看到的 last_attempt_at；等后端写入新的尝试时间后清掉并提示结果。
   const [checking, setChecking] = useState<Record<number, number | null>>({});
   const [pending, setPending] = useState<number[]>([]);
@@ -174,8 +175,20 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
   const healthy = data?.summary.healthy ?? 0;
   const attention = data?.summary.attention ?? 0;
   const cov = data?.coverage;
-  const recent = cov?.recent;
   const currentPending = cov?.current;
+  const plan = currentPending?.plan_known ? currentPending.plan ?? null : null;
+  const ATTENTION = new Set(["failed", "partial", "auth", "rate_limited", "unknown"]);
+  const itemBacklog = (item: SourceHealthItem): number => {
+    const p = item.coverage?.plan;
+    return p && typeof p.pending_total === "number" ? p.pending_total : 0;
+  };
+  const filteredItems = (data?.items ?? []).filter((item) => {
+    if (listFilter === "backlog") return itemBacklog(item) > 0;
+    if (listFilter === "attention") return ATTENTION.has(item.status);
+    return true;
+  });
+  const backlogCount = (data?.items ?? []).filter((item) => itemBacklog(item) > 0).length;
+  const attentionCount = (data?.items ?? []).filter((item) => ATTENTION.has(item.status)).length;
 
   return (
     <Modal
@@ -235,32 +248,39 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
           </div>
         ) : null}
 
-        {cov && recent && currentPending ? (
-          <div className="src-health-coverage" aria-label="抓取覆盖概览">
-            <div className="src-health-coverage-item">
-              <span className="chip">最近各源轮次汇总（非同一轮）</span>
-              <span>扫描 <b>{numText(recent.scanned)}</b></span>
-              <span>详情已尝试 <b>{numText(recent.attempted)}</b></span>
-              <span>详情已持久化 <b>{numText(recent.persisted)}</b></span>
-              <span>轮次内待复检 <b>{numText(recent.round_pending)}</b></span>
-              <span className="muted">
-                参与源：扫描 {recent.participants.scanned} · 尝试 {recent.participants.attempted} · 持久化{" "}
-                {recent.participants.persisted}
-              </span>
-              <span className="muted">{recent.note}</span>
-            </div>
-            <div className="src-health-coverage-item">
-              <span className="chip">当前待复检计划（实时）</span>
-              <span>待复检 <b>{numText(currentPending.pending)}</b></span>
-              <span>涉及来源 <b>{numText(currentPending.pending_sources)}</b></span>
-              <span>已尝试过 <b>{numText(currentPending.pending_attempted)}</b></span>
-              {currentPending.pending_oldest_at ? (
-                <span className="muted">最早等待 {dateTime(currentPending.pending_oldest_at)}</span>
-              ) : null}
-              <span className="muted">{currentPending.note}</span>
-            </div>
+        <div className="src-health-coverage" aria-label="采集可用性与详情积压">
+          <div className="src-health-coverage-item">
+            <span className="chip">采集可用性（源站/抓取）</span>
+            <span>正常 <b>{healthy}</b></span>
+            <span>需关注 <b>{attention}</b></span>
+            <span>正在抓取 <b>{counts.running ?? 0}</b></span>
+            <span>已禁用 <b>{counts.disabled ?? 0}</b></span>
+            <span>尚未运行 <b>{counts.never ?? 0}</b></span>
+            <span className="muted">可用性正常不代表没有详情积压；两者分开统计。</span>
           </div>
-        ) : null}
+          <div className="src-health-coverage-item">
+            <span className="chip">详情待复检积压（实时）</span>
+            {plan ? (
+              <>
+                <span>真实待复检 <b>{numText(plan.total)}</b></span>
+                <span>本轮可排期 <b>{numText(plan.actionable)}</b></span>
+                <span>冷却中 <b>{numText(plan.cooldown)}</b></span>
+                <span className="muted">
+                  最早等待 {plan.oldest_at ? dateTime(plan.oldest_at) : "尚无记录"}
+                </span>
+                <span className="muted">
+                  首次 {numText(plan.first)} · 信号变化 {numText(plan.changed)} · 到期 {numText(plan.due)} · 尝试未完成{" "}
+                  {numText(plan.incomplete)} · 未知 {numText(plan.unknown)} · 已覆盖待清理 {numText(plan.redundant)}
+                </span>
+                <span className="muted">
+                  超过 1 天 {numText(plan.age_1d)} · 3 天 {numText(plan.age_3d)} · 7 天 {numText(plan.age_7d)}；可排期还受预算与冷却限制。
+                </span>
+              </>
+            ) : (
+              <span>尚无记录（没有 JavDB 计划统计；不代表积压为 0）</span>
+            )}
+          </div>
+        </div>
 
         {worker?.error ? (
           <div className="src-health-banner" role="status">
@@ -296,8 +316,35 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
         ) : null}
 
         {data && data.items.length > 0 ? (
+          <>
+            <div className="src-health-filters" role="group" aria-label="筛选采集源">
+              <button
+                type="button"
+                className={`ghost-btn${listFilter === "all" ? " is-active" : ""}`}
+                aria-pressed={listFilter === "all"}
+                onClick={() => setListFilter("all")}
+              >
+                全部 {data.items.length}
+              </button>
+              <button
+                type="button"
+                className={`ghost-btn${listFilter === "backlog" ? " is-active" : ""}`}
+                aria-pressed={listFilter === "backlog"}
+                onClick={() => setListFilter("backlog")}
+              >
+                有待复检 {backlogCount}
+              </button>
+              <button
+                type="button"
+                className={`ghost-btn${listFilter === "attention" ? " is-active" : ""}`}
+                aria-pressed={listFilter === "attention"}
+                onClick={() => setListFilter("attention")}
+              >
+                需关注 {attentionCount}
+              </button>
+            </div>
           <div className="src-health-list">
-            {data.items.map((item) => {
+            {filteredItems.map((item) => {
               const isChecking = item.id in checking || item.status === "running";
               const isPending = pending.includes(item.id);
               const canRetry = item.retry_allowed && !isPending && !isChecking;
@@ -384,20 +431,36 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                   {item.coverage ? (
                     <div className="src-health-coverage-item">
                       {item.coverage.applicable ? (
-                        <>
-                          <span>本轮扫描 <b>{numText(item.coverage.scanned)}</b></span>
-                          <span>本轮详情尝试 <b>{numText(item.coverage.attempted)}</b></span>
-                          <span>本轮详情持久化 <b>{numText(item.coverage.persisted)}</b></span>
-                        </>
+                        item.coverage.plan ? (
+                          <>
+                            <span>
+                              详情积压 待复检 <b>{numText(item.coverage.plan.pending_total)}</b>
+                            </span>
+                            <span>可排期 <b>{numText(item.coverage.plan.pending_actionable)}</b></span>
+                            <span>冷却中 <b>{numText(item.coverage.plan.pending_cooldown)}</b></span>
+                            <span className="muted">
+                              最早等待{" "}
+                              {item.coverage.plan.pending_oldest_at
+                                ? dateTime(item.coverage.plan.pending_oldest_at)
+                                : "尚无记录"}
+                            </span>
+                            <span className="muted">
+                              本轮扫描 {numText(item.coverage.scanned)} · 尝试 {numText(item.coverage.attempted)} · 持久化{" "}
+                              {numText(item.coverage.persisted)}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="muted">详情积压 尚无记录（该来源最近一轮未产出计划统计）</span>
+                            <span className="muted">
+                              本轮扫描 {numText(item.coverage.scanned)} · 尝试 {numText(item.coverage.attempted)} · 持久化{" "}
+                              {numText(item.coverage.persisted)}
+                            </span>
+                          </>
+                        )
                       ) : (
                         <span className="muted">该来源不适用详情复检统计</span>
                       )}
-                      <span>
-                        当前待复检 <b>{numText(item.coverage.deferred)}</b>
-                      </span>
-                      {item.coverage.pending_oldest_at ? (
-                        <span className="muted">最早等待 {dateTime(item.coverage.pending_oldest_at)}</span>
-                      ) : null}
                     </div>
                   ) : null}
 
@@ -412,9 +475,23 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                         <span>信号变化作品 <b>{statText(item.last_stats, "works_signal_changed")}</b></span>
                         <span>到期复检作品 <b>{statText(item.last_stats, "works_due")}</b></span>
                         <span>待复检计划 <b>{statText(item.last_stats, "pending_total")}</b></span>
+                        <span>首次待复检 <b>{statText(item.last_stats, "pending_first")}</b></span>
+                        <span>信号变化待复检 <b>{statText(item.last_stats, "pending_changed")}</b></span>
+                        <span>到期待复检 <b>{statText(item.last_stats, "pending_due")}</b></span>
+                        <span>尝试未完成 <b>{statText(item.last_stats, "pending_incomplete")}</b></span>
+                        <span>未知待复检 <b>{statText(item.last_stats, "pending_unknown")}</b></span>
+                        <span>已覆盖待清理 <b>{statText(item.last_stats, "pending_redundant")}</b></span>
+                        <span>冷却中待复检 <b>{statText(item.last_stats, "pending_cooldown")}</b></span>
+                        <span>本轮可排期 <b>{statText(item.last_stats, "pending_actionable")}</b></span>
+                        <span>本次清理冗余 <b>{statText(item.last_stats, "pending_reconciled")}</b></span>
                         <span>作品扫描 <b>{statText(item.last_stats, "works_scanned")}</b></span>
                         <span>计划详情 <b>{statText(item.last_stats, "details_planned")}</b></span>
+                        <span>计划-新候选 <b>{statText(item.last_stats, "plan_fresh")}</b></span>
+                        <span>计划-待复检 <b>{statText(item.last_stats, "plan_pending")}</b></span>
+                        <span>计划-到期 <b>{statText(item.last_stats, "plan_due")}</b></span>
                         <span>详情成功 <b>{statText(item.last_stats, "details_success")}</b></span>
+                        <span>成功出队 <b>{statText(item.last_stats, "detail_outqueued")}</b></span>
+                        <span>提交持久化 <b>{statText(item.last_stats, "detail_committed")}</b></span>
                         <span>详情失败 <b>{statText(item.last_stats, "details_failed")}</b></span>
                         <span>详情无磁力/空 <b>{statText(item.last_stats, "details_empty")}</b></span>
                         <span>解析磁力 <b>{statText(item.last_stats, "magnets_parsed")}</b></span>
@@ -458,9 +535,9 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                             </span>
                             <span className="muted">
                               扫描 {round.stats.works_scanned ?? round.stats.works_unique ?? "—"} · 尝试{" "}
-                              {round.stats.details_attempted ?? round.stats.detail_requests ?? "—"} · 持久化{" "}
-                              {round.stats.details_committed ?? round.stats.detail_state_committed ?? "—"} · 待复检{" "}
-                              {round.stats.pending_total ?? "—"}
+                              {round.stats.details_attempted ?? round.stats.detail_requests ?? "—"} · 成功{" "}
+                              {round.stats.details_success ?? "—"} · 出队 {round.stats.detail_outqueued ?? "—"} · 失败{" "}
+                              {round.stats.details_failed ?? "—"} · 待复检 {round.stats.pending_total ?? "—"}
                             </span>
                           </li>
                         ))}
@@ -483,7 +560,13 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                 </article>
               );
             })}
+            {filteredItems.length === 0 ? (
+              <div className="empty-state">
+                <p>{listFilter === "backlog" ? "当前没有待复检积压的来源。" : "当前没有需关注的来源。"}</p>
+              </div>
+            ) : null}
           </div>
+          </>
         ) : null}
       </div>
     </Modal>

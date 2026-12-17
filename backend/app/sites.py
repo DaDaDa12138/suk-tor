@@ -350,8 +350,10 @@ from .sites_javdb import (  # noqa: E402
     _parse_samples,
     _pick,
     backfill_meta,
+    detail_need_decision,
     javdb_commit_failed,
     javdb_commit_success,
+    javdb_pending_stats,
     search_cover,
 )
 

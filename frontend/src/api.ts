@@ -36,6 +36,9 @@ import type {
   NetSweep,
   NetSlot,
   SmartResult,
+  SmartOperation,
+  SmartOperationsResponse,
+  SmartVerifyResult,
   FeedScopeResponse,
 } from "./types";
 
@@ -237,6 +240,24 @@ export const api = {
     return req<SmartResult>("/api/downloads/smart", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  },
+  smartOperations(params: { limit?: number; offset?: number; status?: string; code_key?: string } = {}) {
+    const q = new URLSearchParams();
+    if (params.limit !== undefined) q.set("limit", String(params.limit));
+    if (params.offset) q.set("offset", String(params.offset));
+    if (params.status) q.set("status", params.status);
+    if (params.code_key) q.set("code_key", params.code_key);
+    const suffix = q.toString();
+    return req<SmartOperationsResponse>(`/api/downloads/smart/operations${suffix ? `?${suffix}` : ""}`);
+  },
+  smartOperation(requestId: string) {
+    return req<SmartOperation>(`/api/downloads/smart/operations/${encodeURIComponent(requestId)}`);
+  },
+  verifySmartOperation(requestId: string) {
+    return req<SmartVerifyResult>(`/api/downloads/smart/operations/${encodeURIComponent(requestId)}/verify`, {
+      method: "POST",
+      body: "{}",
     });
   },
   categories() {

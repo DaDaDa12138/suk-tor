@@ -200,6 +200,15 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         coverage["deferred"] = int(pending_row["pending"]) if pending_known else None
         coverage["pending_oldest_at"] = pending_row["oldest_at"] if pending_known else None
         coverage["pending_attempted"] = int(pending_row["attempted"]) if pending_known else None
+        # JavDB only: classified detail plan (unattempted/changed/due/incomplete/
+        # unknown/covered + cooldown/actionable/age). Missing evidence => None.
+        if kind == "javdb" and pending_known:
+            try:
+                coverage["plan"] = sites.javdb_pending_stats(sid, int(now))
+            except Exception:  # noqa: BLE001
+                coverage["plan"] = None
+        else:
+            coverage["plan"] = None
         raw_error = source.get("last_error")
         safe_error = redact.sanitize_error(raw_error) if raw_error else None
         running = running_id is not None and int(running_id) == sid
@@ -279,13 +288,36 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "ratio_pct": None,
         "note": "最近各源轮次汇总（非同一轮，非全站覆盖率；计数口径不同，不计算百分比）",
     }
+    plans = [c.get("plan") for c in cov_items if isinstance(c.get("plan"), dict)]
+    plan_known = bool(plans)
+
+    def _plan_sum(field: str) -> int | None:
+        return sum(int(p.get(field) or 0) for p in plans) if plan_known else None
+
     current = {
         "pending": pending_total,
         "pending_sources": pending_sources,
         "pending_attempted": (sum(int(c.get("pending_attempted") or 0) for c in cov_items)
                               if pending_known else None),
         "pending_oldest_at": min(oldest) if oldest else None,
-        "note": "当前待复检计划（detail_pending 实时分组）",
+        "plan_known": plan_known,
+        "plan": {
+            "first": _plan_sum("pending_first"),
+            "changed": _plan_sum("pending_changed"),
+            "due": _plan_sum("pending_due"),
+            "incomplete": _plan_sum("pending_incomplete"),
+            "unknown": _plan_sum("pending_unknown"),
+            "redundant": _plan_sum("pending_redundant"),
+            "cooldown": _plan_sum("pending_cooldown"),
+            "actionable": _plan_sum("pending_actionable"),
+            "total": _plan_sum("pending_total"),
+            "age_1d": _plan_sum("pending_age_1d"),
+            "age_3d": _plan_sum("pending_age_3d"),
+            "age_7d": _plan_sum("pending_age_7d"),
+            "oldest_at": (min(int(p["pending_oldest_at"]) for p in plans if p.get("pending_oldest_at"))
+                          if any(p.get("pending_oldest_at") for p in plans) else None),
+        } if plan_known else None,
+        "note": "当前待复检计划（detail_pending 实时分类；unknown=信号证据不足保留，redundant=已覆盖待清理）",
     }
     coverage_summary = {
         # Backwards-compatible flat fields now reflect the recent-round sums and

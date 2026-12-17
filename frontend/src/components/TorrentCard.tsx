@@ -416,9 +416,11 @@ export function TorrentCard({
               const smartUncertain = smartStatus === "uncertain";
               const smartReview = smartStatus === "duplicate_review";
               const smartStale = smartStatus === "scope_changed";
+              const smartConflict = smartStatus === "unresolved_conflict";
+              const smartTargetChanged = smartStatus === "target_changed";
               const smartRetryable = Boolean(
-                smartFail && !smartUncertain && !smartReview && !smartStale &&
-                ["failed", "no_live", "no_eligible", "unknown", "evidence_changed"].includes(String(smartStatus)),
+                smartFail && !smartUncertain && !smartReview && !smartStale && !smartConflict && !smartTargetChanged &&
+                ["failed", "no_live", "no_eligible", "unknown", "evidence_changed", "not_sent"].includes(String(smartStatus)),
               );
               const smartLabel = deferredPending
                 ? dl?.button || "立即检查"
@@ -432,10 +434,12 @@ export function TorrentCard({
                         ? "查看 qB 状态"
                         : smartReview
                           ? "查看版本"
-                          : smartStale
-                            ? "刷新列表"
-                            : smartRetryable
-                              ? "重试检查"
+                          : smartStale || smartTargetChanged
+                            ? "刷新后重试"
+                            : smartConflict
+                              ? "查看发送记录"
+                              : smartRetryable
+                                ? "重试检查"
                               : exactBlocked
                                 ? "不可发送"
                                 : target.mode === "work"
@@ -446,8 +450,8 @@ export function TorrentCard({
                 busy ||
                 smartBusy ||
                 (smartOk && !onGoDownloads) ||
-                (!deferredPending && !manualAgain && !smartOk && !smartUncertain && !smartReview && !smartStale && Boolean(exactBlocked)) ||
-                (!deferredPending && !manualAgain && !onSmart && !smartOk && !smartUncertain && !smartReview && !smartStale);
+                (!deferredPending && !manualAgain && !smartOk && !smartUncertain && !smartReview && !smartStale && !smartTargetChanged && !smartConflict && Boolean(exactBlocked)) ||
+                (!deferredPending && !manualAgain && !onSmart && !smartOk && !smartUncertain && !smartReview && !smartStale && !smartTargetChanged && !smartConflict);
               const title = deferredPending
                 ? dl?.hint
                 : manualAgain
@@ -484,8 +488,12 @@ export function TorrentCard({
                   else onOpen(item);
                   return;
                 }
-                if (smartStale) {
+                if (smartStale || smartTargetChanged) {
                   onRefresh?.();
+                  return;
+                }
+                if (smartConflict) {
+                  onGoDownloads?.();
                   return;
                 }
                 onSmart?.(item, target.mode);
@@ -515,13 +523,14 @@ export function TorrentCard({
             </div>
           ) : smartResult ? (
             <>
-              <div className={`smart-line${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed") ? " warn" : " err"}`}>
-                <span className={`smart-badge${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed") ? " warn" : " err"}`}>
+              <div className={`smart-line${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
+                <span className={`smart-badge${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
                   {smartOk ? "✓" : "!"} {smartOk ? (smartResult.status === "sent" ? "已发送" : "已在 qB")
                     : smartResult.status === "uncertain" ? "未确认"
                       : smartResult.status === "duplicate_review" ? "需确认"
-                        : smartResult.status === "scope_changed" ? "需刷新"
-                          : "未提交"}
+                        : smartResult.status === "unresolved_conflict" ? "需核对"
+                          : (smartResult.status === "scope_changed" || smartResult.status === "target_changed") ? "需刷新"
+                            : "未提交"}
                 </span>
                 <span className="smart-text">
                   {smartOk ? smartResultLine(smartResult) : smartError(smartResult)}

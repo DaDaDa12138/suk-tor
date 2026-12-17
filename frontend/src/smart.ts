@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { bytes } from "./format";
-import type { SmartResult, SmartStatus, Torrent } from "./types";
+import type { SmartOperation, SmartResult, SmartStatus, Torrent } from "./types";
 
 export type SmartPhase = "checking" | "verifying";
 export type SmartState = {
@@ -14,6 +14,108 @@ export type SmartState = {
 
 const states = new Map<string, SmartState>();
 const listeners = new Set<() => void>();
+const MAX_STATES = 60;
+const STATE_TTL_MS = 24 * 3600 * 1000;
+const REFS_KEY = "suk.smart.refs.v1";
+const REF_TTL_MS = 24 * 3600 * 1000;
+const MAX_REFS = 40;
+
+export type SmartRef = {
+  request_id: string;
+  user: string;
+  key: string;
+  mode: "work" | "exact";
+  code_key: string;
+  infohash: string;
+  created_at: number;
+};
+
+export function smartUserScope(user?: string | null): string {
+  return String(user || "").trim() || "anonymous";
+}
+
+function pruneStates(now = Date.now()): void {
+  states.forEach((state, key) => {
+    const startedMs = state.startedAt < 1e12 ? state.startedAt * 1000 : state.startedAt;
+    if (!isSmartBusy(state) && state.status !== "in_progress" && now - startedMs > STATE_TTL_MS) {
+      states.delete(key);
+    }
+  });
+  while (states.size > MAX_STATES) {
+    let oldest: [string, SmartState] | null = null;
+    states.forEach((state, key) => {
+      if (!oldest || state.startedAt < oldest[1].startedAt) oldest = [key, state];
+    });
+    if (!oldest) break;
+    states.delete(oldest[0]);
+  }
+}
+
+function readRefs(): SmartRef[] {
+  try {
+    const raw = localStorage.getItem(REFS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed.filter((item): item is SmartRef => {
+      return !!item && typeof item.request_id === "string" && typeof item.key === "string"
+        && typeof item.user === "string" && now - Number(item.created_at || 0) <= REF_TTL_MS;
+    }).slice(0, MAX_REFS);
+  } catch {
+    return [];
+  }
+}
+
+function writeRefs(refs: SmartRef[]): void {
+  try {
+    localStorage.setItem(REFS_KEY, JSON.stringify(refs.slice(0, MAX_REFS)));
+  } catch {
+    /* 本地存储不可用时仅保留内存态 */
+  }
+}
+
+/** 只存 request_id 与展示所需的键，不存 scope token、口令或任何配置。 */
+export function rememberSmartRef(input: Omit<SmartRef, "user"> & { user?: string | null }): void {
+  const ref: SmartRef = { ...input, user: smartUserScope(input.user) };
+  const refs = readRefs().filter((item) => item.request_id !== ref.request_id && item.key !== ref.key);
+  refs.unshift(ref);
+  writeRefs(refs);
+}
+
+export function loadSmartRefs(user?: string | null): SmartRef[] {
+  const scope = smartUserScope(user);
+  return readRefs().filter((item) => item.user === scope);
+}
+
+export function forgetSmartRefs(user?: string | null): void {
+  const scope = smartUserScope(user);
+  writeRefs(readRefs().filter((item) => item.user !== scope));
+}
+
+export function smartStateFromOperation(op: SmartOperation, _user?: string | null): SmartState | null {
+  const codeKey = String(op.code_key || "").toUpperCase();
+  const selectedHash = String(op.selected?.infohash || op.infohash || "").toLowerCase();
+  const key = op.mode === "work" && codeKey ? `c:${codeKey}` : selectedHash ? `h:${selectedHash}` : "";
+  if (!key) return null;
+  const status = (op.status || "unknown") as SmartState["status"];
+  const result: SmartResult = {
+    ok: status === "sent" || status === "already_present",
+    request_id: op.request_id,
+    status: status as SmartStatus,
+    error: op.error || undefined,
+    selected: op.selected || op.result?.selected || undefined,
+    candidate_summary: op.summary || op.result?.candidate_summary || undefined,
+  };
+  return {
+    key,
+    requestId: op.request_id,
+    status,
+    result,
+    startedAt: Number(op.created_at || 0) * 1000 || Date.now(),
+    error: op.error || undefined,
+  };
+}
 
 function emit(): void {
   listeners.forEach((listener) => listener());
@@ -32,6 +134,7 @@ export function getSmart(key: string): SmartState | undefined {
 
 export function setSmart(key: string, state: SmartState): void {
   states.set(key, state);
+  pruneStates();
   emit();
 }
 
@@ -79,14 +182,18 @@ export function isSmartBusy(state: SmartState | undefined): boolean {
 }
 
 export const SMART_STATUS_TEXT: Record<SmartStatus, string> = {
+  in_progress: "正在检查并选择版本",
   sent: "已送入 qB",
+  not_sent: "未提交到 qB",
   already_present: "qB 中已有该版本",
   no_eligible: "没有符合条件的候选",
   no_live: "实测做种均低于阈值",
   unknown: "实测结果未知，未提交",
   evidence_changed: "候选证据已变化，未提交",
   duplicate_review: "同番号已有任务或历史，需人工确认",
+  unresolved_conflict: "存在未确认的发送记录，已阻止重复提交",
   scope_changed: "筛选范围已变化，请刷新后重试",
+  target_changed: "qBittorrent 目标配置已变化，未提交",
   busy: "相同请求正在处理中",
   uncertain: "发送结果未确认，请先检查 qB",
   failed: "提交失败",

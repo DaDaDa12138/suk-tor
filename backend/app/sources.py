@@ -133,7 +133,12 @@ _STAT_KEYS = {
     "anchors_duplicate", "anchors_truncated", "anchors_submitted", "stopped_early",
     "backfill_requests", "backfill_stopped", "detail_state_committed", "partial_error",
     "details_attempted", "details_committed", "works_new", "works_signal_changed",
-    "works_due", "pending_total", "pending_oldest_at",
+    "works_due", "works_unknown", "pending_total", "pending_oldest_at",
+    "pending_first", "pending_changed", "pending_due", "pending_incomplete",
+    "pending_unknown", "pending_redundant", "pending_cooldown", "pending_actionable",
+    "pending_reconciled", "pending_age_1d", "pending_age_3d", "pending_age_7d",
+    "plan_fresh", "plan_pending", "plan_due", "detail_committed",
+    "detail_outqueued", "detail_missing",
 }
 
 

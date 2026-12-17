@@ -519,7 +519,7 @@ export function VersionsModal({
       {smartResult ? (
         <details className="smart-decision" open={!smartOk}>
           <summary>
-            展开版本决定 · 已核验 {smartResult.candidate_summary?.probed ?? 0} / 候选{" "}
+            展开版本决定 · 已核验 {smartResult.candidate_summary?.verified ?? smartResult.candidate_summary?.probed ?? 0} / 候选{" "}
             {smartResult.candidate_summary?.included ?? 0}
             {smartResult.candidate_summary && (smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated)
               ? `（未知 ${smartResult.candidate_summary.unknown}，有限比较）`
@@ -531,10 +531,18 @@ export function VersionsModal({
           <p className={smartOk ? "smart-decision-ok" : "smart-decision-err"}>
             {smartOk ? smartResultLine(smartResult) : smartResult.error || smartResultLine(smartResult)}
           </p>
-          {smartSel ? (
+          {smartSel && smartSel.infohash ? (
             <p className="muted small">
               本次服务端选择：{smartSel.code} · {smartSel.quality_label || "清晰度未知"} · {bytes(smartSel.size_bytes)} · 实测{" "}
               {smartSel.seeders} 做种 · 来源 {smartSel.source_name}（#{smartSel.source_id ?? "?"}） · 证据 {smartSel.evidence_rev}
+              {" "}·{" "}
+              {smartResult.status === "sent"
+                ? "本次已发送至 qB"
+                : smartResult.status === "already_present"
+                  ? "本次确认 qB 中已存在"
+                  : smartResult.status === "uncertain"
+                    ? "本次发送结果未确认，请到发送记录核对"
+                    : "本次未发送"}
             </p>
           ) : null}
           {smartResult.candidate_summary?.reason ? (

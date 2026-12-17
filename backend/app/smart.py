@@ -13,6 +13,7 @@ import hmac
 import json
 import logging
 import time
+import weakref
 from typing import Any
 
 from . import auth, db, deferred, redact, repo, repo_list, selector, settings_store, sources
@@ -24,31 +25,43 @@ PROBE_TTL = 300
 POOL_MAX = 24
 PROBE_TIMEOUT = 8.0
 SCOPE_TTL = 600
-SCOPE_VERSION = 1
+SCOPE_VERSION = 2
+PROBE_CACHE_MAX = 256
+OP_STALE_SEC = 120
+OP_RETENTION_DAYS = 30
+OP_KEEP = 500
+OP_POLICY_VERSION = 2
+OP_UNRESOLVED = ("in_progress", "uncertain")
+OP_STATUSES = (
+    "in_progress", "sent", "already_present", "not_sent", "uncertain",
+    "no_eligible", "no_live", "unknown", "duplicate_review", "unresolved_conflict",
+    "evidence_changed", "scope_changed", "target_changed", "failed",
+)
+SCOPE_SORTS = ("date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size")
 
 SCOPE_KEYS = (
     "q", "category", "scope", "min_seeders", "cover", "min_size", "max_size",
     "source_id", "filter", "days", "tag", "maker", "min_rating", "max_rating",
     "unrated", "lang", "hide_downloaded", "hide_viewed", "include_downloaded",
-    "min_year", "preferred", "all_versions",
+    "min_year", "preferred", "all_versions", "sort", "hide_before",
 )
 
 _probe_cache: dict[str, dict[str, int]] = {}
-_probe_locks: dict[int, asyncio.Lock] = {}
+_probe_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
 
 def _probe_lock() -> asyncio.Lock:
     loop = asyncio.get_running_loop()
-    key = id(loop)
-    lock = _probe_locks.get(key)
+    lock = _probe_locks.get(loop)
     if lock is None:
         lock = asyncio.Lock()
-        _probe_locks[key] = lock
+        _probe_locks[loop] = lock
     return lock
 
 
 def reset_probe_cache() -> None:
     _probe_cache.clear()
+    _probe_locks.clear()
 
 
 def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
@@ -73,6 +86,7 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
     filter_id = str(params.get("filter") or "")
     lang = str(params.get("lang") or "")
     preferred = str(params.get("preferred") or "")
+    sort = str(params.get("sort") or "date")
     source_id = _int("source_id")
     return {
         "q": str(params.get("q") or "").strip(),
@@ -97,6 +111,8 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
         "min_year": min(2100, max(0, _int("min_year"))),
         "preferred": preferred if preferred in ("preferred", "excluded") else "",
         "all_versions": _bool("all_versions"),
+        "sort": sort if sort in SCOPE_SORTS else "date",
+        "hide_before": max(0, _int("hide_before")),
     }
 
 
@@ -141,16 +157,22 @@ def verify_scope_token(token: str, user: str, *, now: int | None = None) -> dict
     return payload
 
 
-def scope_rows(scope: dict[str, Any], code_key: str, *, limit: int = 500) -> list[dict[str, Any]]:
-    """Rows of one code under the exact feed filter semantics of the scope."""
+def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500) -> tuple[list[dict[str, Any]], int, bool]:
+    """Rows of one code under the exact feed filter semantics of the scope.
+
+    Returns (rows, total, truncated). The feed applies sort/hide_before before
+    pagination; smart must evaluate the same window instead of always using
+    "date" and ignoring the client's snapshot boundary.
+    """
     source_id = int(scope.get("source_id") or 0)
     code_source_id = 0
     if source_id:
         src = sources.get_source(source_id)
         if src and (src.get("kind") or "nyaa") == "javdb":
             code_source_id = source_id
-    rows, _total = repo_list.list_torrents(
-        page=1, limit=limit, query=str(scope.get("q") or ""), sort="date",
+    rows, total = repo_list.list_torrents(
+        page=1, limit=limit, query=str(scope.get("q") or ""),
+        sort=str(scope.get("sort") or "date"),
         code_source_id=code_source_id,
         category=str(scope.get("category") or ""),
         scope=str(scope.get("scope") or ""),
@@ -160,6 +182,7 @@ def scope_rows(scope: dict[str, Any], code_key: str, *, limit: int = 500) -> lis
         max_size=int(scope.get("max_size") or 0),
         code=code_key,
         source_id=source_id,
+        hide_before=int(scope.get("hide_before") or 0),
         hide_downloaded=bool(scope.get("hide_downloaded")),
         hide_viewed=bool(scope.get("hide_viewed")),
         include_downloaded=bool(scope.get("include_downloaded")),
@@ -177,6 +200,11 @@ def scope_rows(scope: dict[str, Any], code_key: str, *, limit: int = 500) -> lis
     )
     if source_id:
         rows = repo.apply_source_evidence(rows, source_id)
+    return rows, int(total or 0), int(total or 0) > len(rows)
+
+
+def scope_rows(scope: dict[str, Any], code_key: str, *, limit: int = 500) -> list[dict[str, Any]]:
+    rows, _total, _truncated = scope_rows_meta(scope, code_key, limit=limit)
     return rows
 
 
@@ -321,9 +349,42 @@ def _select_pool(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     return pool, eligible_hashes, all_hashes, truncated
 
 
+def _probe_cache_prune(now: int) -> None:
+    ttl = min(PROBE_TTL, selector.LIVE_FRESH_SEC)
+    for h, cached in list(_probe_cache.items()):
+        age = now - int(cached.get("checked_at") or 0)
+        if age < 0 or age > ttl:
+            _probe_cache.pop(h, None)
+    if len(_probe_cache) <= PROBE_CACHE_MAX:
+        return
+    oldest = sorted(_probe_cache.items(), key=lambda kv: int(kv[1].get("checked_at") or 0))
+    for h, _cached in oldest[: len(_probe_cache) - PROBE_CACHE_MAX]:
+        _probe_cache.pop(h, None)
+
+
+def _probe_entry(stat: Any, default_now: int) -> dict[str, int] | None:
+    if not isinstance(stat, dict):
+        return None
+    vals: dict[str, int] = {}
+    for key in ("seeders", "leechers", "completed"):
+        value = stat.get(key, 0 if key != "seeders" else None)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        vals[key] = value
+    try:
+        checked = int(stat.get("checked_at") or default_now)
+    except (TypeError, ValueError):
+        return None
+    if checked <= 0:
+        return None
+    vals["checked_at"] = checked
+    return vals
+
+
 async def probe_hashes(hashes: list[str], now: int, *, timeout: float = PROBE_TIMEOUT) -> dict[str, dict[str, int]]:
     result: dict[str, dict[str, int]] = {}
     pending: list[str] = []
+    _probe_cache_prune(now)
     for h in dict.fromkeys(hashes):
         cached = _probe_cache.get(h)
         if cached:
@@ -361,20 +422,12 @@ async def probe_hashes(hashes: list[str], now: int, *, timeout: float = PROBE_TI
             found = {}
         done = int(time.time())
         for h in still:
-            stat = (found or {}).get(h)
-            if not stat:
+            entry = _probe_entry((found or {}).get(h), done)
+            if entry is None:
                 continue
-            checked = int(stat.get("checked_at") or done)
-            if checked <= 0:
-                continue
-            entry = {
-                "seeders": int(stat.get("seeders") or 0),
-                "leechers": int(stat.get("leechers") or 0),
-                "completed": int(stat.get("completed") or 0),
-                "checked_at": checked,
-            }
             _probe_cache[h] = entry
             result[h] = dict(entry)
+        _probe_cache_prune(done)
         return result
     finally:
         lock.release()
@@ -455,37 +508,247 @@ def _op_get(request_id: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def _op_start(request_id: str, user: str, fingerprint: str, mode: str, code_key: str, infohash: str, now: int) -> bool:
+def _json_or_empty(raw: Any) -> dict[str, Any]:
+    try:
+        data = json.loads(raw or "{}")
+    except Exception:  # noqa: BLE001
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _prune_operations(now: int) -> None:
+    """保留未完成/未确认记录与最近 OP_KEEP 条，只清理早已解决的旧记录。"""
+    cutoff = now - OP_RETENTION_DAYS * 86400
     try:
         with db.session() as conn:
             conn.execute(
-                """INSERT INTO smart_operations(request_id,user,fingerprint,mode,code_key,infohash,status,result_json,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (request_id, user, fingerprint, mode, code_key, infohash, "in_progress", "{}", now, now),
+                """DELETE FROM smart_operations
+                   WHERE status NOT IN ('in_progress','uncertain')
+                     AND COALESCE(resolved_at, updated_at) < ?
+                     AND request_id NOT IN (
+                         SELECT request_id FROM smart_operations
+                          WHERE status NOT IN ('in_progress','uncertain')
+                          ORDER BY COALESCE(resolved_at, updated_at) DESC LIMIT ?
+                     )""",
+                (cutoff, OP_KEEP),
+            )
+    except Exception:  # noqa: BLE001 - retention must never block a send
+        logger.warning("smart operation retention cleanup failed")
+
+
+def _target_config(client: Any) -> tuple[dict[str, Any], str]:
+    """Public target description + fingerprint; never includes password/API key."""
+    data = settings_store.get_all()
+    url = str(getattr(client, "base_url", "") or "")
+    username = str(getattr(client, "username", "") or "")
+    api_key_present = bool(getattr(client, "api_key", ""))
+    savepath = str(data.get("qbit.savepath") or "")
+    category = str(data.get("qbit.category") or "")
+    target = {"qbit_url": url, "savepath": savepath, "category": category}
+    fp_payload = {**target, "qbit_username": username, "api_key_present": api_key_present}
+    fp = hashlib.sha256(
+        json.dumps(fp_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return target, fp
+
+
+def _target_changed(client: Any, config_fp: str) -> bool:
+    if not config_fp:
+        return True
+    _target, current = _target_config(client)
+    return not hmac.compare_digest(current, config_fp)
+
+
+def _op_start(request_id: str, user: str, fingerprint: str, mode: str, code_key: str, infohash: str, now: int,
+              *, target: dict[str, Any] | None = None, config_fp: str = "",
+              scope: dict[str, Any] | None = None) -> bool:
+    _prune_operations(now)
+    try:
+        with db.session() as conn:
+            conn.execute(
+                """INSERT INTO smart_operations(request_id,user,fingerprint,mode,code_key,infohash,status,
+                       result_json,created_at,updated_at,stage,selected_json,target_json,config_fp,
+                       scope_json,summary_json,policy_version)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (request_id, user, fingerprint, mode, code_key, infohash, "in_progress", "{}", now, now,
+                 "preparing", "{}", json.dumps(target or {}, ensure_ascii=False), config_fp,
+                 json.dumps(scope or {}, ensure_ascii=False), "{}", OP_POLICY_VERSION),
             )
         return True
     except Exception:  # noqa: BLE001 - unique constraint = concurrent duplicate
         return False
 
 
+def _op_stage(request_id: str, stage: str, now: int) -> bool:
+    with db.session() as conn:
+        cur = conn.execute(
+            "UPDATE smart_operations SET stage=?, updated_at=? WHERE request_id=? AND status='in_progress'",
+            (stage, now, request_id),
+        )
+        return cur.rowcount == 1
+
+
+def _op_before_submit(request_id: str, selected: dict[str, Any], summary: dict[str, Any],
+                      scope: dict[str, Any], target: dict[str, Any], config_fp: str, now: int) -> bool:
+    """Persist the chosen version + target fingerprint BEFORE any qB write."""
+    try:
+        with db.session() as conn:
+            cur = conn.execute(
+                """UPDATE smart_operations
+                      SET stage='before_submit', selected_json=?, selected_infohash=?,
+                          selected_source_id=?, evidence_rev=?, summary_json=?, scope_json=?,
+                          target_json=?, config_fp=?, check_at=?, updated_at=?
+                    WHERE request_id=? AND status='in_progress'""",
+                (
+                    json.dumps(selected, ensure_ascii=False),
+                    str(selected.get("infohash") or ""),
+                    int(selected.get("source_id") or 0),
+                    str(selected.get("evidence_rev") or ""),
+                    json.dumps(summary, ensure_ascii=False),
+                    json.dumps(scope, ensure_ascii=False),
+                    json.dumps(target, ensure_ascii=False),
+                    config_fp, now, now, request_id,
+                ),
+            )
+            return cur.rowcount == 1
+    except Exception:  # noqa: BLE001
+        logger.exception("smart before-submit persistence failed")
+        return False
+
+
+def _op_mark_submitting(request_id: str, now: int) -> bool:
+    try:
+        with db.session() as conn:
+            cur = conn.execute(
+                """UPDATE smart_operations SET stage='submitting', updated_at=?
+                    WHERE request_id=? AND status='in_progress' AND stage='before_submit'""",
+                (now, request_id),
+            )
+            return cur.rowcount == 1
+    except Exception:  # noqa: BLE001
+        logger.exception("smart submitting stage persistence failed")
+        return False
+
+
 def _op_finish(request_id: str, result: dict[str, Any], now: int) -> None:
+    status = str(result.get("status") or "failed")
+    error = result.get("error")
+    safe_error = redact.sanitize_error(error, 240) if error else None
     with db.session() as conn:
         conn.execute(
-            "UPDATE smart_operations SET status=?, result_json=?, updated_at=? WHERE request_id=?",
-            (str(result.get("status") or "failed"), json.dumps(result, ensure_ascii=False), now, request_id),
+            """UPDATE smart_operations
+                  SET status=?, result_json=?, stage=?, last_error=?, resolved_at=?, updated_at=?
+                WHERE request_id=?""",
+            (status, json.dumps(result, ensure_ascii=False), "uncertain" if status == "uncertain" else "done",
+             safe_error, now, now, request_id),
         )
 
 
 def _op_prior(op: dict[str, Any]) -> dict[str, Any] | None:
-    try:
-        data = json.loads(op.get("result_json") or "{}")
-    except Exception:  # noqa: BLE001
-        data = {}
+    data = _json_or_empty(op.get("result_json"))
     if not data:
         return None
     data["request_id"] = op["request_id"]
     data["replayed"] = True
     return data
+
+
+def _op_public(op: dict[str, Any]) -> dict[str, Any]:
+    result = _json_or_empty(op.get("result_json"))
+    error = op.get("last_error") or result.get("error")
+    selected = _json_or_empty(op.get("selected_json"))
+    if not isinstance(selected, dict) or not selected.get("infohash"):
+        selected = result.get("selected") or {}
+    target = _json_or_empty(op.get("target_json"))
+    summary = _json_or_empty(op.get("summary_json"))
+    if not isinstance(summary, dict) or not summary:
+        summary = result.get("candidate_summary") or {}
+    out: dict[str, Any] = {
+        "request_id": op.get("request_id"),
+        "status": op.get("status"),
+        "stage": op.get("stage") or "",
+        "mode": op.get("mode"),
+        "code_key": op.get("code_key") or "",
+        "infohash": op.get("infohash") or "",
+        "created_at": op.get("created_at"),
+        "updated_at": op.get("updated_at"),
+        "check_at": op.get("check_at"),
+        "resolved_at": op.get("resolved_at"),
+        "selected": selected or {},
+        "target": target or {},
+        "summary": summary or {},
+        "result": result,
+        "error": redact.sanitize_error(error, 240) if error else "",
+        "policy_version": int(op.get("policy_version") or 0),
+    }
+    return out
+
+
+def list_operations(user: str, *, limit: int = 30, offset: int = 0, status: str = "",
+                    code_key: str = "") -> dict[str, Any]:
+    limit = max(1, min(100, int(limit or 30)))
+    offset = max(0, int(offset or 0))
+    where = ["user=?"]
+    args: list[Any] = [user]
+    if status and status in OP_STATUSES:
+        where.append("status=?")
+        args.append(status)
+    if code_key:
+        where.append("code_key=?")
+        args.append(str(code_key).strip().upper())
+    sql_where = " AND ".join(where)
+    with db.session() as conn:
+        total = int(conn.execute(f"SELECT COUNT(*) AS c FROM smart_operations WHERE {sql_where}", args).fetchone()["c"])
+        rows = conn.execute(
+            f"SELECT * FROM smart_operations WHERE {sql_where} ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?",
+            [*args, limit, offset],
+        ).fetchall()
+    return {"ok": True, "items": [_op_public(dict(r)) for r in rows], "total": total, "limit": limit, "offset": offset}
+
+
+def get_operation(request_id: str, user: str) -> dict[str, Any] | None:
+    op = _op_get(request_id)
+    if not op or str(op.get("user") or "") != user:
+        return None
+    return _op_public(op)
+
+
+def unresolved_conflict(code_key: str, infohash: str = "", *, exclude_request_id: str | None = None) -> dict[str, Any] | None:
+    """First unresolved operation that could collide with this send target."""
+    code_key = str(code_key or "").strip().upper()
+    infohash = str(infohash or "").strip().lower()
+    clauses: list[str] = []
+    args: list[Any] = ["in_progress", "uncertain"]
+    if code_key:
+        clauses.append("code_key=?")
+        args.append(code_key)
+    if infohash:
+        clauses.append("selected_infohash=?")
+        args.append(infohash)
+        clauses.append("infohash=?")
+        args.append(infohash)
+    if not clauses:
+        return None
+    sql = f"""SELECT request_id, status, code_key, infohash, selected_infohash, created_at, updated_at
+                FROM smart_operations
+               WHERE status IN (?,?) AND ({' OR '.join(clauses)})"""
+    if exclude_request_id:
+        sql += " AND request_id<>?"
+        args.append(exclude_request_id)
+    sql += " ORDER BY updated_at DESC LIMIT 1"
+    with db.session() as conn:
+        row = conn.execute(sql, args).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    return {
+        "request_id": item.get("request_id"),
+        "status": item.get("status"),
+        "code_key": item.get("code_key") or "",
+        "infohash": item.get("selected_infohash") or item.get("infohash") or "",
+        "created_at": item.get("created_at"),
+        "updated_at": item.get("updated_at"),
+    }
 
 
 def _fingerprint(mode: str, code_key: str, infohash: str, source_id: int | None, scope: dict[str, Any]) -> str:
@@ -530,25 +793,38 @@ async def _work_duplicate_state(client: Any, code_key: str, present_hashes: set[
     return qb_same_code, history
 
 
-def _summary(eligible: set[str], all_hashes: set[str], probed: set[str], available: set[str], unknown: set[str], truncated: bool, extra: str = "") -> dict[str, Any]:
+def _summary(eligible: set[str], all_hashes: set[str], probed: set[str], available: set[str], unknown: set[str],
+             truncated: bool, extra: str = "", *, verified: set[str] | None = None,
+             scope_total: int | None = None, scope_truncated: bool = False) -> dict[str, Any]:
+    """Candidate funnel counts. "probed" is the bounded pool that was attempted;
+    "verified" is the subset with fresh tracker evidence; "unprobed" never
+    entered the pool because of the comparison cap."""
     notes: list[str] = []
+    verified_set = (verified or set()) & all_hashes
+    pool_set = probed & all_hashes
+    unprobed = all_hashes - pool_set
     excluded = len(all_hashes - eligible)
     if excluded:
         notes.append(f"已排除 {excluded} 个不符合条件的候选")
+    if unprobed:
+        notes.append(f"另有 {len(unprobed)} 个候选未进入实测池（仅比较部分候选）")
     if unknown:
         notes.append(f"未知 {len(unknown)} 个候选未取得实测结果")
-    if truncated:
+    if truncated or scope_truncated:
         notes.append("有限比较：候选较多，仅比较高清晰度与部分后备版本")
     if extra:
         notes.append(extra)
     reason = "；".join(notes) or "有限比较：已核验全部候选"
     return {
         "included": len(eligible),
-        "excluded": len(all_hashes - eligible),
-        "probed": len(probed),
+        "excluded": excluded,
+        "probed": len(pool_set),
+        "verified": len(verified_set),
+        "unprobed": len(unprobed),
         "available": len(available),
         "unknown": len(unknown),
-        "truncated": truncated,
+        "truncated": bool(truncated or scope_truncated),
+        "scope_total": int(scope_total if scope_total is not None else len(all_hashes)),
         "reason": reason,
     }
 
@@ -596,14 +872,19 @@ async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
         if prior["fingerprint"] != fingerprint or prior["user"] != user:
             return {**base_result, "status": "scope_changed", "error": "该请求编号已绑定到其他目标，请刷新后重试"}
         if prior["status"] == "in_progress":
-            if now - int(prior["updated_at"] or 0) <= 120:
+            if now - int(prior["updated_at"] or 0) <= OP_STALE_SEC:
                 return {**base_result, "status": "busy", "error": "相同请求正在处理中，请稍候"}
             stale = {**base_result, "status": "uncertain",
                      "error": "上次处理中断，无法确认是否已发送；请先在 qBittorrent 查看，再决定是否重新发起"}
-            _op_finish(request_id, stale, now)
+            try:
+                _op_finish(request_id, stale, now)
+            except Exception:  # noqa: BLE001
+                logger.exception("mark stale smart operation uncertain failed")
             return stale
         return _op_prior(prior) or {**base_result, "status": "failed", "error": "请求记录损坏，请刷新后重试"}
-    if not _op_start(request_id, user, fingerprint, mode, code_key, infohash, now):
+    target, config_fp = _target_config(client)
+    if not _op_start(request_id, user, fingerprint, mode, code_key, infohash, now,
+                     target=target, config_fp=config_fp, scope=scope):
         again = _op_get(request_id)
         if again and again["status"] == "in_progress":
             return {**base_result, "status": "busy", "error": "相同请求正在处理中，请稍候"}
@@ -612,28 +893,42 @@ async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
     result: dict[str, Any] = {**base_result}
     try:
         result = await _run_smart(
-            request_id, mode, code_key, infohash, source_id, scope, scope_token, user, client, now
+            request_id, mode, code_key, infohash, source_id, scope, scope_token, user, client, now,
+            config_fp=config_fp, target=target,
         )
     except Exception as exc:  # noqa: BLE001 - never leak internals
         logger.exception("smart download failed")
         result = {**base_result, "status": "failed",
                   "error": redact.sanitize_error(exc, 200)}
-    _op_finish(request_id, result, int(time.time()))
+    try:
+        _op_finish(request_id, result, int(time.time()))
+    except Exception:  # noqa: BLE001 - external add may already have succeeded
+        logger.exception("smart operation finish persistence failed")
+        if result.get("status") in ("sent", "already_present"):
+            result = {**result, "status": "uncertain",
+                      "error": "发送结果已确认，但操作记录写入失败；请先在 qBittorrent 核对，勿重复提交"}
     return result
 
 
 async def _run_smart(request_id: str, mode: str, code_key: str, infohash: str, source_id: int | None,
-                     scope: dict[str, Any], scope_token: str, user: str, client: Any, now: int) -> dict[str, Any]:
+                     scope: dict[str, Any], scope_token: str, user: str, client: Any, now: int,
+                     *, config_fp: str = "", target: dict[str, Any] | None = None) -> dict[str, Any]:
     threshold = selector.min_seeders()
     base_result: dict[str, Any] = {"request_id": request_id}
+    if _target_changed(client, config_fp):
+        return {**base_result, "status": "target_changed",
+                "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
     # 1) Current scope membership for the target code (server re-evaluates).
-    scoped = await asyncio.to_thread(scope_rows, scope, code_key)
+    scoped, scope_total, scope_truncated = await asyncio.to_thread(scope_rows_meta, scope, code_key)
     if mode == "work":
         if not scoped:
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该番号，请刷新列表后重试"}
     else:
         if not any(str(r.get("infohash") or "").lower() == infohash for r in scoped):
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
+    if not _op_stage(request_id, "probing", int(time.time())):
+        return {**base_result, "status": "not_sent",
+                "error": "操作状态写入失败，未提交种子；请稍后重试"}
 
     # 2) Candidate matrix: per (hash, source) own evidence; smart requires known quality.
     base_rows = scoped
@@ -646,22 +941,27 @@ async def _run_smart(request_id: str, mode: str, code_key: str, infohash: str, s
     if not eligible_hashes:
         return {**base_result, "status": "no_eligible",
                 "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), False,
-                                               "没有符合大小、清晰度和来源要求的候选"),
+                                               "没有符合大小、清晰度和来源要求的候选",
+                                               scope_total=scope_total, scope_truncated=scope_truncated),
                 "error": "没有符合大小、清晰度和来源要求的候选"}
     if not pool:
         return {**base_result, "status": "no_eligible",
                 "candidate_summary": _summary(eligible_hashes, all_hashes, set(), set(), set(), truncated,
-                                               "没有可核验的候选"),
+                                               "没有可核验的候选",
+                                               scope_total=scope_total, scope_truncated=scope_truncated),
                 "error": "没有可核验的候选"}
 
     # 3) Probe outside the write lock: distinct hashes once, bounded pool only.
     pool_hashes = sorted({c["infohash"] for c in pool})
     probe_now = int(time.time())
     stats = await probe_hashes(pool_hashes, probe_now)
-    available, available_hashes, unknown_hashes = _rank_available(pool, stats, threshold, int(time.time()))
-    summary = _summary(eligible_hashes, all_hashes, set(pool_hashes), available_hashes, unknown_hashes, truncated)
+    rank_now = int(time.time())
+    available, available_hashes, unknown_hashes = _rank_available(pool, stats, threshold, rank_now)
+    verified_hashes = {h for h in pool_hashes if _stat_fresh(stats.get(h), rank_now)}
+    summary = _summary(eligible_hashes, all_hashes, set(pool_hashes), available_hashes, unknown_hashes, truncated,
+                       verified=verified_hashes, scope_total=scope_total, scope_truncated=scope_truncated)
     if not available:
-        if unknown_hashes or truncated:
+        if unknown_hashes or truncated or scope_truncated:
             return {**base_result, "status": "unknown", "candidate_summary": summary,
                     "error": "未确认到可用的实测做种信息，未提交种子；可刷新后重试"}
         return {**base_result, "status": "no_live", "candidate_summary": summary,
@@ -678,24 +978,31 @@ async def _run_smart(request_id: str, mode: str, code_key: str, infohash: str, s
         if verify_scope_token(scope_token, user, now=check_now) is None:
             return {**base_result, "status": "scope_changed", "selected": selected, "candidate_summary": summary,
                     "error": "筛选范围已过期，请刷新列表后重试"}
+        if _target_changed(client, config_fp):
+            return {**base_result, "status": "target_changed", "selected": selected, "candidate_summary": summary,
+                    "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
         return await _finalize_smart(request_id, mode, code_key, chosen, selected, summary, stats, scope,
-                                     threshold, client, check_now)
+                                     threshold, client, check_now, config_fp=config_fp,
+                                     target=target or {})
 
 
 async def _finalize_smart(request_id: str, mode: str, code_key: str, chosen: dict[str, Any], selected: dict[str, Any],
                           summary: dict[str, Any], stats: dict[str, dict[str, int]], scope: dict[str, Any],
-                          threshold: int, client: Any, now: int) -> dict[str, Any]:
+                          threshold: int, client: Any, now: int, *, config_fp: str = "",
+                          target: dict[str, Any] | None = None) -> dict[str, Any]:
     from .api import downloads as downloads_api
 
     base: dict[str, Any] = {"request_id": request_id, "selected": selected, "candidate_summary": summary}
     # Fail closed when the live-seed threshold changed while probing.
     if selector.min_seeders() != threshold:
         return {**base, "status": "evidence_changed", "error": "实测做种阈值已变化，未提交种子；请刷新后重试"}
+    if _target_changed(client, config_fp):
+        return {**base, "status": "target_changed", "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
     infohash = chosen["infohash"]
     if not _stat_fresh(stats.get(infohash), now):
         return {**base, "status": "unknown", "error": "实测做种结果已过期，未提交种子；请刷新后重试"}
     # Scope membership again (a refresh may have changed filters/data during probing).
-    rows = await asyncio.to_thread(scope_rows, scope, code_key)
+    rows, _scope_total, _scope_truncated = await asyncio.to_thread(scope_rows_meta, scope, code_key)
     if not rows:
         if mode == "work":
             history = await asyncio.to_thread(_code_has_history, code_key)
@@ -725,6 +1032,14 @@ async def _finalize_smart(request_id: str, mode: str, code_key: str, chosen: dic
                                  _source_name(int(decision["source_id"])))
     base["selected"] = selected
 
+    # Another request id (or the manual/deferred paths) may already have an
+    # unresolved send for this work/hash. Check before any qB read/write so a
+    # transient qB outage cannot bypass the duplicate-send protection.
+    conflict = await asyncio.to_thread(unresolved_conflict, code_key, infohash, exclude_request_id=request_id)
+    if conflict:
+        return {**base, "status": "unresolved_conflict", "conflict": conflict,
+                "error": f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），请先在发送历史中核对，未提交种子"}
+
     # qBittorrent must be readable before any write; failure is unknown, not a submit.
     try:
         tasks = await client.info()
@@ -732,17 +1047,15 @@ async def _finalize_smart(request_id: str, mode: str, code_key: str, chosen: dic
         return {**base, "status": "unknown", "qbit_result": {"checked": False, "error": redact.sanitize_error(exc, 160)},
                 "error": "无法读取 qBittorrent 任务列表，未提交种子；请稍后重试"}
     present_hashes = {str(t.get("hash") or "").lower() for t in tasks}
+    settings = settings_store.get_all()
+    savepath = str(settings.get("qbit.savepath") or "")
+    category = str(settings.get("qbit.category") or "")
     if infohash in present_hashes:
         reason = "已在 qBittorrent 任务列表里"
-        settings = settings_store.get_all()
-        savepath = str(settings.get("qbit.savepath") or "")
-        category = str(settings.get("qbit.category") or "")
-        repo.log_download(infohash, qbit_hash=infohash, savepath=savepath, category=category,
-                          status="exists", error=reason)
-        repo.record_code_for(infohash, status="exists")
-        deferred.mark(infohash, "sent", error=reason)
-        downloads_api._recent[infohash] = time.time()
-        downloads_api.invalidate_cache()
+        try:
+            _ledger_smart(infohash, "exists", reason, savepath, category, downloads_api)
+        except Exception:  # noqa: BLE001
+            logger.exception("smart ledger write failed for already-present task")
         return {**base, "status": "already_present", "qbit_result": {"ok": True, "already": True},
                 "error": reason}
     if mode == "work":
@@ -752,9 +1065,12 @@ async def _finalize_smart(request_id: str, mode: str, code_key: str, chosen: dic
                     "qbit_result": {"ok": True, "same_code_present": qb_same_code, "local_history": history},
                     "error": "qBittorrent 中已有该番号的版本或历史下载记录，未自动发送；请先人工确认"}
 
-    settings = settings_store.get_all()
-    savepath = str(settings.get("qbit.savepath") or "")
-    category = str(settings.get("qbit.category") or "")
+    # Persist the chosen version and target fingerprint BEFORE touching qB.
+    if not _op_before_submit(request_id, selected, summary, scope, target or {}, config_fp, now):
+        return {**base, "status": "not_sent", "error": "未能写入发送前记录，未提交种子；请稍后重试"}
+    if not _op_mark_submitting(request_id, now):
+        return {**base, "status": "not_sent", "error": "发送前状态更新失败，未提交种子；请稍后重试"}
+
     magnet = downloads_api._magnet_for(row, infohash)
     try:
         added = await client.add(magnet, savepath=savepath, category=category)
@@ -764,43 +1080,148 @@ async def _finalize_smart(request_id: str, mode: str, code_key: str, chosen: dic
             current = await client.info()
             present = {str(t.get("hash") or "").lower() for t in current}
         except Exception:  # noqa: BLE001
-            repo.log_download(infohash, qbit_hash=None, savepath=savepath, category=category,
-                              status="uncertain", error=safe)
-            downloads_api._recent[infohash] = time.time()
-            downloads_api.invalidate_cache()
+            _best_effort_uncertain(infohash, safe, savepath, category, downloads_api)
             return {**base, "status": "uncertain",
                     "qbit_result": {"ok": False, "uncertain": True, "error": safe},
                     "error": "发送结果未确认，且无法读取 qB 任务列表复核；请先在 qB 中检查，勿重复提交"}
         if infohash in present:
             reason = "发送异常后确认 qB 中已存在"
-            repo.log_download(infohash, qbit_hash=infohash, savepath=savepath, category=category,
-                              status="exists", error=reason)
-            repo.record_code_for(infohash, status="exists")
-            deferred.mark(infohash, "sent", error=reason)
-            downloads_api._recent[infohash] = time.time()
-            downloads_api.invalidate_cache()
+            try:
+                _ledger_smart(infohash, "exists", reason, savepath, category, downloads_api)
+            except Exception:  # noqa: BLE001 - external task exists; keep uncertain instead of failed
+                logger.exception("smart ledger write failed after exception verification")
+                return {**base, "status": "uncertain",
+                        "qbit_result": {"ok": True, "already": True, "verified_after_error": True, "ledger_failed": True},
+                        "error": "qB 中已确认该任务存在，但本地发送账本写入失败；请核对发送历史，勿重复提交"}
             return {**base, "status": "already_present",
                     "qbit_result": {"ok": True, "already": True, "verified_after_error": True},
                     "error": reason}
-        repo.log_download(infohash, qbit_hash=None, savepath=savepath, category=category,
-                          status="uncertain", error=safe)
-        downloads_api._recent[infohash] = time.time()
-        downloads_api.invalidate_cache()
+        _best_effort_uncertain(infohash, safe, savepath, category, downloads_api)
         return {**base, "status": "uncertain", "qbit_result": {"ok": False, "uncertain": True, "error": safe},
                 "error": "发送结果未确认，且 qB 任务列表里暂未看到该版本；请先在 qB 中检查，勿重复提交"}
+
     if added is False:
-        reason = "qBittorrent 表示该任务已存在"
-        repo.log_download(infohash, qbit_hash=infohash, savepath=savepath, category=category,
-                          status="exists", error=reason)
-        repo.record_code_for(infohash, status="exists")
-        deferred.mark(infohash, "sent", error=reason)
-        downloads_api._recent[infohash] = time.time()
-        downloads_api.invalidate_cache()
-        return {**base, "status": "already_present", "qbit_result": {"ok": True, "already": True},
-                "error": reason}
-    repo.log_download(infohash, qbit_hash=infohash, savepath=savepath, category=category, status="added")
-    repo.record_code_for(infohash, status="added")
-    deferred.mark(infohash, "sent", error="智能下载发送成功")
+        # Never trust "Fails." alone: verify the exact hash before reporting already_present.
+        try:
+            current = await client.info()
+            present = {str(t.get("hash") or "").lower() for t in current}
+        except Exception as exc:  # noqa: BLE001
+            safe = redact.sanitize_error(exc, 160)
+            _best_effort_uncertain(infohash, f"qB 表示已存在，但复核失败: {safe}", savepath, category, downloads_api)
+            return {**base, "status": "uncertain",
+                    "qbit_result": {"ok": False, "already": False, "uncertain": True, "error": safe},
+                    "error": "qBittorrent 表示任务已存在，但无法读取任务列表确认；请先在 qB 中核对，勿重复提交"}
+        if infohash in present:
+            reason = "qBittorrent 表示已存在，任务列表复核确认"
+            try:
+                _ledger_smart(infohash, "exists", reason, savepath, category, downloads_api)
+            except Exception:  # noqa: BLE001
+                logger.exception("smart ledger write failed for verified already-present task")
+                return {**base, "status": "uncertain",
+                        "qbit_result": {"ok": True, "already": True, "ledger_failed": True},
+                        "error": "qB 中已确认该任务存在，但本地发送账本写入失败；请核对发送历史，勿重复提交"}
+            return {**base, "status": "already_present", "qbit_result": {"ok": True, "already": True},
+                    "error": reason}
+        safe = "qBittorrent 表示已存在，但任务列表未找到该 hash"
+        _best_effort_uncertain(infohash, safe, savepath, category, downloads_api)
+        return {**base, "status": "uncertain",
+                "qbit_result": {"ok": False, "already": False, "uncertain": True},
+                "error": "qBittorrent 表示任务已存在，但任务列表里未确认该版本；请先在 qB 中核对，勿重复提交"}
+
+    # External add accepted. If the local ledger cannot be committed, the
+    # operation must remain uncertain (never "failed" and never retried).
+    try:
+        _ledger_smart(infohash, "added", "", savepath, category, downloads_api)
+    except Exception:  # noqa: BLE001
+        logger.exception("smart ledger write failed after successful add")
+        return {**base, "status": "uncertain",
+                "qbit_result": {"ok": True, "accepted": True, "already": False, "ledger_failed": True},
+                "error": "任务已提交，但本地发送账本写入失败；请先在 qBittorrent 确认，勿重复提交"}
+    return {**base, "status": "sent", "qbit_result": {"ok": True, "accepted": True, "already": False}}
+
+
+def _ledger_smart(infohash: str, status: str, error: str, savepath: str, category: str, downloads_api: Any) -> None:
+    """Single transaction for download log + code ledger + deferred mark."""
+    with db.atomic():
+        repo.log_download(infohash, qbit_hash=infohash if status != "uncertain" else None,
+                          savepath=savepath, category=category, status=status, error=error or None)
+        if status != "uncertain":
+            repo.record_code_for(infohash, status=status)
+            deferred.mark(infohash, "sent", error=error or "智能下载发送成功")
     downloads_api._recent[infohash] = time.time()
     downloads_api.invalidate_cache()
-    return {**base, "status": "sent", "qbit_result": {"ok": True, "accepted": True, "already": False}}
+
+
+def _best_effort_uncertain(infohash: str, error: str, savepath: str, category: str, downloads_api: Any) -> None:
+    try:
+        _ledger_smart(infohash, "uncertain", error, savepath, category, downloads_api)
+    except Exception:  # noqa: BLE001
+        logger.exception("smart uncertain ledger write failed")
+
+
+async def verify_operation(request_id: str, user: str, client: Any) -> dict[str, Any] | None:
+    """Read-only exact-hash check against the original target config. No writes, no add."""
+    op = _op_get(request_id)
+    if not op or str(op.get("user") or "") != user:
+        return None
+    now = int(time.time())
+    selected = _json_or_empty(op.get("selected_json"))
+    infohash = str(op.get("selected_infohash") or selected.get("infohash") or "").strip().lower()
+    base: dict[str, Any] = {
+        "request_id": request_id, "infohash": infohash, "checked_at": now, "read_only": True,
+        "target_changed": False,
+    }
+    if not infohash:
+        return {**base, "status": "not_applicable", "error": "该操作尚未选中版本，没有可核验的 infohash"}
+    if not op.get("config_fp"):
+        return {**base, "status": "target_unverified", "target_changed": True,
+                "error": "该历史记录未保存目标配置指纹，无法确认核验对象"}
+    _target, current_fp = _target_config(client)
+    if not hmac.compare_digest(current_fp, str(op.get("config_fp") or "")):
+        return {**base, "status": "target_changed", "target_changed": True,
+                "error": "qBittorrent 目标配置与发送时不同，未执行核验；请按发送时的目标人工检查"}
+    try:
+        tasks = await client.info()
+    except Exception as exc:  # noqa: BLE001
+        return {**base, "status": "unavailable", "error": redact.sanitize_error(exc, 160)}
+    present = {str(t.get("hash") or "").lower() for t in tasks}
+    if infohash in present:
+        if str(op.get("status") or "") not in ("sent", "already_present"):
+            if not _confirm_operation_present(op, infohash, now):
+                return {**base, "status": "unavailable", "found_present": True,
+                        "error": "qBittorrent 中已找到该版本，但本地记录更新失败；请稍后重试核对"}
+        return {**base, "status": "present", "error": ""}
+    return {**base, "status": "absent", "error": "qBittorrent 任务列表中未找到该版本"}
+
+
+def _confirm_operation_present(op: dict[str, Any], infohash: str, now: int) -> bool:
+    """Exact hash confirmed in qB: settle the local operation + ledger, never resend."""
+    from .api import downloads as downloads_api
+
+    request_id = str(op.get("request_id") or "")
+    selected = _json_or_empty(op.get("selected_json"))
+    target = _json_or_empty(op.get("target_json"))
+    old_result = _json_or_empty(op.get("result_json"))
+    result = {**old_result, "request_id": request_id, "status": "already_present", "error": "",
+              "selected": selected}
+    try:
+        with db.atomic():
+            with db.session() as conn:
+                cur = conn.execute(
+                    """UPDATE smart_operations
+                          SET status='already_present', stage='done', result_json=?, last_error=NULL,
+                              resolved_at=?, updated_at=?
+                        WHERE request_id=? AND status NOT IN ('sent','already_present')""",
+                    (json.dumps(result, ensure_ascii=False), now, now, request_id),
+                )
+                updated = cur.rowcount == 1
+            if updated:
+                _ledger_smart(
+                    infohash, "already_present", "已在 qBittorrent 中核对到该版本",
+                    str(target.get("savepath") or ""), str(target.get("category") or ""),
+                    downloads_api,
+                )
+    except Exception:  # noqa: BLE001 - keep uncertain if ledger/state cannot be settled
+        logger.exception("smart verify settle failed")
+        return False
+    return True

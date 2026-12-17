@@ -503,11 +503,18 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             stats.setdefault("versions_unchanged", 0)
             stats["items_returned"] = len(items)
             if kind == "javdb":
-                stats["detail_state_committed"] = sites.javdb_commit_success(source.get("id"), success_entries)
+                commit_details: dict[str, int] = {}
+                stats["detail_state_committed"] = sites.javdb_commit_success(
+                    source.get("id"), success_entries, details=commit_details)
+                stats.update(commit_details)
         if kind == "javdb":
             # The standard counter is only published after the transaction committed;
             # detail_state_committed stays for compatibility with old source_rounds.
             stats["details_committed"] = int(stats.get("detail_state_committed") or 0)
+            try:
+                stats.update(sites.javdb_pending_stats(source.get("id")))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("javdb pending stats refresh skipped: %s", exc)
         if kind == "javdb" and not stats.get("stopped_early"):
             # Metadata backfill is a separate network pass and is counted in http_requests;
             # never hold a SQLite write transaction open across await.

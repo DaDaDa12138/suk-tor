@@ -231,9 +231,23 @@ CREATE TABLE IF NOT EXISTS smart_operations (
     status       TEXT NOT NULL,
     result_json  TEXT NOT NULL DEFAULT '{}',
     created_at   INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL
+    updated_at   INTEGER NOT NULL,
+    stage         TEXT NOT NULL DEFAULT '',
+    selected_json TEXT NOT NULL DEFAULT '{}',
+    selected_infohash TEXT,
+    selected_source_id INTEGER,
+    evidence_rev  TEXT,
+    target_json   TEXT NOT NULL DEFAULT '{}',
+    config_fp     TEXT,
+    scope_json    TEXT NOT NULL DEFAULT '{}',
+    summary_json  TEXT NOT NULL DEFAULT '{}',
+    policy_version INTEGER NOT NULL DEFAULT 1,
+    check_at      INTEGER,
+    resolved_at   INTEGER,
+    last_error    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_smart_operations_code ON smart_operations(user, mode, code_key, updated_at);
+CREATE INDEX IF NOT EXISTS idx_smart_operations_unresolved ON smart_operations(status, code_key, selected_infohash);
 
 -- 番号站在列表页看到的「番号 → 位次」。同一个番号可能先被 nyaa 收录（torrents.source_id
 -- 是 nyaa 的源），但它在 JavDB 首页仍然是最新那批；这张表把「站点视图」和「入库来源」分开。

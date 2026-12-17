@@ -379,9 +379,20 @@ def test_javdb_pending_plan_shares_budget_and_hard_cooldown_blocks_signal(monkey
     assert any("OLD1" in u for u in detail_calls)
     assert any(("AAA111" in u or "BBB222" in u) for u in detail_calls)
     assert stats["works_new"] == 2 and stats["details_planned"] == 2
-    # Both the unplanned pending row and the unplanned fresh list row remain pending.
-    assert stats["pending_total"] == 2 and stats["pending_oldest_at"] == 200
-    assert stats["works_due"] >= 1
+    # The pending plan is the whole actionable backlog: both preexisting rows
+    # plus the two fresh works. The two attempted rows are incomplete until
+    # feed commits success, which removes them from pending.
+    assert stats["pending_total"] == 4 and stats["pending_oldest_at"] == 100
+    assert stats["pending_first"] == 2 and stats["pending_incomplete"] == 2
+    # No committed detail is TTL-due yet; with max_details=2 the rotated plan
+    # takes one fresh and one pending-backlog item.
+    assert stats["works_due"] == 0
+    assert stats["plan_fresh"] == 1 and stats["plan_pending"] == 1
+    sites.javdb_commit_success(sid, stats.get("_detail_success") or [])
+    from app import sites_javdb
+    after = sites_javdb.javdb_pending_stats(sid)
+    assert after["pending_total"] == 2 and after["pending_oldest_at"] == 200
+    assert after["pending_redundant"] == 0
 
     # Hard cooldown must beat a list signal change for an existing detail.
     calls.clear()

@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from .. import deferred, feed, notify, qbit, redact, repo, selector, settings_store
+from .. import deferred, feed, notify, qbit, redact, repo, selector, settings_store, smart
 
 router = APIRouter()
 
@@ -184,6 +184,11 @@ async def add_download(body: DownloadRequest) -> Any:
         row = prescreen["row"]
         if not prescreen["evaluated"].get("eligible"):
             return _policy_error(prescreen["evaluated"])
+        conflict = smart.unresolved_conflict(str(row.get("code_key") or ""), infohash)
+        if conflict:
+            return _err(409, "unresolved_operation",
+                        f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
+                        "请先在发送历史中核对，未提交种子")
         duplicate = await _find_duplicate(client, row)
         if duplicate == "unknown":
             return _err(503, "duplicate_check_unavailable",

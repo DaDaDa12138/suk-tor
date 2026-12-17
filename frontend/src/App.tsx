@@ -21,6 +21,7 @@ const SettingsPage = lazy(() =>
 );
 import { ErrorBoundary, Menu, ToastHost, useToast } from "./ui";
 import { downloadErrorNotice } from "./downloadErrors";
+import { resetSmartStore } from "./smart";
 
 type Tab = "feed" | "downloads" | "rules" | "settings";
 
@@ -62,6 +63,11 @@ function Shell() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   // 记住每个 tab 的滚动位置：切回来还在原处，不会跳回顶部
   const scrollMem = useRef<Record<string, number>>({});
+
+  // 登录用户切换时清掉内存里的发送状态，避免跨用户显示上一位的结果。
+  useEffect(() => {
+    resetSmartStore();
+  }, [auth?.user]);
 
   const go = useCallback(
     (next: Tab) => {
@@ -449,10 +455,19 @@ function Shell() {
             onStats={setTotal}
             tagJump={tagJump}
             active={tab === "feed"}
+            user={auth?.user ?? null}
           />
         </div>
 
-        {tab === "downloads" ? <DownloadsPage active={tab === "downloads"} blur={blur} focus={downloadFocus} /> : null}
+        {tab === "downloads" ? (
+          <DownloadsPage
+            active={tab === "downloads"}
+            blur={blur}
+            focus={downloadFocus}
+            onGoFeed={() => go("feed")}
+            onViewQbit={openDownloads}
+          />
+        ) : null}
 
         {tab === "rules" ? (
           <Suspense fallback={<div className="page"><p className="muted">加载订阅规则…</p></div>}>

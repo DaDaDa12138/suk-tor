@@ -897,6 +897,12 @@ async def _recover_stale_claims(client: qbit.QbitClient, at: int) -> int:
 async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict[str, Any],
                     *, now: int) -> bool:
     infohash = str(row["infohash"]).lower()
+    from . import smart as smart_ops
+    conflict = smart_ops.unresolved_conflict(str(row.get("code_key") or ""), infohash)
+    if conflict:
+        raise RuntimeError(
+            f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
+            "请先在发送历史中核对，未提交种子")
     magnet = feed.build_magnet(infohash, str(row.get("title") or infohash))
     # Use the destination captured at explicit registration; later setting changes
     # must not silently redirect an already authorized send.
@@ -1119,6 +1125,17 @@ async def tick(client: qbit.QbitClient | None = None,
                     continue
                 if infohash in qb_hashes:
                     mark(infohash, "sent", error="qB 中已存在", now=at)
+                    continue
+                from . import smart as smart_ops
+                conflict = smart_ops.unresolved_conflict(
+                    str(current.get("code_key") or fresh_row.get("code_key") or ""), infohash)
+                if conflict:
+                    reschedule(
+                        infohash, seeders=seeders, leechers=leechers, completed=completed,
+                        error=(f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
+                               "请先在发送历史中核对，本次未提交种子"),
+                        now=at, checked=True, seeders_known=True,
+                    )
                     continue
                 if not _claim(infohash, at):
                     continue

@@ -79,14 +79,29 @@ def parse_scrape(data: bytes) -> dict[str, dict[str, int]]:
     files = payload.get(b"files") if isinstance(payload, dict) else None
     if not isinstance(files, dict):
         return {}
+    def _count(stat: dict, key: bytes, *, required: bool) -> int | None:
+        value = stat.get(key)
+        if value is None:
+            return None if required else 0
+        # bool 是 int 的子类，但 tracker 写 true/false 不是合法计数。
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
     out: dict[str, dict[str, int]] = {}
     for raw_hash, stat in files.items():
-        if not isinstance(raw_hash, bytes) or not isinstance(stat, dict):
+        if not isinstance(raw_hash, bytes) or len(raw_hash) != 20 or not isinstance(stat, dict):
+            continue
+        # 缺 complete 或数值非法时不能默认 0：那会把「未知」误报成「无人做种」。
+        seeders = _count(stat, b"complete", required=True)
+        leechers = _count(stat, b"incomplete", required=False)
+        completed = _count(stat, b"downloaded", required=False)
+        if seeders is None or leechers is None or completed is None:
             continue
         out[raw_hash.hex()] = {
-            "seeders": int(stat.get(b"complete") or 0),
-            "leechers": int(stat.get(b"incomplete") or 0),
-            "completed": int(stat.get(b"downloaded") or 0),
+            "seeders": seeders,
+            "leechers": leechers,
+            "completed": completed,
         }
     return out
 
