@@ -38,4 +38,4 @@
 - CI：[49992884733](https://github.com/DaDaDa12138/suk-tor/actions/runs/49992884733)
 - 发布：[49993133237](https://github.com/DaDaDa12138/suk-tor/actions/runs/49993133237)
 - 镜像：`nick404/suk:2026-12-17f` 与 `nick404/suk:latest`；镜像索引 Digest `sha256:c9cc251a7a9665a1af1dac154350e98d47a34ed2d8e7380d0515c35ff341793f`。
-- 生产：待升级验证后补。
+- 生产：已于 2026-12-17 部署验证（健康检查、数据库迁移、鉴权与 qB 只读边界通过）；旧授权缺少来源/证据版本的 5 条记录由 v2026-12-17g 迁移降级并修正统计。

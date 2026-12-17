@@ -25,7 +25,7 @@
 
 - 后端：`../.venv/bin/python -m pytest -q` → 488 passed。
 - 前端：`pnpm test -- --run` → 16 files / 91 passed；`npx tsc --noEmit` 通过；`pnpm build` 通过。
-- CI：待发布后补。
-- 发布：待发布后补。
-- 镜像：`nick404/suk:2026-12-17g` 与 `nick404/suk:latest`；镜像索引 Digest 待发布后补。
-- 生产：待升级验证后补。
+- CI：[49994426949](https://github.com/DaDaDa12138/suk-tor/actions/runs/49994426949)
+- 发布：[49994642088](https://github.com/DaDaDa12138/suk-tor/actions/runs/49994642088)
+- 镜像：`nick404/suk:2026-12-17g` 与 `nick404/suk:latest`；镜像索引 Digest `sha256:df7ff4d45582a9ba255787d87c9af05497e588a41596b2433a2f4efdf84a0ade`。
+- 生产：已于 2026-12-17 部署验证。`/api/health` 返回 `ok=true`、`workers=true`；等待候补 94 条全部为 `legacy_review`（5 条缺少来源/证据版本的旧授权已按迁移降级），`review=94`、`sent=62`、`expired=10`、`due=0`、`worker_alive=true`；采集源健康 11 个源全部正常，覆盖概览为扫描 787 / 已尝试 77 / 已持久化 77 / 待复检 76（9.8%）；未登录访问 `/api/feed`、`/api/sources/health`、`/api/deferred`、`/api/downloads` 均返回 401；qB 仍为只读+提交白名单。未执行任何真实发送、暂停、删除或 prune。
