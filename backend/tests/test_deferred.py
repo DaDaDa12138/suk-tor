@@ -30,6 +30,16 @@ def _seed() -> dict[str, Any]:
     return row
 
 
+def _enqueue(row: dict[str, Any], **kwargs: Any) -> Any:
+    """Authorize explicitly with the resolved source evidence, as the UI now does."""
+    res = selector.resolve_candidate(row["infohash"], row.get("source_id"))
+    assert res["ok"], res
+    kwargs.setdefault("auth_kind", "explicit_wait")
+    kwargs["auth_source_id"] = res["source_id"]
+    kwargs["evidence_rev"] = res["evidence_rev"]
+    return deferred.enqueue(res["row"], **kwargs)
+
+
 class FakeQbit:
     def __init__(self) -> None:
         self.added: list[str] = []
@@ -51,7 +61,7 @@ class FakeQbit:
 
 def test_enqueue_and_due_respect_next_at() -> None:
     row = _seed()
-    deferred.enqueue(row, now=1000)
+    _enqueue(row, now=1000)
 
     assert deferred.due(now=1000) == []
     assert deferred.due(now=2000)[0]["infohash"] == HASH
@@ -64,7 +74,7 @@ def test_enqueue_and_due_respect_next_at() -> None:
 
 def test_tick_sends_when_live_seeders_reach_threshold(monkeypatch) -> None:
     row = _seed()
-    deferred.enqueue(row, now=1000)
+    _enqueue(row, now=1000)
     fake = FakeQbit()
 
     async def live(rows):
@@ -89,7 +99,7 @@ def test_tick_sends_when_live_seeders_reach_threshold(monkeypatch) -> None:
 
 def test_tick_reschedules_when_no_live_seeders(monkeypatch) -> None:
     row = _seed()
-    deferred.enqueue(row, now=1000)
+    _enqueue(row, now=1000)
     fake = FakeQbit()
 
     async def live(rows):

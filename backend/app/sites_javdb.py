@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -307,6 +308,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("anchors_truncated", 0)
     stats.setdefault("anchors_submitted", 0)
     stats.setdefault("stopped_early", 0)
+    stats.setdefault("details_attempted", 0)
+    stats.setdefault("details_committed", 0)
+    stats.setdefault("works_new", 0)
+    stats.setdefault("works_signal_changed", 0)
+    stats.setdefault("works_due", 0)
+    stats.setdefault("pending_total", 0)
+    stats.setdefault("pending_oldest_at", 0)
 
     async def collect(use_headers: dict[str, str]) -> tuple[list[dict[str, Any]], int, list[tuple[str, int, int | None]]]:
         found: list[dict[str, Any]] = []
@@ -408,42 +416,128 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         except Exception:  # noqa: BLE001
             states = {}
 
+    # Persistent bounded pending plan: works scanned in earlier rounds but not
+    # fetched because of the budget stay here until a real detail attempt starts.
+    pending_rows: list[dict[str, Any]] = []
+    if source_id:
+        try:
+            with db.session() as conn:
+                pending_rows = [dict(r) for r in conn.execute(
+                    """SELECT * FROM detail_pending
+                        WHERE source_id=? AND last_attempt_at IS NULL
+                        ORDER BY first_seen_at ASC, detail_key ASC LIMIT 2000""",
+                    (source_id,),
+                ).fetchall()]
+        except Exception:  # noqa: BLE001
+            pending_rows = []
+    pending_cands: dict[str, dict[str, Any]] = {}
+    for p in pending_rows:
+        key = str(p.get("detail_key") or "")
+        if not key:
+            continue
+        pending_cands[key] = {
+            "view_url": p.get("view_url") or "", "detail_key": key,
+            "code": p.get("code") or "", "code_key": p.get("code_key") or "",
+            "title": p.get("title") or "", "cover": "", "date_text": p.get("date_text") or "",
+            "site_rank": p.get("site_rank"), "site_rank_at": None,
+            "signal": p.get("signal_key") or "", "pending_since": int(p.get("first_seen_at") or 0),
+        }
     new_cands: list[dict[str, Any]] = []
     due_known: list[dict[str, Any]] = []
     signal_changed: list[dict[str, Any]] = []
+    pending_due: list[dict[str, Any]] = []
     for key, cand in unique.items():
         state = states.get(key)
-        if not state or not state.get("last_attempt_at"):
-            new_cands.append(cand)
+        cooldown = int((state or {}).get("cooldown_until") or 0)
+        if cooldown > now:
+            # Hard server-side cooldown always beats a list signal change.
+            stats["skipped_cooldown"] += 1
             continue
-        # A reliable list change (new date/tag signal) gets one bounded priority
-        # check; the signal is recorded on attempt so repeated identical lists
-        # fall back to the normal TTL/cooldown queue.
+        if not state or not state.get("last_attempt_at"):
+            if key in pending_cands:
+                pending_due.append(cand)
+            else:
+                new_cands.append(cand)
+            continue
         sig = str(cand.get("signal") or "")
         if sig and state.get("signal_key") and sig != state.get("signal_key"):
             signal_changed.append(cand)
             continue
         next_at = int(state.get("next_recheck_at") or 0)
-        cooldown = int(state.get("cooldown_until") or 0)
-        if max(next_at, cooldown) <= now:
+        if next_at <= now:
             due_known.append(cand)
         else:
             stats["skipped_cooldown"] += 1
-    stats["signal_changed"] = len(signal_changed)
-
-    # Signal-changed and new works share the non-reserved budget; a quarter of the
-    # budget stays for fair TTL rechecks of known works.
-    reserve = min(max(1, max_details // 4), max_details)
-    fresh_quota = max(0, max_details - reserve)
+    seen_keys = set(unique)
+    for key, pc in pending_cands.items():
+        if key in seen_keys:
+            continue
+        state = states.get(key)
+        cooldown = int((state or {}).get("cooldown_until") or 0)
+        if cooldown > now:
+            continue
+        if not state or not state.get("last_attempt_at"):
+            pending_due.append(pc)
+    # Fair bounded allocation: 40% new/signal, 30% persistent pending (oldest
+    # first), 30% TTL-due known works (least recently checked first).
+    q_fresh = max(1, int(max_details * 0.4))
+    q_pending = max(1, int(max_details * 0.3))
+    q_due = max(1, max_details - q_fresh - q_pending)
     fresh_pool = signal_changed + new_cands
-    plan = fresh_pool[:fresh_quota] + due_known[:reserve]
-    plan += fresh_pool[fresh_quota:] + due_known[reserve:]
-    plan = plan[:max_details]
+    pending_due.sort(key=lambda c: (int(c.get("pending_since") or 0), c["detail_key"]))
+    due_known.sort(key=lambda c: (int((states.get(c["detail_key"]) or {}).get("last_success_at") or 0),
+                                  int((states.get(c["detail_key"]) or {}).get("last_attempt_at") or 0),
+                                  c["detail_key"]))
+    plan = fresh_pool[:q_fresh] + pending_due[:q_pending] + due_known[:q_due]
     planned_keys = {c["detail_key"] for c in plan}
+    for pool in (fresh_pool, pending_due, due_known):
+        for c in pool:
+            if len(plan) >= max_details:
+                break
+            if c["detail_key"] not in planned_keys:
+                plan.append(c)
+                planned_keys.add(c["detail_key"])
+    plan = plan[:max_details]
+    stats["signal_changed"] = len(signal_changed)
+    stats["works_new"] = len(new_cands)
+    stats["works_signal_changed"] = len(signal_changed)
+    stats["works_due"] = len(due_known) + len(pending_due)
     stats["details_planned"] = len(plan)
     stats["skipped_budget"] = sum(
-        1 for c in new_cands + due_known if c["detail_key"] not in planned_keys
+        1 for c in fresh_pool + pending_due + due_known if c["detail_key"] not in planned_keys
     )
+
+    def _pending_sync() -> None:
+        if not source_id:
+            return
+        try:
+            with db.session() as conn:
+                for key, cand in unique.items():
+                    conn.execute(
+                        """INSERT INTO detail_pending(source_id, detail_key, code_key, code,
+                               title, view_url, date_text, site_rank, signal_key,
+                               first_seen_at, last_seen_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT(source_id, detail_key) DO UPDATE SET
+                               code_key=excluded.code_key, code=excluded.code,
+                               title=excluded.title, view_url=excluded.view_url,
+                               date_text=excluded.date_text, site_rank=excluded.site_rank,
+                               signal_key=excluded.signal_key, last_seen_at=excluded.last_seen_at""",
+                        (source_id, key, cand.get("code_key"), cand.get("code"),
+                         str(cand.get("title") or "")[:240], cand.get("view_url"),
+                         cand.get("date_text"), cand.get("site_rank"),
+                         str(cand.get("signal") or "")[:240], now, now),
+                    )
+                row = conn.execute(
+                    """SELECT COUNT(*) AS c, MIN(first_seen_at) AS m FROM detail_pending
+                        WHERE source_id=? AND last_attempt_at IS NULL""", (source_id,),
+                ).fetchone()
+                stats["pending_total"] = int(row["c"] or 0)
+                stats["pending_oldest_at"] = int(row["m"] or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("detail_pending sync failed: %s", exc)
+
+    _pending_sync()
 
     def _state_write(key: str, **values: Any) -> None:
         if not source_id:
@@ -453,8 +547,8 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 conn.execute(
                     """INSERT INTO detail_state(source_id, detail_key, code_key, last_attempt_at,
                            last_success_at, next_recheck_at, last_result, fail_count, cooldown_until,
-                           signal_key, signal_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                           signal_key, signal_at, attempted_signal_key, attempted_signal_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(source_id, detail_key) DO UPDATE SET
                            last_attempt_at=excluded.last_attempt_at,
                            last_success_at=COALESCE(excluded.last_success_at, detail_state.last_success_at),
@@ -463,13 +557,16 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                            fail_count=excluded.fail_count,
                            cooldown_until=excluded.cooldown_until,
                            signal_key=COALESCE(excluded.signal_key, detail_state.signal_key),
-                           signal_at=COALESCE(excluded.signal_at, detail_state.signal_at)""",
+                           signal_at=COALESCE(excluded.signal_at, detail_state.signal_at),
+                           attempted_signal_key=COALESCE(excluded.attempted_signal_key, detail_state.attempted_signal_key),
+                           attempted_signal_at=COALESCE(excluded.attempted_signal_at, detail_state.attempted_signal_at)""",
                     (
                         source_id, key, values.get("code_key"),
                         values.get("last_attempt_at"), values.get("last_success_at"),
                         values.get("next_recheck_at", 0), values.get("last_result"),
                         values.get("fail_count", 0), values.get("cooldown_until", 0),
                         values.get("signal_key"), values.get("signal_at"),
+                        values.get("attempted_signal_key"), values.get("attempted_signal_at"),
                     ),
                 )
         except Exception as exc:  # noqa: BLE001
@@ -752,10 +849,8 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         if known:
             stats["known_rechecks"] += 1
         fail_count = int(state.get("fail_count") or 0)
-        _state_write(key, code_key=cand["code_key"], last_attempt_at=now, last_result="attempt",
-                     next_recheck_at=now + ttl, fail_count=fail_count, cooldown_until=0,
-                     signal_key=cand.get("signal"), signal_at=now)
-        cache_key = f"{key}|{scope}|{1 if cookie else 0}"
+        auth_ctx = hashlib.sha1((cookie or "").encode("utf-8", "ignore")).hexdigest()[:12]
+        cache_key = f"{key}|{scope}|{auth_ctx}"
         cached = _DETAIL_CACHE.get(cache_key)
         cache_hit = bool(cached and now - cached[0] <= _DETAIL_CACHE_TTL)
         if cache_hit and cached is not None:
@@ -765,6 +860,22 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             counts = dict(cached_counts)
             stats["detail_cache_hits"] = stats.get("detail_cache_hits", 0) + 1
         else:
+            # Attempt is recorded separately from committed signal/next_check.
+            stats["details_attempted"] += 1
+            _state_write(key, code_key=cand["code_key"], last_attempt_at=now,
+                         last_result="attempt", next_recheck_at=int(state.get("next_recheck_at") or 0),
+                         fail_count=fail_count, cooldown_until=int(state.get("cooldown_until") or 0),
+                         attempted_signal_key=cand.get("signal"), attempted_signal_at=now)
+            if source_id:
+                try:
+                    with db.session() as conn:
+                        conn.execute(
+                            """UPDATE detail_pending SET last_attempt_at=?
+                                WHERE source_id=? AND detail_key=?""",
+                            (now, source_id, key),
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
             items, result, counts = await _detail(cand)
             if result in ("stored", "all_out_of_range", "no_valid_versions"):
                 _DETAIL_CACHE[cache_key] = (now, [dict(it) for it in items], result, dict(counts))
@@ -807,6 +918,17 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             "detail_key": key, "code_key": cand["code_key"], "result": result, "ttl": ttl,
         })
         out.extend(items)
+    if source_id:
+        try:
+            with db.session() as conn:
+                row = conn.execute(
+                    """SELECT COUNT(*) AS c, MIN(first_seen_at) AS m FROM detail_pending
+                        WHERE source_id=? AND last_attempt_at IS NULL""", (source_id,),
+                ).fetchone()
+                stats["pending_total"] = int(row["c"] or 0)
+                stats["pending_oldest_at"] = int(row["m"] or 0)
+        except Exception:  # noqa: BLE001
+            pass
 
     return out
 
@@ -820,10 +942,16 @@ def javdb_commit_success(source_id: int | None, entries: list[dict[str, Any]], n
         with db.session() as conn:
             conn.executemany(
                 """UPDATE detail_state SET last_success_at=?, next_recheck_at=?,
-                       last_result=?, fail_count=0, cooldown_until=0
+                       last_result=?, fail_count=0, cooldown_until=0,
+                       signal_key=COALESCE(attempted_signal_key, signal_key),
+                       signal_at=COALESCE(attempted_signal_at, signal_at)
                    WHERE source_id=? AND detail_key=?""",
                 [(at, at + int(e.get("ttl") or 86400), e.get("result") or "stored",
                   int(source_id), str(e.get("detail_key") or "")) for e in entries],
+            )
+            conn.executemany(
+                "DELETE FROM detail_pending WHERE source_id=? AND detail_key=?",
+                [(int(source_id), str(e.get("detail_key") or "")) for e in entries],
             )
         return len(entries)
     except Exception as exc:  # noqa: BLE001

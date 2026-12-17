@@ -30,6 +30,8 @@ def _item(source_id: int, infohash: str, code: str, size: int, seeders: int,
         "seeders": seeders, "completed": completed, "code": code,
         "code_key": code.replace("-", ""),
         "tags": tags, "source_id": source_id, "published_at": int(time.time()),
+        # Unit rows stand in for repo.apply_source_evidence output.
+        "evidence_source": "source", "source_enabled": True,
     }
 
 

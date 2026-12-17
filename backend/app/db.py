@@ -247,8 +247,23 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("magnet", "ALTER TABLE source_items ADD COLUMN magnet TEXT"),
         ("version_tags", "ALTER TABLE source_items ADD COLUMN version_tags TEXT"),
         ("work_title", "ALTER TABLE source_items ADD COLUMN work_title TEXT"),
+        ("size_conflict", "ALTER TABLE source_items ADD COLUMN size_conflict INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in si_cols:
+            conn.execute(ddl)
+    ds_cols = {r["name"] for r in conn.execute("PRAGMA table_info(detail_state)")}
+    for name, ddl in (
+        ("attempted_signal_key", "ALTER TABLE detail_state ADD COLUMN attempted_signal_key TEXT"),
+        ("attempted_signal_at", "ALTER TABLE detail_state ADD COLUMN attempted_signal_at INTEGER"),
+    ):
+        if name not in ds_cols:
+            conn.execute(ddl)
+    df_cols = {r["name"] for r in conn.execute("PRAGMA table_info(deferred_downloads)")}
+    for name, ddl in (
+        ("auth_source_id", "ALTER TABLE deferred_downloads ADD COLUMN auth_source_id INTEGER"),
+        ("evidence_rev", "ALTER TABLE deferred_downloads ADD COLUMN evidence_rev TEXT"),
+    ):
+        if name not in df_cols:
             conn.execute(ddl)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_si_posted ON source_items(posted_at DESC)")
     conn.execute(

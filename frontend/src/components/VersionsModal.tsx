@@ -206,7 +206,10 @@ export function VersionsModal({
     if (waitingBusy.has(item.infohash) || waiting.has(item.infohash)) return;
     setWaitingBusy((prev) => new Set(prev).add(item.infohash));
     try {
-      await api.waitDeferred(item.infohash);
+      await api.waitDeferred(item.infohash, {
+        source_id: item.source_id ?? sourceId,
+        evidence_rev: item.evidence_rev,
+      });
       setWaiting((prev) => new Set(prev).add(item.infohash));
       toast("ok", "已登记等待该版本；达到做种阈值后才会送入 qB（保留原始 infohash）");
     } catch (err) {

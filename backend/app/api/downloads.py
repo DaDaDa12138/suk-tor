@@ -49,12 +49,60 @@ def reset_shared() -> None:
 class DownloadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     infohash: str
+    source_id: int | None = None
+    evidence_rev: str | None = None
     savepath: str | None = None
     category: str | None = None
 
 
 class RetryRequest(BaseModel):
     action: str = "retry"
+    source_id: int | None = None
+    evidence_rev: str | None = None
+
+
+class WaitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    infohash: str
+    source_id: int | None = None
+    evidence_rev: str | None = None
+
+
+_BTIH_RE = re.compile(r"(?:xt=urn:btih:)([0-9A-Za-z]{32,40})", re.IGNORECASE)
+
+
+def _magnet_matches(magnet: str, infohash: str) -> bool:
+    matches = list(_BTIH_RE.finditer(str(magnet or "")))
+    if not matches:
+        return False
+    target = infohash.lower()
+    for m in matches:
+        raw = m.group(1)
+        if len(raw) == 40:
+            if raw.lower() != target:
+                return False
+            continue
+        try:
+            import base64
+            if base64.b32decode(raw.upper()).hex() != target:
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+    return True
+
+
+def _magnet_for(row: dict[str, Any], infohash: str) -> str:
+    stored = str(row.get("magnet") or "")
+    if stored and _magnet_matches(stored, infohash):
+        return stored
+    return feed.build_magnet(infohash, str(row.get("title") or infohash))
+
+
+def _resolve_error(resolved: dict[str, Any]) -> JSONResponse:
+    return _err(int(resolved.get("http") or 409),
+                str(resolved.get("error_code") or "source_mismatch"),
+                str(resolved.get("error") or "来源证据不可用"),
+                relations=resolved.get("relations") or [])
 
 
 _HASH_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -96,6 +144,8 @@ def _policy_error(item: dict[str, Any]) -> JSONResponse:
         code = "size_out_of_range"
     elif "source_or_code_mismatch" in reasons:
         code = "source_mismatch"
+    elif "quality_conflict" in reasons:
+        code = "quality_unverified"
     return _err(400, code, reason)
 
 
@@ -118,30 +168,22 @@ async def add_download(body: DownloadRequest) -> Any:
     infohash = str(body.infohash or "").strip().lower()
     if not _HASH_RE.fullmatch(infohash):
         return _err(400, "invalid_infohash", "infohash 无效")
-    row = repo.get(infohash)
-    if not row:
-        return _err(404, "not_found", "torrent not found")
-
     settings = settings_store.get_all()
     savepath = body.savepath if body.savepath is not None else str(settings.get("qbit.savepath") or "")
     category = body.category if body.category is not None else str(settings.get("qbit.category") or "")
-
-    prescreen = selector.recommend([row], {}, threshold=selector.min_seeders())
-    item = prescreen["items"][0]
-    if not item.get("eligible"):
-        return _policy_error(item)
-
-    magnet = row.get("magnet") or ""
-    if not magnet or "tr=" not in magnet:
-        magnet = feed.build_magnet(infohash, row.get("title") or infohash)
     client = shared_client()
 
     async with deferred.mutation_lock():
-        # Re-read inside the shared mutation boundary: a source may have been
-        # removed or metadata corrected between the request and this point.
-        row = repo.get(infohash)
-        if not row:
-            return _err(404, "not_found", "torrent not found")
+        # Unified candidate decision: exact source relation + evidence revision
+        # + current policy. A global torrent row is never sufficient alone.
+        prescreen = selector.resolve_candidate(
+            infohash, body.source_id, body.evidence_rev, {}, now=int(time.time())
+        )
+        if not prescreen.get("ok"):
+            return _resolve_error(prescreen)
+        row = prescreen["row"]
+        if not prescreen["evaluated"].get("eligible"):
+            return _policy_error(prescreen["evaluated"])
         duplicate = await _find_duplicate(client, row)
         if duplicate == "unknown":
             return _err(503, "duplicate_check_unavailable",
@@ -165,14 +207,23 @@ async def add_download(body: DownloadRequest) -> Any:
         if stat is None:
             return _err(409, "probe_unknown",
                         "未确认到该版本的 tracker 做种信息，未提交种子；可明确选择等待此版本并发送")
-        decision = selector.recommend([row], stats, threshold=selector.min_seeders())
-        decided = decision["items"][0]
+        decision = selector.resolve_candidate(
+            infohash, prescreen["source_id"], prescreen["evidence_rev"], stats,
+            threshold=selector.min_seeders(), now=int(time.time()),
+        )
+        if not decision.get("ok"):
+            return _resolve_error(decision)
+        row = decision["row"]
+        decided = decision["evaluated"]
         if not decided.get("eligible"):
+            return _policy_error(decided)
+        if "quality_conflict" in (decided.get("reasons") or []):
             return _policy_error(decided)
         if not decided.get("sendable"):
             reason = decided.get("reason_text") or "当前未确认足够做种"
             return _err(409, "availability_insufficient",
                         f"{reason}；未提交种子，也未自动登记候补。可明确选择等待此版本并发送")
+        magnet = _magnet_for(row, infohash)
 
         try:
             if category:
@@ -313,25 +364,13 @@ async def list_deferred(status: str = "waiting", limit: int = 100, offset: int =
     }
 
 
-class WaitRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    infohash: str
-
-
 @router.post("/api/deferred/wait")
 async def wait_deferred(body: WaitRequest) -> JSONResponse:
-    """User explicitly chooses to wait for this exact hash (e.g. a higher-quality
-    candidate that is not yet verified available). Never a general auto-send grant."""
+    """User explicitly chooses to wait for this exact hash from a specific source."""
     infohash = str(body.infohash or "").strip().lower()
     if not _HASH_RE.fullmatch(infohash):
         raise HTTPException(status_code=400, detail="infohash 无效")
-    row = repo.get(infohash)
-    if not row:
-        raise HTTPException(status_code=404, detail="torrent not found")
-    evaluated = selector.evaluate([row], {})[0]
-    if not evaluated.get("eligible"):
-        raise HTTPException(status_code=400, detail=evaluated.get("reason_text") or "该版本不符合候补策略")
-    result = await deferred.register_wait(row)
+    result = await deferred.register_wait({"infohash": infohash}, body.source_id, body.evidence_rev)
     if not result.get("ok"):
         raise HTTPException(status_code=int(result.get("http") or 400),
                             detail=result.get("error") or "登记候补失败")
@@ -362,7 +401,11 @@ async def cancel_deferred(infohash: str) -> dict[str, Any]:
 async def retry_deferred(infohash: str,
                          body: RetryRequest | None = None) -> JSONResponse:
     action = (body.action if body is not None else "retry") or "retry"
-    result = await deferred.retry(infohash.lower(), action=action)
+    result = await deferred.retry(
+        infohash.lower(), action=action,
+        source_id=(body.source_id if body is not None else None),
+        evidence_rev=(body.evidence_rev if body is not None else None),
+    )
     if not result.get("ok"):
         raise HTTPException(status_code=int(result.get("http") or 400),
                             detail=result.get("error") or "重试失败")

@@ -92,7 +92,7 @@ def test_javdb_download_sends_submit_only_payload(javdb_item, monkeypatch) -> No
 
     assert body["ok"] is True
     assert len(fake.added) == 1
-    assert "tr=" in fake.added[0]
+    assert HASH in fake.added[0].lower()
 
 
 def test_javdb_download_rejects_when_no_live_seed(javdb_item, monkeypatch) -> None:
@@ -123,6 +123,7 @@ def test_javdb_download_rejects_out_of_range(javdb_item, monkeypatch) -> None:
     for size in (10 * GB, 21 * GB, 512 * 1024**2, 0):
         with db.session() as conn:
             conn.execute("UPDATE torrents SET size_bytes=? WHERE infohash=?", (size, HASH))
+            conn.execute("UPDATE source_items SET size_bytes=? WHERE infohash=?", (size, HASH))
         response = post({"infohash": HASH})
         assert response.status_code == 400
         assert fake.added == []

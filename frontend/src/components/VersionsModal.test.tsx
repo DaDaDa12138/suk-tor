@@ -110,7 +110,10 @@ describe("VersionsModal", () => {
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={onDownload} busy={new Set()} /></ToastHost>);
     await waitFor(() => expect(screen.getByRole("button", { name: "发送至 qB" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "等待此种可用" }));
-    await waitFor(() => expect(waitDeferred).toHaveBeenCalledWith(HASH_B));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledWith(HASH_B, {
+      source_id: undefined,
+      evidence_rev: undefined,
+    }));
     expect(onDownload).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getByText(/已登记等待该版本/)).toBeTruthy());
     expect(screen.getByRole("button", { name: "已登记等待" })).toBeTruthy();

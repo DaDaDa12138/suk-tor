@@ -64,36 +64,32 @@ def min_seeders() -> int:
 
 
 def source_eligible(row: dict[str, Any]) -> bool:
-    """A candidate must belong to a configured source relation and carry a matching code.
-    The rule is source-kind agnostic: JavDB, RSS, HTML listings and APIs use the same policy."""
+    """A candidate must belong to an ENABLED source relation and carry a matching code.
+
+    When the row carries a selected source_id, relation is checked for that exact source;
+    the global view accepts any enabled relation. A bare source_kind label is not proof.
+    """
     infohash = str(row.get("infohash") or "").lower()
     if not valid_hash(infohash):
         return False
     if not (row.get("code_key") or row.get("code")):
         return False
-    kind = str(row.get("source_kind") or "")
-    if kind:
-        return True
+    # Rows overlaid by repo.apply_source_evidence already carry the verified
+    # source relation and the source's enabled flag for this exact source_id.
+    if row.get("evidence_source") == "source" and row.get("source_id"):
+        return bool(row.get("source_enabled"))
     try:
         with db.session() as conn:
-            source_id = row.get("source_id")
-            if source_id:
-                hit = conn.execute(
-                    "SELECT 1 FROM sources WHERE id=?", (source_id,)
-                ).fetchone()
-                if hit:
-                    return True
+            # Global rows may carry the original owner source_id; the global view
+            # accepts ANY enabled relation, so never let a disabled owner hide a
+            # live relation from another enabled source.
             hit = conn.execute(
                 """SELECT 1 FROM source_items si JOIN sources s ON s.id=si.source_id
-                   WHERE si.infohash=? LIMIT 1""",
-                (infohash,),
-            ).fetchone()
-            if hit:
-                return True
-            hit = conn.execute(
-                """SELECT 1 FROM torrents t JOIN sources s ON s.id=t.source_id
-                   WHERE t.infohash=? LIMIT 1""",
-                (infohash,),
+                   WHERE si.infohash=? AND s.enabled=1
+                   UNION ALL
+                   SELECT 1 FROM torrents t JOIN sources s ON s.id=t.source_id
+                   WHERE t.infohash=? AND s.enabled=1 LIMIT 1""",
+                (infohash, infohash),
             ).fetchone()
             return bool(hit)
     except Exception:  # noqa: BLE001
@@ -110,9 +106,11 @@ def candidate_rows(code_key: str, *, limit: int = MAX_PER_CODE) -> list[dict[str
             """SELECT t.*, (
                    SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
                    WHERE si.infohash=t.infohash LIMIT 1
-               ) AS source_kind
+               ) AS source_kind,
+               EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
+                         AND sc.size_conflict=1) AS size_conflict
                FROM torrents t
-               WHERE t.code_key = ?
+               WHERE (UPPER(t.code_key) = ? OR UPPER(t.code_key) = ?)
                  AND t.size_bytes >= ? AND t.size_bytes < ?
                  AND (
                    EXISTS (SELECT 1 FROM source_items si JOIN sources s ON s.id=si.source_id
@@ -122,9 +120,9 @@ def candidate_rows(code_key: str, *, limit: int = MAX_PER_CODE) -> list[dict[str
                ORDER BY COALESCE(t.seeders, 0) DESC, COALESCE(t.completed, 0) DESC,
                         t.size_bytes DESC, t.rowid DESC
                LIMIT ?""",
-            (key, MIN_BYTES, MAX_BYTES, max(1, min(limit, 100))),
+            (key, raw, MIN_BYTES, MAX_BYTES, max(1, min(limit, 100))),
         ).fetchall()
-    return [dict(row) for row in rows]
+    return repo.apply_source_evidence([dict(row) for row in rows], None)
 
 
 def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = None) -> list[dict[str, Any]]:
@@ -146,18 +144,33 @@ def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = Non
         sql += " AND si.source_id=?"
         args.append(int(source_id))
     sql += """ LIMIT 1
-               ) AS source_kind
+               ) AS source_kind,
+               EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
+                         AND sc.size_conflict=1) AS size_conflict
                FROM torrents t
-               WHERE t.code_key = ?"""
-    args.append(key)
+               WHERE (UPPER(t.code_key) = ? OR UPPER(t.code_key) = ?)"""
+    args.extend([key, raw])
     if source_id:
         sql += " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)"
         args.append(int(source_id))
-    sql += " ORDER BY COALESCE(t.size_bytes, 0) DESC, COALESCE(t.seeders, 0) DESC, t.infohash ASC LIMIT ?"
-    args.append(max(1, min(limit, 1000)))
+    cap = max(1, min(limit, 1000))
+    # Bounded pool, priority for in-range rows so oversized rows cannot crowd out
+    # valid candidates; final ordering uses the selected source's own evidence.
+    sql += """ ORDER BY CASE WHEN COALESCE(t.size_bytes,0) >= ? AND COALESCE(t.size_bytes,0) < ?
+                              THEN 0 ELSE 1 END,
+                        COALESCE(t.seeders, 0) DESC, COALESCE(t.size_bytes, 0) DESC,
+                        t.infohash ASC LIMIT ?"""
+    args.extend([MIN_BYTES, MAX_BYTES, min(max(cap * 4, 2000), 4000)])
     with db.session() as conn:
         rows = conn.execute(sql, tuple(args)).fetchall()
-    return repo.apply_source_evidence([dict(row) for row in rows], source_id)
+    items = repo.apply_source_evidence([dict(row) for row in rows], source_id)
+    items.sort(key=lambda r: (
+        0 if size_eligible(r.get("size_bytes")) else 1,
+        -int(r.get("seeders") or 0),
+        -int(r.get("size_bytes") or 0),
+        str(r.get("infohash") or ""),
+    ))
+    return items[:cap]
 
 
 async def live_stats(rows: Iterable[dict[str, Any]]) -> dict[str, dict[str, int]]:
@@ -303,6 +316,12 @@ def evaluate(
         if not valid_hash(infohash):
             hard_ok = False
             reasons.append("invalid_hash")
+        if item.get("evidence_source") == "missing":
+            hard_ok = False
+            reasons.append("evidence_missing")
+        if int(item.get("size_conflict") or 0):
+            hard_ok = False
+            reasons.append("size_conflict")
         if size <= 0:
             hard_ok = False
             reasons.append("size_unknown")
@@ -334,9 +353,13 @@ def evaluate(
             item["leechers"] = leechers
             item["completed"] = completed
             item["checked_at"] = checked_at
-            item["availability"] = "available" if seeders >= threshold else "insufficient"
-            if seeders < threshold:
-                reasons.append("seeders_below_threshold")
+            if checked_at <= 0 or now - checked_at > LIVE_FRESH_SEC:
+                item["availability"] = "expired"
+                reasons.append("probe_expired")
+            else:
+                item["availability"] = "available" if seeders >= threshold else "insufficient"
+                if seeders < threshold:
+                    reasons.append("seeders_below_threshold")
         else:
             seeders = 0
             checked_at = None
@@ -349,9 +372,19 @@ def evaluate(
                 reasons.append("not_probed")
         item["checked_at"] = checked_at
         item["eligible"] = bool(hard_ok)
-        item["sendable"] = bool(hard_ok and item["availability"] == "available")
+        # Unresolved quality conflict is never a sending basis; unknown quality
+        # (no explicit resolution evidence) is not promoted to 4K but does not
+        # block sending on its own.
+        item["sendable"] = bool(
+            hard_ok
+            and item["availability"] == "available"
+            and not q["conflict"]
+        )
         item["reasons"] = reasons
         item["_quality"] = q
+        if not item.get("evidence_rev"):
+            sid = item.get("source_id") if item.get("evidence_source") == "source" else None
+            item["evidence_rev"] = repo.evidence_rev(item, sid)
         out.append(item)
     return out
 
@@ -463,6 +496,203 @@ def static_best(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
         "quality_confidence": best.get("quality_confidence"),
         "quality_evidence": best.get("quality_evidence") or [],
         "eligible": True,
+        "seeders": int(best.get("seeders") or 0),
+        "leechers": int(best.get("leechers") or 0),
+        "source_id": best.get("source_id"),
+        "evidence_source": best.get("evidence_source"),
+        "evidence_rev": best.get("evidence_rev"),
+    }
+
+
+def scope_versions(
+    rows: Iterable[dict[str, Any]],
+    *,
+    preferred: str = "",
+    min_size: int = 0,
+    max_size: int = 0,
+    min_seeders: int = 0,
+    category: str = "",
+    scope: str = "",
+    tag: str = "",
+    maker: str = "",
+    query: str = "",
+    filter_id: str = "",
+    days: int = 0,
+    lang: str = "",
+    sort: str = "date",
+    source_id: int | None = None,
+    now: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return the versions that belong to the CURRENT feed filter scope.
+
+    The card recommendation must never come from a version the user's filters
+    exclude. This mirrors the list filters that are meaningful per version:
+    preferred static eligibility, own size, seeders, category/scope/tag/maker,
+    trusted/remake, text query, language, and the selected date dimension.
+    """
+    evaluated = evaluate(rows, {}, now=now)
+    q = (query or "").strip()
+    needle = q.lower()
+    norm = (normalize_query(q) or "").lower() if q else ""
+    cutoff = int(now if now is not None else time.time()) - max(0, int(days or 0)) * 86400
+    out: list[dict[str, Any]] = []
+    for r in evaluated:
+        code_key = str(r.get("code_key") or "")
+        code_ok = bool(code_key) and not code_key.startswith("h:")
+        preferred_ok = bool(r.get("eligible")) and code_ok
+        if preferred == "preferred" and not preferred_ok:
+            continue
+        if preferred == "excluded" and preferred_ok:
+            continue
+        size = int(r.get("size_bytes") or 0)
+        if min_size > 0 and (size <= 0 or size < int(min_size)):
+            continue
+        if max_size > 0 and (size <= 0 or size > int(max_size)):
+            continue
+        if min_seeders > 0 and int(r.get("seeders") or 0) < int(min_seeders):
+            continue
+        if category:
+            cat = str(r.get("category_id") or "")
+            if category.endswith("_0"):
+                if not cat.startswith(category.split("_")[0] + "_"):
+                    continue
+            elif cat != category:
+                continue
+        if scope and str(r.get("source_scope") or "") != scope:
+            continue
+        if tag:
+            tags = r.get("tags")
+            if isinstance(tags, (list, tuple, set)):
+                if tag not in tags:
+                    continue
+            elif f"|{tag}|" not in str(tags or ""):
+                continue
+        if maker and str(r.get("maker") or "") != maker:
+            continue
+        if filter_id == "2" and not int(bool(r.get("trusted"))):
+            continue
+        if filter_id == "1" and int(bool(r.get("remake"))):
+            continue
+        if lang == "zh" and not str(r.get("title_zh") or "").strip():
+            continue
+        if q:
+            hay = [str(r.get(k) or "").lower() for k in ("title", "work_title", "title_zh", "code", "code_key", "infohash")]
+            matched = any(needle in s for s in hay if s)
+            if not matched and norm and norm in code_key.lower():
+                matched = True
+            if not matched:
+                continue
+        if days > 0:
+            first = int(r.get("source_first_seen") or 0) if source_id else int(r.get("first_seen") or 0)
+            pub = int(r.get("torrent_posted_at") or r.get("source_published_at") or 0) \
+                if r.get("time_kind") == "source_published" else 0
+            if sort == "first_seen":
+                stamp = first
+            elif sort == "published":
+                stamp = pub
+            else:
+                stamp = max(pub, first)
+            if stamp < cutoff:
+                continue
+        out.append(r)
+    return out
+
+
+def source_relations(infohash: str) -> list[dict[str, Any]]:
+    """Enabled sources that actually observed this hash (relation evidence)."""
+    with db.session() as conn:
+        rows = conn.execute(
+            """SELECT s.id AS source_id, s.enabled AS enabled, s.kind AS kind, 'relation' AS via
+                 FROM source_items si JOIN sources s ON s.id=si.source_id
+                WHERE si.infohash=? AND s.enabled=1
+                UNION ALL
+               SELECT s.id AS source_id, s.enabled AS enabled, s.kind AS kind, 'owner' AS via
+                 FROM torrents t JOIN sources s ON s.id=t.source_id
+                WHERE t.infohash=? AND s.enabled=1
+                  AND NOT EXISTS (SELECT 1 FROM source_items sx WHERE sx.infohash=t.infohash
+                                    AND sx.source_id=s.id)""",
+            (infohash, infohash),
+        ).fetchall()
+    out: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        sid = int(row["source_id"])
+        out.setdefault(sid, {"source_id": sid, "enabled": int(row["enabled"] or 0),
+                             "kind": row["kind"] or "", "via": row["via"]})
+    return list(out.values())
+
+
+def resolve_candidate(
+    infohash: str,
+    source_id: int | None = None,
+    evidence_rev: str | None = None,
+    stats: dict[str, dict[str, int]] | None = None,
+    *,
+    threshold: int | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Single candidate decision used by feed, version modal, immediate send and wait.
+
+    Verifies the exact source relation, the evidence revision the user saw, and the
+    hard policy. A missing source is only accepted when exactly one enabled relation
+    is unambiguous (legacy callers); callers must not guess among several sources.
+    """
+    infohash = str(infohash or "").lower()
+    if not valid_hash(infohash):
+        return {"ok": False, "http": 400, "error_code": "invalid_hash",
+                "error": "infohash 格式不正确"}
+    base = repo.get(infohash)
+    if not base:
+        return {"ok": False, "http": 404, "error_code": "not_found",
+                "error": "未找到该种子"}
+    code_key = base.get("code_key") or ""
+    if not code_key:
+        return {"ok": False, "http": 409, "error_code": "source_mismatch",
+                "error": "该种子没有可用番号/来源归属，不能发送"}
+    relations = source_relations(infohash)
+    if source_id is None:
+        if len(relations) != 1:
+            return {"ok": False, "http": 409, "error_code": "source_required",
+                    "error": "请明确选择来源版本后再操作" if relations else "没有启用中的来源关联此种子",
+                    "relations": relations}
+        sid = int(relations[0]["source_id"])
+    else:
+        try:
+            sid = int(source_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "http": 400, "error_code": "invalid_source",
+                    "error": "source_id 必须是来源编号"}
+        if sid not in {int(r["source_id"]) for r in relations}:
+            return {"ok": False, "http": 409, "error_code": "source_mismatch",
+                    "error": "所选来源已禁用或没有这条种子的证据"}
+    versions = version_rows(code_key, limit=1000, source_id=sid)
+    row = next((r for r in versions if str(r.get("infohash") or "").lower() == infohash), None)
+    if row is None:
+        # Owner-only legacy row without a source_items relation.
+        rel = next((r for r in relations if int(r["source_id"]) == sid), None)
+        if rel and rel.get("via") == "owner":
+            row = dict(base)
+            row["source_id"] = sid
+            row["source_kind"] = rel.get("kind") or base.get("source_kind")
+            row["evidence_source"] = "global"
+            row["evidence_rev"] = repo.evidence_rev(row, None)
+        else:
+            return {"ok": False, "http": 409, "error_code": "source_mismatch",
+                    "error": "所选来源没有这条种子的证据"}
+    current_rev = str(row.get("evidence_rev") or "")
+    if evidence_rev and str(evidence_rev) != current_rev:
+        return {"ok": False, "http": 409, "error_code": "evidence_changed",
+                "error": "该版本的来源证据已更新，请刷新版本列表后重试",
+                "evidence_rev": current_rev}
+    evaluated = evaluate([row], stats or {}, threshold=threshold, now=now)[0]
+    return {
+        "ok": True,
+        "http": 200,
+        "source_id": sid,
+        "source_kind": row.get("source_kind") or "",
+        "evidence_rev": current_rev,
+        "code_key": code_key,
+        "row": row,
+        "evaluated": evaluated,
     }
 
 
@@ -472,6 +702,10 @@ def reason_text(item: dict[str, Any]) -> str:
 
 def _reason_text(item: dict[str, Any]) -> str:
     reasons = item.get("reasons") or []
+    if "evidence_missing" in reasons:
+        return "所选来源没有这条种子的证据，不参与推荐或发送"
+    if "size_conflict" in reasons:
+        return "同一来源多次上报的大小冲突，未解决前不参与发送"
     if "size_unknown" in reasons:
         return "大小未知，不参与自动推荐或发送"
     if "size_out_of_range" in reasons:

@@ -1,7 +1,8 @@
 """合成测试：回滚安全闸（不触碰真实生产，只操作临时 SQLite）。
 
-覆盖：升级失败时禁止回滚到低于最低安全版本、回滚到最低安全版本前阻断待自动发送、
-阻断后重启旧版本仍不会自动发送、未知 schema/旧配置 fail-closed、更新版本允许。
+覆盖：升级失败时禁止回滚到低于最低安全版本、回滚到旧契约版本前阻断待自动发送、
+v17e 作为回滚目标兼容、严格版本/别名拒绝、schema fail-closed、更新版本允许、
+脚本内嵌闸门与「停 worker 后校验」。
 """
 from __future__ import annotations
 
@@ -22,13 +23,26 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(gate_mod)
 
 
-def _db(tmp_path, *, with_policy=True):
+def _db(tmp_path, *, with_policy=True, schema="v17f"):
     path = tmp_path / "suk.db"
     conn = sqlite3.connect(path)
     cols = "status TEXT, policy_state TEXT, policy_reason TEXT, claim_at INTEGER DEFAULT 0, claim_owner TEXT, priority INTEGER DEFAULT 0"
     if not with_policy:
         cols = "status TEXT"
+    elif schema in ("v17e", "v17f"):
+        cols += (", auth_kind TEXT, auth_at INTEGER, auth_hash TEXT, auth_policy_version TEXT,"
+                 " auth_savepath TEXT, auth_category TEXT")
+    if schema == "v17f" and with_policy:
+        cols += ", auth_source_id INTEGER, evidence_rev TEXT"
     conn.execute(f"CREATE TABLE deferred_downloads (infohash TEXT PRIMARY KEY, {cols})")
+    if schema == "v17f":
+        conn.execute("CREATE TABLE detail_pending (source_id INTEGER, detail_key TEXT)")
+        conn.execute("CREATE TABLE source_rounds (id INTEGER PRIMARY KEY, source_id INTEGER)")
+        conn.execute("CREATE TABLE source_items (source_id INTEGER, infohash TEXT, size_conflict INTEGER DEFAULT 0)")
+        conn.execute("CREATE TABLE detail_state (source_id INTEGER, detail_key TEXT, attempted_signal_key TEXT, attempted_signal_at INTEGER)")
+    elif schema == "v17e":
+        conn.execute("CREATE TABLE source_items (source_id INTEGER, infohash TEXT)")
+        conn.execute("CREATE TABLE detail_state (source_id INTEGER, detail_key TEXT)")
     conn.commit()
     conn.close()
     return path
@@ -106,14 +120,33 @@ def test_rollback_to_v17c_blocks_only_waiting_authorized_and_survives_restart(tm
     assert _rows(path) == rows
 
 
-def test_rollback_to_newer_safe_target_is_allowed_without_mutation(tmp_path, capsys):
+def test_rollback_to_v17e_is_compatible_and_blocks_old_contract_sends(tmp_path, capsys):
+    path = _db(tmp_path, schema="v17e")
+    _row(path, "a" * 40, "waiting", "authorized", claim_at=7, priority=4)
+    code, payload = _gate(capsys, path, "2026-12-17e")
+    assert code == 0
+    assert payload["action"] == "block_pending_authorized"
+    assert payload["blocked"] == 1
+    rows = _rows(path)
+    assert rows["a" * 40] == {"status": "waiting", "policy_state": "blocked", "claim_at": 0, "priority": 0}
+
+
+def test_rollback_to_v17f_allows_without_mutation_on_v17f_schema(tmp_path, capsys):
     path = _db(tmp_path)
     _row(path, "a" * 40, "waiting", "authorized", claim_at=1, priority=3)
     before = _rows(path)
-    code, payload = _gate(capsys, path, "2026-12-17d")
+    code, payload = _gate(capsys, path, "2026-12-17f")
     assert code == 0
     assert payload["action"] == "allow"
     assert _rows(path) == before
+
+
+@pytest.mark.parametrize("alias", ["latest", "main", "v2026-12-17e", "2026-12-17", "2026-12-17E", "2026-13-01a", "2026-12-17e-extra"])
+def test_non_canonical_versions_and_aliases_are_rejected(tmp_path, capsys, alias):
+    path = _db(tmp_path)
+    code, payload = _gate(capsys, path, alias)
+    assert code == 2
+    assert payload["action"] == "invalid_tag"
 
 
 def test_old_schema_without_policy_state_fails_closed(tmp_path, capsys):
@@ -121,6 +154,14 @@ def test_old_schema_without_policy_state_fails_closed(tmp_path, capsys):
     code, payload = _gate(capsys, path, "2026-12-17c")
     assert code == 3
     assert payload["action"] == "schema_unknown"
+
+
+def test_target_v17f_on_v17e_schema_fails_closed(tmp_path, capsys):
+    path = _db(tmp_path, schema="v17e")
+    code, payload = _gate(capsys, path, "2026-12-17f")
+    assert code == 3
+    assert payload["action"] == "schema_unknown"
+    assert "auth_source_id" in payload.get("missing", [])
 
 
 def test_missing_deferred_table_fails_closed(tmp_path, capsys):
@@ -140,3 +181,5 @@ def test_both_scripts_embed_same_gate_and_min_safe_version():
         assert m, name
         assert base64.b64decode(m.group(1)) == source
         assert "docker compose stop suk" in text  # 无安全回滚目标时必须停服务
+        assert "worker 已停止" in text  # 停 worker 后再跑闸门
+        assert "^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]$" in text  # 严格版本/别名校验

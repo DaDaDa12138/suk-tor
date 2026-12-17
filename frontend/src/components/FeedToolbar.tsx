@@ -94,7 +94,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
     showDownloaded, setShowDownloaded, allVersions, setAllVersions, minYear, setMinYear,
     hideViewed, setHideViewed, cols, setCols, minSize, setMinSize, days, setDays,
     sourceId, catFilter, cat, setCat, tag, setTag, minRating, setMinRating,
-    lang, setLang, feedFilters, applyFilterPatch,
+    lang, setLang, feedFilters, applyFilterPatch, pref, setPref,
   } = f;
 
   // source_order 只表示「当前来源列表的位次」；混合视图里没有这个语义，
@@ -145,6 +145,17 @@ export function FeedToolbar(props: FeedToolbarProps) {
             <option value={5}>≥ 5 做种</option>
             <option value={10}>≥ 10 做种</option>
             <option value={20}>≥ 20 做种</option>
+          </select>
+
+          <select
+            value={pref}
+            onChange={(event) => setPref(event.target.value as "preferred" | "all" | "excluded")}
+            aria-label="优选视图"
+            title="优选：体积 1–10 GiB、有番号且来源证据无冲突；不包含实时做种/探测判断"
+          >
+            <option value="preferred">优选 1–10 GiB</option>
+            <option value="all">全部种子</option>
+            <option value="excluded">未入选</option>
           </select>
 
           <select value={minSize} onChange={(event) => setMinSize(Number(event.target.value))} aria-label="体积">

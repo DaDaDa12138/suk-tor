@@ -212,7 +212,10 @@ CREATE TABLE IF NOT EXISTS deferred_downloads (
     auth_hash      TEXT,
     auth_policy_version TEXT,
     auth_savepath  TEXT,
-    auth_category  TEXT
+    auth_category  TEXT,
+    -- 用户明确选定的来源与证据版本；发送前必须重新核对，旧记录为空时不得自动发送。
+    auth_source_id INTEGER,
+    evidence_rev   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
 
@@ -255,6 +258,8 @@ CREATE TABLE IF NOT EXISTS source_items (
     time_kind TEXT,
     time_precision TEXT,
     time_source TEXT,
+    -- 本源自己上报的大小与全局/其他源冲突时置 1；未解决前不参与发送。
+    size_conflict INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (source_id, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);
@@ -272,9 +277,40 @@ CREATE TABLE IF NOT EXISTS detail_state (
     cooldown_until INTEGER NOT NULL DEFAULT 0,
     signal_key TEXT,
     signal_at INTEGER,
+    -- 已尝试解析但尚未成功提交的信号；只有提交成功后才推进 signal_key。
+    attempted_signal_key TEXT,
+    attempted_signal_at INTEGER,
     PRIMARY KEY (source_id, detail_key)
 );
 CREATE INDEX IF NOT EXISTS idx_detail_recheck ON detail_state(source_id, next_recheck_at);
+
+-- 持久化的有界待复检计划：列表已看到但本轮详情预算不足的条目，后续轮次公平补查。
+CREATE TABLE IF NOT EXISTS detail_pending (
+    source_id INTEGER NOT NULL,
+    detail_key TEXT NOT NULL,
+    code_key TEXT,
+    code TEXT,
+    title TEXT,
+    view_url TEXT,
+    date_text TEXT,
+    site_rank INTEGER,
+    signal_key TEXT,
+    first_seen_at INTEGER,
+    last_seen_at INTEGER,
+    last_attempt_at INTEGER,
+    PRIMARY KEY (source_id, detail_key)
+);
+CREATE INDEX IF NOT EXISTS idx_detail_pending_seen ON detail_pending(source_id, last_attempt_at, first_seen_at);
+
+-- 每轮采集摘要（最多保留最近若干轮），供采集源状态面板展示覆盖率与趋势。
+CREATE TABLE IF NOT EXISTS source_rounds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0,
+    stats TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_source_rounds_source ON source_rounds(source_id, id DESC);
 
 CREATE INDEX IF NOT EXISTS idx_dc_last ON downloaded_codes(last_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dc_blocked ON downloaded_codes(blocked);

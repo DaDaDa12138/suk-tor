@@ -222,6 +222,22 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
           </div>
         ) : null}
 
+        {data?.coverage ? (
+          <div className="src-health-coverage" aria-label="抓取覆盖概览">
+            <span className="chip">最近一轮覆盖</span>
+            <span>扫描 <b>{data.coverage.scanned}</b></span>
+            <span>已尝试 <b>{data.coverage.attempted}</b></span>
+            <span>已持久化 <b>{data.coverage.persisted}</b></span>
+            <span>待复检 <b>{data.coverage.deferred}</b></span>
+            <span>
+              覆盖率 <b>{data.coverage.coverage_pct === null ? "—" : `${data.coverage.coverage_pct}%`}</b>
+            </span>
+            {data.coverage.pending_oldest_at ? (
+              <span className="muted">最早等待 {dateTime(data.coverage.pending_oldest_at)}</span>
+            ) : null}
+          </div>
+        ) : null}
+
         {worker?.error ? (
           <div className="src-health-banner" role="status">
             最近一轮错误：{worker.error}
@@ -341,11 +357,32 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                     ) : null}
                   </dl>
 
+                  {item.coverage ? (
+                    <div className="src-health-coverage-item">
+                      <span>扫描 <b>{item.coverage.scanned}</b></span>
+                      <span>已尝试 <b>{item.coverage.attempted}</b></span>
+                      <span>已持久化 <b>{item.coverage.persisted}</b></span>
+                      <span>待复检 <b>{item.coverage.deferred}</b></span>
+                      <span>
+                        覆盖率 <b>{item.coverage.coverage_pct === null ? "—" : `${item.coverage.coverage_pct}%`}</b>
+                      </span>
+                      {item.coverage.pending_oldest_at ? (
+                        <span className="muted">最早等待 {dateTime(item.coverage.pending_oldest_at)}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+
                   {item.last_stats ? (
                     <details className="src-health-stats-detail">
                       <summary>最近一轮版本与详情统计（上次运行）</summary>
                       <div className="src-health-stats-grid">
                         <span>列表扫描 <b>{statText(item.last_stats, "lists_scanned")}</b></span>
+                        <span>详情已尝试 <b>{statText(item.last_stats, "details_attempted")}</b></span>
+                        <span>详情已持久化 <b>{statText(item.last_stats, "details_committed")}</b></span>
+                        <span>新作品 <b>{statText(item.last_stats, "works_new")}</b></span>
+                        <span>信号变化作品 <b>{statText(item.last_stats, "works_signal_changed")}</b></span>
+                        <span>到期复检作品 <b>{statText(item.last_stats, "works_due")}</b></span>
+                        <span>待复检计划 <b>{statText(item.last_stats, "pending_total")}</b></span>
                         <span>作品扫描 <b>{statText(item.last_stats, "works_scanned")}</b></span>
                         <span>计划详情 <b>{statText(item.last_stats, "details_planned")}</b></span>
                         <span>详情成功 <b>{statText(item.last_stats, "details_success")}</b></span>
@@ -377,6 +414,28 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                         <span>旁路元数据请求 <b>{statText(item.last_stats, "backfill_requests")}</b></span>
                       </div>
                       <p className="muted small">统计来自该源最近一轮抓取；缺少的计数显示「—」，不代表 0。</p>
+                    </details>
+                  ) : null}
+
+                  {item.rounds && item.rounds.length > 0 ? (
+                    <details className="src-health-stats-detail">
+                      <summary>最近 {item.rounds.length} 轮抓取</summary>
+                      <ul className="src-health-rounds">
+                        {item.rounds.map((round, index) => (
+                          <li key={`${round.at}-${index}`}>
+                            <span>{dateTime(round.at)}</span>
+                            <span className={round.ok ? "src-round-ok" : "src-round-fail"}>
+                              {round.ok ? "成功" : "失败/部分失败"}
+                            </span>
+                            <span className="muted">
+                              扫描 {round.stats.works_scanned ?? round.stats.works_unique ?? "—"} · 尝试{" "}
+                              {round.stats.details_attempted ?? round.stats.detail_requests ?? "—"} · 持久化{" "}
+                              {round.stats.details_committed ?? round.stats.detail_state_committed ?? "—"} · 待复检{" "}
+                              {round.stats.pending_total ?? "—"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
                     </details>
                   ) : null}
 

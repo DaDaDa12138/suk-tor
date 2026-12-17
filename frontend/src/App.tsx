@@ -167,7 +167,10 @@ function Shell() {
           toast("ok", "已安排立即复检；达到做种阈值后才会送入 qB");
           return true;
         }
-        const result = await api.download(item.infohash);
+        const result = await api.download(item.infohash, {
+          source_id: item.evidence_source === "source" ? (item.source_id ?? undefined) : undefined,
+          evidence_rev: item.evidence_rev || undefined,
+        });
         const label = result.name?.slice(0, 40) ?? item.title.slice(0, 40);
         toast(
           "ok",

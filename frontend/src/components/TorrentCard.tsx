@@ -85,6 +85,7 @@ export function TorrentCard({
   lang = "zh",
   siteView = false,
   priority = false,
+  allVersions = false,
 }: {
   item: Torrent;
   blur: boolean;
@@ -97,6 +98,8 @@ export function TorrentCard({
   siteView?: boolean;
   /** 首屏前几张：图片提前抓、不延迟解码 */
   priority?: boolean;
+  /** 全版本视图：只展示本条 hash 自身属性，不混入同番号推荐 */
+  allVersions?: boolean;
 }) {
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -105,8 +108,8 @@ export function TorrentCard({
   const [imgFailed, setImgFailed] = useState(false);
 
   const masked = blur && !revealed;
-  const rec = item.recommended_version || null;
-  const res = rec?.quality_label || null;
+  const rec = allVersions ? null : item.recommended_version || null;
+  const res = allVersions ? item.quality_label || null : rec?.quality_label || null;
   const showZh = lang !== "src" && Boolean(item.title_zh);
   const pendingZh = lang !== "src" && !item.title_zh && item.title_zh_status === "pending";
   const dl = downloadBadge(item);
@@ -138,13 +141,35 @@ export function TorrentCard({
     firstSeen ? "首次发现：" + dateTime(firstSeen) : "",
     workRelease ? "作品发售：" + dateOnly(workRelease) : "",
   ].filter(Boolean).join(" · ");
-  const displaySize = rec?.size_bytes || item.size_bytes;
+  const recOtherHash = Boolean(rec && rec.infohash !== item.infohash);
+  const displayTitle = recOtherHash && item.work_title
+    ? item.work_title
+    : showZh ? (item.title_zh || item.title) : item.title;
+  const displaySize = allVersions ? item.size_bytes : rec?.size_bytes || item.size_bytes;
+  const displaySeeders = !allVersions && rec && typeof rec.seeders === "number" ? rec.seeders : item.seeders;
+  const displayLeechers = !allVersions && rec && typeof rec.leechers === "number" ? rec.leechers : item.leechers;
+  const seedTitle = rec
+    ? "推荐版本做种 / 下载中（来自公开 tracker 的 scrape）"
+    : item.seeders === 0
+      ? "tracker 没报做种数（番号站入库时也没有），不代表一定下不动"
+      : "做种 / 下载中（来自公开 tracker 的 scrape）";
+  const unsendable = item.deferred
+    ? ""
+    : !item.code_key
+      ? "无番号，不能发送到 qB；请在详情补全番号"
+      : item.evidence_source === "missing"
+      ? "当前来源已不包含这个种子，不能发送"
+      : item.size_conflict
+        ? "同一种子在不同来源的大小记录冲突，不能发送"
+        : "";
   const versionCount = item.version_count ?? 0;
-  const recText = rec
-    ? "推荐 " + rec.quality_label + " · " + bytes(rec.size_bytes) + (versionCount > 1 ? " · " + versionCount + " 个版本" : "")
-    : item.code_key
-      ? "暂无符合 1–10 GiB 的版本"
-      : "";
+  const recText = allVersions
+    ? ""
+    : rec
+      ? "推荐 " + rec.quality_label + " · " + bytes(rec.size_bytes) + (versionCount > 1 ? " · " + versionCount + " 个版本" : "")
+      : item.code_key
+        ? "当前筛选下暂无推荐版本"
+        : "";
   // 横版图（DVD 封底、截图站整页图）塞进 2:3 的卡片会被 object-fit: cover
   // 裁掉大半，只剩中间一条；这类图改成完整显示。
   const wide = Boolean(item.cover_w && item.cover_h && item.cover_w / item.cover_h > 1.2);
@@ -279,8 +304,8 @@ export function TorrentCard({
       </div>
 
       <div className="card-body">
-        <h3 title={item.title} onClick={() => onOpen(item)}>
-          {showZh ? item.title_zh : item.title}
+        <h3 title={displayTitle} onClick={() => onOpen(item)}>
+          {displayTitle}
         </h3>
         {showZh ? (
           <p className="title-src" title={item.title}>{item.title}</p>
@@ -318,16 +343,12 @@ export function TorrentCard({
             {bytes(displaySize)}
           </span>
           <span
-            className={`chip chip-seed${item.seeders === 0 ? " dead" : ""}`}
-            title={
-              item.seeders === 0
-                ? "tracker 没报做种数（番号站入库时也没有），不代表一定下不动"
-                : "做种 / 下载中（来自公开 tracker 的 scrape）"
-            }
+            className={`chip chip-seed${displaySeeders === 0 ? " dead" : ""}`}
+            title={seedTitle}
           >
-            ▲ {item.seeders}
+            ▲ {displaySeeders}
             <span className="leech">
-              <i>/</i>▼ {item.leechers}
+              <i>/</i>▼ {displayLeechers}
             </span>
           </span>
         </div>
@@ -345,20 +366,22 @@ export function TorrentCard({
               详情
             </button>
             {(() => {
-              const chooseVersion = Boolean(item.code_key) && !dl?.pending;
+              const chooseVersion = Boolean(item.code_key) && !dl?.pending && !item.deferred;
               const actionLabel = chooseVersion
-                ? rec ? "查看推荐版本" : "选择版本"
+                ? allVersions ? "查看该番号全部版本" : rec ? "查看推荐版本" : "选择版本"
                 : dl ? dl.button : "下载";
               return (
                 <button
-                  className={`primary-btn${dl?.disabled || dl?.pending ? " is-pending" : dl ? " is-done" : ""}`}
-                  disabled={busy || Boolean(dl?.disabled)}
+                  className={`primary-btn${dl?.disabled || dl?.pending || unsendable ? " is-pending" : dl ? " is-done" : ""}`}
+                  disabled={busy || Boolean(dl?.disabled) || Boolean(unsendable && !chooseVersion)}
                   title={chooseVersion
-                    ? "打开版本列表，按实测做种选择具体 infohash；不会直接发送代表版本"
-                    : dl?.hint}
+                    ? allVersions
+                      ? "打开该番号全部版本（脱离当前筛选，仍按发送政策）"
+                      : "打开版本列表，按实测做种选择具体 infohash；不会直接发送代表版本"
+                    : unsendable || dl?.hint}
                   onClick={() => (chooseVersion ? (onCode ? onCode(item) : onOpen(item)) : onDownload(item))}
                 >
-                  {busy ? "处理中…" : actionLabel}
+                  {busy ? "处理中…" : unsendable && !chooseVersion ? "不可发送" : actionLabel}
                 </button>
               );
             })()}

@@ -45,9 +45,29 @@ def _seed_torrent(h: str, *, size_bytes: int = 8 * 1024**3) -> None:
              f"TEST-{h[:6]}", size_bytes, now, now, now, sid, 1, "first_seen"),
         )
         conn.execute(
-            "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at) VALUES(?,?,?)",
-            (sid, h, now),
+            """INSERT INTO source_items(source_id, infohash, first_at, title,
+                   size_bytes, magnet, time_kind, time_precision)
+               VALUES(?,?,?,?,?,?,?,?)
+               ON CONFLICT(source_id, infohash) DO UPDATE SET
+                   title=excluded.title, size_bytes=excluded.size_bytes""",
+            (sid, h, now, f"候补 {h[:8]} 1080p",
+             size_bytes, "magnet:?xt=urn:btih:" + h, "first_seen", "unknown"),
         )
+
+
+def _enq(row: dict[str, Any], **kwargs: Any) -> Any:
+    """Authorize explicitly when a real source relation exists; else legacy review."""
+    h = row["infohash"]
+    res = selector.resolve_candidate(h, row.get("source_id"))
+    if res["ok"]:
+        kwargs.setdefault("auth_kind", "explicit_wait")
+        kwargs["auth_source_id"] = res["source_id"]
+        kwargs["evidence_rev"] = res["evidence_rev"]
+        return deferred.enqueue(res["row"], **kwargs)
+    kwargs.setdefault("auth_kind", "explicit_wait")
+    kwargs["auth_source_id"] = row.get("source_id")
+    kwargs["evidence_rev"] = "test-rev"
+    return deferred.enqueue(row, **kwargs)
 
 
 def _row(h: str, *, title: str | None = None) -> dict[str, Any]:
@@ -82,7 +102,7 @@ def _enable(monkeypatch) -> None:
 def test_list_page_paginates_without_duplicates_or_omissions() -> None:
     _reset()
     for i in range(130):
-        deferred.enqueue(_row(f"{i:040x}", title=f"分页条目 {i:03d}"), now=1000)
+        _enq(_row(f"{i:040x}", title=f"分页条目 {i:03d}"), now=1000)
 
     seen: list[str] = []
     offset = 0
@@ -103,8 +123,8 @@ def test_list_page_paginates_without_duplicates_or_omissions() -> None:
 
 def test_list_page_escapes_like_and_validates_arguments() -> None:
     _reset()
-    deferred.enqueue(_row("a" * 40, title="100% 完成"), now=1000)
-    deferred.enqueue(_row("b" * 40, title="普通标题"), now=1000)
+    _enq(_row("a" * 40, title="100% 完成"), now=1000)
+    _enq(_row("b" * 40, title="普通标题"), now=1000)
     page = deferred.list_page(q="%", limit=10)
     assert page["total"] == 1
     assert page["items"][0]["infohash"] == "a" * 40
@@ -125,7 +145,7 @@ def test_deferred_api_returns_pagination_and_validates(monkeypatch) -> None:
     _reset()
     _enable(monkeypatch)
     for i in range(5):
-        deferred.enqueue(_row(f"{i:040x}", title=f"接口条目 {i}"), now=1000)
+        _enq(_row(f"{i:040x}", title=f"接口条目 {i}"), now=1000)
 
     response = _call("GET", "/api/deferred?status=waiting&limit=2&offset=0&sort=first_at")
     assert response.status_code == 200
@@ -146,7 +166,7 @@ def test_retry_state_machine_and_sent_is_never_revived(monkeypatch) -> None:
     _reset()
     _enable(monkeypatch)
     h = "c" * 40
-    deferred.enqueue(_row(h), now=1000)
+    _enq(_row(h), now=1000)
     with db.session() as conn:
         before = dict(conn.execute(
             "SELECT attempts, first_at, next_at FROM deferred_downloads WHERE infohash=?", (h,)
@@ -167,7 +187,7 @@ def test_retry_state_machine_and_sent_is_never_revived(monkeypatch) -> None:
     deferred.mark(h, "sent", error="手动发送成功", now=5000)
     assert _call("POST", f"/api/deferred/{h}/retry", json={}).status_code == 409
     assert _call("DELETE", f"/api/deferred/{h}").status_code == 409
-    deferred.enqueue(_row(h, title="不应复活"), now=6000)
+    _enq(_row(h, title="不应复活"), now=6000)
     with db.session() as conn:
         saved = dict(conn.execute(
             "SELECT status, title FROM deferred_downloads WHERE infohash=?", (h,)
@@ -181,7 +201,7 @@ def test_terminal_requeue_and_disabled_worker_errors(monkeypatch) -> None:
     _enable(monkeypatch)
     h = "d" * 40
     _seed_torrent(h)
-    deferred.enqueue(_row(h), now=1000)
+    _enq(_row(h), now=1000)
     deferred.mark(h, "cancelled", error="已手动取消", now=2000)
 
     assert _call("POST", f"/api/deferred/{h}/retry", json={}).status_code == 409
@@ -209,7 +229,7 @@ def test_retry_blocks_while_claimed_but_allows_stale_claim(monkeypatch) -> None:
     _reset()
     _enable(monkeypatch)
     h = "f" * 40
-    deferred.enqueue(_row(h), now=1000)
+    _enq(_row(h), now=1000)
     with db.session() as conn:
         conn.execute(
             "UPDATE deferred_downloads SET claim_at=?, claim_owner=? WHERE infohash=?",
@@ -251,7 +271,7 @@ def test_cancel_waits_for_inflight_send_and_reports_conflict(monkeypatch) -> Non
     _reset()
     h = "1" * 40
     _seed_torrent(h)
-    deferred.enqueue(_row(h), now=1000)
+    _enq(_row(h), now=1000)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 1)
 
@@ -285,7 +305,7 @@ def test_cancel_waits_for_inflight_send_and_reports_conflict(monkeypatch) -> Non
 def test_cancel_before_send_blocks_later_automatic_send(monkeypatch) -> None:
     _reset()
     h = "2" * 40
-    deferred.enqueue(_row(h), now=1000)
+    _enq(_row(h), now=1000)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 1)
 
@@ -330,7 +350,7 @@ def test_send_timeout_checks_qbit_before_marking_sent(monkeypatch) -> None:
     with db.session() as conn:
         conn.execute("DELETE FROM download_log WHERE infohash=?", (h,))
     _seed_torrent(h)
-    deferred.enqueue(_row(h), now=1000)
+    _enq(_row(h), now=1000)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 1)
 
@@ -357,7 +377,7 @@ def test_send_timeout_uncertain_reschedules_with_sanitized_error(monkeypatch) ->
     _reset()
     h = "4" * 40
     _seed_torrent(h)
-    deferred.enqueue(_row(h), now=1000)
+    _enq(_row(h), now=1000)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 1)
 

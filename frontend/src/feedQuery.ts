@@ -44,6 +44,7 @@ export function feedQueryFrom(
     scope: opts.scopeIsCat ? state.cat : undefined,
     filter: state.flt,
     tag: state.tag,
+    preferred: state.pref === "all" ? "" : state.pref,
   };
 }
 
@@ -67,5 +68,6 @@ export function feedStateToInputs(state: FeedState) {
     lang: (state.lang === "src" ? "src" : "zh") as "src" | "zh",
     catFilter: state.flt || "0",
     days: state.days,
+    pref: state.pref,
   };
 }

@@ -65,7 +65,36 @@ def list_torrents(
     min_year: int = 0,
     cursor: str = "",
     hide_before: int = 0,
+    preferred: str = "",
 ) -> tuple[list[dict[str, Any]], int]:
+    from .selector import MAX_BYTES, MIN_BYTES
+
+    if preferred not in ("", "preferred", "excluded"):
+        preferred = ""
+    source_view = bool(source_id or code_source_id)
+    eff_size = "si.size_bytes" if source_view else "t.size_bytes"
+    eff_conflict = (
+        "si.size_conflict" if source_view
+        else "(SELECT MAX(sc.size_conflict) FROM source_items sc WHERE sc.infohash = t.infohash)"
+    )
+    # Hard static eligibility shared by the preferred view: valid hash, a code,
+    # an enabled source relation, a known own-source size in [1 GiB, 10 GiB),
+    # and no conflicting source size evidence. Live seeders/probe are NOT part
+    # of this static filter; they are shown as availability in the version modal.
+    _hash_ok = "length(t.infohash) = 40 AND t.infohash NOT GLOB '*[^0-9a-f]*'"
+    _code_ok = "t.code_key IS NOT NULL AND t.code_key <> '' AND t.code_key NOT LIKE 'h:%'"
+    _size_ok = f"({eff_size} >= {int(MIN_BYTES)} AND {eff_size} < {int(MAX_BYTES)})"
+    _conflict_ok = f"COALESCE({eff_conflict}, 0) = 0"
+    if source_view:
+        _sid = int(source_id or code_source_id)
+        _rel_ok = f"EXISTS (SELECT 1 FROM sources s WHERE s.id = {_sid} AND s.enabled = 1)"
+    else:
+        _rel_ok = (
+            "(EXISTS (SELECT 1 FROM source_items sx JOIN sources s ON s.id = sx.source_id"
+            " WHERE sx.infohash = t.infohash AND s.enabled = 1)"
+            " OR EXISTS (SELECT 1 FROM sources s2 WHERE s2.id = t.source_id AND s2.enabled = 1))"
+        )
+    preferred_expr = "(" + " AND ".join([_hash_ok, _code_ok, _size_ok, _conflict_ok, _rel_ok]) + ")"
     where: list[str] = []
     # 番号站要按「站点视图」筛：番号先被 nyaa 收录也一样要出现在 JavDB 这个源里，
     # 否则用户点开 JavDB 只看到「第一次入库时正好来自 JavDB」的那一小撮。
@@ -120,7 +149,7 @@ def list_torrents(
             branches = ["t.rowid IN (SELECT rowid FROM torrents_fts WHERE torrents_fts MATCH ?)"]
             params.append(phrase)
             if re.fullmatch(r"[0-9a-fA-F]{40}", stripped):
-                branches.append("infohash = ?")
+                branches.append("t.infohash = ?")
                 params.append(stripped.lower())
             if code_key:
                 branches.append("(t.code_key >= ? AND t.code_key < ?)")
@@ -132,13 +161,17 @@ def list_torrents(
             params += [like, like, like, key_like]
     if filter_id == "2":
         # Trusted only：站点只给可信发布者的条目
-        where.append("trusted = 1")
+        where.append("t.trusted = 1")
     elif filter_id == "1":
         # No remakes：排除重制版（列表页/ RSS 的 nyaa:remake）
-        where.append("COALESCE(remake, 0) = 0")
+        where.append("COALESCE(t.remake, 0) = 0")
+    if preferred == "preferred":
+        where.append(preferred_expr)
+    elif preferred == "excluded":
+        where.append(f"NOT {preferred_expr}")
     if category:
         # 站点视图里分类要用来源自己的口径（JavDB 有碼/無碼），不是种子原始来源的 nyaa 分类
-        col = "COALESCE(sc.category_id, t.category_id)" if code_source_id else "category_id"
+        col = "COALESCE(sc.category_id, t.category_id)" if code_source_id else "t.category_id"
         # 父分类（`2_0`）在站点里不会出现在条目的 categoryId 上，按前缀匹配整棵子树
         if category.endswith("_0"):
             where.append(f"{col} LIKE ?")
@@ -149,23 +182,23 @@ def list_torrents(
     if scope:
         # 番号站自己的口径（有碼/無碼/歐美/FC2/動漫/榜單）走独立的 source_scope 列，
         # 不再和 nyaa 的 category_id（`2_2` 这种）挤在同一个字段里
-        where.append("source_scope = ?")
+        where.append("t.source_scope = ?")
         params.append(scope)
     if min_seeders > 0:
-        where.append("seeders >= ?")
+        where.append("t.seeders >= ?")
         params.append(min_seeders)
     if min_size > 0:
-        where.append("size_bytes >= ?")
+        where.append(f"{eff_size} >= ? AND {eff_size} > 0")
         params.append(min_size)
     if max_size > 0:
-        where.append("size_bytes <= ?")
+        where.append(f"{eff_size} <= ?")
         params.append(max_size)
     if tag:
         # tags 存成 |高清|字幕|，用两侧竖线保证是整词匹配（否则「巨」会命中「巨乳」）
-        where.append("tags LIKE ?")
+        where.append("t.tags LIKE ?")
         params.append(f"%|{tag}|%")
     if maker:
-        where.append("maker = ?")
+        where.append("t.maker = ?")
         params.append(maker)
     # 评分区间。cr 已经在 JOIN 里（sort=rating 用的就是它），不额外加表。
     # 「没评分的排在最后」是排序语义，这里说的是一旦要筛，没评分的就进不来。
@@ -202,9 +235,9 @@ def list_torrents(
             where.append(f"COALESCE({pub}, {first}) >= ?")
         params.append(int(time.time()) - days * 86400)
     if lang == "zh":
-        where.append("title_zh IS NOT NULL AND title_zh != ''")
+        where.append("t.title_zh IS NOT NULL AND t.title_zh != ''")
     if hide_viewed:
-        where.append("viewed_at IS NULL")
+        where.append("t.viewed_at IS NULL")
     if not include_downloaded:
         # 台账里的番号默认整条不显示（blocked=1 才算；用户解除后 blocked=0 就放出来）。
         # 没有番号的种子继续用 download_log 的 infohash 判定，避免误伤。
@@ -229,9 +262,9 @@ def list_torrents(
                             WHERE d.infohash = t.infohash AND d.status IN {_STATUS_SQL})"""
         )
     if cover == "yes":
-        where.append("cover_status = 'ok'")
+        where.append("t.cover_status = 'ok'")
     elif cover == "no":
-        where.append("cover_status <> 'ok'")
+        where.append("t.cover_status <> 'ok'")
     clause = (" WHERE " + " AND ".join(where)) if where else ""
 
     # 排序键 + 游标：无限滚动不能用 OFFSET——抓取一插新种子，整页就往下错位，
@@ -257,7 +290,7 @@ def list_torrents(
     elif sort == "leechers":
         keys = [("t.leechers", "desc"), ("t.published_at", "desc"), ("t.rowid", "desc")]
     elif sort == "size":
-        keys = [("t.size_bytes", "desc"), ("t.rowid", "desc")]
+        keys = [(eff_size, "desc"), ("t.rowid", "desc")]
     elif sort == "rating":
         # COALESCE(-1)：没有评分的排最后，别让 NULL 钻到前面；同分看人数，
         # 4.5/3000 人 比 4.5/3 人 更可信
@@ -327,7 +360,7 @@ def list_torrents(
         "source_id": source_id, "code_source_id": code_source_id,
         "query": query, "category": category, "scope": scope,
         "min_seeders": min_seeders, "cover": cover, "min_size": min_size,
-        "max_size": max_size, "code": code, "filter_id": filter_id,
+        "max_size": max_size, "code": code, "filter_id": filter_id, "preferred": preferred,
         "days": days, "tag": tag, "maker": maker, "min_rating": min_rating,
         "max_rating": max_rating, "unrated": bool(unrated), "lang": lang,
         "hide_downloaded": bool(hide_downloaded), "hide_viewed": bool(hide_viewed),
@@ -402,7 +435,7 @@ def list_torrents(
     row_level = bool(
         query or category or scope or min_seeders or min_size or max_size or code
         or tag or maker or min_rating or max_rating or unrated
-        or lang or days or min_year or filter_id
+        or lang or days or min_year or filter_id or preferred
         or source_id or code_source_id
         or (cover and cover != "any") or hide_viewed or hide_downloaded
         or sort in ("date", "published", "first_seen")

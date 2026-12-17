@@ -227,10 +227,11 @@ def upsert_items(
                 # overwrite a verified source_published value with a proxy.
                 old_kind = exists["time_kind"] or ""
                 adopt_time = False
-                if t_kind == "source_published":
+                if t_kind == "source_published" and int(t_post or 0) > 0:
                     if old_kind != "source_published":
                         adopt_time = True
-                    elif t_prec == "second" and (exists["time_precision"] or "") != "second":
+                    elif _prec_rank(t_prec) > _prec_rank(exists["time_precision"]):
+                        # Same trusted time may be refined (day -> second), never downgraded.
                         adopt_time = True
                 elif not old_kind and t_kind:
                     adopt_time = True
@@ -393,35 +394,55 @@ def upsert_items(
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
                                             time_kind, time_precision, time_source,
-                                            size_bytes, magnet, version_tags, work_title)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                            size_bytes, magnet, version_tags, work_title, size_conflict)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url),
                      size_bytes = CASE WHEN COALESCE(source_items.size_bytes,0)=0 AND excluded.size_bytes > 0
                                        THEN excluded.size_bytes ELSE source_items.size_bytes END,
+                     size_conflict = CASE WHEN COALESCE(source_items.size_bytes,0)>0
+                                               AND excluded.size_bytes>0
+                                               AND source_items.size_bytes<>excluded.size_bytes
+                                          THEN 1 ELSE COALESCE(source_items.size_conflict,0) END,
                      magnet = COALESCE(excluded.magnet, source_items.magnet),
                      version_tags = COALESCE(excluded.version_tags, source_items.version_tags),
                      work_title = COALESCE(excluded.work_title, source_items.work_title),
-                     posted_at = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
-                                           AND excluded.time_kind = 'source_published'
-                                      THEN excluded.posted_at ELSE source_items.posted_at END,
-                     time_kind = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
-                                            AND excluded.time_kind = 'source_published'
+                     posted_at = CASE WHEN excluded.time_kind = 'source_published'
+                                            AND COALESCE(excluded.posted_at,0) > 0
+                                            AND (COALESCE(source_items.time_kind,'') <> 'source_published'
+                                                 OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
+                                                    > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
+                                       THEN excluded.posted_at ELSE source_items.posted_at END,
+                     time_kind = CASE WHEN excluded.time_kind = 'source_published'
+                                            AND COALESCE(excluded.posted_at,0) > 0
+                                            AND (COALESCE(source_items.time_kind,'') <> 'source_published'
+                                                 OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
+                                                    > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
                                        THEN excluded.time_kind ELSE source_items.time_kind END,
-                     time_precision = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
-                                                AND excluded.time_kind = 'source_published'
-                                           THEN excluded.time_precision ELSE source_items.time_precision END,
-                     time_source = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
-                                             AND excluded.time_kind = 'source_published'
-                                        THEN excluded.time_source ELSE source_items.time_source END
+                     time_precision = CASE WHEN excluded.time_kind = 'source_published'
+                                                 AND COALESCE(excluded.posted_at,0) > 0
+                                                 AND (COALESCE(source_items.time_kind,'') <> 'source_published'
+                                                      OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
+                                                         > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
+                                            THEN excluded.time_precision ELSE source_items.time_precision END,
+                     time_source = CASE WHEN excluded.time_kind = 'source_published'
+                                              AND COALESCE(excluded.posted_at,0) > 0
+                                              AND (COALESCE(source_items.time_kind,'') <> 'source_published'
+                                                   OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
+                                                      > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
+                                         THEN excluded.time_source ELSE source_items.time_source END
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
                       OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')
                       OR COALESCE(source_items.size_bytes, 0) <> COALESCE(excluded.size_bytes, source_items.size_bytes, 0)
                       OR COALESCE(source_items.version_tags, '') <> COALESCE(excluded.version_tags, source_items.version_tags, '')
                       OR COALESCE(source_items.work_title, '') <> COALESCE(excluded.work_title, source_items.work_title, '')
-                      OR (COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
-                          AND excluded.time_kind = 'source_published')""",
+                      OR (COALESCE(source_items.size_bytes,0)>0 AND excluded.size_bytes>0
+                          AND source_items.size_bytes<>excluded.size_bytes AND COALESCE(source_items.size_conflict,0)=0)
+                      OR (excluded.time_kind = 'source_published' AND COALESCE(excluded.posted_at,0) > 0
+                          AND (COALESCE(source_items.time_kind,'') <> 'source_published'
+                               OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
+                                  > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)))""",
                 rows,
             )
     if source_id:
@@ -571,43 +592,98 @@ def category_counts() -> dict[str, int]:
     return {r["category_id"]: int(r["c"]) for r in rows}
 
 
+def _prec_rank(value: Any) -> int:
+    return {"second": 3, "minute": 2, "hour": 2, "day": 1}.get(str(value or ""), 0)
+
+
+def evidence_rev(row: dict[str, Any], source_id: int | None = None) -> str:
+    """Stable revision of the exact candidate evidence the user was shown.
+
+    Changes whenever the selected source's own size/title/tags/time/magnet changes,
+    so a send/wait request can reject a stale UI decision.
+    """
+    payload = {
+        "source_id": int(source_id) if source_id else None,
+        "infohash": str(row.get("infohash") or ""),
+        "code_key": row.get("code_key"),
+        "title": row.get("title") or "",
+        "work_title": row.get("work_title") or "",
+        "version_tags": row.get("version_tags") or "",
+        "size_bytes": int(row.get("size_bytes") or 0),
+        "magnet": row.get("magnet") or "",
+        "time_kind": row.get("time_kind") or "",
+        "time_precision": row.get("time_precision") or "",
+        "torrent_posted_at": int(row.get("torrent_posted_at") or 0),
+        "source_published_at": int(row.get("source_published_at") or 0),
+        "source_kind": row.get("source_kind") or "",
+        "size_conflict": int(row.get("size_conflict") or 0),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> list[dict[str, Any]]:
     """Overlay per-source version evidence on torrent rows (never global writes).
 
-    Same infohash can be observed by several sources with different size/title/tags/time.
-    A source-filtered recommendation must judge the evidence THAT source recorded.
+    Source evidence is isolated: when a source has no own size/title/tags/time, the
+    field is unknown — it must not silently borrow the global/another source value.
     """
-    if not source_id or not rows:
+    if not rows:
+        return rows
+    if not source_id:
+        for row in rows:
+            row["evidence_source"] = "global"
+            row["evidence_rev"] = evidence_rev(row, None)
         return rows
     hashes = [str(r.get("infohash") or "") for r in rows if r.get("infohash")]
     if not hashes:
         return rows
     with db.session() as conn:
-        kind_row = conn.execute("SELECT kind FROM sources WHERE id=?", (int(source_id),)).fetchone()
+        kind_row = conn.execute("SELECT kind, enabled FROM sources WHERE id=?", (int(source_id),)).fetchone()
         kind = str(kind_row["kind"] or "") if kind_row else ""
+        source_enabled = bool(kind_row and int(kind_row["enabled"] or 0))
         ev: dict[str, dict[str, Any]] = {}
         for start in range(0, len(hashes), 400):
             chunk = hashes[start:start + 400]
             marks = ",".join("?" for _ in chunk)
             for row in conn.execute(
                 f"""SELECT infohash, first_at, posted_at, title, url, time_kind, time_precision,
-                           time_source, size_bytes, magnet, version_tags, work_title
+                           time_source, size_bytes, magnet, version_tags, work_title, size_conflict
                     FROM source_items WHERE source_id=? AND infohash IN ({marks})""",
                 tuple([int(source_id)] + chunk),
             ).fetchall():
                 ev[str(row["infohash"])] = dict(row)
     for row in rows:
         item = ev.get(str(row.get("infohash") or ""))
+        row["source_id"] = int(source_id)
+        row["source_enabled"] = source_enabled
         if not item:
+            # No relation/evidence for this source: expose nothing from other sources.
+            row["evidence_source"] = "missing"
+            row["evidence_rev"] = ""
+            row["source_kind"] = kind or None
+            row["title"] = ""
+            row["work_title"] = ""
+            row["version_tags"] = ""
+            row["magnet"] = ""
+            row["view_url"] = ""
+            row["size_bytes"] = 0
+            row["size_conflict"] = 0
+            row["torrent_posted_at"] = None
+            row["source_published_at"] = None
+            row["time_kind"] = "unknown"
+            row["time_precision"] = "unknown"
+            row["time_source"] = "unknown"
             continue
+        row["evidence_source"] = "source"
         row["source_kind"] = kind or row.get("source_kind")
-        if int(item.get("size_bytes") or 0) > 0:
-            row["size_bytes"] = int(item["size_bytes"])
-        for field in ("title", "magnet", "version_tags", "work_title"):
-            if item.get(field):
-                row[field] = item[field]
-        if item.get("url"):
-            row["view_url"] = item["url"]
+        row["size_bytes"] = int(item.get("size_bytes") or 0)
+        row["size_conflict"] = int(item.get("size_conflict") or 0)
+        row["title"] = item.get("title") or ""
+        row["work_title"] = item.get("work_title") or ""
+        row["version_tags"] = item.get("version_tags") or ""
+        row["magnet"] = item.get("magnet") or ""
+        row["view_url"] = item.get("url") or ""
         # The source's own relation time wins; untrusted/unknown stays unknown.
         if item.get("time_kind") == "source_published" and int(item.get("posted_at") or 0) > 0:
             row["torrent_posted_at"] = int(item["posted_at"])
@@ -623,6 +699,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["time_source"] = item.get("time_source") or "unknown"
         if item.get("first_at"):
             row["source_first_seen"] = int(item["first_at"])
+        row["evidence_rev"] = evidence_rev(row, int(source_id))
     return rows
 
 
@@ -654,7 +731,9 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
                 f"""SELECT t.*, (
                            SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
                            WHERE si.infohash=t.infohash{kind_sql} LIMIT 1
-                       ) AS source_kind
+                       ) AS source_kind,
+                       EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
+                                 AND sc.size_conflict=1) AS size_conflict
                     FROM torrents t WHERE t.code_key IN ({marks}){src_filter}
                     ORDER BY t.code_key, t.size_bytes DESC""",
                 tuple(params),
@@ -677,6 +756,8 @@ def versions(code_key: str, source_id: int | None = None) -> list[dict[str, Any]
                        SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
                        WHERE si.infohash=t.infohash AND s.kind='javdb' LIMIT 1
                    ) AS source_kind,
+                   EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
+                             AND sc.size_conflict=1) AS size_conflict,
                    EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=t.infohash
                                    AND d.status IN {_STATUS_SQL}) AS downloaded,
                        (SELECT d.status FROM download_log d

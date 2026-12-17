@@ -83,6 +83,7 @@ def test_javdb_parses_every_row_with_own_time_and_keeps_out_of_range(monkeypatch
     assert stats["unknown_time"] == 2
     assert stats["invalid_hash"] == 1
     assert stats["details_success"] == 1
+    sites.javdb_commit_success(sid, stats.get("_detail_success") or [])
 
     # Second run inside TTL: known work is skipped by cooldown, no detail request.
     stats2: dict = {}

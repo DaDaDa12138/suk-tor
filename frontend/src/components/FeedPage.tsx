@@ -110,7 +110,7 @@ export function FeedPage({
   const {
     query, setQuery, debounced, sort, minSeeders, minSize, coverOnly,
     showDownloaded, allVersions, minYear, hideViewed, cols, days, sourceId, setSourceId,
-    catFilter, setCatFilter, cat, setCat, tag, setTag, lang, feedFilters, applyFilterPatch,
+    catFilter, setCatFilter, cat, setCat, tag, setTag, lang, feedFilters, applyFilterPatch, pref,
   } = feedApi;
 
   const [sources, setSources] = useState<Source[]>([]);
@@ -190,7 +190,7 @@ export function FeedPage({
     [pageSize, debounced, feedFilters, isJavdb],
   );
 
-  const filterSig = `${debounced}|${sort}|${minSeeders}|${minSize}|${days}|${coverOnly}|${showDownloaded}|${hideViewed}|${sourceId}|${cat}|${catFilter}|${tag}|${allVersions}|${minYear}`;
+  const filterSig = `${debounced}|${sort}|${minSeeders}|${minSize}|${days}|${coverOnly}|${showDownloaded}|${hideViewed}|${sourceId}|${cat}|${catFilter}|${tag}|${allVersions}|${minYear}|${pref}`;
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
     loading, loadingMore, moreError,
@@ -487,6 +487,7 @@ export function FeedPage({
                   lang={lang}
                   siteView={isJavdb}
                   priority={index === 0 && i < 8}
+                  allVersions={allVersions}
                 />
               ))}
             </div>
@@ -499,6 +500,7 @@ export function FeedPage({
               <button className="ghost-btn" onClick={() => applyFilterPatch({
                 sort: "date", seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
                 cover: false, src: 0, cat: "", tag: "", allVer: false, showDl: true, viewed: false,
+                pref: "preferred",
               })}>
                 清空筛选
               </button>

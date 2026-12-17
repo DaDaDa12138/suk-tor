@@ -504,9 +504,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             stats["items_returned"] = len(items)
             if kind == "javdb":
                 stats["detail_state_committed"] = sites.javdb_commit_success(source.get("id"), success_entries)
-        if kind == "javdb":
+        if kind == "javdb" and not stats.get("stopped_early"):
             # Metadata backfill is a separate network pass and is counted in http_requests;
             # never hold a SQLite write transaction open across await.
+            # A rate-limit/auth stop must not be followed by more same-site requests.
             try:
                 await sites.backfill_meta(12, stats_out=stats)
             except Exception as exc:  # noqa: BLE001
@@ -551,12 +552,14 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         if partial_error:
             repo.save_feed_state(url, error=partial_error, count=len(items))
             sources.mark_run(source.get("id"), count=len(items), error=partial_error, stats=stats)
+            sources.record_round(source.get("id"), False, stats)
             logger.warning("feed %s partial failure: %s", name, partial_error)
             return {"source": name, "ok": False, "error": partial_error,
                     "items": len(items), "new": len(new_hashes), "skipped": skipped,
                     "hashes": new_hashes, "stats": stats}
         repo.save_feed_state(url, error=None, count=len(items))
         sources.mark_run(source.get("id"), count=len(items), new=len(new_hashes), stats=stats)
+        sources.record_round(source.get("id"), True, stats)
         logger.info("feed %s: %d items, %d new, %d skipped, %d oversize", name,
                     len(items), len(new_hashes), skipped, oversize)
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
@@ -577,8 +580,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         safe_detail = sanitize_error(detail)
         logger.warning("feed %s failed: %s", name, safe_detail)
         repo.save_feed_state(url, error=safe_detail, count=0)
-        sources.mark_run(source.get("id"), count=0, error=safe_detail)
-        return {"source": name, "ok": False, "error": safe_detail, "items": 0, "new": 0, "hashes": []}
+        sources.mark_run(source.get("id"), count=0, error=safe_detail, stats=stats)
+        sources.record_round(source.get("id"), False, stats)
+        return {"source": name, "ok": False, "error": safe_detail, "items": 0, "new": 0,
+                "hashes": [], "stats": stats}
     finally:
         RUNNING_SOURCE_ID = None
         RUNNING_SOURCE_NAME = None
@@ -601,7 +606,17 @@ async def refresh_all() -> dict[str, Any]:
             url = str(settings_store.get("feed.url") or config.DEFAULT_RSS)
             active = [{"name": "Real Life - Videos", "url": url, "id": None}]
         results = []
+        stopped_sites: set[str] = set()
         for source in active:
+            source_kind = source.get("kind") or "nyaa"
+            if source_kind in stopped_sites:
+                results.append({
+                    "ok": False, "name": source.get("name") or source_kind,
+                    "source_id": source.get("id"), "items": 0, "new": 0, "hashes": [],
+                    "skipped": "stopped_after_rate_limit",
+                    "error": "同站上一源被限流或要求重新登录，本轮不再请求该站",
+                })
+                continue
             # 番号站按自己的节奏刷新（默认 3 小时）：JavDB 翻页 + 详情很重，
             # 跟着 10 分钟的 RSS 轮询跑等于持续高频抓取，容易被风控。
             if (source.get("kind") or "nyaa") == "javdb":
@@ -620,7 +635,10 @@ async def refresh_all() -> dict[str, Any]:
                         }
                     )
                     continue
-            results.append(await refresh_source(source))
+            result = await refresh_source(source)
+            results.append(result)
+            if int((result.get("stats") or {}).get("stopped_early") or 0) > 0:
+                stopped_sites.add(source_kind)
         backfills = []
         for source in active:
             if (source.get("kind") or "nyaa") != "nyaa":

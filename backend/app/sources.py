@@ -122,6 +122,49 @@ def delete_source(source_id: int) -> None:
             raise HTTPException(status_code=404, detail="source not found")
 
 
+_STAT_KEYS = {
+    "lists_scanned", "works_scanned", "details_planned", "details_success",
+    "details_failed", "details_empty", "magnets_parsed", "out_of_range",
+    "unknown_size", "unknown_time", "skipped_cooldown", "skipped_budget",
+    "known_rechecks", "known_recheck_success", "known_recheck_failed",
+    "invalid_hash", "versions_new", "versions_updated", "items_returned",
+    "versions_unchanged", "works_unique", "http_requests", "detail_requests",
+    "detail_cache_hits", "signal_changed", "anchors_total", "anchors_invalid",
+    "anchors_duplicate", "anchors_truncated", "anchors_submitted", "stopped_early",
+    "backfill_requests", "backfill_stopped", "detail_state_committed", "partial_error",
+    "details_attempted", "details_committed", "works_new", "works_signal_changed",
+    "works_due", "pending_total", "pending_oldest_at",
+}
+
+
+def _safe_stats(stats: dict[str, Any] | None) -> str | None:
+    if not stats:
+        return None
+    # Only whitelisted numeric counters, never raw URLs/magnets/headers.
+    return json.dumps(
+        {k: int(v) for k, v in stats.items() if k in _STAT_KEYS and isinstance(v, (int, float))},
+        ensure_ascii=False, sort_keys=True,
+    )
+
+
+def record_round(source_id: int | None, ok: bool, stats: dict[str, Any] | None = None) -> None:
+    if source_id is None:
+        return
+    try:
+        with db.session() as conn:
+            conn.execute(
+                "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
+                (int(source_id), int(time.time()), 1 if ok else 0, _safe_stats(stats) or "{}"),
+            )
+            conn.execute(
+                """DELETE FROM source_rounds WHERE source_id=? AND id NOT IN (
+                       SELECT id FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 50)""",
+                (int(source_id), int(source_id)),
+            )
+    except Exception:  # noqa: BLE001 - coverage history must not fail a scrape
+        pass
+
+
 def mark_run(
     source_id: int | None,
     count: int = 0,
@@ -138,24 +181,7 @@ def mark_run(
         return
     now = int(time.time())
     with db.session() as conn:
-        safe_stats = None
-        if stats:
-            # Only whitelisted numeric counters, never raw URLs/magnets/headers.
-            allowed = {
-                "lists_scanned", "works_scanned", "details_planned", "details_success",
-                "details_failed", "details_empty", "magnets_parsed", "out_of_range",
-                "unknown_size", "unknown_time", "skipped_cooldown", "skipped_budget",
-                "known_rechecks", "known_recheck_success", "known_recheck_failed",
-                "invalid_hash", "versions_new", "versions_updated", "items_returned",
-                "versions_unchanged", "works_unique", "http_requests", "detail_requests",
-                "detail_cache_hits", "signal_changed", "anchors_total", "anchors_invalid",
-                "anchors_duplicate", "anchors_truncated", "anchors_submitted", "stopped_early",
-                "backfill_requests", "backfill_stopped", "detail_state_committed", "partial_error",
-            }
-            safe_stats = json.dumps(
-                {k: int(v) for k, v in stats.items() if k in allowed and isinstance(v, (int, float))},
-                ensure_ascii=False, sort_keys=True,
-            )
+        safe_stats = _safe_stats(stats)
         if error:
             from .redact import sanitize_error
 

@@ -10,7 +10,7 @@ import json
 import time
 from typing import Any
 
-from . import feed, redact, sites, sources
+from . import db, feed, redact, sites, sources
 
 STATUS_LABELS = {
     "disabled": "已禁用",
@@ -71,6 +71,56 @@ def _status_for(
     return "ok"
 
 
+def _safe_stats(raw: Any) -> dict[str, int]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            raw = {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: int(v) for k, v in raw.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and k in sources._STAT_KEYS
+    }
+
+
+def _coverage(stats: dict[str, int]) -> dict[str, Any]:
+    scanned = int(stats.get("works_scanned") or stats.get("works_unique") or 0)
+    attempted = int(stats.get("details_attempted") or stats.get("detail_requests") or 0)
+    persisted = int(stats.get("details_committed") or stats.get("detail_state_committed") or 0)
+    deferred = int(stats.get("pending_total") or 0)
+    pct = round(min(100.0, persisted * 100.0 / scanned), 1) if scanned > 0 else None
+    return {
+        "scanned": scanned,
+        "attempted": attempted,
+        "persisted": persisted,
+        "deferred": deferred,
+        "coverage_pct": pct,
+        "pending_oldest_at": stats.get("pending_oldest_at") or None,
+        "out_of_range": int(stats.get("out_of_range") or 0),
+        "unknown_size": int(stats.get("unknown_size") or 0),
+        "unknown_time": int(stats.get("unknown_time") or 0),
+        "versions_new": int(stats.get("versions_new") or 0),
+        "versions_updated": int(stats.get("versions_updated") or 0),
+    }
+
+
+def _recent_rounds(source_id: int, limit: int = 5) -> list[dict[str, Any]]:
+    try:
+        with db.session() as conn:
+            rows = conn.execute(
+                "SELECT at, ok, stats FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT ?",
+                (source_id, limit),
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - history is optional for the health panel
+        return []
+    return [
+        {"at": int(row["at"]), "ok": bool(row["ok"]), "stats": _safe_stats(row["stats"])}
+        for row in rows
+    ]
+
+
 def snapshot(now: float | None = None) -> dict[str, Any]:
     now = time.time() if now is None else now
     worker = feed.status()
@@ -88,15 +138,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         last_ok = int(source["last_ok"]) if source.get("last_ok") else None
         last_new = int(source["last_new"]) if source.get("last_new") is not None else None
         last_count = int(source["last_count"]) if source.get("last_count") is not None else None
-        raw_stats = source.get("last_stats")
-        try:
-            parsed_stats = json.loads(raw_stats) if raw_stats else {}
-        except (TypeError, ValueError):
-            parsed_stats = {}
-        safe_stats = {
-            k: int(v) for k, v in (parsed_stats or {}).items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        }
+        safe_stats = _safe_stats(source.get("last_stats"))
+        coverage = _coverage(safe_stats)
         raw_error = source.get("last_error")
         safe_error = redact.sanitize_error(raw_error) if raw_error else None
         running = running_id is not None and int(running_id) == sid
@@ -144,10 +187,27 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "retry_reason": block.get("reason") or None,
                 "retry_after": int(block.get("retry_after") or 0),
                 "last_stats": safe_stats,
+                "coverage": coverage,
+                "rounds": _recent_rounds(sid),
             }
         )
         counts[status] += 1
 
+    cov_items = [item["coverage"] for item in items]
+    pending_total = sum(int(c.get("deferred") or 0) for c in cov_items)
+    oldest = [int(c["pending_oldest_at"]) for c in cov_items if c.get("pending_oldest_at")]
+    coverage_summary = {
+        "scanned": sum(int(c.get("scanned") or 0) for c in cov_items),
+        "attempted": sum(int(c.get("attempted") or 0) for c in cov_items),
+        "persisted": sum(int(c.get("persisted") or 0) for c in cov_items),
+        "deferred": pending_total,
+        "pending_oldest_at": min(oldest) if oldest else None,
+        "coverage_pct": (
+            round(min(100.0, sum(int(c.get("persisted") or 0) for c in cov_items) * 100.0
+                      / max(1, sum(int(c.get("scanned") or 0) for c in cov_items))), 1)
+            if sum(int(c.get("scanned") or 0) for c in cov_items) else None
+        ),
+    }
     summary = {
         "total": len(items),
         "enabled": sum(1 for item in items if item["enabled"]),
@@ -159,6 +219,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "generated_at": int(now),
         "items": items,
         "summary": summary,
+        "coverage": coverage_summary,
         "worker": {
             "alive": bool(worker.get("alive")),
             "tick_age": worker.get("tick_age"),

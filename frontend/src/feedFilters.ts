@@ -86,6 +86,13 @@ export function activeFilters(
   if (state.allVer) {
     out.push({ key: "allVer", label: "所有版本", patch: { allVer: false } });
   }
+  if (state.pref !== "preferred") {
+    out.push({
+      key: "pref",
+      label: state.pref === "all" ? "全部种子（含未入选）" : "只看未入选",
+      patch: { pref: "preferred" },
+    });
+  }
   // showDl / viewed 是「反向开关」：默认展示、默认不隐藏，关闭/开启才算筛选
   if (!state.showDl) {
     out.push({ key: "showDl", label: "隐藏已下载", patch: { showDl: true } });

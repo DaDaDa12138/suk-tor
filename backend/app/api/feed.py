@@ -20,7 +20,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
     cover_ok = row.get("cover_status") == "ok"
     site_kind = row.get("site_kind")
     site_url = row.get("site_url")
-    view_url = site_url or row["view_url"]
+    view_url = row.get("view_url") or site_url or ""
     if site_kind == "javdb" and not site_url:
         # 老数据没存本源详情页：至少不要把人带回 nyaa。
         # 有些标题解析不出番号（MURIKURI 这类），退到标题首词搜索。
@@ -57,7 +57,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "group_time_hash": row.get("_g_hash"),
         "group_time_kind": row.get("_g_kind"),
         "group_time_precision": row.get("_g_prec"),
-        "title": row.get("site_title") or row["title"],
+        "title": row.get("title") or row.get("site_title") or "",
         "title_zh": row.get("title_zh"),
         "title_zh_status": row.get("title_zh_status") or "pending",
         "view_url": view_url,
@@ -133,6 +133,11 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "cover_w": row.get("cover_w"),
         "cover_h": row.get("cover_h"),
         "source_id": row.get("source_id"),
+        "evidence_source": row.get("evidence_source"),
+        "evidence_rev": row.get("evidence_rev") or "",
+        "size_conflict": bool(row.get("size_conflict")),
+        "version_tags": row.get("version_tags") or "",
+        "work_title": row.get("work_title") or "",
     }
 
 
@@ -187,6 +192,7 @@ async def get_feed(
     min_year: int = Query(0, ge=0, le=2100),
     cursor: str = "",
     hide_before: int = Query(0, ge=0),
+    preferred: str = "",
 ) -> Response:
     def _work() -> Response:
         # 番号站的源按「站点视图」（site_codes）筛：番号先被别的源收录，也要能在这里看到，
@@ -219,6 +225,7 @@ async def get_feed(
                 max_rating=max_rating,
                 unrated=unrated,
                 lang=lang if lang in ("zh", "src") else "",
+                preferred=preferred if preferred in ("preferred", "excluded") else "",
             )
         except repo_list.CursorInvalid as exc:
             return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
@@ -230,19 +237,45 @@ async def get_feed(
             next_cursor = last.get("_cursor") or ""
         from .. import selector
 
+        if source_id:
+            rows = repo.apply_source_evidence(rows, source_id)
         code_keys = [r["code_key"] for r in rows if r.get("code_key")]
         versions_by_code = repo.versions_for_codes(code_keys, source_id=source_id or None) if code_keys else {}
         items = []
+        pref_view = preferred if preferred in ("preferred", "excluded") else ""
         for r in rows:
             data = serialize(r)
             versions = versions_by_code.get(r.get("code_key")) if r.get("code_key") else None
-            if versions:
-                best = selector.static_best(versions)
-                data["recommended_version"] = best
-                data["version_count"] = len(versions)
+            data["version_count"] = len(versions) if versions else 1
+            if all_versions:
+                # 全版本模式展示的是当前 hash 自身属性：绝不把同番号另一 hash
+                # 的推荐大小/做种/质量混进这张卡。
+                data["recommended_version"] = None
+                data["scoped_version_count"] = 0
+                data["quality_label"] = selector.quality_of(r).get("label")
+            elif versions:
+                scoped = selector.scope_versions(
+                    versions,
+                    preferred=pref_view,
+                    min_size=min_size,
+                    max_size=max_size,
+                    min_seeders=min_seeders,
+                    category=category,
+                    scope=scope,
+                    tag=tag.strip()[:40],
+                    maker=maker.strip()[:80],
+                    query=q.strip(),
+                    filter_id=filter if filter in ("0", "1", "2") else "",
+                    days=days,
+                    lang=lang if lang in ("zh", "src") else "",
+                    sort=sort,
+                    source_id=source_id or None,
+                )
+                data["recommended_version"] = selector.static_best(scoped) if scoped else None
+                data["scoped_version_count"] = len(scoped)
             else:
                 data["recommended_version"] = None
-                data["version_count"] = 1
+                data["scoped_version_count"] = 0
             items.append(data)
         payload = {
             "items": items,

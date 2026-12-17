@@ -33,6 +33,8 @@ export type FeedState = {
   minYear: number;
   /** 只看 JavDB 评分不低于这个值的番号；0 = 不限。-1 = 只看还没评分的 */
   minRating: number;
+  /** 优选视图：preferred = 1–10 GiB 硬规则内；all = 全部；excluded = 未入选 */
+  pref: "preferred" | "all" | "excluded";
 };
 
 export const FEED_DEFAULTS: FeedState = {
@@ -57,6 +59,7 @@ export const FEED_DEFAULTS: FeedState = {
   allVer: false,
   minYear: 0,
   minRating: 0,
+  pref: "preferred",
 };
 
 const STORAGE_KEY = ["suk", "feed", "filters", "v3"].join(".");
@@ -113,6 +116,9 @@ export function readFeedState(): FeedState {
       ? Number(params.get("cols") ?? stored.cols)
       : 0,
     lang: params.get("lang") === "src" || stored.lang === "src" ? "src" : "zh",
+    pref: params.has("pref")
+      ? (params.get("pref") === "all" ? "all" : params.get("pref") === "excluded" ? "excluded" : "preferred")
+      : (stored.pref === "all" ? "all" : stored.pref === "excluded" ? "excluded" : "preferred"),
   };
 }
 
@@ -125,7 +131,7 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
 
   const params = new URLSearchParams(window.location.search);
   // 清掉旧参数再按需写回，避免 URL 里残留默认值
-  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "hideviewed", "cols", "lang", "allver", "year", "minr"]) params.delete(key);
+  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "hideviewed", "cols", "lang", "allver", "year", "minr", "pref"]) params.delete(key);
   if (state.q.trim()) params.set("q", state.q.trim());
   if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
   if (state.seeders > 0) params.set("seeders", String(state.seeders));
@@ -143,6 +149,8 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
   if (state.viewed) params.set("hideviewed", "1");
   if (state.cols) params.set("cols", String(state.cols));
   if (state.lang === "src") params.set("lang", "src");
+  if (state.pref === "all") params.set("pref", "all");
+  else if (state.pref === "excluded") params.set("pref", "excluded");
   // 保持 tab 等其他参数不动
   const query = params.toString();
   const url = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
@@ -171,6 +179,8 @@ export function feedShareUrl(state: FeedState): string {
   if (state.viewed) params.set("hideviewed", "1");
   if (state.cols) params.set("cols", String(state.cols));
   if (state.lang === "src") params.set("lang", "src");
+  if (state.pref === "all") params.set("pref", "all");
+  else if (state.pref === "excluded") params.set("pref", "excluded");
   const query = params.toString();
   return `${window.location.origin}${window.location.pathname}${query ? `?${query}` : ""}`;
 }

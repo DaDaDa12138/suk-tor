@@ -182,14 +182,16 @@ def _stale_claims(at: int) -> list[dict[str, Any]]:
 
 def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = None,
             checked: bool = False, seeders_known: bool = False,
-            auth_kind: str = "direct_enqueue", auth_savepath: str | None = None,
-            auth_category: str | None = None) -> None:
-    """Insert/refresh a waiting record with explicit authorization evidence.
+            auth_kind: str = "", auth_savepath: str | None = None,
+            auth_category: str | None = None,
+            auth_source_id: int | None = None,
+            evidence_rev: str | None = None) -> None:
+    """Insert/refresh a waiting record.
 
-    Only register_wait() and explicit retry requeue call this with auth_kind
-    'explicit_wait'/'explicit_requeue'; the immediate-send API never calls it.
-    Direct test fixtures use the default evidence label so a later restart does
-    not demote them as legacy rows.
+    Runtime auto-send authorization exists ONLY when explicitly granted by
+    register_wait()/requeue with auth_kind 'explicit_wait'/'explicit_requeue'
+    plus a source relation and evidence revision. The default (test fixtures,
+    direct enqueue) writes an un-authorized legacy_review row and never sends.
     """
     infohash = str(row.get("infohash") or "").lower()
     if not infohash:
@@ -197,6 +199,27 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
     at = _now(now)
     last_check = at if checked else None
     known = 1 if checked and seeders_known else 0
+    authorized = (
+        auth_kind in ("explicit_wait", "explicit_requeue")
+        and auth_source_id is not None and bool(evidence_rev)
+    )
+    policy_state = "authorized" if authorized else "legacy_review"
+    policy_reason = None if authorized else "尚未明确授权；请选择来源版本后重新登记"
+    auth_hash = infohash if authorized else None
+    auth_at = at if authorized else None
+    auth_policy_version = AUTH_POLICY_VERSION if authorized else None
+    auth_source_id = int(auth_source_id) if authorized else None
+    evidence_rev = evidence_rev if authorized else None
+    auth_savepath = auth_savepath if authorized else None
+    auth_category = auth_category if authorized else None
+    if authorized and (auth_savepath is None or auth_category is None):
+        # Capture the destination at explicit authorization; later settings changes
+        # invalidate the grant instead of silently redirecting the send.
+        dest = settings_store.get_all()
+        if auth_savepath is None:
+            auth_savepath = str(dest.get("qbit.savepath") or "")
+        if auth_category is None:
+            auth_category = str(dest.get("qbit.category") or "")
     with db.session() as conn:
         conn.execute(
             """INSERT INTO deferred_downloads(
@@ -205,9 +228,10 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    first_at, last_at, next_at, sent_at, error,
                    last_check_at, seeders_known, claim_at, claim_owner, priority,
                    policy_state, policy_reason,
-                   auth_kind, auth_at, auth_hash, auth_policy_version, auth_savepath, auth_category)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0,'authorized',NULL,
-                      ?,?,?,?,?,?)
+                   auth_kind, auth_at, auth_hash, auth_policy_version, auth_savepath, auth_category,
+                   auth_source_id, evidence_rev)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0,?,?,
+                      ?,?,?,?,?,?,?,?)
                ON CONFLICT(infohash) DO UPDATE SET
                    code_key=excluded.code_key,
                    code=excluded.code,
@@ -230,14 +254,16 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    claim_at=0,
                    claim_owner=NULL,
                    priority=0,
-                   policy_state='authorized',
-                   policy_reason=NULL,
+                   policy_state=excluded.policy_state,
+                   policy_reason=excluded.policy_reason,
                    auth_kind=excluded.auth_kind,
                    auth_at=excluded.auth_at,
                    auth_hash=excluded.auth_hash,
                    auth_policy_version=excluded.auth_policy_version,
                    auth_savepath=excluded.auth_savepath,
-                   auth_category=excluded.auth_category
+                   auth_category=excluded.auth_category,
+                   auth_source_id=excluded.auth_source_id,
+                   evidence_rev=excluded.evidence_rev
                  WHERE deferred_downloads.status <> 'sent'""",
             (
                 infohash,
@@ -256,12 +282,16 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                 _safe_error(error) if error else None,
                 last_check,
                 known,
-                auth_kind,
-                at,
-                infohash,
-                AUTH_POLICY_VERSION,
+                policy_state,
+                policy_reason,
+                auth_kind if authorized else None,
+                auth_at,
+                auth_hash,
+                auth_policy_version,
                 auth_savepath,
                 auth_category,
+                auth_source_id,
+                evidence_rev,
             ),
         )
 
@@ -272,6 +302,7 @@ def due(limit: int = BATCH, *, now: int | float | None = None) -> list[dict[str,
         rows = conn.execute(
             """SELECT * FROM deferred_downloads
                WHERE status='waiting' AND policy_state='authorized' AND next_at<=?
+                 AND auth_source_id IS NOT NULL AND COALESCE(evidence_rev,'') <> ''
                ORDER BY priority DESC, next_at, attempts, first_at, infohash
                LIMIT ?""",
             (at, max(1, min(limit, 200))),
@@ -348,9 +379,12 @@ def _claim(infohash: str, at: int) -> bool:
         return cur.rowcount > 0
 
 
-async def register_wait(row: dict[str, Any]) -> dict[str, Any]:
-    """Explicit user choice: wait for this exact hash. New records are authorized;
-    existing waiting records keep first_at/attempts/validity and are only nudged.
+async def register_wait(row: dict[str, Any], source_id: int | None = None,
+                       evidence_rev: str | None = None) -> dict[str, Any]:
+    """Explicit user choice: wait for this exact hash from the selected source.
+
+    Authorization is bound to source_id + evidence_rev + policy version + destination;
+    an old waiting row is re-authorized only against the current evidence.
     Terminal records are explicitly re-registered; sent records never revive."""
     infohash = str(row.get("infohash") or "").lower()
     if not _enabled():
@@ -366,12 +400,26 @@ async def register_wait(row: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "http": 409, "code": "already_sent",
                     "error": "已送入 qB，不能重复登记，避免重复提交",
                     "item": public_item(current, now=at)}
-        fresh_row = repo.get(infohash)
         settings_now = settings_store.get_all()
         dest_savepath = str(settings_now.get("qbit.savepath") or "")
         dest_category = str(settings_now.get("qbit.category") or "")
-        ok, reason = _policy_authorize(row)
-        if not ok:
+        resolved = selector.resolve_candidate(infohash, source_id, evidence_rev, {}, now=at)
+        if not resolved.get("ok"):
+            reason = str(resolved.get("error") or "来源证据不可用")
+            if current and str(current.get("status") or "") == "waiting":
+                with db.session() as conn:
+                    conn.execute(
+                        "UPDATE deferred_downloads SET policy_state='blocked', policy_reason=? WHERE infohash=?",
+                        (reason, infohash),
+                    )
+            return {"ok": False, "http": int(resolved.get("http") or 409),
+                    "code": str(resolved.get("error_code") or "policy_blocked"), "error": reason}
+        fresh_row = resolved["row"]
+        evaluated = resolved["evaluated"]
+        auth_source = int(resolved["source_id"])
+        rev = str(resolved["evidence_rev"])
+        if not evaluated.get("eligible"):
+            reason = "不符合当前策略：" + selector.reason_text(evaluated)
             if current and str(current.get("status") or "") == "waiting":
                 with db.session() as conn:
                     conn.execute(
@@ -390,9 +438,11 @@ async def register_wait(row: dict[str, Any]) -> dict[str, Any]:
                           SET policy_state='authorized', policy_reason=NULL,
                               next_at=?, priority=1, claim_at=0, claim_owner=NULL,
                               auth_kind='explicit_wait', auth_at=?, auth_hash=?,
-                              auth_policy_version=?, auth_savepath=?, auth_category=?
+                              auth_policy_version=?, auth_savepath=?, auth_category=?,
+                              auth_source_id=?, evidence_rev=?
                         WHERE infohash=? AND status='waiting'""",
-                    (at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category, infohash),
+                    (at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category,
+                     auth_source, rev, infohash),
                 )
             _wake()
             fresh = _get_row(infohash) or current
@@ -401,7 +451,8 @@ async def register_wait(row: dict[str, Any]) -> dict[str, Any]:
         # New or terminal (cancelled/expired): explicit registration is a fresh start.
         enqueue(fresh_row or row, error="用户明确选择等待此版本", now=at, checked=False,
                 seeders_known=False, auth_kind="explicit_wait",
-                auth_savepath=dest_savepath, auth_category=dest_category)
+                auth_savepath=dest_savepath, auth_category=dest_category,
+                auth_source_id=auth_source, evidence_rev=rev)
         _wake()
         fresh = _get_row(infohash) or row
         return {"ok": True, "http": 202, "started": True, "action": "wait",
@@ -432,29 +483,47 @@ async def cancel(infohash: str) -> dict[str, Any]:
         return {"ok": True, "http": 200, "item": public_item(_get_row(infohash) or row, now=at)}
 
 
-def _policy_authorize(row: dict[str, Any]) -> tuple[bool, str]:
-    """Revalidate against the CURRENT torrent row and policy.
+def _auth_fields_valid(row: dict[str, Any]) -> bool:
+    infohash = str(row.get("infohash") or "").lower()
+    return (
+        str(row.get("auth_kind") or "") in ("explicit_wait", "explicit_requeue")
+        and str(row.get("auth_hash") or "") == infohash
+        and str(row.get("auth_policy_version") or "") == AUTH_POLICY_VERSION
+        and row.get("auth_source_id") is not None
+        and bool(row.get("evidence_rev"))
+    )
 
-    The deferred snapshot is never authoritative: size corrections, source
-    removal, sample/irrelevant classification or policy changes must all block
-    a send until the user explicitly registers again.
+
+def _policy_authorize(row: dict[str, Any], *, source_id: int | None = None,
+                      evidence_rev: str | None = None,
+                      stats: dict[str, dict[str, int]] | None = None,
+                      now: int | None = None) -> tuple[bool, str, dict[str, Any] | None]:
+    """Revalidate the exact source relation + evidence revision + policy.
+
+    The deferred snapshot is never authoritative. Without a recorded source and
+    evidence revision (old explicit rows included), nothing auto-sends.
     """
     infohash = str(row.get("infohash") or "").lower()
-    if len(infohash) != 40 or any(c not in "0123456789abcdef" for c in infohash):
-        return False, "不符合新策略：infohash 无效，保留记录但不发送"
+    sid = source_id if source_id is not None else row.get("auth_source_id")
+    rev = evidence_rev if evidence_rev is not None else row.get("evidence_rev")
+    if sid is None or not rev:
+        return False, "缺少来源或证据版本，请重新选择来源版本并登记", None
     try:
-        fresh = repo.get(infohash)
+        result = selector.resolve_candidate(
+            infohash, int(sid), str(rev), stats or {}, now=now
+        )
     except Exception:  # noqa: BLE001 - fail closed
-        return False, "暂时无法读取最新种子信息，保留记录但不发送"
-    if not fresh:
-        return False, "不符合新策略：当前来源记录已不存在，保留记录但不发送"
-    evaluated = selector.evaluate([fresh], {})[0]
+        return False, "暂时无法读取最新种子信息，保留记录但不发送", None
+    if not result.get("ok"):
+        return False, "不符合当前策略：" + str(result.get("error") or "来源证据不可用"), None
+    evaluated = result["evaluated"]
     if not evaluated.get("eligible"):
-        return False, "不符合新策略：" + selector.reason_text(evaluated) + "，保留记录但不发送"
-    return True, ""
+        return False, "不符合当前策略：" + selector.reason_text(evaluated), None
+    return True, "", result
 
 
-async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
+async def retry(infohash: str, action: str = "retry", source_id: int | None = None,
+                evidence_rev: str | None = None) -> dict[str, Any]:
     """安排立即复检（不重置节奏）或对已终止记录明确重新登记。"""
     infohash = infohash.lower()
     action = (action or "retry").strip().lower()
@@ -488,17 +557,22 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                         "error": "记录仍在等待复检，不需要重新登记；可直接安排复检",
                         "item": public_item(row, now=at)}
             if action == "requeue" and policy_state != "authorized":
-                ok, reason = _policy_authorize(row)
+                ok, reason, resolved = _policy_authorize(row, source_id=source_id,
+                                                          evidence_rev=evidence_rev, now=at)
+                auth_source = int(resolved["source_id"]) if ok and resolved else None
+                rev = str(resolved["evidence_rev"]) if ok and resolved else None
                 with db.session() as conn:
                     conn.execute(
                         """UPDATE deferred_downloads
                               SET policy_state=?, policy_reason=?, next_at=?, priority=1,
                                   claim_at=0, claim_owner=NULL,
                                   auth_kind='explicit_requeue', auth_at=?, auth_hash=?,
-                                  auth_policy_version=?, auth_savepath=?, auth_category=?
+                                  auth_policy_version=?, auth_savepath=?, auth_category=?,
+                                  auth_source_id=?, evidence_rev=?
                             WHERE infohash=? AND status='waiting'""",
                         ("authorized" if ok else "blocked", None if ok else reason, at,
-                         at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category, infohash),
+                         at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category,
+                         auth_source, rev, infohash),
                     )
                 if not ok:
                     return {"ok": False, "http": 409, "code": "policy_blocked",
@@ -510,6 +584,12 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                 return {"ok": False, "http": 409, "code": "requeue_required",
                         "error": "旧候补尚未明确授权，请选择重新登记并确认当前策略",
                         "item": public_item(row, now=at)}
+            if not _auth_fields_valid(row):
+                return {"ok": False, "http": 409, "code": "requeue_required",
+                        "error": "授权缺少来源或证据版本，请重新登记并确认当前策略",
+                        "item": public_item(row, now=at)}
+            # Scheduling an immediate recheck is safe without re-resolving here:
+            # the due/tick/claim/send steps revalidate the exact evidence revision.
             if _claim_is_live(row, at) and worker_alive():
                 return {"ok": False, "http": 409, "code": "checking",
                         "error": "正在复检或发送，请等待本轮结果",
@@ -526,7 +606,8 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                 return {"ok": False, "http": 409, "code": "requeue_required",
                         "error": "该记录已终止，需要明确重新登记后才能继续复检",
                         "item": public_item(row, now=at)}
-            ok, reason = _policy_authorize(row)
+            ok, reason, resolved = _policy_authorize(row, source_id=source_id,
+                                                      evidence_rev=evidence_rev, now=at)
             if not ok:
                 with db.session() as conn:
                     conn.execute(
@@ -535,6 +616,8 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                     )
                 return {"ok": False, "http": 409, "code": "policy_blocked",
                         "error": reason, "item": public_item(_get_row(infohash) or row, now=at)}
+            auth_source = int(resolved["source_id"]) if resolved else None
+            rev = str(resolved["evidence_rev"]) if resolved else None
             with db.session() as conn:
                 conn.execute(
                     """UPDATE deferred_downloads
@@ -543,9 +626,11 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                               seeders_known=0, claim_at=0, claim_owner=NULL, priority=1,
                               policy_state='authorized', policy_reason=NULL,
                               auth_kind='explicit_requeue', auth_at=?, auth_hash=?,
-                              auth_policy_version=?, auth_savepath=?, auth_category=?
+                              auth_policy_version=?, auth_savepath=?, auth_category=?,
+                              auth_source_id=?, evidence_rev=?
                         WHERE infohash=? AND status IN ('cancelled','expired')""",
-                    (at, at, at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category, infohash),
+                    (at, at, at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category,
+                     auth_source, rev, infohash),
                 )
         _wake()
         fresh = _get_row(infohash) or row
@@ -635,6 +720,10 @@ def public_item(row: dict[str, Any], *, now: int | float | None = None,
     status = str(row.get("status") or "waiting")
     policy_state = str(row.get("policy_state") or "authorized")
     policy_reason = row.get("policy_reason")
+    auth_valid = _auth_fields_valid(row)
+    if policy_state == "authorized" and not auth_valid:
+        policy_state = "legacy_review"
+        policy_reason = "授权缺少来源或证据版本，请重新选择来源版本并登记"
     error = _safe_error(row.get("error")) if row.get("error") else None
     checking = bool(status == "waiting" and alive and _claim_is_live(row, at))
     if status == "waiting" and policy_state != "authorized":
@@ -700,7 +789,9 @@ def public_item(row: dict[str, Any], *, now: int | float | None = None,
         "auth_kind": row.get("auth_kind"),
         "auth_at": row.get("auth_at"),
         "auth_policy_version": row.get("auth_policy_version"),
-        "auto_execute": bool(status == "waiting" and policy_state == "authorized" and enabled and alive),
+        "auth_source_id": row.get("auth_source_id"),
+        "evidence_rev": row.get("evidence_rev"),
+        "auto_execute": bool(status == "waiting" and policy_state == "authorized" and auth_valid and enabled and alive),
         "retry_allowed": retry_allowed and (status != "waiting" or policy_state == "authorized" or retry_action == "requeue"),
         "retry_action": retry_action,
         "retry_reason": retry_reason,
@@ -722,8 +813,12 @@ def stats() -> dict[str, Any]:
             "SELECT status, COUNT(*) AS c FROM deferred_downloads GROUP BY status"
         )}
         due_count = int(conn.execute(
-            "SELECT COUNT(*) AS c FROM deferred_downloads WHERE status='waiting' AND policy_state='authorized' AND next_at<=?",
-            (at,),
+            """SELECT COUNT(*) AS c FROM deferred_downloads
+                WHERE status='waiting' AND policy_state='authorized'
+                  AND auth_source_id IS NOT NULL AND COALESCE(evidence_rev,'')<>''
+                  AND auth_kind IN ('explicit_wait','explicit_requeue')
+                  AND auth_policy_version=? AND next_at<=?""",
+            (AUTH_POLICY_VERSION, at),
         ).fetchone()["c"])
         review_count = int(conn.execute(
             "SELECT COUNT(*) AS c FROM deferred_downloads WHERE status='waiting' AND policy_state<>'authorized'",
@@ -835,23 +930,45 @@ async def tick(client: qbit.QbitClient | None = None,
                 continue
             if str(current.get("policy_state") or "") != "authorized":
                 continue
-            try:
-                fresh = repo.get(infohash)
-            except Exception:  # noqa: BLE001 - fail closed
-                fresh = None
-            evaluated = selector.evaluate([fresh], {})[0] if fresh else None
-            if not fresh or not evaluated or not evaluated.get("eligible"):
-                reason = (selector.reason_text(evaluated) if evaluated
-                          else "当前来源记录已不存在")
+            if not _auth_fields_valid(current):
                 with db.session() as conn:
                     conn.execute(
                         """UPDATE deferred_downloads
                               SET policy_state='blocked', policy_reason=?, claim_at=0,
                                   claim_owner=NULL, priority=0
                             WHERE infohash=? AND status='waiting'""",
-                        (f"不符合当前策略：{reason}，保留记录但不发送", infohash),
+                        ("不符合当前策略：授权缺少来源或证据版本，请重新登记，保留记录但不发送", infohash),
                     )
                 continue
+            settings_check = settings_store.get_all()
+            if (str(current.get("auth_savepath") or "") != str(settings_check.get("qbit.savepath") or "")
+                    or str(current.get("auth_category") or "") != str(settings_check.get("qbit.category") or "")):
+                with db.session() as conn:
+                    conn.execute(
+                        """UPDATE deferred_downloads
+                              SET policy_state='blocked', policy_reason=?, claim_at=0,
+                                  claim_owner=NULL, priority=0
+                            WHERE infohash=? AND status='waiting'""",
+                        ("不符合当前策略：目标保存路径或分类已变更，请重新登记，保留记录但不发送", infohash),
+                    )
+                continue
+            resolved = selector.resolve_candidate(
+                infohash, current.get("auth_source_id"), current.get("evidence_rev"), {}, now=at
+            )
+            if not resolved.get("ok") or not resolved.get("evaluated", {}).get("eligible"):
+                reason = (str(resolved.get("error") or "")
+                          if not resolved.get("ok") else selector.reason_text(resolved["evaluated"]))
+                with db.session() as conn:
+                    conn.execute(
+                        """UPDATE deferred_downloads
+                              SET policy_state='blocked', policy_reason=?, claim_at=0,
+                                  claim_owner=NULL, priority=0
+                            WHERE infohash=? AND status='waiting'""",
+                        (f"不符合当前策略：{reason or '来源证据不可用'}，保留记录但不发送", infohash),
+                    )
+                continue
+            fresh = resolved["row"]
+            evaluated = resolved["evaluated"]
             if _days() and at - int(current.get("first_at") or at) > _days() * 86400:
                 mark(infohash, "expired", error=f"超过 {_days()} 天仍未活跃", now=at)
                 continue
@@ -926,27 +1043,48 @@ async def tick(client: qbit.QbitClient | None = None,
                     continue
                 if str(current.get("policy_state") or "") != "authorized":
                     continue
-                # Final unified revalidation at the exact send moment: fresh
-                # torrent row (corrected size/source/title) + current policy +
-                # fresh tracker evidence. A stale deferred snapshot never sends.
-                try:
-                    fresh_row = repo.get(infohash)
-                except Exception:  # noqa: BLE001
-                    fresh_row = None
-                if not fresh_row:
+                # Final unified revalidation at the exact send moment: same
+                # source-bound authorization, current evidence revision, current
+                # policy, current destination and fresh tracker evidence.
+                if not _auth_fields_valid(current):
                     with db.session() as conn:
                         conn.execute(
                             """UPDATE deferred_downloads
                                   SET policy_state='blocked', policy_reason=?, claim_at=0,
                                       claim_owner=NULL, priority=0
                                 WHERE infohash=? AND status='waiting'""",
-                            ("不符合当前策略：当前来源记录已不存在，保留记录但不发送", infohash),
+                            ("不符合当前策略：授权缺少来源或证据版本，请重新登记，保留记录但不发送", infohash),
+                        )
+                    continue
+                if (str(current.get("auth_savepath") or "") != str(settings.get("qbit.savepath") or "")
+                        or str(current.get("auth_category") or "") != str(settings.get("qbit.category") or "")):
+                    with db.session() as conn:
+                        conn.execute(
+                            """UPDATE deferred_downloads
+                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
+                                      claim_owner=NULL, priority=0
+                                WHERE infohash=? AND status='waiting'""",
+                            ("不符合当前策略：目标保存路径或分类已变更，请重新登记，保留记录但不发送", infohash),
                         )
                     continue
                 live_stats = {infohash: stat} if stat else {}
-                evaluated = selector.evaluate(
-                    [fresh_row], live_stats, threshold=_min_seeders(), now=at
-                )[0]
+                resolved = selector.resolve_candidate(
+                    infohash, current.get("auth_source_id"), current.get("evidence_rev"),
+                    live_stats, threshold=_min_seeders(), now=at,
+                )
+                if not resolved.get("ok"):
+                    reason = str(resolved.get("error") or "来源证据不可用")
+                    with db.session() as conn:
+                        conn.execute(
+                            """UPDATE deferred_downloads
+                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
+                                      claim_owner=NULL, priority=0
+                                WHERE infohash=? AND status='waiting'""",
+                            (f"不符合当前策略：{reason}，保留记录但不发送", infohash),
+                        )
+                    continue
+                fresh_row = resolved["row"]
+                evaluated = resolved["evaluated"]
                 if not evaluated.get("eligible"):
                     with db.session() as conn:
                         conn.execute(

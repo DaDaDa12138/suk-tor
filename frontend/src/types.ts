@@ -46,6 +46,37 @@ export type SourceHealthItem = {
   retry_reason: string | null;
   retry_after: number | null;
   last_stats?: Record<string, number> | null;
+  coverage?: SourceCoverage;
+  rounds?: SourceRound[];
+};
+
+export type SourceCoverage = {
+  scanned: number;
+  attempted: number;
+  persisted: number;
+  deferred: number;
+  coverage_pct: number | null;
+  pending_oldest_at: number | null;
+  out_of_range: number;
+  unknown_size: number;
+  unknown_time: number;
+  versions_new: number;
+  versions_updated: number;
+};
+
+export type SourceRound = {
+  at: number;
+  ok: boolean;
+  stats: Record<string, number>;
+};
+
+export type SourceCoverageSummary = {
+  scanned: number;
+  attempted: number;
+  persisted: number;
+  deferred: number;
+  pending_oldest_at: number | null;
+  coverage_pct: number | null;
 };
 
 export type SourceHealthSnapshot = {
@@ -58,6 +89,7 @@ export type SourceHealthSnapshot = {
     attention: number;
     counts: Record<string, number>;
   };
+  coverage?: SourceCoverageSummary;
   worker: {
     alive: boolean;
     tick_age: number | null;
@@ -94,10 +126,21 @@ export type RecommendedVersion = {
   quality_confidence: string;
   quality_evidence: string[];
   eligible: boolean;
+  seeders?: number;
+  leechers?: number;
+  source_id?: number | null;
+  evidence_source?: string;
+  evidence_rev?: string;
 };
 
 export type Torrent = {
   infohash: string;
+  /** 当前来源证据版本；发送/等待必须回传，后端校验防止用过期界面证据 */
+  evidence_rev?: string;
+  evidence_source?: string;
+  size_conflict?: boolean;
+  version_tags?: string;
+  work_title?: string;
   /** 后端分组键：有番号用 c:<code_key>，否则 h:<infohash> */
   group_key?: string;
   /** 分组排序使用的权威时间（无则为 null） */
@@ -112,6 +155,8 @@ export type Torrent = {
   recommended_version?: RecommendedVersion | null;
   /** 同番号版本总数 */
   version_count?: number;
+  /** 当前筛选范围内参与推荐的版本数 */
+  scoped_version_count?: number;
   title: string;
   /** 机器翻译的中文标题；null = 还没翻或不需要翻 */
   title_zh?: string | null;
@@ -192,7 +237,7 @@ export type Torrent = {
   upcoming?: boolean;
   viewed?: boolean;
   /** 选择器评估结果（静态元数据预检；live 后为最新实测） */
-  quality_label?: string;
+  quality_label?: string | null;
   quality_tier?: number;
   quality_evidence?: string[];
   quality_confidence?: string;
@@ -260,7 +305,7 @@ export type LiveVersion = {
   leechers: number;
   completed: number;
   published_at?: number | null;
-  quality_label?: string;
+  quality_label?: string | null;
   quality_tier?: number;
   quality_evidence?: string[];
   quality_confidence?: string;

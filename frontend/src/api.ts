@@ -149,6 +149,8 @@ export type FeedQuery = {
   /** 打开这一页的时间：只隐藏这之前下载过的番号，刚点的下载本次继续显示 */
   hide_before?: number;
   hide_viewed?: boolean;
+  /** preferred = 1–10 GiB 硬规则内；excluded = 未入选；缺省/空 = 全部 */
+  preferred?: string;
 };
 
 export const api = {
@@ -201,6 +203,7 @@ export const api = {
     if (query.cursor) params.set("cursor", query.cursor);
     if (query.hide_before) params.set("hide_before", String(query.hide_before));
     if (query.hide_viewed) params.set("hide_viewed", "1");
+    if (query.preferred) params.set("preferred", query.preferred);
     if (query.cover && query.cover !== "any") params.set("cover", query.cover);
     if (query.source_id) params.set("source_id", String(query.source_id));
     if (query.category) params.set("category", query.category);
@@ -389,13 +392,16 @@ export const api = {
       { method: "POST", body: JSON.stringify({ action }) },
     );
   },
-  waitDeferred(infohash: string) {
+  waitDeferred(infohash: string, opts: { source_id?: number; evidence_rev?: string } = {}) {
     return req<{ ok: boolean; started?: boolean; action?: string; item?: DeferredItem }>(
       "/api/deferred/wait",
-      { method: "POST", body: JSON.stringify({ infohash }) },
+      {
+        method: "POST",
+        body: JSON.stringify({ infohash, source_id: opts.source_id, evidence_rev: opts.evidence_rev }),
+      },
     );
   },
-  download(infohash: string) {
+  download(infohash: string, opts: { source_id?: number; evidence_rev?: string } = {}) {
     return req<{
       ok: boolean;
       name: string;
@@ -407,7 +413,7 @@ export const api = {
       possible_duplicates?: { infohash: string; title?: string; size_bytes?: number }[];
     }>("/api/downloads", {
       method: "POST",
-      body: JSON.stringify({ infohash }),
+      body: JSON.stringify({ infohash, source_id: opts.source_id, evidence_rev: opts.evidence_rev }),
     });
   },
   downloads() {

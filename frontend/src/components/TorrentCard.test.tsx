@@ -121,6 +121,45 @@ describe("TorrentCard 时间与推荐", () => {
     expect(screen.getByText(compactDateTime(1_799_500_000))).toBeTruthy();
   });
 
+  it("全部版本模式显示自身属性，不混入推荐 hash 的大小与做种", () => {
+    render(
+      <TorrentCard
+        item={torrent({
+          size_bytes: 5 * 1024 ** 3,
+          seeders: 3,
+          code_key: "ABC001",
+          code: "ABC-001",
+          recommended_version: {
+            infohash: "b".repeat(40),
+            size_bytes: 8 * 1024 ** 3,
+            quality_label: "4K",
+            quality_tier: 4,
+            quality_confidence: "high",
+            quality_evidence: ["2160p"],
+            eligible: true,
+            seeders: 99,
+          },
+          version_count: 2,
+        })}
+        blur={false}
+        busy={false}
+        allVersions
+        onOpen={() => {}}
+        onDownload={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/推荐 4K/)).toBeNull();
+    expect(screen.getByText("5.0 GB")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "查看该番号全部版本" })).toBeTruthy();
+  });
+
+  it("无番号且不能发送时禁用发送按钮并说明原因", () => {
+    renderCard(torrent({ code_key: "" }));
+    const btn = screen.getByRole("button", { name: "不可发送" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    expect(btn.title).toContain("无番号");
+  });
+
   it("候补登记按钮为立即检查", () => {
     const onDownload = vi.fn();
     render(
