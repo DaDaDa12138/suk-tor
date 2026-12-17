@@ -345,3 +345,44 @@ def test_group_time_fields_and_cursor_signature_invalidation(monkeypatch) -> Non
     cursor = rows1[-1]["_cursor"]
     with pytest.raises(repo_list.CursorInvalid):
         repo.list_torrents(page=2, limit=1, source_id=sid, sort="published", cursor=cursor)
+
+def test_mark_run_persists_new_fetch_counters_and_drops_unknown(monkeypatch) -> None:
+    from app import sources
+
+    _clear_tables()
+    sid = _source("javdb", "stats")
+    sources.mark_run(sid, count=1, new=1, stats={
+        "http_requests": 12, "detail_requests": 10, "detail_cache_hits": 2,
+        "signal_changed": 3, "anchors_total": 80, "anchors_invalid": 4,
+        "anchors_duplicate": 2, "anchors_truncated": 5, "anchors_submitted": 40,
+        "stopped_early": 0, "backfill_requests": 4, "versions_unchanged": 7,
+        "detail_state_committed": 9, "works_unique": 30,
+        "secret_url": "https://user:pass@example.test/sub?token=x", "note": "not numeric",
+    })
+    with db.session() as conn:
+        row = conn.execute("SELECT last_stats FROM sources WHERE id=?", (sid,)).fetchone()
+    import json
+    saved = json.loads(row["last_stats"])
+    assert saved["http_requests"] == 12
+    assert saved["detail_requests"] == 10
+    assert saved["detail_cache_hits"] == 2
+    assert saved["anchors_submitted"] == 40
+    assert saved["detail_state_committed"] == 9
+    assert saved["backfill_requests"] == 4
+    assert "secret_url" not in saved and "note" not in saved
+
+
+def test_feed_status_alive_while_long_source_running(monkeypatch) -> None:
+    now = time.time()
+    monkeypatch.setattr(feed, "LAST_TICK", now - 500)
+    monkeypatch.setattr(feed, "RUNNING_SOURCE_ID", 13)
+    monkeypatch.setattr(feed, "RUNNING_SINCE", now - 60)
+    st = feed.status()
+    assert st["alive"] is True
+    assert st["running_source_id"] == 13
+    # A genuinely stuck source still flips to not alive after the 900s grace.
+    monkeypatch.setattr(feed, "RUNNING_SINCE", now - 1000)
+    assert feed.status()["alive"] is False
+    monkeypatch.setattr(feed, "RUNNING_SOURCE_ID", None)
+    monkeypatch.setattr(feed, "RUNNING_SINCE", 0)
+    assert feed.status()["alive"] is False

@@ -812,7 +812,10 @@ def status() -> dict[str, Any]:
 
     now = time.time()
     return {
-        "alive": bool(LAST_TICK) and (now - LAST_TICK) < 120,
+        # 长 JavDB 抓取可能单轮超过 120s，期间 _tick 不会更新；只要有正在运行且未超时
+        # 的源，就说明循环仍然活着，避免界面误报「后台轮询已停摆」。
+        "alive": (bool(LAST_TICK) and (now - LAST_TICK) < 120)
+        or (RUNNING_SOURCE_ID is not None and RUNNING_SINCE > 0 and (now - RUNNING_SINCE) < 900),
         "tick_age": round(now - LAST_TICK, 1) if LAST_TICK else None,
         "last_run": int(LAST_RUN) if LAST_RUN else None,
         "runs": RUNS,

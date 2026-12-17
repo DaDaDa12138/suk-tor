@@ -147,6 +147,10 @@ def mark_run(
                 "unknown_size", "unknown_time", "skipped_cooldown", "skipped_budget",
                 "known_rechecks", "known_recheck_success", "known_recheck_failed",
                 "invalid_hash", "versions_new", "versions_updated", "items_returned",
+                "versions_unchanged", "works_unique", "http_requests", "detail_requests",
+                "detail_cache_hits", "signal_changed", "anchors_total", "anchors_invalid",
+                "anchors_duplicate", "anchors_truncated", "anchors_submitted", "stopped_early",
+                "backfill_requests", "backfill_stopped", "detail_state_committed", "partial_error",
             }
             safe_stats = json.dumps(
                 {k: int(v) for k, v in stats.items() if k in allowed and isinstance(v, (int, float))},
