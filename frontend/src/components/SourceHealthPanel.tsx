@@ -262,18 +262,31 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
             <span className="chip">详情待复检积压（实时）</span>
             {plan ? (
               <>
+                <span>物理积压 <b>{numText(plan.total_rows ?? currentPending?.pending)}</b></span>
                 <span>真实待复检 <b>{numText(plan.total)}</b></span>
                 <span>本轮可排期 <b>{numText(plan.actionable)}</b></span>
                 <span>冷却中 <b>{numText(plan.cooldown)}</b></span>
+                <span>已覆盖待清理 <b>{numText(plan.redundant)}</b></span>
                 <span className="muted">
-                  最早等待 {plan.oldest_at ? dateTime(plan.oldest_at) : "尚无记录"}
+                  真实待复检最早等待 {plan.oldest_at ? dateTime(plan.oldest_at) : "尚无记录"}
                 </span>
+                {plan.physical_oldest_at ? (
+                  <span className="muted">
+                    物理积压最早 {dateTime(plan.physical_oldest_at)}
+                    {plan.redundant_oldest_at ? ` · 已覆盖最早 ${dateTime(plan.redundant_oldest_at)}` : ""}
+                  </span>
+                ) : null}
+                {plan.complete === false ? (
+                  <span className="src-health-warn">
+                    分类不完整：每源最多扫描 5000 行，当前已扫描 {numText(plan.scanned)} / 共 {numText(plan.total_rows)} 行；以上为已扫描前缀计数。
+                  </span>
+                ) : null}
                 <span className="muted">
                   首次 {numText(plan.first)} · 信号变化 {numText(plan.changed)} · 到期 {numText(plan.due)} · 尝试未完成{" "}
-                  {numText(plan.incomplete)} · 未知 {numText(plan.unknown)} · 已覆盖待清理 {numText(plan.redundant)}
+                  {numText(plan.incomplete)} · 未知 {numText(plan.unknown)}
                 </span>
                 <span className="muted">
-                  超过 1 天 {numText(plan.age_1d)} · 3 天 {numText(plan.age_3d)} · 7 天 {numText(plan.age_7d)}；可排期还受预算与冷却限制。
+                  超过 1 天 {numText(plan.age_1d)} · 超过 3 天 {numText(plan.age_3d)} · 超过 7 天 {numText(plan.age_7d)}（≥1/3/7 天累计）；可排期还受预算与冷却限制。
                 </span>
               </>
             ) : (
@@ -434,16 +447,29 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                         item.coverage.plan ? (
                           <>
                             <span>
-                              详情积压 待复检 <b>{numText(item.coverage.plan.pending_total)}</b>
+                              物理积压 <b>{numText(item.coverage.plan.pending_total_rows)}</b>
+                            </span>
+                            <span>
+                              真实待复检 <b>{numText(item.coverage.plan.pending_total)}</b>
                             </span>
                             <span>可排期 <b>{numText(item.coverage.plan.pending_actionable)}</b></span>
                             <span>冷却中 <b>{numText(item.coverage.plan.pending_cooldown)}</b></span>
+                            <span>已覆盖待清理 <b>{numText(item.coverage.plan.pending_redundant)}</b></span>
                             <span className="muted">
-                              最早等待{" "}
+                              真实待复检最早等待{" "}
                               {item.coverage.plan.pending_oldest_at
                                 ? dateTime(item.coverage.plan.pending_oldest_at)
                                 : "尚无记录"}
                             </span>
+                            {item.coverage.plan.pending_redundant_oldest_at ? (
+                              <span className="muted">已覆盖最早 {dateTime(item.coverage.plan.pending_redundant_oldest_at)}</span>
+                            ) : null}
+                            {item.coverage.plan.pending_truncated ? (
+                              <span className="src-health-warn">
+                                分类不完整：已扫描 {numText(item.coverage.plan.pending_scanned)} / 共{" "}
+                                {numText(item.coverage.plan.pending_total_rows)} 行（每源上限 5000），以下/以上为前缀计数
+                              </span>
+                            ) : null}
                             <span className="muted">
                               本轮扫描 {numText(item.coverage.scanned)} · 尝试 {numText(item.coverage.attempted)} · 持久化{" "}
                               {numText(item.coverage.persisted)}

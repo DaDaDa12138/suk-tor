@@ -720,6 +720,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("check_at", "INTEGER"),
         ("resolved_at", "INTEGER"),
         ("last_error", "TEXT"),
+        ("owner_token", "TEXT NOT NULL DEFAULT ''"),
+        ("heartbeat_at", "INTEGER"),
+        ("target_fp", "TEXT"),
+        ("auth_fp", "TEXT"),
     ):
         if name not in op_cols:
             conn.execute(f"ALTER TABLE smart_operations ADD COLUMN {name} {ddl}")

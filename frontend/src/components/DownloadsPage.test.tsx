@@ -198,7 +198,8 @@ describe("DownloadsPage workbench", () => {
     expect(await screen.findByText("Alpha 下载")).toBeInTheDocument();
     expect(screen.getByText("qBittorrent：正常")).toBeInTheDocument();
     expect(screen.getByText(/任务数据更新于：\d{4}-/)).toBeInTheDocument();
-    expect(screen.getByText(/候补数据更新于：\d{4}-/)).toBeInTheDocument();
+    // qB 实时任务页只展示 qB 连接与任务更新时间，不混入候补后台状态。
+    expect(screen.queryByText(/候补数据更新于：\d{4}-/)).toBeNull();
     expect(screen.getByRole("tab", { name: /Suk 待发送/ })).toBeInTheDocument();
 
     const search = screen.getByLabelText("搜索下载任务");

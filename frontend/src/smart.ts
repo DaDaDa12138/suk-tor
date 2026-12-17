@@ -9,6 +9,7 @@ export type SmartState = {
   status: SmartPhase | SmartStatus;
   result?: SmartResult;
   startedAt: number;
+  stage?: string;
   error?: string;
 };
 
@@ -113,6 +114,7 @@ export function smartStateFromOperation(op: SmartOperation, _user?: string | nul
     status,
     result,
     startedAt: Number(op.created_at || 0) * 1000 || Date.now(),
+    stage: op.stage || undefined,
     error: op.error || undefined,
   };
 }
@@ -178,11 +180,22 @@ export function newRequestId(): string {
 }
 
 export function isSmartBusy(state: SmartState | undefined): boolean {
-  return !!state && (state.status === "checking" || state.status === "verifying");
+  return !!state && (state.status === "checking" || state.status === "verifying" || state.status === "in_progress");
+}
+
+export function smartStageText(stage?: string): string {
+  switch (stage) {
+    case "preparing": return "准备中";
+    case "probing": return "正在核验并实测做种";
+    case "selecting": return "正在选择版本";
+    case "before_submit": return "提交前复核";
+    case "submitting": return "正在提交到 qBittorrent";
+    default: return "正在处理";
+  }
 }
 
 export const SMART_STATUS_TEXT: Record<SmartStatus, string> = {
-  in_progress: "正在检查并选择版本",
+  in_progress: "正在处理，请稍候",
   sent: "已送入 qB",
   not_sent: "未提交到 qB",
   already_present: "qB 中已有该版本",

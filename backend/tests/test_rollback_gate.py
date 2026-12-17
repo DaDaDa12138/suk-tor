@@ -183,3 +183,55 @@ def test_both_scripts_embed_same_gate_and_min_safe_version():
         assert "docker compose stop suk" in text  # 无安全回滚目标时必须停服务
         assert "worker 已停止" in text  # 停 worker 后再跑闸门
         assert "^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]$" in text  # 严格版本/别名校验
+
+
+def _db_with_ops(tmp_path, ops):
+    path = _db(tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE smart_operations (request_id TEXT PRIMARY KEY, status TEXT NOT NULL, selected_infohash TEXT, stage TEXT)")
+    for request_id, status in ops:
+        conn.execute("INSERT INTO smart_operations(request_id,status,stage) VALUES(?,?,?)", (request_id, status, status))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_rollback_to_known_bad_v17j_is_always_rejected(tmp_path, capsys):
+    path = _db_with_ops(tmp_path, [])
+    code, payload = _gate(capsys, path, "2026-12-17j")
+    assert code == 3
+    assert payload["action"] == "forbid_rollback_known_bad"
+    assert "v2026-12-17j" in payload["reason"]
+
+
+def test_unresolved_operation_blocks_rollback_to_pre_v17l(tmp_path, capsys):
+    path = _db_with_ops(tmp_path, [("req-u1", "uncertain"), ("req-u2", "in_progress"), ("req-u3", "sent")])
+    _row(path, "a" * 40, "waiting", "authorized")
+    before = _rows(path)
+    code, payload = _gate(capsys, path, "2026-12-17i")
+    assert code == 3
+    assert payload["action"] == "forbid_rollback_unresolved"
+    assert payload["unresolved"] == 2
+    assert _rows(path) == before  # 拒绝时不能清空未确认记录或改授权
+    conn = sqlite3.connect(path)
+    statuses = dict(conn.execute("SELECT request_id, status FROM smart_operations"))
+    conn.close()
+    assert statuses == {"req-u1": "uncertain", "req-u2": "in_progress", "req-u3": "sent"}
+
+
+def test_no_unresolved_operation_allows_rollback_to_v17i(tmp_path, capsys):
+    path = _db_with_ops(tmp_path, [("req-s1", "sent"), ("req-s2", "already_present")])
+    _row(path, "a" * 40, "waiting", "authorized")
+    before = _rows(path)
+    code, payload = _gate(capsys, path, "2026-12-17i")
+    assert code == 0 and payload["action"] == "allow"
+    assert _rows(path) == before
+
+
+def test_v17l_target_allows_with_unresolved_operation(tmp_path, capsys):
+    path = _db_with_ops(tmp_path, [("req-u1", "uncertain")])
+    _row(path, "a" * 40, "waiting", "authorized")
+    before = _rows(path)
+    code, payload = _gate(capsys, path, "2026-12-17l")
+    assert code == 0 and payload["action"] == "allow"
+    assert _rows(path) == before

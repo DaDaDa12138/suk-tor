@@ -275,3 +275,69 @@ def test_retry_endpoint_prevents_duplicates_and_completes(clean, monkeypatch) ->
     assert calls == [source["id"]]
     row = sources.get_source(source["id"])
     assert row["last_ok"] and row["last_new"] == 1
+
+
+def _pending_row(source_id: int, key: str, first_seen: int, signal: str = "sig") -> tuple:
+    return (source_id, key, "C" + key, "C" + key, "合成标题", "https://example.invalid/x", "2026-01-01", 1,
+            signal, first_seen, first_seen)
+
+
+def test_pending_stats_exposes_truncation_over_5000(clean) -> None:
+    from app import sites, source_health
+
+    src = sources.save_source(
+        {"name": "JavDB 合成", "kind": "javdb", "url": "javdb://default", "params": {"scope": "censored"}}
+    )
+    now = int(time.time())
+    with db.session() as conn:
+        conn.executemany(
+            "INSERT INTO detail_pending(source_id,detail_key,code_key,code,title,view_url,date_text,site_rank,"
+            "signal_key,first_seen_at,last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            [_pending_row(src["id"], f"k{i:05d}", now - (5004 - i)) for i in range(5005)],
+        )
+    stats = sites.javdb_pending_stats(src["id"], now)
+    assert stats["pending_total_rows"] == 5005
+    assert stats["pending_scanned"] == 5000
+    assert stats["pending_truncated"] == 1
+    assert stats["pending_complete"] == 0
+    # 前缀统计仍然是 5000，不是 0；但不能被当作全量。
+    assert stats["pending_total"] == 5000
+    assert stats["pending_oldest_at"] == now - 5004
+    assert stats["pending_physical_oldest_at"] == now - 5004
+    body = source_health.snapshot(now)
+    item = next(i for i in body["items"] if i["id"] == src["id"])
+    assert item["coverage"]["plan"]["pending_truncated"] == 1
+    assert item["coverage"]["plan"]["pending_total_rows"] == 5005
+    assert item["coverage"]["plan"]["pending_scanned"] == 5000
+    assert body["summary"]["plan_complete"] is False
+    assert body["coverage"]["current"]["plan"]["complete"] is False
+    assert body["coverage"]["current"]["plan"]["truncated"] == 1
+    assert body["coverage"]["current"]["plan"]["total_rows"] == 5005
+    assert body["coverage"]["current"]["plan"]["scanned"] == 5000
+
+
+def test_schedulable_pending_rows_skips_cooldown_and_unknown_prefix(clean) -> None:
+    from app import sites_javdb
+
+    src = sources.save_source(
+        {"name": "JavDB 合成", "kind": "javdb", "url": "javdb://default", "params": {"scope": "censored"}}
+    )
+    now = int(time.time())
+    with db.session() as conn:
+        conn.executemany(
+            "INSERT INTO detail_pending(source_id,detail_key,code_key,code,title,view_url,date_text,site_rank,"
+            "signal_key,first_seen_at,last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            [_pending_row(src["id"], f"cool{i:05d}", now - 100000 + i) for i in range(2005)]
+            + [_pending_row(src["id"], f"unk{i:05d}", now - 1000 + i, signal="") for i in range(5)]
+            + [_pending_row(src["id"], "action", now)],
+        )
+        conn.executemany(
+            "INSERT INTO detail_state(source_id,detail_key,code_key,last_success_at,next_recheck_at,last_result,fail_count,cooldown_until,signal_key,attempted_signal_key) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [(src["id"], f"cool{i:05d}", f"Ccool{i:05d}", now - 5000, now - 10, "ok", 0, now + 3600, "sig", "sig")
+             for i in range(2005)]
+            + [(src["id"], f"unk{i:05d}", f"Cunk{i:05d}", now - 5000, now + 3600, "ok", 0, 0, None, None)
+               for i in range(5)],
+        )
+    with db.session() as conn:
+        rows = sites_javdb._schedulable_pending_rows(conn, src["id"], now, limit=2000)
+    assert [r["detail_key"] for r in rows] == ["action"]

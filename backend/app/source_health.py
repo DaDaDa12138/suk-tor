@@ -199,6 +199,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         pending_row = pending_by_source.get(sid) or {"pending": 0, "oldest_at": None, "attempted": 0}
         coverage["deferred"] = int(pending_row["pending"]) if pending_known else None
         coverage["pending_oldest_at"] = pending_row["oldest_at"] if pending_known else None
+        coverage["physical_oldest_at"] = pending_row["oldest_at"] if pending_known else None
         coverage["pending_attempted"] = int(pending_row["attempted"]) if pending_known else None
         # JavDB only: classified detail plan (unattempted/changed/due/incomplete/
         # unknown/covered + cooldown/actionable/age). Missing evidence => None.
@@ -290,9 +291,15 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     }
     plans = [c.get("plan") for c in cov_items if isinstance(c.get("plan"), dict)]
     plan_known = bool(plans)
+    truncated_plans = [p for p in plans if not p.get("pending_complete", 1)]
+    plan_complete = bool(plans) and not truncated_plans
 
     def _plan_sum(field: str) -> int | None:
         return sum(int(p.get(field) or 0) for p in plans) if plan_known else None
+
+    def _plan_min(field: str) -> int | None:
+        values = [int(p[field]) for p in plans if p.get(field)]
+        return min(values) if values else None
 
     current = {
         "pending": pending_total,
@@ -301,6 +308,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                               if pending_known else None),
         "pending_oldest_at": min(oldest) if oldest else None,
         "plan_known": plan_known,
+        "plan_complete": plan_complete,
+        "plan_truncated_sources": len(truncated_plans),
         "plan": {
             "first": _plan_sum("pending_first"),
             "changed": _plan_sum("pending_changed"),
@@ -314,10 +323,16 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             "age_1d": _plan_sum("pending_age_1d"),
             "age_3d": _plan_sum("pending_age_3d"),
             "age_7d": _plan_sum("pending_age_7d"),
-            "oldest_at": (min(int(p["pending_oldest_at"]) for p in plans if p.get("pending_oldest_at"))
-                          if any(p.get("pending_oldest_at") for p in plans) else None),
+            "oldest_at": _plan_min("pending_oldest_at"),
+            "physical_oldest_at": _plan_min("pending_physical_oldest_at"),
+            "redundant_oldest_at": _plan_min("pending_redundant_oldest_at"),
+            "total_rows": _plan_sum("pending_total_rows"),
+            "scanned": _plan_sum("pending_scanned"),
+            "truncated": sum(int(p.get("pending_truncated") or 0) for p in truncated_plans),
+            "complete": plan_complete,
         } if plan_known else None,
-        "note": "当前待复检计划（detail_pending 实时分类；unknown=信号证据不足保留，redundant=已覆盖待清理）",
+        "note": ("当前待复检计划（detail_pending 实时分类；unknown=信号证据不足保留，redundant=已覆盖待清理）；"
+                 "每源最多扫描 5000 行，truncated>0 时计数仅为已扫描前缀，不代表全量"),
     }
     coverage_summary = {
         # Backwards-compatible flat fields now reflect the recent-round sums and
@@ -340,6 +355,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                       + counts["rate_limited"] + counts["unknown"]),
         "stat_participants": scanned_n,
         "pending_known": pending_known,
+        "plan_known": plan_known,
+        "plan_complete": plan_complete,
         "counts": counts,
     }
     return {

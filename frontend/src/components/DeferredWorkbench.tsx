@@ -48,10 +48,6 @@ function remaining(seconds: number | undefined | null): string {
   return `${secs} 秒`;
 }
 
-function stamp(ms: number): string {
-  return ms ? dateTime(Math.floor(ms / 1000)) : "尚未成功获取";
-}
-
 function statusLabel(item: DeferredItem): string {
   return item.status_label || STATUS_LABELS[item.status] || item.status || "未知";
 }
@@ -86,7 +82,6 @@ export function DeferredWorkbench({
   sort,
   loading,
   error,
-  lastGoodAt,
   stale,
   pending,
   onStatus,
@@ -106,13 +101,6 @@ export function DeferredWorkbench({
         expired: stats.expired,
       }
     : null;
-  const autoText = !stats
-    ? "读取中"
-    : !stats.enabled
-      ? "已关闭"
-      : stats.worker_alive
-        ? "运行中"
-        : "worker 未运行";
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + items.length, total);
 
@@ -121,28 +109,28 @@ export function DeferredWorkbench({
       <header className="deferred-head">
         <div>
           <strong>Suk 待发送（本地候补）</strong>
-          <span className="muted small">
-            本地发送意向，不占 qB 队列；只有明确授权的候补才会在复检达标后自动提交到 qB。
-            「已确认存在于 qB」不等于下载完成，下载进度请看只读任务页或 qB。
-          </span>
+          <span className="muted small">本地候补不占 qB；只有明确授权的记录会在复检达标后自动提交。</span>
         </div>
         <div className="deferred-summary" aria-label="候补全局统计">
           <span>等待 <b>{stats?.waiting ?? "…"}</b></span>
           <span>需复核 <b>{stats?.review ?? 0}</b></span>
-          <span>已送入 <b>{stats?.sent ?? "…"}</b></span>
-          <span>已取消 <b>{stats?.cancelled ?? "…"}</b></span>
-          <span>已过期 <b>{stats?.expired ?? "…"}</b></span>
           <span>到期待复检 <b>{stats?.due ?? "…"}</b></span>
         </div>
       </header>
 
-      <div className="deferred-meta">
-        <span className={`deferred-auto ${stats && stats.enabled && stats.worker_alive ? "ok" : "warn"}`}>
-          自动补发：{autoText}
-        </span>
-        <span>上次后台轮询：{stats?.last_tick_at ? dateTime(stats.last_tick_at) : "尚无记录"}</span>
-        <span>候补数据更新于：{stamp(lastGoodAt)}</span>
-        {stale ? <span className="deferred-stale">当前显示上次成功数据</span> : null}
+      <details className="deferred-intro">
+        <summary>说明与历史计数</summary>
+        <p className="muted small">
+          本地发送意向，不占 qB 队列；只有明确授权的候补才会在复检达标后自动提交到 qB。
+          「已确认存在于 qB」不等于下载完成，下载进度请看只读任务页或 qB。
+        </p>
+        <p className="muted small deferred-history-counts">
+          历史计数：已送入 <b>{stats?.sent ?? "…"}</b> · 已取消 <b>{stats?.cancelled ?? "…"}</b> · 已过期 <b>{stats?.expired ?? "…"}</b>
+        </p>
+      </details>
+
+      <div className="deferred-review-note" role="note">
+        需复核 <b>{stats?.review ?? 0}</b> 条不会自动发送；需在种子库重新选择来源并明确授权。
       </div>
 
       {stats && !stats.enabled ? (
@@ -164,6 +152,7 @@ export function DeferredWorkbench({
       {error ? (
         <div className="feed-error" role="alert">
           <span>{error}（下方保留上次成功获取的候补数据）</span>
+          {stale ? <span className="deferred-stale">当前显示上次成功数据</span> : null}
           <button className="ghost-btn" onClick={onRefresh}>
             重试
           </button>
@@ -271,9 +260,12 @@ export function DeferredWorkbench({
                       {item.code ? `${item.code} · ` : ""}
                       {bytes(item.size_bytes ?? 0)} · {seedersText(item)}
                       {item.attempts ? ` · 已复检 ${item.attempts} 次` : " · 尚未复检"}
+                      {item.status === "waiting" ? ` · 下次复检 ${nextText(item)}` : ""}
                     </div>
                     {item.status_hint ? <div className="deferred-hint small">{item.status_hint}</div> : null}
-                    <dl className="deferred-facts">
+                    <details className="deferred-facts-wrap">
+                      <summary>复检时间 · 次数 · 自动执行</summary>
+                      <dl className="deferred-facts">
                       <div>
                         <dt>首次登记</dt>
                         <dd>{item.first_at ? dateTime(item.first_at) : "尚无记录"}</dd>
@@ -281,10 +273,6 @@ export function DeferredWorkbench({
                       <div>
                         <dt>最近检查</dt>
                         <dd>{item.last_check_at ? dateTime(item.last_check_at) : "尚无记录"}</dd>
-                      </div>
-                      <div>
-                        <dt>下次复检</dt>
-                        <dd>{nextText(item)}</dd>
                       </div>
                       <div>
                         <dt>复检次数</dt>
@@ -298,7 +286,8 @@ export function DeferredWorkbench({
                         <dt>自动执行</dt>
                         <dd>{item.auto_execute ? "已开启" : "未运行"}</dd>
                       </div>
-                    </dl>
+                      </dl>
+                    </details>
                     {item.error ? (
                       item.status === "waiting" ? (
                         <div className="deferred-error">

@@ -524,24 +524,55 @@ def scope_versions(
     sort: str = "date",
     source_id: int | None = None,
     now: int | None = None,
+    cover: str = "any",
+    min_rating: float = 0,
+    max_rating: float = 0,
+    unrated: bool = False,
+    hide_downloaded: bool = False,
+    hide_viewed: bool = False,
+    include_downloaded: bool = False,
+    hide_before: int = 0,
+    min_year: int = 0,
+    code: str = "",
+    window_anchor: int = 0,
 ) -> list[dict[str, Any]]:
     """Return the versions that belong to the CURRENT feed filter scope.
 
-    The card recommendation must never come from a version the user's filters
-    exclude. This mirrors the list filters that are meaningful per version:
-    preferred static eligibility, own size, seeders, category/scope/tag/maker,
-    trusted/remake, text query, language, and the selected date dimension.
+    This mirrors repo_list.list_torrents for every row-level filter that affects
+    a version (preferred static eligibility, size, seeders, category, scope, tag,
+    maker, trusted/remake, text query, language, days, rating/unrated, cover,
+    viewed/downloaded visibility, min_year and exact code). The card
+    recommendation must never come from a version the user's filters exclude.
     """
     evaluated = evaluate(rows, {}, now=now)
     q = (query or "").strip()
     needle = q.lower()
     norm = (normalize_query(q) or "").lower() if q else ""
-    cutoff = int(now if now is not None else time.time()) - max(0, int(days or 0)) * 86400
+    anchor = int(window_anchor or 0) or int(now if now is not None else time.time())
+    cutoff = anchor - max(0, int(days or 0)) * 86400
+    hide_before_eff = int(hide_before or 0) or 2**31 - 1
+    source_is_javdb = bool(source_id and str(evaluated[0].get("source_kind") or "") == "javdb") if evaluated else False
+
+    def _preferred_ok(r: dict[str, Any]) -> bool:
+        infohash = str(r.get("infohash") or "").lower()
+        code_key = str(r.get("code_key") or "")
+        if not valid_hash(infohash) or not code_key or code_key.startswith("h:"):
+            return False
+        if int(r.get("size_conflict") or 0):
+            return False
+        size = int(r.get("size_bytes") or 0)
+        if not (MIN_BYTES <= size < MAX_BYTES):
+            return False
+        if source_id:
+            rel_ok = bool(r.get("source_enabled")) if "source_enabled" in r else bool(source_eligible(r))
+        else:
+            rel_ok = bool(r.get("_rel_enabled")) if "_rel_enabled" in r else bool(source_eligible(r))
+        return rel_ok
+
     out: list[dict[str, Any]] = []
     for r in evaluated:
         code_key = str(r.get("code_key") or "")
-        code_ok = bool(code_key) and not code_key.startswith("h:")
-        preferred_ok = bool(r.get("eligible")) and code_ok
+        preferred_ok = _preferred_ok(r)
         if preferred == "preferred" and not preferred_ok:
             continue
         if preferred == "excluded" and preferred_ok:
@@ -549,12 +580,16 @@ def scope_versions(
         size = int(r.get("size_bytes") or 0)
         if min_size > 0 and (size <= 0 or size < int(min_size)):
             continue
-        if max_size > 0 and (size <= 0 or size > int(max_size)):
+        # SQL max_size only checks <= max; size 0/unknown stays visible unless min_size filters it.
+        if max_size > 0 and size > int(max_size):
             continue
         if min_seeders > 0 and int(r.get("seeders") or 0) < int(min_seeders):
             continue
         if category:
-            cat = str(r.get("category_id") or "")
+            if source_is_javdb:
+                cat = str(r.get("site_category_id") or r.get("category_id") or "")
+            else:
+                cat = str(r.get("category_id") or "")
             if category.endswith("_0"):
                 if not cat.startswith(category.split("_")[0] + "_"):
                     continue
@@ -577,21 +612,61 @@ def scope_versions(
             continue
         if lang == "zh" and not str(r.get("title_zh") or "").strip():
             continue
+        if min_rating > 0:
+            rating = r.get("rating")
+            if rating is None or float(rating) < float(min_rating):
+                continue
+        if max_rating > 0:
+            rating = r.get("rating")
+            if rating is None or float(rating) > float(max_rating):
+                continue
+        if unrated and r.get("rating") is not None:
+            continue
+        if cover == "yes" and str(r.get("cover_status") or "") != "ok":
+            continue
+        if cover == "no" and (r.get("cover_status") is None or str(r.get("cover_status") or "") == "ok"):
+            continue
+        if hide_viewed and r.get("viewed_at") is not None:
+            continue
+        if not include_downloaded:
+            if code_key:
+                blocked_last = r.get("_dc_blocked_last_at")
+                if blocked_last is not None and int(blocked_last) < hide_before_eff:
+                    continue
+            elif bool(r.get("_dl_done")):
+                continue
+        elif hide_downloaded and bool(r.get("_dl_done")):
+            continue
+        if min_year:
+            release_at = int(r.get("work_release_at") or 0)
+            if release_at < int(time.mktime((int(min_year), 1, 1, 0, 0, 0, 0, 0, -1))):
+                continue
+        if code and code_key != code:
+            continue
         if q:
-            hay = [str(r.get(k) or "").lower() for k in ("title", "work_title", "title_zh", "code", "code_key", "infohash")]
-            matched = any(needle in s for s in hay if s)
-            if not matched and norm and norm in code_key.lower():
-                matched = True
+            if len(q) >= 3 and db.FTS_ENABLED:
+                title = r.get("_global_title") if "_global_title" in r else r.get("title")
+                title_zh = r.get("_global_title_zh") if "_global_title_zh" in r else r.get("title_zh")
+                matched = needle in str(title or "").lower() or needle in str(title_zh or "").lower()
+                if not matched and re.fullmatch(r"[0-9a-fA-F]{40}", q):
+                    matched = str(r.get("infohash") or "").lower() == needle
+                if not matched and norm and code_key.lower().startswith(norm):
+                    matched = True
+            else:
+                title = r.get("_global_title") if "_global_title" in r else r.get("title")
+                title_zh = r.get("_global_title_zh") if "_global_title_zh" in r else r.get("title_zh")
+                matched = (needle in str(title or "").lower()
+                           or needle in str(title_zh or "").lower()
+                           or needle in str(r.get("infohash") or "").lower()
+                           or (bool(norm) and norm in code_key.lower()))
             if not matched:
                 continue
         if days > 0:
-            first = int(r.get("source_first_seen") or 0) if source_id else int(r.get("first_seen") or 0)
             if source_id:
-                # Source view: only this source's own confirmed publish time; an
-                # unknown publish time stays NULL, never epoch, never another source.
-                pub = int(r.get("torrent_posted_at") or r.get("source_published_at") or 0) \
-                    if r.get("time_kind") == "source_published" else 0
+                first = int(r.get("source_first_seen") or 0) if "source_first_seen" in r else int(r.get("first_seen") or 0)
+                pub = int(r.get("torrent_posted_at") or 0) if r.get("time_kind") == "source_published" else 0
             else:
+                first = int(r.get("first_seen") or 0)
                 pub = int(r.get("torrent_posted_at") or r.get("source_published_at") or 0)
             if sort == "first_seen":
                 stamp = first
@@ -604,7 +679,6 @@ def scope_versions(
                 continue
         out.append(r)
     return out
-
 
 def source_relations(infohash: str) -> list[dict[str, Any]]:
     """Enabled sources that actually observed this hash (relation evidence)."""

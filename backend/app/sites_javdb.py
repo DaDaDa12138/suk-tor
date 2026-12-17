@@ -326,18 +326,38 @@ def _joined_pending_rows(conn: Any, source_id: int, limit: int = 5000) -> list[A
 
 
 def _pending_stats_conn(conn: Any, source_id: int, now: int) -> dict[str, int]:
+    """Classify pending rows with explicit scan/truncation metadata.
+
+    The classification loop is bounded (5000 rows, oldest first). When the
+    physical backlog is larger, the returned counters describe only that
+    scanned prefix and MUST NOT be presented as a complete zero/plan.
+    """
+    total_rows = int(conn.execute(
+        "SELECT COUNT(*) FROM detail_pending WHERE source_id=?", (source_id,)
+    ).fetchone()[0] or 0)
+    physical_oldest = int(conn.execute(
+        "SELECT COALESCE(MIN(first_seen_at), 0) FROM detail_pending WHERE source_id=?", (source_id,)
+    ).fetchone()[0] or 0)
+    rows = _joined_pending_rows(conn, source_id)
+    scanned = len(rows)
+    truncated = total_rows > scanned
     counts = {"first": 0, "changed": 0, "due": 0, "incomplete": 0, "unknown": 0, "covered": 0}
     cooldown = 0
     actionable = 0
     oldest = 0
+    redundant_oldest = 0
     age_1d = age_3d = age_7d = 0
-    for row in _joined_pending_rows(conn, source_id):
+    for row in rows:
         state = _state_from_joined(row)
         decision = detail_need_decision(state, dict(row), now, signal=row["signal_key"])
         cat = decision["category"]
         counts[cat] = counts.get(cat, 0) + 1
+        first_seen = int(row["first_seen_at"] or 0)
+        if cat == "covered":
+            if first_seen and (redundant_oldest == 0 or first_seen < redundant_oldest):
+                redundant_oldest = first_seen
+            continue
         if cat in ("first", "changed", "due", "incomplete"):
-            first_seen = int(row["first_seen_at"] or 0)
             if first_seen and (oldest == 0 or first_seen < oldest):
                 oldest = first_seen
             if decision["cooldown"]:
@@ -366,6 +386,12 @@ def _pending_stats_conn(conn: Any, source_id: int, now: int) -> dict[str, int]:
         "pending_age_1d": age_1d,
         "pending_age_3d": age_3d,
         "pending_age_7d": age_7d,
+        "pending_total_rows": total_rows,
+        "pending_scanned": scanned,
+        "pending_truncated": 1 if truncated else 0,
+        "pending_complete": 0 if truncated else 1,
+        "pending_physical_oldest_at": physical_oldest,
+        "pending_redundant_oldest_at": redundant_oldest,
     }
 
 
@@ -390,10 +416,18 @@ def _schedulable_pending_rows(conn: Any, source_id: int, now: int, limit: int = 
           AND NOT (
               s.last_success_at IS NOT NULL
               AND COALESCE(s.fail_count, 0) = 0
-              AND COALESCE(s.last_result, '') NOT IN
-                  ('attempt','rate_limited','timeout','auth_fail','network_error','parse_error','persist_failed')
-              AND s.signal_key IS NOT NULL AND p.signal_key IS NOT NULL
-              AND s.signal_key = p.signal_key
+              AND NOT (
+                  COALESCE(s.last_attempt_at, 0) > s.last_success_at
+                  AND COALESCE(s.last_result, '') IN
+                      ('attempt','rate_limited','timeout','auth_fail','network_error','parse_error','persist_failed')
+              )
+              AND NOT (
+                  COALESCE(NULLIF(p.signal_key, ''), NULLIF(s.attempted_signal_key, ''),
+                           NULLIF(s.signal_key, ''), '') <> ''
+                  AND COALESCE(s.signal_key, '') <> ''
+                  AND COALESCE(NULLIF(p.signal_key, ''), NULLIF(s.attempted_signal_key, ''),
+                               NULLIF(s.signal_key, ''), '') <> COALESCE(s.signal_key, '')
+              )
               AND COALESCE(s.next_recheck_at, 0) > ?
           )
          ORDER BY p.first_seen_at ASC, p.detail_key ASC LIMIT ?

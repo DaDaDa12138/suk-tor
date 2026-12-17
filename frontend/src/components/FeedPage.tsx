@@ -93,6 +93,7 @@ export function FeedPage({
   active = true,
   onSmartDone,
   onGoDownloads,
+  onGoSendHistory,
   user,
 }: {
   blur: boolean;
@@ -114,6 +115,8 @@ export function FeedPage({
   onSmartDone?: (selected: SmartSelected, status: SmartResult["status"]) => void;
   /** 跳到下载页并按 hash 定位 qB 任务 */
   onGoDownloads?: (infohash?: string) => void;
+  /** 跳到本人发送记录并按 request_id 定位（非第一页也可） */
+  onGoSendHistory?: (requestId?: string) => void;
   /** 当前登录用户（只用于发送记录的本地隔离与恢复） */
   user?: string | null;
 }) {
@@ -182,26 +185,6 @@ export function FeedPage({
   const isJavdb = activeSource?.kind === "javdb";
 
   const hideBeforeRef = useRef(Math.floor(Date.now() / 1000));
-
-  const fetchPage = useCallback(
-    (page: number, cursor = "") =>
-      api.feed(
-        feedQueryFrom(
-          { ...feedFilters, q: debounced },
-          {
-            page,
-            limit: pageSize,
-            cursor,
-            hideBefore: hideBeforeRef.current,
-            // JavDB 视图的「分类」是站点口径（有碼/無碼/歐美…），走 scope；
-            // 其它视图还是 nyaa 的分类（`2_2` 这种），走 category
-            scopeIsCat: isJavdb,
-          },
-        ),
-      ),
-    [pageSize, debounced, feedFilters, isJavdb],
-  );
-
   // 结果签名直接派生自发给服务端的完整查询（含 limit、分类口径、来源、评分、语言等），
   // 不再手写字段列表；bootstrap 后 isJavdb 从 false 变成 true 也会触发新查询。
   const filterSig = useMemo(
@@ -212,9 +195,32 @@ export function FeedPage({
       ),
     [feedFilters, debounced, pageSize, isJavdb],
   );
+  // One time-window anchor per filter signature: feed pages, scope token and
+  // smart validation all share the exact same cutoff.
+  const windowAnchor = useMemo(() => Math.floor(Date.now() / 1000), [filterSig]);
+  const fetchPage = useCallback(
+    (page: number, cursor = "") =>
+      api.feed(
+        feedQueryFrom(
+          { ...feedFilters, q: debounced },
+          {
+            page,
+            limit: pageSize,
+            cursor,
+            hideBefore: hideBeforeRef.current,
+            windowAnchor: feedFilters.days > 0 ? windowAnchor : undefined,
+            // JavDB 视图的「分类」是站点口径（有碼/無碼/歐美…），走 scope；
+            // 其它视图还是 nyaa 的分类（`2_2` 这种），走 category
+            scopeIsCat: isJavdb,
+          },
+        ),
+      ),
+    [pageSize, debounced, feedFilters, isJavdb, windowAnchor],
+  );
+
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
-    loading, loadingMore, moreError,
+    loading, loadingMore, error, moreError,
     loadFirst, loadMore, mergeTop, applyPending,
   } = useFeedPagination({
     fetchPage,
@@ -305,9 +311,25 @@ export function FeedPage({
       const requestId = newRequestId();
       const startedAt = Date.now();
       setSmart(target.key, { key: target.key, requestId, status: "checking", startedAt });
+      // Persist the minimal reference BEFORE any POST: after a refresh or a lost
+      // response the UI can ask the server about this exact request id without
+      // keeping a scope token, magnet, title or any credential locally.
+      rememberSmartRef({
+        request_id: requestId,
+        user,
+        key: target.key,
+        mode: target.mode,
+        code_key: smartCodeKey(item),
+        infohash: String(item.infohash || "").toLowerCase(),
+        created_at: startedAt,
+      });
       const query = feedQueryFrom(
         { ...feedFilters, q: debounced },
-        { page: 1, limit: pageSize, hideBefore: hideBeforeRef.current, scopeIsCat: isJavdb },
+        {
+          page: 1, limit: pageSize, hideBefore: hideBeforeRef.current,
+          windowAnchor: feedFilters.days > 0 ? windowAnchor : undefined,
+          scopeIsCat: isJavdb,
+        },
       );
       try {
         const scope = await api.feedScope(query, {
@@ -361,7 +383,7 @@ export function FeedPage({
         toast("err", knownUnsubmitted ? `未提交：${shown}` : shown);
       }
     },
-    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast, user],
+    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast, user, windowAnchor],
   );
 
   // 刷新/重新登录后只读恢复最近请求的结果；不重发、不轮询、不存 token。
@@ -370,14 +392,26 @@ export function FeedPage({
     const refs = loadSmartRefs(user);
     if (!refs.length) return;
     let cancelled = false;
-    api.smartOperations({ limit: 30 }).then((res) => {
+    // Bounded own unresolved list: ask only about request ids saved on this
+    // device, not the latest-30 history window (older unresolved ops still recover).
+    api.smartOperations({ request_ids: refs.map((ref) => ref.request_id).join(","), limit: 40 }).then((res) => {
       if (cancelled) return;
       const byId = new Map(res.items.map((item) => [item.request_id, item]));
       refs.forEach((ref) => {
-        const op = byId.get(ref.request_id);
-        if (!op) return;
         const current = getSmart(ref.key);
         if (current && (isSmartBusy(current) || current.requestId !== ref.request_id)) return;
+        const op = byId.get(ref.request_id);
+        if (!op) {
+          // The server has no record of this request id: it never reached the
+          // operation ledger. Do not mark fresh in-flight refs too eagerly.
+          if (Date.now() - ref.created_at < 5000) return;
+          const error = "请求未到达服务器（或记录已过期），未提交种子；可重新发起";
+          setSmart(ref.key, {
+            key: ref.key, requestId: ref.request_id, status: "failed", startedAt: ref.created_at,
+            error, result: { ok: false, request_id: ref.request_id, status: "failed", error },
+          });
+          return;
+        }
         const state = smartStateFromOperation(op, user);
         if (state) setSmart(state.key, state);
       });
@@ -595,6 +629,7 @@ export function FeedPage({
                   onCode={setVersions}
                   onSmart={handleSmart}
                   onGoDownloads={onGoDownloads}
+                  onGoSendHistory={onGoSendHistory}
                   onRefresh={() => void loadFirst(true)}
                   lang={lang}
                   siteView={isJavdb}
@@ -605,7 +640,15 @@ export function FeedPage({
             </div>
           </VirtualBlock>
         ))}
-        {!loading && items.length === 0 ? (
+        {!loading && error && items.length === 0 ? (
+          <div className="empty-state" role="alert">
+            <p className="error">加载失败：{error}</p>
+            <button className="primary-btn" onClick={() => void loadFirst()}>
+              重试
+            </button>
+          </div>
+        ) : null}
+        {!loading && !error && items.length === 0 ? (
           <div className="empty-state">
             <p>{cat ? `「${cats.find((item) => item.id === cat)?.label ?? cat}」还没有入库的种子` : "没有匹配的种子"}</p>
             {chips.length ? (

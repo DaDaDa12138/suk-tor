@@ -114,11 +114,17 @@ async def smart_download(body: SmartRequest, request: Request) -> Any:
 
 @router.get("/api/downloads/smart/operations")
 async def smart_operations(request: Request, limit: int = 30, offset: int = 0,
-                           status: str = "", code_key: str = "") -> Any:
-    """Read-only send history for the current user. No token or qB access needed."""
+                           status: str = "", code_key: str = "", request_ids: str = "") -> Any:
+    """Read-only send history for the current user. No token or qB access needed.
+
+    request_ids (comma separated, max 40) lets the UI recover its own saved
+    request references without intersecting the latest-N history window.
+    """
     user = _user(request)
+    ids = [rid.strip().lower() for rid in str(request_ids or "").split(",") if rid.strip()][:40]
     return smart.list_operations(user, limit=limit, offset=offset, status=status,
-                                 code_key=_norm_code(code_key) if code_key else "")
+                                 code_key=_norm_code(code_key) if code_key else "",
+                                 request_ids=ids or None)
 
 
 @router.get("/api/downloads/smart/operations/{request_id}")

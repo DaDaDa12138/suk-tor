@@ -194,6 +194,7 @@ async def get_feed(
     cursor: str = "",
     hide_before: int = Query(0, ge=0),
     preferred: str = "",
+    window_anchor: int = Query(0, ge=0),
 ) -> Response:
     def _work() -> Response:
         # 番号站的源按「站点视图」（site_codes）筛：番号先被别的源收录，也要能在这里看到，
@@ -205,9 +206,14 @@ async def get_feed(
             src = sources_mod.get_source(source_id)
             if src and (src.get("kind") or "nyaa") == "javdb":
                 code_source_id = source_id
+        eff_sort = repo_list.normalize_sort(sort, code_source_id=code_source_id)
+        sort_fallback = eff_sort != sort
+        eff_anchor = 0
+        if days > 0:
+            eff_anchor = repo_list.cursor_anchor(cursor) or int(window_anchor or 0) or int(time.time())
         try:
             rows, total = repo.list_torrents(
-                page=page, limit=limit, query=q.strip(), sort=sort,
+                page=page, limit=limit, query=q.strip(), sort=eff_sort,
                     code_source_id=code_source_id,
                 category=category, scope=scope, min_seeders=min_seeders, cover=cover,
                 min_size=min_size, max_size=max_size, code=code.strip(), source_id=source_id,
@@ -227,6 +233,7 @@ async def get_feed(
                 unrated=unrated,
                 lang=lang if lang in ("zh", "src") else "",
                 preferred=preferred if preferred in ("preferred", "excluded") else "",
+                window_anchor=eff_anchor,
             )
         except repo_list.CursorInvalid as exc:
             return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
@@ -271,8 +278,19 @@ async def get_feed(
                     filter_id=filter if filter in ("0", "1", "2") else "",
                     days=days,
                     lang=lang if lang in ("zh", "src") else "",
-                    sort=sort,
+                    sort=eff_sort,
                     source_id=source_id or None,
+                    cover=cover,
+                    min_rating=min_rating,
+                    max_rating=max_rating,
+                    unrated=unrated,
+                    hide_downloaded=hide_downloaded,
+                    hide_viewed=hide_viewed,
+                    include_downloaded=include_downloaded,
+                    hide_before=hide_before,
+                    min_year=min_year,
+                    code=code.strip(),
+                    window_anchor=eff_anchor,
                 )
                 data["recommended_version"] = selector.static_best(scoped) if scoped else None
                 data["scoped_version_count"] = len(scoped)
@@ -286,6 +304,9 @@ async def get_feed(
             "page": page,
             "pages": max(1, (total + limit - 1) // limit),
             "next_cursor": next_cursor,
+            "sort_applied": eff_sort,
+            "sort_fallback": sort_fallback,
+            "window_anchor": eff_anchor,
         }
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         etag = _etag_for(body)

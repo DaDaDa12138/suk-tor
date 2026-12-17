@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -33,6 +34,35 @@ logger = logging.getLogger("app.repo")
 class CursorInvalid(ValueError):
     """Cursor no longer matches the current sort/filter/mode signature."""
 _TRACE = bool(os.environ.get("SUK_SQL_TRACE"))
+
+LAST_BREAKDOWN: dict[str, float] = {}
+
+SORTS = ("date", "published", "first_seen", "added", "rating", "seeders", "leechers", "size", "source_order")
+
+
+def normalize_sort(sort: str, *, code_source_id: int = 0) -> str:
+    """The effective sort after applying the same fallback everywhere.
+
+    source_order is only meaningful inside a JavDB site view. Everywhere else it
+    falls back to date instead of referencing an unjoined site relation.
+    """
+    s = sort if sort in SORTS else "date"
+    if s == "source_order" and not code_source_id:
+        return "date"
+    return s
+
+
+def cursor_anchor(cursor: str) -> int:
+    """Extract the fixed days-window anchor from a cursor, or 0 when absent."""
+    if not cursor:
+        return 0
+    try:
+        raw = json.loads(cursor)
+        if isinstance(raw, list) and len(raw) == 6 and isinstance(raw[5], int) and not isinstance(raw[5], bool):
+            return int(raw[5]) if raw[5] > 0 else 0
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return 0
+    return 0
 
 
 def list_torrents(
@@ -66,9 +96,11 @@ def list_torrents(
     cursor: str = "",
     hide_before: int = 0,
     preferred: str = "",
+    window_anchor: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
 
+    sort = normalize_sort(sort, code_source_id=code_source_id)
     if preferred not in ("", "preferred", "excluded"):
         preferred = ""
     source_view = bool(source_id or code_source_id)
@@ -168,7 +200,9 @@ def list_torrents(
     if preferred == "preferred":
         where.append(preferred_expr)
     elif preferred == "excluded":
-        where.append(f"NOT {preferred_expr}")
+        # NULL size makes the size predicate NULL; NOT NULL is still NULL and the
+        # row silently disappears. Excluded is the exact complement of preferred.
+        where.append(f"COALESCE({preferred_expr}, 0) = 0")
     if category:
         # 站点视图里分类要用来源自己的口径（JavDB 有碼/無碼），不是种子原始来源的 nyaa 分类
         col = "COALESCE(sc.category_id, t.category_id)" if code_source_id else "t.category_id"
@@ -223,6 +257,11 @@ def list_torrents(
         where.append("wrel.release_at >= ?")
         params.append(int(_time.mktime((min_year, 1, 1, 0, 0, 0, 0, 0, -1))))
 
+    anchor = int(window_anchor or 0)
+    if days > 0 and anchor <= 0:
+        anchor = cursor_anchor(cursor) or int(time.time())
+    if days <= 0:
+        anchor = 0
     if days > 0:
         # 最近 N 天 must use the selected time dimension, never a hidden mix.
         pub = _publish_expr()
@@ -233,7 +272,7 @@ def list_torrents(
             where.append(f"({pub}) >= ?")
         else:
             where.append(f"COALESCE({pub}, {first}) >= ?")
-        params.append(int(time.time()) - days * 86400)
+        params.append(anchor - days * 86400)
     if lang == "zh":
         where.append("t.title_zh IS NOT NULL AND t.title_zh != ''")
     if hide_viewed:
@@ -375,18 +414,33 @@ def list_torrents(
     if cursor:
         try:
             raw_vals = json.loads(cursor)
-            if not isinstance(raw_vals, list) or len(raw_vals) != 5:
+            if not isinstance(raw_vals, list) or len(raw_vals) != 6:
                 raise CursorInvalid("游标格式已过期，请从第一页重新加载")
             if raw_vals[0] != "v3" or raw_vals[1] != cursor_sig:
                 raise CursorInvalid("排序或筛选条件已变化，请从第一页重新加载")
-            vals = raw_vals[2:]
-            if not isinstance(vals[0], int) or not isinstance(vals[2], int):
+            vals = raw_vals[2:5]
+            anchor_val = raw_vals[5]
+            if not isinstance(anchor_val, int) or isinstance(anchor_val, bool) or anchor_val < 0:
                 raise ValueError
+            if days > 0:
+                if anchor_val != anchor:
+                    raise CursorInvalid("时间窗口已变化，请从第一页重新加载")
+            elif anchor_val != 0:
+                raise CursorInvalid("游标无效，请从第一页重新加载")
             if sort in ("date", "published", "first_seen"):
-                if not isinstance(vals[1], str):
+                if (not isinstance(vals[0], int) or isinstance(vals[0], bool)
+                        or not isinstance(vals[1], str)
+                        or not isinstance(vals[2], int) or isinstance(vals[2], bool)):
+                    raise ValueError
+            elif sort == "rating":
+                if (isinstance(vals[0], bool) or not isinstance(vals[0], (int, float))
+                        or not math.isfinite(float(vals[0]))
+                        or not isinstance(vals[1], int) or isinstance(vals[1], bool)
+                        or not isinstance(vals[2], int) or isinstance(vals[2], bool)):
                     raise ValueError
             else:
-                vals = [int(v) for v in vals]
+                if any(not isinstance(v, int) or isinstance(v, bool) for v in vals):
+                    raise ValueError
         except CursorInvalid:
             raise
         except (ValueError, TypeError, json.JSONDecodeError):
@@ -455,14 +509,18 @@ def list_torrents(
     # 站点视图的慢路径要把 4 千多行按番号折叠，窗口函数会先物化整行；torrents 一行
     # 带 payload/desc 等大字段，排序时白搬几百 MB。这里只让窗口带 rowid、排序键和
     # 站点/评分列，折完再 JOIN 回 torrents 取展示字段——同一份数据从 50ms 降到 26ms。
-    narrow = bool(code_source_id and not fast and not all_versions)
+    # The slow paths only need ids, keys, site/rating columns and window values in
+    # the windowed subquery. Joining the wide torrents row back after folding keeps
+    # payload/description columns out of the temp b-tree for every view (global,
+    # source, all_versions), not just the JavDB site view.
+    narrow = not fast
     if narrow:
-        src = (
-            f"SELECT t.rowid AS _rid, t.infohash, t.code_key, t.source_id"
-            f"{site_cols}{rating_cols}{rn_col}{group_time_cols}"
-            f", {keys[0][0]} AS _k1, {keys[1][0]} AS _k2"
-            f" FROM torrents t{join}{clause}"
-        )
+        src_cols = "t.rowid AS _rid, t.infohash, t.code_key, t.source_id"
+        if source_view:
+            src_cols += site_cols
+        src_cols += rating_cols + rn_col + group_time_cols
+        src_cols += f", {keys[0][0]} AS _k1, {keys[1][0]} AS _k2, wrel.release_at AS work_release_at"
+        src = f"SELECT {src_cols} FROM torrents t{join}{clause}"
     else:
         src = f"SELECT t.*{site_cols}{rating_cols}{rn_col}{group_time_cols}{key_cols}, wrel.release_at AS work_release_at FROM torrents t{join}{clause}"
     pick = "" if all_versions else (" AND x.is_primary = 1" if fast else " AND x._rn = 1")
@@ -478,8 +536,9 @@ def list_torrents(
             # 默认首页没有行级条件（下载过滤是按番号整条挡的），而 is_primary
             # 保证每个番号恰好一行：直接数主行即可；GROUP BY 版要扫全表建临时
             # 分组，23k 行约 30–90ms，抓取写入期间会被放大到 500ms。
+            fast_where = clause + (" AND " if clause else " WHERE ") + "t.is_primary = 1"
             total = conn.execute(
-                f"SELECT COUNT(*) AS c FROM torrents t{join}{clause} AND t.is_primary = 1",
+                f"SELECT COUNT(*) AS c FROM torrents t{join}{fast_where}",
                 join_params + params,
             ).fetchone()["c"]
         else:
@@ -494,21 +553,31 @@ def list_torrents(
         count_ms = (time.perf_counter() - count_started) * 1000
         rows_started = time.perf_counter()
         if narrow:
-            select_cols = (
-                "t2.*, x._k1 AS _k1, x._k2 AS _k2, x._rid AS _rid, "
-                "x.site_posted_at AS site_posted_at, "
-                "x.site_first_at AS site_first_at, "
-                "x.site_time_kind AS site_time_kind, "
-                "x.site_time_precision AS site_time_precision, "
-                "x.site_time_source AS site_time_source, "
-                "x.site_category_id AS site_category_id, "
-                "x.site_category_name AS site_category_name, "
-                "x._sc_rank AS _sc_rank, x._sc_rank_at AS _sc_rank_at, "
-                "x.site_release_at AS site_release_at, "
-                "x.rating AS rating, x.rating_votes AS rating_votes, "
-                "x.rating_at AS rating_at, x.rating_status AS rating_status"
-                + (", x._g_time AS _g_time, x._g_hash AS _g_hash, x._g_kind AS _g_kind, x._g_prec AS _g_prec" if group_time_cols else "")
-            )
+            parts = [
+                "t2.*", "x._k1 AS _k1", "x._k2 AS _k2", "x._rid AS _rid",
+                "x.work_release_at AS work_release_at",
+                "x.rating AS rating", "x.rating_votes AS rating_votes",
+                "x.rating_at AS rating_at", "x.rating_status AS rating_status",
+            ]
+            if source_view:
+                parts += [
+                    "x.site_posted_at AS site_posted_at",
+                    "x.site_first_at AS site_first_at",
+                    "x.site_time_kind AS site_time_kind",
+                    "x.site_time_precision AS site_time_precision",
+                    "x.site_time_source AS site_time_source",
+                ]
+            if code_source_id:
+                parts += [
+                    "x.site_category_id AS site_category_id",
+                    "x.site_category_name AS site_category_name",
+                    "x._sc_rank AS _sc_rank", "x._sc_rank_at AS _sc_rank_at",
+                    "x.site_release_at AS site_release_at",
+                ]
+            if group_time_cols:
+                parts += ["x._g_time AS _g_time", "x._g_hash AS _g_hash",
+                          "x._g_kind AS _g_kind", "x._g_prec AS _g_prec"]
+            select_cols = ", ".join(parts)
             from_sql = f"({src}) x JOIN torrents t2 ON t2.rowid = x._rid"
         else:
             select_cols = "x.*"
@@ -539,7 +608,7 @@ def list_torrents(
         rows_ms = (time.perf_counter() - rows_started) * 1000
     rows = [dict(r) for r in rows]
     if rows:
-        rows[-1]["_cursor"] = json.dumps(["v3", cursor_sig, rows[-1].get("_k1"), rows[-1].get("_k2"), rows[-1].get("_rid")])
+        rows[-1]["_cursor"] = json.dumps(["v3", cursor_sig, rows[-1].get("_k1"), rows[-1].get("_k2"), rows[-1].get("_rid"), anchor])
     site_started = time.perf_counter()
     if code_source_id:
         # 站点视图：分类按来源口径显示（有碼/無碼），别把 nyaa 的「Real Life - Videos」带进来；
@@ -592,6 +661,12 @@ def list_torrents(
         )
     # 计时交给 repo 的包装层：慢查询计数器是模块级变量，metrics 与测试直接读它，
     # 在这里自增会变成另一个变量。
-    global LAST_MS
+    global LAST_MS, LAST_BREAKDOWN
     LAST_MS = (time.perf_counter() - started) * 1000
+    LAST_BREAKDOWN = {
+        "count_ms": round(count_ms, 3),
+        "rows_ms": round(rows_ms, 3),
+        "site_ms": round(site_ms, 3),
+        "sql_ms": round(LAST_MS, 3),
+    }
     return [dict(r) for r in rows], int(total)

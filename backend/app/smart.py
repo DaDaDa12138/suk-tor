@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 import time
 import weakref
 from typing import Any
@@ -44,6 +45,7 @@ SCOPE_KEYS = (
     "source_id", "filter", "days", "tag", "maker", "min_rating", "max_rating",
     "unrated", "lang", "hide_downloaded", "hide_viewed", "include_downloaded",
     "min_year", "preferred", "all_versions", "sort", "hide_before",
+    "window_anchor",
 )
 
 _probe_cache: dict[str, dict[str, int]] = {}
@@ -88,6 +90,17 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
     preferred = str(params.get("preferred") or "")
     sort = str(params.get("sort") or "date")
     source_id = _int("source_id")
+    days = min(365, max(0, _int("days")))
+    # source_order is a JavDB site-list order only; every other view uses date.
+    if sort == "source_order":
+        src = sources.get_source(source_id) if source_id > 0 else None
+        if not src or (src.get("kind") or "nyaa") != "javdb":
+            sort = "date"
+    if sort not in SCOPE_SORTS:
+        sort = "date"
+    window_anchor = 0
+    if days > 0:
+        window_anchor = max(0, _int("window_anchor")) or int(time.time())
     return {
         "q": str(params.get("q") or "").strip(),
         "category": str(params.get("category") or ""),
@@ -98,7 +111,7 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
         "max_size": max(0, _int("max_size")),
         "source_id": source_id if source_id > 0 else 0,
         "filter": filter_id if filter_id in ("0", "1", "2") else "",
-        "days": min(365, max(0, _int("days"))),
+        "days": days,
         "tag": str(params.get("tag") or "").strip()[:40],
         "maker": str(params.get("maker") or "").strip()[:80],
         "min_rating": min(5.0, max(0.0, _float("min_rating"))),
@@ -111,8 +124,9 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
         "min_year": min(2100, max(0, _int("min_year"))),
         "preferred": preferred if preferred in ("preferred", "excluded") else "",
         "all_versions": _bool("all_versions"),
-        "sort": sort if sort in SCOPE_SORTS else "date",
+        "sort": sort,
         "hide_before": max(0, _int("hide_before")),
+        "window_anchor": window_anchor,
     }
 
 
@@ -172,7 +186,7 @@ def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500) -
             code_source_id = source_id
     rows, total = repo_list.list_torrents(
         page=1, limit=limit, query=str(scope.get("q") or ""),
-        sort=str(scope.get("sort") or "date"),
+        sort=repo_list.normalize_sort(str(scope.get("sort") or "date"), code_source_id=code_source_id),
         code_source_id=code_source_id,
         category=str(scope.get("category") or ""),
         scope=str(scope.get("scope") or ""),
@@ -197,6 +211,7 @@ def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500) -
         unrated=bool(scope.get("unrated")),
         lang=str(scope.get("lang") or ""),
         preferred=str(scope.get("preferred") or ""),
+        window_anchor=int(scope.get("window_anchor") or 0),
     )
     if source_id:
         rows = repo.apply_source_evidence(rows, source_id)
@@ -541,26 +556,74 @@ def _target_config(client: Any) -> tuple[dict[str, Any], str]:
     data = settings_store.get_all()
     url = str(getattr(client, "base_url", "") or "")
     username = str(getattr(client, "username", "") or "")
-    api_key_present = bool(getattr(client, "api_key", ""))
+    api_key = str(getattr(client, "api_key", "") or "")
     savepath = str(data.get("qbit.savepath") or "")
     category = str(data.get("qbit.category") or "")
     target = {"qbit_url": url, "savepath": savepath, "category": category}
-    fp_payload = {**target, "qbit_username": username, "api_key_present": api_key_present}
+    fp_payload = {**target, "qbit_username": username, "api_key_present": bool(api_key)}
     fp = hashlib.sha256(
         json.dumps(fp_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return target, fp
 
 
+def _target_identity(client: Any) -> tuple[dict[str, Any], str, str, str]:
+    """(target, config_fp, target_fp, auth_fp).
+
+    target_fp covers the destination identity (URL + savepath + category);
+    auth_fp is a one-way digest of the credentials revision.  Rotating the
+    qBittorrent credentials changes auth_fp but not target_fp, so read-only
+    verification can still query the same destination and report the rotation
+    instead of pretending the target itself changed.
+    """
+    data = settings_store.get_all()
+    url = str(getattr(client, "base_url", "") or "")
+    username = str(getattr(client, "username", "") or "")
+    password = str(getattr(client, "password", "") or "")
+    api_key = str(getattr(client, "api_key", "") or "")
+    savepath = str(data.get("qbit.savepath") or "")
+    category = str(data.get("qbit.category") or "")
+    target = {"qbit_url": url, "savepath": savepath, "category": category}
+    target_fp = hashlib.sha256(
+        json.dumps(target, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    auth_fp = hashlib.sha256(
+        json.dumps({"qbit_username": username, "qbit_password": password, "qbit_api_key": api_key}, ensure_ascii=False,
+                   sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    config_fp = hashlib.sha256((target_fp + ":" + auth_fp).encode("utf-8")).hexdigest()
+    return target, config_fp, target_fp, auth_fp
+
+
 def _target_changed(client: Any, config_fp: str) -> bool:
     if not config_fp:
         return True
-    _target, current = _target_config(client)
+    _target, current, _tf, _af = _target_identity(client)
     return not hmac.compare_digest(current, config_fp)
+
+
+def _client_current(client: Any) -> bool:
+    """True when the live settings still describe this exact qB client."""
+    if not all(hasattr(client, attr) for attr in ("base_url", "username", "password")):
+        # Minimal test doubles do not model credentials; the fingerprint gate
+        # still covers URL/savepath/category changes for them.
+        return True
+    try:
+        url, username, password = settings_store.qbit_credentials()
+    except Exception:  # noqa: BLE001
+        return False
+    return (str(getattr(client, "base_url", "") or "") == url
+            and str(getattr(client, "username", "") or "") == username
+            and str(getattr(client, "password", "") or "") == password)
+
+
+def _new_owner() -> str:
+    return secrets.token_hex(8)
 
 
 def _op_start(request_id: str, user: str, fingerprint: str, mode: str, code_key: str, infohash: str, now: int,
               *, target: dict[str, Any] | None = None, config_fp: str = "",
+              target_fp: str = "", auth_fp: str = "", owner: str = "",
               scope: dict[str, Any] | None = None) -> bool:
     _prune_operations(now)
     try:
@@ -568,37 +631,48 @@ def _op_start(request_id: str, user: str, fingerprint: str, mode: str, code_key:
             conn.execute(
                 """INSERT INTO smart_operations(request_id,user,fingerprint,mode,code_key,infohash,status,
                        result_json,created_at,updated_at,stage,selected_json,target_json,config_fp,
-                       scope_json,summary_json,policy_version)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       scope_json,summary_json,policy_version,owner_token,heartbeat_at,target_fp,auth_fp)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (request_id, user, fingerprint, mode, code_key, infohash, "in_progress", "{}", now, now,
                  "preparing", "{}", json.dumps(target or {}, ensure_ascii=False), config_fp,
-                 json.dumps(scope or {}, ensure_ascii=False), "{}", OP_POLICY_VERSION),
+                 json.dumps(scope or {}, ensure_ascii=False), "{}", OP_POLICY_VERSION,
+                 owner, now, target_fp, auth_fp),
             )
         return True
     except Exception:  # noqa: BLE001 - unique constraint = concurrent duplicate
         return False
 
 
-def _op_stage(request_id: str, stage: str, now: int) -> bool:
-    with db.session() as conn:
-        cur = conn.execute(
-            "UPDATE smart_operations SET stage=?, updated_at=? WHERE request_id=? AND status='in_progress'",
-            (stage, now, request_id),
-        )
-        return cur.rowcount == 1
+def _op_stage(request_id: str, owner: str, stage: str, now: int) -> bool:
+    """CAS: only the current owner may advance an in-progress operation."""
+    try:
+        with db.session() as conn:
+            cur = conn.execute(
+                """UPDATE smart_operations SET stage=?, heartbeat_at=?, updated_at=?
+                    WHERE request_id=? AND status='in_progress' AND owner_token=?
+                      AND stage IN ('', 'preparing', 'probing', 'selecting')""",
+                (stage, now, now, request_id, owner),
+            )
+            return cur.rowcount == 1
+    except Exception:  # noqa: BLE001
+        logger.exception("smart stage persistence failed")
+        return False
 
 
-def _op_before_submit(request_id: str, selected: dict[str, Any], summary: dict[str, Any],
-                      scope: dict[str, Any], target: dict[str, Any], config_fp: str, now: int) -> bool:
-    """Persist the chosen version + target fingerprint BEFORE any qB write."""
+def _op_before_submit(request_id: str, owner: str, selected: dict[str, Any], summary: dict[str, Any],
+                      scope: dict[str, Any], target: dict[str, Any], config_fp: str,
+                      target_fp: str, auth_fp: str, now: int) -> bool:
+    """Persist the chosen version + target snapshot BEFORE any qB write (owner CAS)."""
     try:
         with db.session() as conn:
             cur = conn.execute(
                 """UPDATE smart_operations
                       SET stage='before_submit', selected_json=?, selected_infohash=?,
                           selected_source_id=?, evidence_rev=?, summary_json=?, scope_json=?,
-                          target_json=?, config_fp=?, check_at=?, updated_at=?
-                    WHERE request_id=? AND status='in_progress'""",
+                          target_json=?, config_fp=?, target_fp=?, auth_fp=?, check_at=?,
+                          heartbeat_at=?, updated_at=?
+                    WHERE request_id=? AND status='in_progress' AND owner_token=?
+                      AND stage IN ('', 'preparing', 'probing', 'selecting')""",
                 (
                     json.dumps(selected, ensure_ascii=False),
                     str(selected.get("infohash") or ""),
@@ -607,7 +681,7 @@ def _op_before_submit(request_id: str, selected: dict[str, Any], summary: dict[s
                     json.dumps(summary, ensure_ascii=False),
                     json.dumps(scope, ensure_ascii=False),
                     json.dumps(target, ensure_ascii=False),
-                    config_fp, now, now, request_id,
+                    config_fp, target_fp, auth_fp, now, now, now, request_id, owner,
                 ),
             )
             return cur.rowcount == 1
@@ -616,13 +690,15 @@ def _op_before_submit(request_id: str, selected: dict[str, Any], summary: dict[s
         return False
 
 
-def _op_mark_submitting(request_id: str, now: int) -> bool:
+def _op_mark_submitting(request_id: str, owner: str, now: int) -> bool:
+    """The single submitting transition; also the submit permission."""
     try:
         with db.session() as conn:
             cur = conn.execute(
-                """UPDATE smart_operations SET stage='submitting', updated_at=?
-                    WHERE request_id=? AND status='in_progress' AND stage='before_submit'""",
-                (now, request_id),
+                """UPDATE smart_operations SET stage='submitting', heartbeat_at=?, updated_at=?
+                    WHERE request_id=? AND status='in_progress' AND owner_token=?
+                      AND stage='before_submit'""",
+                (now, now, request_id, owner),
             )
             return cur.rowcount == 1
     except Exception:  # noqa: BLE001
@@ -630,18 +706,57 @@ def _op_mark_submitting(request_id: str, now: int) -> bool:
         return False
 
 
-def _op_finish(request_id: str, result: dict[str, Any], now: int) -> None:
+def _op_finish(request_id: str, owner: str, result: dict[str, Any], now: int) -> bool:
+    """Owner-CAS finish. sent/already_present are terminal and never downgraded."""
     status = str(result.get("status") or "failed")
     error = result.get("error")
     safe_error = redact.sanitize_error(error, 240) if error else None
-    with db.session() as conn:
-        conn.execute(
-            """UPDATE smart_operations
-                  SET status=?, result_json=?, stage=?, last_error=?, resolved_at=?, updated_at=?
-                WHERE request_id=?""",
-            (status, json.dumps(result, ensure_ascii=False), "uncertain" if status == "uncertain" else "done",
-             safe_error, now, now, request_id),
-        )
+    try:
+        with db.session() as conn:
+            cur = conn.execute(
+                """UPDATE smart_operations
+                      SET status=?, result_json=?, stage=?, last_error=?, resolved_at=?,
+                          updated_at=?, heartbeat_at=?
+                    WHERE request_id=? AND owner_token=? AND status='in_progress'""",
+                (status, json.dumps(result, ensure_ascii=False),
+                 "uncertain" if status == "uncertain" else "done",
+                 safe_error, now, now, now, request_id, owner),
+            )
+            return cur.rowcount == 1
+    except Exception:  # noqa: BLE001
+        logger.exception("smart operation finish persistence failed")
+        return False
+
+
+def _op_settle_stale(request_id: str, owner: str, now: int) -> bool:
+    """Atomically mark a heartbeat-stale in_progress operation uncertain."""
+    error = "上次处理中断，无法确认是否已发送；请先在 qBittorrent 查看，再决定是否重新发起"
+    result = {"request_id": request_id, "status": "uncertain", "error": error}
+    try:
+        with db.session() as conn:
+            cur = conn.execute(
+                """UPDATE smart_operations
+                      SET status='uncertain', stage='uncertain', result_json=?, last_error=?,
+                          resolved_at=?, updated_at=?
+                    WHERE request_id=? AND status='in_progress' AND COALESCE(owner_token,'')=?
+                      AND COALESCE(heartbeat_at, updated_at) <= ?""",
+                (json.dumps(result, ensure_ascii=False), error, now, now,
+                 request_id, owner, now - OP_STALE_SEC),
+            )
+            return cur.rowcount == 1
+    except Exception:  # noqa: BLE001
+        logger.exception("stale smart operation settlement failed")
+        return False
+
+
+def _ownership_lost(request_id: str, fallback: str) -> dict[str, Any]:
+    """Result when this owner no longer holds the in_progress row."""
+    op = _op_get(request_id)
+    if op and str(op.get("status") or "") != "in_progress":
+        prior = _op_prior(op)
+        if prior:
+            return prior
+    return {"request_id": request_id, "status": "not_sent", "error": fallback}
 
 
 def _op_prior(op: dict[str, Any]) -> dict[str, Any] | None:
@@ -685,7 +800,7 @@ def _op_public(op: dict[str, Any]) -> dict[str, Any]:
 
 
 def list_operations(user: str, *, limit: int = 30, offset: int = 0, status: str = "",
-                    code_key: str = "") -> dict[str, Any]:
+                    code_key: str = "", request_ids: list[str] | None = None) -> dict[str, Any]:
     limit = max(1, min(100, int(limit or 30)))
     offset = max(0, int(offset or 0))
     where = ["user=?"]
@@ -696,11 +811,16 @@ def list_operations(user: str, *, limit: int = 30, offset: int = 0, status: str 
     if code_key:
         where.append("code_key=?")
         args.append(str(code_key).strip().upper())
+    if request_ids:
+        clean = [str(rid) for rid in request_ids if str(rid or "").strip()][:40]
+        if clean:
+            where.append("request_id IN (" + ",".join("?" for _ in clean) + ")")
+            args.extend(clean)
     sql_where = " AND ".join(where)
     with db.session() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) AS c FROM smart_operations WHERE {sql_where}", args).fetchone()["c"])
         rows = conn.execute(
-            f"SELECT * FROM smart_operations WHERE {sql_where} ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM smart_operations WHERE {sql_where} ORDER BY CASE WHEN status IN ('in_progress','uncertain') THEN 0 ELSE 1 END, updated_at DESC, created_at DESC LIMIT ? OFFSET ?",
             [*args, limit, offset],
         ).fetchall()
     return {"ok": True, "items": [_op_public(dict(r)) for r in rows], "total": total, "limit": limit, "offset": offset}
@@ -872,19 +992,26 @@ async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
         if prior["fingerprint"] != fingerprint or prior["user"] != user:
             return {**base_result, "status": "scope_changed", "error": "该请求编号已绑定到其他目标，请刷新后重试"}
         if prior["status"] == "in_progress":
-            if now - int(prior["updated_at"] or 0) <= OP_STALE_SEC:
+            hb = int(prior.get("heartbeat_at") or prior.get("updated_at") or 0)
+            if now - hb <= OP_STALE_SEC:
                 return {**base_result, "status": "busy", "error": "相同请求正在处理中，请稍候"}
-            stale = {**base_result, "status": "uncertain",
-                     "error": "上次处理中断，无法确认是否已发送；请先在 qBittorrent 查看，再决定是否重新发起"}
-            try:
-                _op_finish(request_id, stale, now)
-            except Exception:  # noqa: BLE001
-                logger.exception("mark stale smart operation uncertain failed")
-            return stale
+            stale_owner = str(prior.get("owner_token") or "")
+            settled = _op_settle_stale(request_id, stale_owner, now)
+            again = _op_get(request_id)
+            if again and str(again.get("status") or "") != "in_progress":
+                return _op_prior(again) or _op_public(again)
+            if not settled and again and str(again.get("status") or "") == "in_progress":
+                # Another actor refreshed or settled it between our read and CAS.
+                return {**base_result, "status": "busy", "error": "相同请求正在处理中，请稍候"}
+            return _op_public(again) if again else {
+                **base_result, "status": "uncertain",
+                "error": "上次处理中断，无法确认是否已发送；请先在 qBittorrent 查看，再决定是否重新发起"}
         return _op_prior(prior) or {**base_result, "status": "failed", "error": "请求记录损坏，请刷新后重试"}
-    target, config_fp = _target_config(client)
+    target, config_fp, target_fp, auth_fp = _target_identity(client)
+    owner = _new_owner()
     if not _op_start(request_id, user, fingerprint, mode, code_key, infohash, now,
-                     target=target, config_fp=config_fp, scope=scope):
+                     target=target, config_fp=config_fp, target_fp=target_fp, auth_fp=auth_fp,
+                     owner=owner, scope=scope):
         again = _op_get(request_id)
         if again and again["status"] == "in_progress":
             return {**base_result, "status": "busy", "error": "相同请求正在处理中，请稍候"}
@@ -893,24 +1020,35 @@ async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
     result: dict[str, Any] = {**base_result}
     try:
         result = await _run_smart(
-            request_id, mode, code_key, infohash, source_id, scope, scope_token, user, client, now,
+            request_id, owner, mode, code_key, infohash, source_id, scope, scope_token, user, client, now,
             config_fp=config_fp, target=target,
         )
     except Exception as exc:  # noqa: BLE001 - never leak internals
         logger.exception("smart download failed")
-        result = {**base_result, "status": "failed",
-                  "error": redact.sanitize_error(exc, 200)}
+        # An unexpected exception can happen after the qB add call. Do not mark
+        # it as a proven pre-submit failure; only an explicit rejection is
+        # proven not sent.
+        result = {**base_result, "status": "uncertain",
+                  "error": "处理异常，未确认是否已提交：" + redact.sanitize_error(exc, 160)}
+    finish_now = int(time.time())
     try:
-        _op_finish(request_id, result, int(time.time()))
+        finished = _op_finish(request_id, owner, result, finish_now)
     except Exception:  # noqa: BLE001 - external add may already have succeeded
         logger.exception("smart operation finish persistence failed")
+        finished = False
+    if not finished:
+        cur = _op_get(request_id)
+        if cur and str(cur.get("status") or "") in ("sent", "already_present", "uncertain"):
+            prior_result = _op_prior(cur)
+            if prior_result:
+                return prior_result
         if result.get("status") in ("sent", "already_present"):
-            result = {**result, "status": "uncertain",
-                      "error": "发送结果已确认，但操作记录写入失败；请先在 qBittorrent 核对，勿重复提交"}
+            return {**result, "status": "uncertain",
+                    "error": "发送结果已确认，但操作记录写入失败；请先在 qBittorrent 核对，勿重复提交"}
     return result
 
 
-async def _run_smart(request_id: str, mode: str, code_key: str, infohash: str, source_id: int | None,
+async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, infohash: str, source_id: int | None,
                      scope: dict[str, Any], scope_token: str, user: str, client: Any, now: int,
                      *, config_fp: str = "", target: dict[str, Any] | None = None) -> dict[str, Any]:
     threshold = selector.min_seeders()
@@ -926,9 +1064,8 @@ async def _run_smart(request_id: str, mode: str, code_key: str, infohash: str, s
     else:
         if not any(str(r.get("infohash") or "").lower() == infohash for r in scoped):
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
-    if not _op_stage(request_id, "probing", int(time.time())):
-        return {**base_result, "status": "not_sent",
-                "error": "操作状态写入失败，未提交种子；请稍后重试"}
+    if not _op_stage(request_id, owner, "probing", int(time.time())):
+        return _ownership_lost(request_id, "操作状态写入失败或已被其他请求处理，未提交种子；请稍后重试")
 
     # 2) Candidate matrix: per (hash, source) own evidence; smart requires known quality.
     base_rows = scoped
@@ -981,12 +1118,12 @@ async def _run_smart(request_id: str, mode: str, code_key: str, infohash: str, s
         if _target_changed(client, config_fp):
             return {**base_result, "status": "target_changed", "selected": selected, "candidate_summary": summary,
                     "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
-        return await _finalize_smart(request_id, mode, code_key, chosen, selected, summary, stats, scope,
+        return await _finalize_smart(request_id, owner, mode, code_key, chosen, selected, summary, stats, scope,
                                      threshold, client, check_now, config_fp=config_fp,
                                      target=target or {})
 
 
-async def _finalize_smart(request_id: str, mode: str, code_key: str, chosen: dict[str, Any], selected: dict[str, Any],
+async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str, chosen: dict[str, Any], selected: dict[str, Any],
                           summary: dict[str, Any], stats: dict[str, dict[str, int]], scope: dict[str, Any],
                           threshold: int, client: Any, now: int, *, config_fp: str = "",
                           target: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1066,10 +1203,22 @@ async def _finalize_smart(request_id: str, mode: str, code_key: str, chosen: dic
                     "error": "qBittorrent 中已有该番号的版本或历史下载记录，未自动发送；请先人工确认"}
 
     # Persist the chosen version and target fingerprint BEFORE touching qB.
-    if not _op_before_submit(request_id, selected, summary, scope, target or {}, config_fp, now):
-        return {**base, "status": "not_sent", "error": "未能写入发送前记录，未提交种子；请稍后重试"}
-    if not _op_mark_submitting(request_id, now):
-        return {**base, "status": "not_sent", "error": "发送前状态更新失败，未提交种子；请稍后重试"}
+    # Recompute the authoritative target snapshot at the final gate; any
+    # change since the last check aborts before a write to either destination.
+    cur_target, cur_fp, cur_tf, cur_af = _target_identity(client)
+    if not hmac.compare_digest(cur_fp, config_fp):
+        return {**base, "status": "target_changed",
+                "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
+    if not _op_before_submit(request_id, owner, selected, summary, scope, cur_target, cur_fp,
+                            cur_tf, cur_af, now):
+        return _ownership_lost(request_id, "未能写入发送前记录或已被其他请求处理，未提交种子；请稍后重试")
+    if not _op_mark_submitting(request_id, owner, now):
+        return _ownership_lost(request_id, "发送前状态更新失败或已被其他请求处理，未提交种子；请稍后重试")
+    # Last look at the live settings immediately before the single add call.
+    _last_target, last_fp, _ltf, _laf = _target_identity(client)
+    if not hmac.compare_digest(last_fp, cur_fp):
+        return {**base, "status": "target_changed",
+                "error": "qBittorrent 目标配置在提交前发生变化，未提交种子；请刷新后重试"}
 
     magnet = downloads_api._magnet_for(row, infohash)
     try:
@@ -1160,7 +1309,12 @@ def _best_effort_uncertain(infohash: str, error: str, savepath: str, category: s
 
 
 async def verify_operation(request_id: str, user: str, client: Any) -> dict[str, Any] | None:
-    """Read-only exact-hash check against the original target config. No writes, no add."""
+    """Read-only exact-hash check against the original target identity.
+
+    Only a present exact hash may settle a non-terminal local record; an absent
+    hash never proves the seed was not submitted.  Credential rotation on the
+    same destination is reported separately from a destination change.
+    """
     op = _op_get(request_id)
     if not op or str(op.get("user") or "") != user:
         return None
@@ -1169,15 +1323,22 @@ async def verify_operation(request_id: str, user: str, client: Any) -> dict[str,
     infohash = str(op.get("selected_infohash") or selected.get("infohash") or "").strip().lower()
     base: dict[str, Any] = {
         "request_id": request_id, "infohash": infohash, "checked_at": now, "read_only": True,
-        "target_changed": False,
+        "target_changed": False, "credential_changed": False,
     }
     if not infohash:
         return {**base, "status": "not_applicable", "error": "该操作尚未选中版本，没有可核验的 infohash"}
-    if not op.get("config_fp"):
+    if not op.get("target_fp") and not op.get("config_fp"):
         return {**base, "status": "target_unverified", "target_changed": True,
                 "error": "该历史记录未保存目标配置指纹，无法确认核验对象"}
-    _target, current_fp = _target_config(client)
-    if not hmac.compare_digest(current_fp, str(op.get("config_fp") or "")):
+    _target, current_fp, current_tf, current_af = _target_identity(client)
+    if op.get("target_fp"):
+        if not hmac.compare_digest(str(op.get("target_fp") or ""), current_tf):
+            return {**base, "status": "target_changed", "target_changed": True,
+                    "error": "qBittorrent 目标地址/保存路径/分类与发送时不同，未执行核验；请按发送时的目标人工检查"}
+        base["credential_changed"] = bool(
+            op.get("auth_fp") and not hmac.compare_digest(str(op.get("auth_fp") or ""), current_af)
+        )
+    elif not hmac.compare_digest(str(op.get("config_fp") or ""), current_fp):
         return {**base, "status": "target_changed", "target_changed": True,
                 "error": "qBittorrent 目标配置与发送时不同，未执行核验；请按发送时的目标人工检查"}
     try:
@@ -1186,16 +1347,23 @@ async def verify_operation(request_id: str, user: str, client: Any) -> dict[str,
         return {**base, "status": "unavailable", "error": redact.sanitize_error(exc, 160)}
     present = {str(t.get("hash") or "").lower() for t in tasks}
     if infohash in present:
-        if str(op.get("status") or "") not in ("sent", "already_present"):
+        status = str(op.get("status") or "")
+        if status not in ("sent", "already_present"):
+            hb = int(op.get("heartbeat_at") or op.get("updated_at") or 0)
+            if status == "in_progress" and now - hb <= OP_STALE_SEC:
+                return {**base, "status": "present", "found_present": True, "settled": False,
+                        "error": "qBittorrent 中已找到该版本；该操作仍在处理中，本地状态由发送流程收尾"}
             if not _confirm_operation_present(op, infohash, now):
-                return {**base, "status": "unavailable", "found_present": True,
-                        "error": "qBittorrent 中已找到该版本，但本地记录更新失败；请稍后重试核对"}
-        return {**base, "status": "present", "error": ""}
-    return {**base, "status": "absent", "error": "qBittorrent 任务列表中未找到该版本"}
+                fresh = _op_get(request_id) or op
+                if str(fresh.get("status") or "") not in ("sent", "already_present"):
+                    return {**base, "status": "unavailable", "found_present": True,
+                            "error": "qBittorrent 中已找到该版本，但本地记录更新失败；请稍后重试核对"}
+        return {**base, "status": "present", "settled": True, "error": ""}
+    return {**base, "status": "absent", "error": "qBittorrent 任务列表中未找到该版本；这不代表从未提交，请勿重复发送"}
 
 
 def _confirm_operation_present(op: dict[str, Any], infohash: str, now: int) -> bool:
-    """Exact hash confirmed in qB: settle the local operation + ledger, never resend."""
+    """Exact hash confirmed in qB: settle once via CAS, never resend or downgrade."""
     from .api import downloads as downloads_api
 
     request_id = str(op.get("request_id") or "")
@@ -1210,9 +1378,11 @@ def _confirm_operation_present(op: dict[str, Any], infohash: str, now: int) -> b
                 cur = conn.execute(
                     """UPDATE smart_operations
                           SET status='already_present', stage='done', result_json=?, last_error=NULL,
-                              resolved_at=?, updated_at=?
-                        WHERE request_id=? AND status NOT IN ('sent','already_present')""",
-                    (json.dumps(result, ensure_ascii=False), now, now, request_id),
+                              resolved_at=?, updated_at=?, heartbeat_at=?
+                        WHERE request_id=? AND status NOT IN ('sent','already_present')
+                          AND (status IN ('uncertain','not_sent','failed')
+                               OR (status='in_progress' AND COALESCE(heartbeat_at, updated_at) <= ?))""",
+                    (json.dumps(result, ensure_ascii=False), now, now, now, request_id, now - OP_STALE_SEC),
                 )
                 updated = cur.rowcount == 1
             if updated:
@@ -1221,6 +1391,12 @@ def _confirm_operation_present(op: dict[str, Any], infohash: str, now: int) -> b
                     str(target.get("savepath") or ""), str(target.get("category") or ""),
                     downloads_api,
                 )
+            else:
+                with db.session() as conn:
+                    row = conn.execute(
+                        "SELECT status FROM smart_operations WHERE request_id=?", (request_id,)
+                    ).fetchone()
+                return bool(row and str(row["status"]) in ("sent", "already_present"))
     except Exception:  # noqa: BLE001 - keep uncertain if ledger/state cannot be settled
         logger.exception("smart verify settle failed")
         return False

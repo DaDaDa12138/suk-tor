@@ -156,6 +156,8 @@ export type FeedQuery = {
   hide_viewed?: boolean;
   /** preferred = 1–10 GiB 硬规则内；excluded = 未入选；缺省/空 = 全部 */
   preferred?: string;
+  /** 时间窗口锚点：同一视图的翻页与智能发送范围用同一个 cutoff */
+  window_anchor?: number;
 };
 
 function feedParams(query: FeedQuery): URLSearchParams {
@@ -182,6 +184,7 @@ function feedParams(query: FeedQuery): URLSearchParams {
     if (query.hide_before) params.set("hide_before", String(query.hide_before));
     if (query.hide_viewed) params.set("hide_viewed", "1");
     if (query.preferred) params.set("preferred", query.preferred);
+    if (query.window_anchor) params.set("window_anchor", String(query.window_anchor));
     if (query.cover && query.cover !== "any") params.set("cover", query.cover);
     if (query.source_id) params.set("source_id", String(query.source_id));
     if (query.category) params.set("category", query.category);
@@ -242,12 +245,13 @@ export const api = {
       body: JSON.stringify(body),
     });
   },
-  smartOperations(params: { limit?: number; offset?: number; status?: string; code_key?: string } = {}) {
+  smartOperations(params: { limit?: number; offset?: number; status?: string; code_key?: string; request_ids?: string } = {}) {
     const q = new URLSearchParams();
     if (params.limit !== undefined) q.set("limit", String(params.limit));
     if (params.offset) q.set("offset", String(params.offset));
     if (params.status) q.set("status", params.status);
     if (params.code_key) q.set("code_key", params.code_key);
+    if (params.request_ids) q.set("request_ids", params.request_ids);
     const suffix = q.toString();
     return req<SmartOperationsResponse>(`/api/downloads/smart/operations${suffix ? `?${suffix}` : ""}`);
   },

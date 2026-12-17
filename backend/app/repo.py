@@ -708,6 +708,9 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
 
     With source_id, only versions observed by that source participate, and that
     source's own size/title/tags/time evidence is overlaid on the shared row.
+    The extra columns mirror the feed's per-row filters (rating, year, download
+    ledger, enabled relation, JavDB site category) so scope_versions evaluates
+    the same candidate set as list_torrents.
     """
     keys = [str(k) for k in dict.fromkeys(code_keys) if k]
     if not keys:
@@ -718,23 +721,48 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
             chunk = keys[start:start + 200]
             marks = ",".join("?" for _ in chunk)
             params: list[Any] = []
-            kind_sql = ""
+            select_extra = ""
+            joins = ""
             if source_id:
-                kind_sql = " AND si.source_id=?"
+                select_extra += """, (
+                           SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
+                           WHERE si.infohash=t.infohash AND si.source_id=? LIMIT 1
+                       ) AS source_kind"""
                 params.append(int(source_id))
-            params.extend(chunk)
+                joins += " LEFT JOIN site_codes sc ON sc.code_key=t.code_key AND sc.source_id=?"
+                params.append(int(source_id))
+                select_extra += ", sc.category_id AS site_category_id, sc.category_name AS site_category_name, sc.release_at AS site_release_at"
+            else:
+                select_extra += """, (
+                           SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
+                           WHERE si.infohash=t.infohash LIMIT 1
+                       ) AS source_kind"""
             src_filter = ""
             if source_id:
                 src_filter = " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)"
+            params.extend(chunk)
+            if source_id:
                 params.append(int(source_id))
             rows = conn.execute(
-                f"""SELECT t.*, (
-                           SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
-                           WHERE si.infohash=t.infohash{kind_sql} LIMIT 1
-                       ) AS source_kind,
-                       EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
-                                 AND sc.size_conflict=1) AS size_conflict
-                    FROM torrents t WHERE t.code_key IN ({marks}){src_filter}
+                f"""SELECT t.*, t.title AS _global_title, t.title_zh AS _global_title_zh,
+                       cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status,
+                       wrel.release_at AS work_release_at,
+                       EXISTS(SELECT 1 FROM source_items scx WHERE scx.infohash=t.infohash
+                                 AND scx.size_conflict=1) AS size_conflict,
+                       (EXISTS(SELECT 1 FROM source_items sx JOIN sources s ON s.id=sx.source_id
+                                WHERE sx.infohash=t.infohash AND s.enabled=1)
+                        OR EXISTS(SELECT 1 FROM sources s2 WHERE s2.id=t.source_id AND s2.enabled=1)) AS _rel_enabled,
+                       (SELECT MAX(dc.last_at) FROM downloaded_codes dc
+                         WHERE dc.code_key=t.code_key AND dc.blocked=1) AS _dc_blocked_last_at,
+                       EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=t.infohash
+                                 AND d.status IN {_STATUS_SQL}) AS _dl_done
+                       {select_extra}
+                    FROM torrents t
+                    LEFT JOIN code_ratings cr ON cr.code_key=t.code_key
+                    LEFT JOIN (SELECT code_key, MAX(release_at) AS release_at FROM site_codes
+                                WHERE release_at > 0 GROUP BY code_key) wrel ON wrel.code_key=t.code_key
+                    {joins}
+                    WHERE t.code_key IN ({marks}){src_filter}
                     ORDER BY t.code_key, t.size_bytes DESC""",
                 tuple(params),
             ).fetchall()
@@ -744,7 +772,6 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
     for row in collected:
         out.setdefault(row["code_key"], []).append(row)
     return out
-
 
 def versions(code_key: str, source_id: int | None = None) -> list[dict[str, Any]]:
     """同一番号的所有版本，按体积从大到小。带 source_id 时只取该订阅源见过的版本。"""

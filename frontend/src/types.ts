@@ -64,6 +64,12 @@ export type SourcePlan = {
   pending_age_1d?: number | null;
   pending_age_3d?: number | null;
   pending_age_7d?: number | null;
+  pending_total_rows?: number | null;
+  pending_scanned?: number | null;
+  pending_truncated?: number | null;
+  pending_complete?: number | null;
+  pending_physical_oldest_at?: number | null;
+  pending_redundant_oldest_at?: number | null;
 };
 
 export type SourceCoverage = {
@@ -115,6 +121,8 @@ export type SourceCoverageSummary = {
     pending_oldest_at: number | null;
     note: string;
     plan_known?: boolean;
+    plan_complete?: boolean;
+    plan_truncated_sources?: number;
     plan?: {
       first: number | null;
       changed: number | null;
@@ -129,6 +137,12 @@ export type SourceCoverageSummary = {
       age_3d: number | null;
       age_7d: number | null;
       oldest_at: number | null;
+      physical_oldest_at?: number | null;
+      redundant_oldest_at?: number | null;
+      total_rows?: number | null;
+      scanned?: number | null;
+      truncated?: number | null;
+      complete?: boolean;
     } | null;
   };
   pending_known?: boolean;
@@ -144,6 +158,8 @@ export type SourceHealthSnapshot = {
     attention: number;
     stat_participants?: number;
     pending_known?: boolean;
+    plan_known?: boolean;
+    plan_complete?: boolean;
     counts: Record<string, number>;
   };
   coverage?: SourceCoverageSummary;

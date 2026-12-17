@@ -174,6 +174,8 @@ async def add_download(body: DownloadRequest) -> Any:
     client = shared_client()
 
     async with deferred.mutation_lock():
+        from .. import smart as smart_ops
+        _mtarget, _mfp, _mtf, _maf = smart_ops._target_identity(client)
         # Unified candidate decision: exact source relation + evidence revision
         # + current policy. A global torrent row is never sufficient alone.
         prescreen = selector.resolve_candidate(
@@ -233,6 +235,13 @@ async def add_download(body: DownloadRequest) -> Any:
         try:
             if category:
                 await client.ensure_category_exists(category)
+            # Final target gate immediately before the single add call: the
+            # destination, credentials and settings must still be the snapshot
+            # the duplicate check and probe were bound to.
+            _cur_target, _cur_fp, _cur_tf, _cur_af = smart_ops._target_identity(client)
+            if not smart_ops._client_current(client) or _cur_fp != _mfp:
+                return _err(409, "target_changed",
+                            "qBittorrent 目标配置在提交前发生变化，未提交种子；请刷新后重试")
             added = await client.add(magnet, savepath=savepath, category=category)
         except Exception as exc:  # noqa: BLE001 - timeout may already have delivered; verify read-only
             safe = _safe_detail(str(exc))

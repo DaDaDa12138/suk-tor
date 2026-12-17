@@ -34,6 +34,10 @@ TAG_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})([a-z])$")
 AUTH_CONTRACT_MIN = "2026-12-17f"
 # First version with the auth_kind/... columns (v17d).
 AUTH_COLUMNS_MIN = "2026-12-17d"
+# First version with owner/CAS/monotonic smart-operation protection (v17l).
+OP_PROTECT_MIN = "2026-12-17l"
+# Known-bad release: its migration failed and it lacks operation protection.
+OP_KNOWN_BAD = {"2026-12-17j"}
 
 
 def _emit(payload: dict) -> None:
@@ -137,6 +141,38 @@ def gate(db_path: str, target: str, min_safe: str) -> int:
         if problem:
             _emit({"ok": False, "action": "schema_unknown", "target": target, **problem})
             return 3
+
+        if target in OP_KNOWN_BAD:
+            _emit({
+                "ok": False,
+                "action": "forbid_rollback_known_bad",
+                "target": target,
+                "reason": (
+                    "v2026-12-17j 已知升级迁移失败且缺少操作归属/CAS/单调状态保护，禁止回滚到该版本；"
+                    "请选择 v17k 或更新的安全版本，或停止服务人工复核。"
+                ),
+            })
+            return 3
+
+        if target < OP_PROTECT_MIN and _table_exists(conn, "smart_operations"):
+            cols = _columns(conn, "smart_operations")
+            if {"status"} <= cols:
+                unresolved = int(conn.execute(
+                    "SELECT COUNT(*) FROM smart_operations WHERE status IN ('in_progress','uncertain')"
+                ).fetchone()[0])
+                if unresolved:
+                    _emit({
+                        "ok": False,
+                        "action": "forbid_rollback_unresolved",
+                        "target": target,
+                        "unresolved": unresolved,
+                        "reason": (
+                            f"存在 {unresolved} 条未确认（in_progress/uncertain）的智能发送记录，"
+                            f"目标 {target} 缺少操作归属/CAS/单调状态保护；禁止回滚，"
+                            "请先在当前版本核对发送历史，或停止服务人工复核（不要清空未确认记录）。"
+                        ),
+                    })
+                    return 3
 
         # 旧契约（< v17f）的 worker 不校验来源绑定/evidence_rev；任何 waiting 的
         # authorized 行都可能被它们自动发送，必须先阻断。v17e 作为目标同样适用。

@@ -54,8 +54,8 @@ export function DownloadsPage({
 }: {
   active: boolean;
   blur: boolean;
-  /** 智能下载结果跳转：按所选版本 infohash 定位 qB 任务 */
-  focus?: { hash: string; n: number } | null;
+  /** 智能下载结果跳转：按所选版本 infohash 定位 qB 任务，或按 request_id 打开发送记录 */
+  focus?: { hash: string; request_id?: string; tab?: "live" | "deferred" | "history"; n: number } | null;
   onGoFeed?: () => void;
   onViewQbit?: (infohash: string) => void;
 }) {
@@ -103,12 +103,20 @@ export function DownloadsPage({
 
   useEffect(() => {
     if (!active || !focus) return;
+    if (focus.tab === "history") {
+      setTab("history");
+      return;
+    }
+    if (focus.tab === "deferred") {
+      setTab("deferred");
+      return;
+    }
     setTab("live");
     if (focus.hash) {
       setFilter("all");
       setLiveQuery(focus.hash);
     }
-  }, [active, focus?.n, focus?.hash]);
+  }, [active, focus?.n, focus?.hash, focus?.tab]);
 
   const loadLive = useCallback(async () => {
     const seq = ++liveSeq.current;
@@ -381,7 +389,7 @@ export function DownloadsPage({
     <div className="page downloads">
       <PageHeader
         title="下载任务"
-        subtitle={liveSubtitle}
+        subtitle={tab === "live" ? liveSubtitle : tab === "deferred" ? "Suk 待发送：等待复检、需复核与到期记录" : "本人发送记录：未确认与处理中优先，可定位请求编号"}
         actions={
           <button
             className="icon-btn"
@@ -398,14 +406,23 @@ export function DownloadsPage({
       />
 
       <div className="dl-statusbar" aria-label="下载页概况">
-        <span className={`dl-conn ${liveError ? "bad" : liveGoodAt ? "ok" : ""}`}>
-          qBittorrent：{liveConnection}
-        </span>
-        <span>任务数据更新于：{stamp(liveGoodAt)}</span>
-        <span>候补数据更新于：{stamp(deferredGoodAt)}</span>
-        <span className={deferredStats && deferredStats.enabled && deferredStats.worker_alive ? "ok" : "warn"}>
-          自动补发：{autoText}
-        </span>
+        {tab === "live" ? (
+          <>
+            <span className={`dl-conn ${liveError ? "bad" : liveGoodAt ? "ok" : ""}`}>
+              qBittorrent：{liveConnection}
+            </span>
+            <span>任务数据更新于：{stamp(liveGoodAt)}</span>
+          </>
+        ) : tab === "deferred" ? (
+          <>
+            <span>候补数据更新于：{stamp(deferredGoodAt)}</span>
+            <span className={deferredStats && deferredStats.enabled && deferredStats.worker_alive ? "ok" : "warn"}>
+              自动补发：{autoText}
+            </span>
+          </>
+        ) : (
+          <span>发送记录按更新时间排序；未确认与处理中优先</span>
+        )}
       </div>
 
       <div className="dl-tabs" role="tablist" aria-label="下载任务视图">
@@ -643,6 +660,8 @@ export function DownloadsPage({
           onTotal={setHistoryTotal}
           onViewQbit={onViewQbit}
           onGoFeed={onGoFeed}
+          focusRequestId={focus?.tab === "history" ? focus.request_id : undefined}
+          focusNonce={focus?.tab === "history" ? focus.n : undefined}
         />
       )}
       {requeue ? (

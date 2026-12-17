@@ -17,6 +17,7 @@ export function feedQueryFrom(
     limit: number;
     cursor?: string;
     hideBefore?: number;
+    windowAnchor?: number;
     /** JavDB 视图里 `cat` 存的是站点口径（有碼/無碼…），要发 `scope` 而不是 `category` */
     scopeIsCat?: boolean;
   },
@@ -26,6 +27,7 @@ export function feedQueryFrom(
     limit: opts.limit,
     cursor: opts.cursor || undefined,
     hide_before: opts.hideBefore,
+    window_anchor: opts.windowAnchor,
     q: state.q,
     sort: state.sort,
     min_seeders: state.seeders,
@@ -80,6 +82,6 @@ export function feedQuerySignature(
   opts: { limit: number; scopeIsCat?: boolean },
 ): string {
   const query = feedQueryFrom(state, { page: 1, limit: opts.limit, scopeIsCat: opts.scopeIsCat });
-  const { page: _page, cursor: _cursor, hide_before: _hideBefore, ...rest } = query;
+  const { page: _page, cursor: _cursor, hide_before: _hideBefore, window_anchor: _anchor, ...rest } = query;
   return JSON.stringify(rest);
 }

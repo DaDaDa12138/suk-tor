@@ -81,12 +81,17 @@ export function SendHistory({
   onGoFeed,
   onTotal,
   refreshToken = 0,
+  focusRequestId,
+  focusNonce,
 }: {
   active: boolean;
   onViewQbit?: (infohash: string) => void;
   onGoFeed?: () => void;
   onTotal?: (total: number | null) => void;
   refreshToken?: number;
+  /** 从种子库跳转定位的请求编号（非第一页也能取回） */
+  focusRequestId?: string;
+  focusNonce?: number;
 }) {
   const toast = useToast();
   const [items, setItems] = useState<SmartOperation[]>([]);
@@ -101,7 +106,11 @@ export function SendHistory({
   const [verifying, setVerifying] = useState<string | null>(null);
   const [checks, setChecks] = useState<Record<string, { text: string; at: number }>>({});
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [located, setLocated] = useState<SmartOperation | null>(null);
+  const [locatedLoading, setLocatedLoading] = useState(false);
+  const [locatedError, setLocatedError] = useState("");
   const seq = useRef(0);
+  const locateSeq = useRef(0);
   const alive = useRef(true);
 
   useEffect(() => {
@@ -117,16 +126,57 @@ export function SendHistory({
     return () => window.clearTimeout(timer);
   }, [query]);
 
+  const locate = useCallback(async (requestId: string) => {
+    const rid = requestId.trim();
+    if (!rid) return;
+    const mine = ++locateSeq.current;
+    setLocatedLoading(true);
+    try {
+      const result = await api.smartOperations({ limit: 1, request_ids: rid });
+      if (!alive.current || mine !== locateSeq.current) return;
+      const row = (result.items ?? []).find((item) => item.request_id === rid) || null;
+      setLocated(row);
+      setLocatedError(row ? "" : "没有找到该请求（可能已过期或不属于当前账号）");
+    } catch (err) {
+      if (!alive.current || mine !== locateSeq.current) return;
+      setLocatedError((err as Error).message || "定位请求失败");
+    } finally {
+      if (alive.current && mine === locateSeq.current) setLocatedLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    if (!focusRequestId) {
+      setLocated(null);
+      setLocatedError("");
+      setLocatedLoading(false);
+      return;
+    }
+    setLocated(null);
+    setLocatedError("");
+    void locate(focusRequestId);
+  }, [active, focusRequestId, focusNonce, locate]);
+
+  useEffect(() => {
+    if (!located) return;
+    const timer = window.setTimeout(() => {
+      document.getElementById(`send-${located.request_id}`)?.scrollIntoView({ block: "nearest" });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [located?.request_id]);
+
   const load = useCallback(async () => {
     if (!active) return;
     const mine = ++seq.current;
     setLoading(true);
+    const byRequest = /^s[0-9a-z]{8,47}$/i.test(search);
     try {
       const result = await api.smartOperations({
         limit: PAGE_SIZE,
         offset,
         ...(status ? { status } : {}),
-        ...(search ? { code_key: search } : {}),
+        ...(search ? (byRequest ? { request_ids: search.toLowerCase() } : { code_key: search }) : {}),
       });
       if (!alive.current || mine !== seq.current) return;
       const rows = result.items ?? [];
@@ -148,7 +198,7 @@ export function SendHistory({
   }, [load]);
 
   // 仅在记录页可见且确有处理中记录时低频刷新；隐藏即停。
-  const hasRunning = items.some((item) => item.status === "in_progress");
+  const hasRunning = items.some((item) => item.status === "in_progress") || located?.status === "in_progress";
   useEffect(() => {
     if (!active || !hasRunning) return;
     const tick = () => {
@@ -171,6 +221,7 @@ export function SendHistory({
       setChecks((prev) => ({ ...prev, [item.request_id]: { text, at: result.checked_at } }));
       toast(result.status === "present" ? "ok" : "err", text);
       await load();
+      if (located?.request_id === item.request_id) void locate(item.request_id);
     } catch (err) {
       const text = (err as Error).message || "核对失败";
       setChecks((prev) => ({ ...prev, [item.request_id]: { text, at: Math.floor(Date.now() / 1000) } }));
@@ -182,18 +233,19 @@ export function SendHistory({
 
   const pages = Math.max(1, Math.ceil((total ?? items.length) / PAGE_SIZE));
   const page = Math.floor(offset / PAGE_SIZE) + 1;
+  const shown = located ? [located, ...items.filter((item) => item.request_id !== located.request_id)] : items;
 
   return (
     <div className="send-history">
       <div className="send-history-controls">
         <label className="send-history-search">
-          <span className="sr-only">按番号搜索发送记录</span>
+          <span className="sr-only">按番号或请求编号搜索发送记录</span>
           <input
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="按番号搜索，如 ABC-001"
-            aria-label="按番号搜索发送记录"
+            placeholder="按番号或请求编号搜索，如 ABC-001"
+            aria-label="按番号或请求编号搜索发送记录"
           />
         </label>
         <label className="send-history-filter">
@@ -228,10 +280,27 @@ export function SendHistory({
         </div>
       ) : null}
 
-      {loading && items.length === 0 && !error ? (
+      {focusRequestId ? (
+        <div className="send-located-banner" role="status" aria-live="polite">
+          <span>
+            {locatedLoading ? `正在定位请求 ${focusRequestId}…`
+              : located ? `已定位请求 ${located.request_id}`
+                : locatedError ? `定位失败：${locatedError}`
+                  : `请求 ${focusRequestId}`}
+          </span>
+          <button
+            className="link-btn"
+            onClick={() => { setLocated(null); setLocatedError(""); setLocatedLoading(false); }}
+          >
+            清除定位
+          </button>
+        </div>
+      ) : null}
+
+      {loading && items.length === 0 && !error && !located ? (
         <div className="empty-state"><p>读取发送记录…</p></div>
       ) : null}
-      {!loading && items.length === 0 && !error ? (
+      {!loading && shown.length === 0 && !error ? (
         <div className="empty-state">
           <p>{search || status ? "没有匹配的发送记录" : "还没有发送记录"}</p>
           <p className="muted small">
@@ -241,7 +310,7 @@ export function SendHistory({
       ) : null}
 
       <div className="send-history-list">
-        {items.map((item) => {
+        {shown.map((item) => {
           const selected = item.selected && item.selected.infohash
             ? item.selected
             : item.result?.selected && item.result.selected.infohash
@@ -258,7 +327,12 @@ export function SendHistory({
           const open = expanded === item.request_id;
           const tone = STATUS_TONE[item.status] || "muted";
           return (
-            <article className="send-card" key={item.request_id} aria-label={`发送记录 ${item.code_key || item.request_id}`}>
+            <article
+              id={`send-${item.request_id}`}
+              className={`send-card${located?.request_id === item.request_id ? " is-located" : ""}`}
+              key={item.request_id}
+              aria-label={`发送记录 ${item.code_key || item.request_id}`}
+            >
               <header className="send-card-head">
                 <div className="send-card-title">
                   <strong>{item.code_key || (item.mode === "exact" ? "指定版本" : "未命名番号")}</strong>

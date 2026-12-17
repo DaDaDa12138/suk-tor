@@ -7,6 +7,7 @@ import {
   isSmartBusy,
   smartError,
   smartResultLine,
+  smartStageText,
   smartSuccess,
   smartTarget,
   useSmart,
@@ -96,6 +97,7 @@ export function TorrentCard({
   allVersions = false,
   onSmart,
   onGoDownloads,
+  onGoSendHistory,
   onRefresh,
 }: {
   item: Torrent;
@@ -115,6 +117,7 @@ export function TorrentCard({
   onSmart?: (item: Torrent, mode: "work" | "exact") => void;
   /** 跳到下载页并按 hash 定位 qB 任务 */
   onGoDownloads?: (infohash?: string) => void;
+  onGoSendHistory?: (requestId?: string) => void;
   /** 筛选范围失效时让列表按当前条件重新加载 */
   onRefresh?: () => void;
 }) {
@@ -135,7 +138,10 @@ export function TorrentCard({
   const smartBusy = isSmartBusy(smart);
   const smartResult = smart?.result;
   const smartOk = smartSuccess(smartResult);
-  const smartFail = Boolean(smartResult && !smartOk);
+  const smartFail = Boolean(smartResult && !smartOk && !smartBusy);
+  const smartInProgress = Boolean(smartBusy && smart?.status === "in_progress");
+  const smartRequestId = smartResult?.request_id || smart?.requestId || "";
+  const smartSelectedHash = smartOk ? smartResult?.selected?.infohash || "" : "";
   const deferredPending = Boolean(item.deferred);
   const exactBlocked =
     target.mode === "exact"
@@ -413,25 +419,29 @@ export function TorrentCard({
             ) : null}
             {(() => {
               const smartStatus = smartResult?.status;
-              const smartUncertain = smartStatus === "uncertain";
+              const smartUncertain = smartStatus === "uncertain" || smartStatus === "unknown";
               const smartReview = smartStatus === "duplicate_review";
               const smartStale = smartStatus === "scope_changed";
               const smartConflict = smartStatus === "unresolved_conflict";
               const smartTargetChanged = smartStatus === "target_changed";
               const smartRetryable = Boolean(
                 smartFail && !smartUncertain && !smartReview && !smartStale && !smartConflict && !smartTargetChanged &&
-                ["failed", "no_live", "no_eligible", "unknown", "evidence_changed", "not_sent"].includes(String(smartStatus)),
+                ["failed", "no_live", "no_eligible", "evidence_changed", "not_sent"].includes(String(smartStatus)),
               );
               const smartLabel = deferredPending
                 ? dl?.button || "立即检查"
                 : manualAgain
                   ? "再次下载"
-                  : smartBusy
-                    ? smart?.status === "checking" ? "检查中…" : "核验版本…"
+                  : smartInProgress
+                    ? "查看处理进度"
+                    : smartBusy
+                    ? smart?.status === "checking" ? "检查中…"
+                      : smart?.stage === "submitting" ? "提交中…"
+                        : smart?.status === "verifying" ? "核验版本…" : "处理中…"
                     : smartOk
                       ? "查看任务"
                       : smartUncertain
-                        ? "查看 qB 状态"
+                        ? "查看发送记录"
                         : smartReview
                           ? "查看版本"
                           : smartStale || smartTargetChanged
@@ -448,20 +458,23 @@ export function TorrentCard({
               const label = smartLabel;
               const disabled =
                 busy ||
-                smartBusy ||
-                (smartOk && !onGoDownloads) ||
+                (smartBusy && !smartInProgress) ||
+                (smartOk && !smartSelectedHash && !onGoSendHistory) ||
+                (smartOk && smartSelectedHash && !onGoDownloads) ||
                 (!deferredPending && !manualAgain && !smartOk && !smartUncertain && !smartReview && !smartStale && !smartTargetChanged && !smartConflict && Boolean(exactBlocked)) ||
                 (!deferredPending && !manualAgain && !onSmart && !smartOk && !smartUncertain && !smartReview && !smartStale && !smartTargetChanged && !smartConflict);
               const title = deferredPending
                 ? dl?.hint
                 : manualAgain
                   ? "打开版本列表，手动确认来源后再次发送具体版本"
-                  : smartBusy
+                  : smartInProgress
+                    ? "服务器仍在处理同一请求；打开发送记录查看进度，不会重复提交"
+                    : smartBusy
                     ? "正在核验候选并提交，请稍候"
                     : smartOk
-                      ? "已送入 qB；打开下载任务查看该 hash"
+                      ? (smartSelectedHash ? "已送入 qB；打开下载任务查看该 hash" : "已确认；打开发送记录查看该请求")
                       : smartUncertain
-                        ? "上次发送结果未确认；先查看 qB 任务，确认后再决定是否重试"
+                        ? "上次发送结果未确认；打开发送记录查看同一请求，勿重复提交"
                         : smartReview
                           ? "同番号已有任务或历史记录；打开版本列表人工确认"
                           : smartStale
@@ -479,8 +492,17 @@ export function TorrentCard({
                   else onDownload(item);
                   return;
                 }
-                if (smartOk || smartUncertain) {
-                  onGoDownloads?.(smartResult?.selected?.infohash || item.infohash);
+                if (smartInProgress) {
+                  onGoSendHistory?.(smartRequestId);
+                  return;
+                }
+                if (smartOk) {
+                  if (smartSelectedHash) onGoDownloads?.(smartSelectedHash);
+                  else onGoSendHistory?.(smartRequestId);
+                  return;
+                }
+                if (smartUncertain) {
+                  onGoSendHistory?.(smartRequestId);
                   return;
                 }
                 if (smartReview) {
@@ -493,7 +515,7 @@ export function TorrentCard({
                   return;
                 }
                 if (smartConflict) {
-                  onGoDownloads?.();
+                  onGoSendHistory?.(smartRequestId);
                   return;
                 }
                 onSmart?.(item, target.mode);
@@ -516,17 +538,23 @@ export function TorrentCard({
         <div className="smart-status" aria-live="polite">
           {smartBusy ? (
             <div className="smart-line">
-              <span className="smart-badge busy">{smart?.status === "checking" ? "检查中…" : "核验并提交…"}</span>
+              <span className="smart-badge busy">
+                {smart?.status === "checking" ? "检查中…"
+                  : smart?.stage === "submitting" ? "提交中…"
+                    : smart?.status === "verifying" ? "核验并提交…" : "处理中…"}
+              </span>
               <span className="smart-text">
-                {smart?.status === "checking" ? "正在生成当前筛选范围凭证" : "正在核验候选并实测做种，尚未提交"}
+                {smart?.status === "checking" ? "正在生成当前筛选范围凭证"
+                  : smart?.status === "in_progress" ? `${smartStageText(smart?.stage)}；这是服务器上同一请求的状态，请稍候，不会重复提交`
+                    : "正在核验候选并实测做种，尚未提交"}
               </span>
             </div>
           ) : smartResult ? (
             <>
-              <div className={`smart-line${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
-                <span className={`smart-badge${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
+              <div className={`smart-line${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "unknown" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
+                <span className={`smart-badge${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "unknown" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
                   {smartOk ? "✓" : "!"} {smartOk ? (smartResult.status === "sent" ? "已发送" : "已在 qB")
-                    : smartResult.status === "uncertain" ? "未确认"
+                    : (smartResult.status === "uncertain" || smartResult.status === "unknown") ? "未确认"
                       : smartResult.status === "duplicate_review" ? "需确认"
                         : smartResult.status === "unresolved_conflict" ? "需核对"
                           : (smartResult.status === "scope_changed" || smartResult.status === "target_changed") ? "需刷新"
@@ -536,7 +564,7 @@ export function TorrentCard({
                   {smartOk ? smartResultLine(smartResult) : smartError(smartResult)}
                 </span>
               </div>
-              {smartResult.candidate_summary ? (
+              {smartResult.candidate_summary && typeof smartResult.candidate_summary.probed === "number" && typeof smartResult.candidate_summary.included === "number" ? (
                 <div className="smart-summary">
                   已核验 {smartResult.candidate_summary.probed} / 候选 {smartResult.candidate_summary.included}
                   {smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated
@@ -546,12 +574,20 @@ export function TorrentCard({
                 </div>
               ) : null}
               <div className="smart-actions">
-                {smartOk || smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "failed" ? (
+                {smartOk && smartSelectedHash && onGoDownloads ? (
                   <button
                     className="link-btn"
-                    onClick={() => onGoDownloads?.(smartResult.selected?.infohash || item.infohash)}
+                    onClick={() => onGoDownloads(smartSelectedHash)}
                   >
-                    查看 qB 状态
+                    查看 qB 任务
+                  </button>
+                ) : null}
+                {(!smartOk || !smartSelectedHash) && (smartOk || smartResult.status === "uncertain" || smartResult.status === "unknown" || smartResult.status === "unresolved_conflict" || smartResult.status === "duplicate_review") && onGoSendHistory ? (
+                  <button
+                    className="link-btn"
+                    onClick={() => onGoSendHistory(smartRequestId)}
+                  >
+                    查看发送记录
                   </button>
                 ) : null}
                 {onCode && item.code_key ? (
@@ -564,7 +600,7 @@ export function TorrentCard({
                     <button className="link-btn" onClick={onRefresh}>刷新列表</button>
                   ) : smartResult.status === "duplicate_review" ? (
                     onCode ? <button className="link-btn" onClick={() => onCode(item)}>查看版本</button> : null
-                  ) : ["failed", "no_live", "no_eligible", "unknown", "evidence_changed"].includes(String(smartResult.status)) ? (
+                  ) : ["failed", "no_live", "no_eligible", "evidence_changed"].includes(String(smartResult.status)) ? (
                     <button
                       className="link-btn"
                       disabled={smartBusy}

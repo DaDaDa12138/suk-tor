@@ -903,6 +903,9 @@ async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict
         raise RuntimeError(
             f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
             "请先在发送历史中核对，未提交种子")
+    _dtarget, _dfp, _dtf, _daf = smart_ops._target_identity(client)
+    if not smart_ops._client_current(client):
+        raise RuntimeError("qBittorrent 目标配置在提交前发生变化，未提交种子；下一轮会重新核验")
     magnet = feed.build_magnet(infohash, str(row.get("title") or infohash))
     # Use the destination captured at explicit registration; later setting changes
     # must not silently redirect an already authorized send.
@@ -910,6 +913,9 @@ async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict
                    else (settings.get("qbit.savepath") or ""))
     category = str(row.get("auth_category") if row.get("auth_category") is not None
                    else (settings.get("qbit.category") or ""))
+    _ltarget, _lfp, _ltf, _laf = smart_ops._target_identity(client)
+    if not smart_ops._client_current(client) or _lfp != _dfp:
+        raise RuntimeError("qBittorrent 目标配置在提交前发生变化，未提交种子；下一轮会重新核验")
     added = await client.add(magnet, savepath=savepath, category=category)
     repo.log_download(
         infohash, qbit_hash=infohash, savepath=savepath, category=category,

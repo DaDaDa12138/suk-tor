@@ -290,4 +290,26 @@ describe("FeedPage", () => {
     expect(onSmartDone).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "重试检查：SSIS-001" })).toBeEnabled();
   });
+
+  it("首屏加载失败时显示错误与重试，不误报空列表", async () => {
+    const user = userEvent.setup();
+    feed.mockRejectedValueOnce(new Error("网络暂时不可用"));
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    expect(await screen.findByText(/加载失败：网络暂时不可用/)).toBeInTheDocument();
+    expect(screen.queryByText("没有匹配的种子")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("SSIS-001 テスト")).toBeInTheDocument();
+  });
 });

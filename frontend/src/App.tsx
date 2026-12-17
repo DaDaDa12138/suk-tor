@@ -57,7 +57,7 @@ function Shell() {
   const [refreshToken, setRefreshToken] = useState(0);
   const [justAdded, setJustAdded] = useState<string | null>(null);
   // 智能下载结果跳下载页：带 hash 定位 qB 任务；n 自增让同一点击也能重新生效
-  const [downloadFocus, setDownloadFocus] = useState<{ hash: string; n: number } | null>(null);
+  const [downloadFocus, setDownloadFocus] = useState<{ hash: string; request_id?: string; tab?: "live" | "deferred" | "history"; n: number } | null>(null);
   // 详情弹窗里点标签：关掉弹窗，把 tag 交给 FeedPage（n 每次自增，重复点同一个也生效）
   const [tagJump, setTagJump] = useState<{ tag: string; n: number } | null>(null);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
@@ -86,6 +86,14 @@ function Shell() {
   const openDownloads = useCallback(
     (infohash?: string) => {
       setDownloadFocus((prev) => ({ hash: infohash || "", n: (prev?.n ?? 0) + 1 }));
+      go("downloads");
+    },
+    [go],
+  );
+
+  const openSendHistory = useCallback(
+    (requestId?: string) => {
+      setDownloadFocus((prev) => ({ hash: "", request_id: requestId || "", tab: "history", n: (prev?.n ?? 0) + 1 }));
       go("downloads");
     },
     [go],
@@ -456,6 +464,7 @@ function Shell() {
             tagJump={tagJump}
             active={tab === "feed"}
             user={auth?.user ?? null}
+            onGoSendHistory={openSendHistory}
           />
         </div>
 
