@@ -820,9 +820,15 @@ def stats() -> dict[str, Any]:
                   AND auth_policy_version=? AND next_at<=?""",
             (AUTH_POLICY_VERSION, at),
         ).fetchone()["c"])
-        review_count = int(conn.execute(
-            "SELECT COUNT(*) AS c FROM deferred_downloads WHERE status='waiting' AND policy_state<>'authorized'",
+        valid_authorized = int(conn.execute(
+            """SELECT COUNT(*) AS c FROM deferred_downloads
+                WHERE status='waiting' AND policy_state='authorized'
+                  AND auth_kind IN ('explicit_wait','explicit_requeue')
+                  AND auth_hash=infohash AND auth_policy_version=?
+                  AND auth_source_id IS NOT NULL AND COALESCE(evidence_rev,'')<>''""",
+            (AUTH_POLICY_VERSION,),
         ).fetchone()["c"])
+        review_count = max(0, counts.get("waiting", 0) - valid_authorized)
     return {
         "enabled": _enabled(),
         "worker_alive": worker_alive(),

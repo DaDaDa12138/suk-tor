@@ -387,6 +387,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
             WHERE status='waiting' AND policy_state='authorized'
               AND (auth_kind IS NULL OR auth_kind='')"""
     )
+    # v17e explicit waits carry auth_kind but no source/evidence revision. The
+    # v17f contract requires both; demote once so stats and public rows agree.
+    conn.execute(
+        """UPDATE deferred_downloads
+              SET policy_state='legacy_review',
+                  policy_reason=CASE
+                    WHEN policy_reason IS NULL OR policy_reason=''
+                    THEN '旧授权缺少来源或证据版本，需重新选择来源版本并登记'
+                    ELSE policy_reason END
+            WHERE status='waiting' AND policy_state='authorized'
+              AND (auth_source_id IS NULL OR COALESCE(evidence_rev,'')='')"""
+    )
     conn.execute(
         """CREATE INDEX IF NOT EXISTS idx_deferred_pick
            ON deferred_downloads(status, policy_state, priority DESC, next_at, first_at, infohash)"""

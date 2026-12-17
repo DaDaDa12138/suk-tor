@@ -35,7 +35,7 @@
 
 - 后端：`../.venv/bin/python -m pytest -q` → 486 passed。
 - 前端：`pnpm test -- --run` → 16 files / 91 passed；`npx tsc --noEmit` 通过；`pnpm build` 通过。
-- CI：待发布后补。
-- 发布：待发布后补。
-- 镜像：`nick404/suk:2026-12-17f` 与 `nick404/suk:latest`；镜像索引 Digest 待发布后补。
+- CI：[49992884733](https://github.com/DaDaDa12138/suk-tor/actions/runs/49992884733)
+- 发布：[49993133237](https://github.com/DaDaDa12138/suk-tor/actions/runs/49993133237)
+- 镜像：`nick404/suk:2026-12-17f` 与 `nick404/suk:latest`；镜像索引 Digest `sha256:c9cc251a7a9665a1af1dac154350e98d47a34ed2d8e7380d0515c35ff341793f`。
 - 生产：待升级验证后补。
