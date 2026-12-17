@@ -15,20 +15,13 @@ EDITABLE: dict[str, type] = {
     "qbit.username": str,
     "qbit.category": str,
     "qbit.savepath": str,
-    "qbit.tags": str,
-    "qbit.start_paused": bool,
     "qbit.trackers": str,
-    "qbit.only_video": bool,
-    "qbit.drop_small_videos": bool,
-    "qbit.small_video_mb": int,
     "gallery.enabled": bool,
     "gallery.max_images": int,
-    "qbit.max_active": int,
     "qbit.deferred_enabled": bool,
     "qbit.deferred_min_seeders": int,
     "qbit.deferred_interval": int,
     "qbit.deferred_days": int,
-    "qbit.global_dl_limit": float,
     "db.retain_days": int,
     "db.backup_keep": int,
     "db.backup_hours": int,
@@ -311,20 +304,10 @@ def _validate(key: str, value: Any) -> Any:
         if value < 1 or value > 3650:
             raise HTTPException(status_code=400, detail="评分有效期应在 1..3650 天")
         return value
-    if key == "qbit.small_video_mb":
-        value = int(value or 0)
-        if value < 0 or value > 5000:
-            raise HTTPException(status_code=400, detail="广告视频阈值应在 0..5000 MB（0 = 只按比例判断）")
-        return value
     if key == "gallery.max_images":
         value = int(value or 10)
         if value < 1 or value > 30:
             raise HTTPException(status_code=400, detail="图集张数应在 1..30")
-        return value
-    if key == "qbit.max_active":
-        value = int(value or 0)
-        if value < 0 or value > 50:
-            raise HTTPException(status_code=400, detail="最大同时下载数应在 0..50（0 = 不改）")
         return value
     if key == "qbit.deferred_min_seeders":
         value = int(value or 0)
@@ -340,11 +323,6 @@ def _validate(key: str, value: Any) -> Any:
         value = int(value or 0)
         if value < 1 or value > 30:
             raise HTTPException(status_code=400, detail="候补保留天数应在 1..30")
-        return value
-    if key == "qbit.global_dl_limit":
-        value = float(value or 0)
-        if value < 0 or value > 10000:
-            raise HTTPException(status_code=400, detail="全局限速应在 0..10000 MB/s（0 = 不限）")
         return value
     if key == "notify.telegram":
         raw = str(value).strip()
@@ -393,6 +371,9 @@ async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
     for key, value in body.items():
         if key == "qbit.password":
             continue
+        if key in settings_store.OBSOLETE_QBIT_KEYS:
+            # 旧客户端可能仍带这些字段：不再管理远端 qB 配置，静默忽略。
+            continue
         if key not in EDITABLE:
             raise HTTPException(status_code=400, detail=f"未知设置项: {key}")
         updates[key] = _validate(key, _coerce(key, value))
@@ -407,7 +388,6 @@ async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
         # 空字符串 = 清掉密钥，回到用户名密码模式
         updates["qbit.api_key_enc"] = settings_store.encrypt(api_key.strip()) if api_key.strip() else ""
 
-    limits: dict[str, Any] | None = None
     if updates:
         settings_store.set_many(updates)
         downloads_api.reset_shared()
@@ -417,13 +397,7 @@ async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
             translator.reset_pause()
             if settings_store.get("translate.enabled") and translator.settings()["provider"] != "off":
                 translate_worker.enqueue_all(5000)
-        if {"qbit.max_active", "qbit.global_dl_limit"} & set(updates):
-            # 这两个是 qBittorrent 侧的状态，保存后立刻推过去，不用重启
-            try:
-                limits = await qbit.apply_global_limits()
-            except Exception as exc:  # noqa: BLE001
-                limits = {"ok": False, "error": str(exc)[:200]}
-    return {"ok": True, "settings": settings_store.public_settings(), "limits": limits}
+    return {"ok": True, "settings": settings_store.public_settings(), "limits": None}
 
 
 @router.post("/api/settings/test-qbit")
@@ -458,7 +432,7 @@ async def test_qbit(body: dict[str, Any] | None = None) -> dict[str, Any]:
             result["categories"] = sorted(cats.keys())
             result["save_path"] = (cats.get(str(settings.get("qbit.category") or "")) or {}).get("savePath")
         except qbit.QbitError as exc:
-            result["categories_error"] = str(exc)
+            result["categories_error"] = redact.sanitize_error(str(exc))
         finally:
             await client.close()
     return result

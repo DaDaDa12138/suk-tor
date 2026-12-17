@@ -26,8 +26,29 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         term = row.get("code") or row.get("code_key") or (str(row.get("title") or "").split() or [""])[0]
         if term:
             view_url = f"https://javdb.com/search?q={quote(term)}&f=all"
+    source_view = row.get("site_first_at") is not None
+    if source_view:
+        t_posted = row.get("site_posted_at")
+        s_published = row.get("site_posted_at")
+        time_kind = row.get("site_time_kind") or ("source_published" if t_posted else "first_seen")
+        time_precision = row.get("site_time_precision") or ("second" if t_posted else "unknown")
+        time_source = row.get("site_time_source") or ""
+        first_seen = int(row.get("site_first_at") or 0)
+    else:
+        t_posted = row.get("torrent_posted_at")
+        s_published = row.get("source_published_at")
+        time_kind = row.get("time_kind") or ("source_published" if t_posted else "first_seen")
+        time_precision = row.get("time_precision") or ("second" if t_posted else "unknown")
+        time_source = row.get("time_source") or ""
+        first_seen = int(row.get("first_seen") or 0)
+    time_is_proxy = time_kind in ("first_seen", "unknown") or not t_posted
+    group_key = f"c:{row['code_key']}" if row.get("code_key") else f"h:{row['infohash']}"
     return {
         "infohash": row["infohash"],
+        # Stable group identity used by the frontend's silent-refresh merge: a
+        # representative hash change inside a code group must not duplicate or
+        # jump the card.
+        "group_key": group_key,
         "title": row.get("site_title") or row["title"],
         "title_zh": row.get("title_zh"),
         "title_zh_status": row.get("title_zh_status") or "pending",
@@ -37,11 +58,23 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "leechers": row.get("leechers") or 0,
         "completed": row.get("completed") or 0,
         "published_at": row.get("published_at") or 0,
-        # 源站上架/发帖时间：默认「最新发布」排序用它，而不是番号发售日。
-        # 站点视图优先本源记录（source_items.posted_at）。
-        "posted_at": row.get("site_posted_at") or row.get("source_posted_at") or row.get("published_at") or 0,
-        # 「我们第一次见到它」的时间：JavDB 会新收录很老的片，前端用它算「收录多久前」
-        "first_seen": row.get("first_seen") or row.get("published_at") or 0,
+        # Explicit time dimensions. torrent_posted_at/source_published_at are only
+        # real source timestamps (NULL = unknown); first_seen is our first sighting
+        # and is never overwritten. release_date is the work's release date only.
+        "torrent_posted_at": t_posted,
+        "source_published_at": s_published,
+        "time_kind": time_kind,
+        "time_precision": time_precision,
+        "time_source": time_source,
+        "release_date": row.get("site_release_at") or row.get("published_at") or 0,
+        "time_is_proxy": time_is_proxy,
+        "source_view": source_view,
+        "global_first_seen_at": row.get("first_seen") or 0,
+        "source_first_seen_at": row.get("site_first_at"),
+        # Legacy compatibility: trusted publish time, else clearly-proxy first_seen.
+        "posted_at": t_posted or s_published or first_seen or 0,
+        # First sighting (global, or this source when a source filter/view is active).
+        "first_seen": first_seen,
         "source_kind": site_kind or row.get("source_kind"),
         # 手动发送撞到死种后，后台已登记候补；卡片按钮显示「已登记」并禁用。
         "deferred": bool(row.get("deferred_waiting")),
@@ -183,8 +216,24 @@ async def get_feed(
         if rows and len(rows) >= limit:
             last = rows[-1]
             next_cursor = json.dumps([last.get("_k1"), last.get("_k2"), last.get("_rid")])
+        from .. import selector
+
+        code_keys = [r["code_key"] for r in rows if r.get("code_key")]
+        versions_by_code = repo.versions_for_codes(code_keys) if code_keys else {}
+        items = []
+        for r in rows:
+            data = serialize(r)
+            versions = versions_by_code.get(r.get("code_key")) if r.get("code_key") else None
+            if versions:
+                best = selector.static_best(versions)
+                data["recommended_version"] = best
+                data["version_count"] = len(versions)
+            else:
+                data["recommended_version"] = None
+                data["version_count"] = 1
+            items.append(data)
         payload = {
-            "items": [serialize(r) for r in rows],
+            "items": items,
             "total": total,
             "page": page,
             "pages": max(1, (total + limit - 1) // limit),
@@ -211,13 +260,31 @@ async def get_code(code_key: str) -> dict[str, Any]:
         from ..numbering import normalize_query
 
         key = normalize_query(code_key) or code_key.strip().upper()
+        from .. import selector
+
         rows = repo.versions(key)
         if not rows:
             raise HTTPException(status_code=404, detail="code not found")
+        # Static metadata + last cached peers only; no network probe here. The version
+        # modal calls /live explicitly and shows unprobed/expired states in the meantime.
+        rec = selector.recommend(rows, {}, now=int(time.time()))
+        items = []
+        for row in rec["items"]:
+            data = serialize(row)
+            for field in (
+                "quality_label", "quality_tier", "quality_evidence", "quality_confidence",
+                "eligible", "sendable", "availability", "checked_at", "reasons", "reason_text",
+                "recommended", "wait_candidate",
+            ):
+                data[field] = row.get(field)
+            items.append(data)
         return {
             "code": rows[0].get("code") or key,
             "code_key": key,
-            "items": [serialize(row) for row in rows],
+            "items": items,
+            "recommended_hash": rec.get("recommended_hash"),
+            "threshold": rec.get("threshold"),
+            "probed": False,
         }
 
     return await asyncio.to_thread(_work)

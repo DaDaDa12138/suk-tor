@@ -371,6 +371,7 @@ async def fetch(
     skip_codes: set[str] | None = None,
     rank_cb=None,
     min_year: int = 0,
+    stats_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if kind == "knaben":
         return await _fetch_knaben(source, limit)
@@ -381,7 +382,7 @@ async def fetch(
 
         return await _fetch_javdb(
             source, limit, has_code=has_code or repo.has_code, cookie=cookie,
-            skip_codes=skip_codes, rank_cb=rank_cb, min_year=min_year,
+            skip_codes=skip_codes, rank_cb=rank_cb, min_year=min_year, stats_out=stats_out,
         )
     if kind == "rss":
         return await _fetch_rss(source, limit)

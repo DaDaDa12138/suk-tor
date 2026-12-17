@@ -247,7 +247,7 @@ def test_javdb_fetches_details_even_without_tag(monkeypatch):
     assert len(items) == 2
 
 
-def test_javdb_takes_the_largest_magnet(monkeypatch):
+def test_javdb_parses_every_magnet_row_independently(monkeypatch):
     detail = """
     <html><body><h2 class="title">SSIS-858 x</h2><div class="magnet-name">
       <div class="item" data-size="1200"><a href="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">sd</a></div>
@@ -262,8 +262,10 @@ def test_javdb_takes_the_largest_magnet(monkeypatch):
 
     monkeypatch.setattr(sites.net, "get", fake_get)
     items = asyncio.run(sites.fetch("javdb", {"kind": "javdb", "params": {"scope": "censored", "pages": 1}}))
-    assert items[0]["infohash"] == "bb" * 20
-    assert items[0]["size_bytes"] == 9800 * 1024 * 1024
+    by_hash = {item["infohash"]: item for item in items}
+    assert set(by_hash) == {"a" * 40, "b" * 40}
+    assert by_hash["a" * 40]["size_bytes"] == 1200 * 1024 * 1024
+    assert by_hash["b" * 40]["size_bytes"] == 9800 * 1024 * 1024
 
 
 def test_javdb_accepts_arbitrary_list_path(monkeypatch):
@@ -386,8 +388,8 @@ def test_javdb_caps_details_per_run(monkeypatch):
     assert detail_calls == 2
 
 
-def test_javdb_skip_codes_avoids_detail_request(monkeypatch):
-    """台账命中的番号连详情页都不请求——这是跳过逻辑最值钱的地方。"""
+def test_javdb_known_codes_are_rechecked_with_bounded_budget(monkeypatch):
+    """已下载/已知番号不再永久跳过：本轮仍按预算复查，发现新版本。"""
     calls = []
 
     async def fake_get(url, **kwargs):
@@ -399,26 +401,36 @@ def test_javdb_skip_codes_avoids_detail_request(monkeypatch):
     monkeypatch.setattr(sites.net, "get", fake_get)
     ranks: list[tuple[str, int, int | None]] = []
     stamps: list[int] = []
+    stats: dict = {}
+    from app import db
+    db.init_db()
+    with db.session() as conn:
+        conn.execute("DELETE FROM detail_state WHERE source_id=777")
+        for key in ("SSIS858", "ABW249"):
+            conn.execute(
+                "INSERT INTO detail_state(source_id, detail_key, code_key, last_attempt_at,"
+                " last_success_at, next_recheck_at, last_result, fail_count, cooldown_until)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (777, key, key, 1000, 1000, 0, "stored", 0, 0),
+            )
     items = asyncio.run(
         sites.fetch(
             "javdb",
-            {"kind": "javdb", "params": {"scope": "censored", "pages": 1}},
+            {"id": 777, "kind": "javdb", "params": {"scope": "censored", "pages": 1}},
             skip_codes={"SSIS858"},
+            stats_out=stats,
             rank_cb=lambda pairs, at=None: (ranks.extend(pairs), stamps.append(at)),
         )
     )
     detail_calls = [u for u in calls if "/v/" in u]
-    assert detail_calls == ["https://javdb.com/v/BBB222"]
-    assert len(items) == 1
-    assert "ABW-249" in items[0]["title"]
-    # 位次要覆盖列表里的每一个条目：被跳过的老条目（否则站点把它重新顶上来时看不见）
-    # 和新条目（否则它只有入库时间，和别的条目按快照时间混排会把顺序打乱）
-    # 位次元组第三个元素是站点上写的发售日（同一行列表里的日期）
+    assert len(detail_calls) == 2
+    assert len(items) >= 2
+    assert stats["works_scanned"] == 2
+    assert stats["known_rechecks"] == 2
     assert [(c, r) for c, r, _rel in ranks] == [("SSIS-858", 0), ("ABW-249", 1)]
     assert all(rel for _c, _r, rel in ranks)
-    assert items[0]["site_rank"] == 1
-    # 位次和条目必须共用同一个快照时间，否则新插入的行会排到整批前面
-    assert items[0]["site_rank_at"] == stamps[0]
+    assert all(item["site_rank"] in (0, 1) for item in items)
+    assert all(item["site_rank_at"] == stamps[0] for item in items)
 
 
 def test_javdb_min_year_skips_old_releases(monkeypatch):

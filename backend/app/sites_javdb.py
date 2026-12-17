@@ -214,55 +214,64 @@ _JD_SCOPE_LABEL = JD_SCOPE_LABEL
 
 async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, cookie: str = "",
                        skip_codes: set[str] | None = None, rank_cb=None,
-                       min_year: int = 0) -> list[dict[str, Any]]:
-    """JavDB 列表页 + 详情页。
+                       min_year: int = 0, stats_out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """JavDB list + detail with per-magnet multi-version parsing and bounded incremental rechecks.
 
-    列表页（`/censored?page=N`）每条就有：番号（`div.video-title strong`）、
-    官方封面（`div.cover img`，jdbstatic CDN）、发布日期（`div.meta`）、
-    以及「含磁鏈 / 今日新種 / 今日首種」标签。详情页的磁力表里才有
-    infohash 和体积（`data-size` 单位 MB）。
-
-    所以每条新片要两次请求：一次列表（共享）、一次详情。为了不把请求量打满，
-    已经入过库的番号直接跳过详情页（`has_code` 回调）。
+    Permanent has_code / skip_codes skips are gone: downloaded or known codes can still
+    expose a new version. Detail identity is deduped across lists/categories and governed
+    by detail_state TTL/cooldown + a bounded budget (new works first, budget reserved for
+    known rechecks).
     """
     from selectolax.lexbor import LexborHTMLParser as HTMLParser
+    from . import db, settings_store
+    from .numbering import normalize_query, parse_code
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
 
     params = source.get("params") or {}
     scope = str(params.get("scope") or "censored")
     if scope not in ("censored", "uncensored", "western", "fc2", "ranking"):
         scope = "censored"
-    # 允许直接给任意列表路径：/makers/<id>、/series/<id>、/actors/<id>、/tags?c10=1 …
     path = str(params.get("path") or "").strip()
     if path and not path.startswith("/"):
         path = "/" + path
     if not path:
         path = f"/{scope}"
     pages = max(1, min(20, int(params.get("pages") or 1)))
-    # 单轮最多进多少个详情页：翻 20 页可能有两三百个番号，全抓会像 CC 攻击
     max_details = max(1, min(200, int(params.get("max_details") or _JD_MAX_DETAILS)))
-    # 默认不再要求列表页的「含磁鏈」标签：实测没有该标签的条目详情页照样有磁力
     magnet_only = bool(params.get("magnet_only", False))
     fresh_only = bool(params.get("fresh_only", False))
-    # 无码 / FC2 分类要登录才看得到。Cookie 的优先级：设置页账号登录拿到的全局
-    # Cookie（会自动续期）> 源上手填的 params.cookie（手动兜底）。
-    # 反过来写会有个隐蔽的坑：全局 Cookie 续期后，源里那份旧 Cookie 仍然优先，
-    # 站点判定会话失效 → 列表页回登录页 → 解析出 0 条，日志里却只是一句「0 items」。
     cookie = str(cookie or params.get("cookie") or "").strip()
     headers = dict(_JD_HEADERS)
     if cookie:
         headers["Cookie"] = cookie
-
-    # 这一轮抓取的「站点快照时间」：位次和 item 都用同一个时间戳，
-    # 否则新插入的行会因为 upsert 晚几十秒而排到整批前面去。
     rank_at = int(time.time())
+    source_id = int(source.get("id") or 0)
+    stats = stats_out if stats_out is not None else {}
+    stats.setdefault("lists_scanned", 0)
+    stats.setdefault("works_scanned", 0)
+    stats.setdefault("details_planned", 0)
+    stats.setdefault("details_success", 0)
+    stats.setdefault("details_failed", 0)
+    stats.setdefault("details_empty", 0)
+    stats.setdefault("magnets_parsed", 0)
+    stats.setdefault("out_of_range", 0)
+    stats.setdefault("unknown_size", 0)
+    stats.setdefault("unknown_time", 0)
+    stats.setdefault("skipped_cooldown", 0)
+    stats.setdefault("skipped_budget", 0)
+    stats.setdefault("known_rechecks", 0)
+    stats.setdefault("known_recheck_success", 0)
+    stats.setdefault("known_recheck_failed", 0)
+    stats.setdefault("invalid_hash", 0)
 
-    async def collect(use_headers: dict[str, str]) -> tuple[list[dict[str, str]], int, list[tuple[str, int, int | None]]]:
-        found: list[dict[str, str]] = []
+    async def collect(use_headers: dict[str, str]) -> tuple[list[dict[str, Any]], int, list[tuple[str, int, int | None]]]:
+        found: list[dict[str, Any]] = []
         ranks: list[tuple[str, int, int | None]] = []
         boxes = 0
         seen = 0
         for page in range(1, pages + 1):
-            if len(found) >= limit:
+            if len(found) >= max(limit * 2, limit + 20):
                 break
             sep = "&" if "?" in path else "?"
             url = f"{_JD_BASE}{path}{sep}page={page}"
@@ -271,6 +280,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 url, delay=_JD_LIST_DELAY, headers=use_headers, timeout=config.HTTP_TIMEOUT,
                 proxy=list_proxy, slot=list_slot,
             )
+            stats["lists_scanned"] += 1
             tree = HTMLParser(raw.decode("utf-8", errors="replace"))
             nodes = tree.css(_JD_BOX)
             boxes += len(nodes)
@@ -284,143 +294,241 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 code = code_node.text(strip=True) if code_node else ""
                 if not code:
                     continue
-                # rank 是站点列表的位次（0 = 第一页第一条）。JavDB 的「最新」是最近更新，
-                # 老条目会被重新顶上来；不记位次的话首页永远按「第一次见到的时间」排。
-                # 每个 box 的位次都要回写：新条目走详情页、老条目只更新位次，
-                # 如果只给老条目记位次，新条目就只剩「入库时间」，两种时间混在一起排，
-                # 首页顺序就会变成「上次刷新见过的排在前面」——这正是站点最新对不齐的原因。
-                # 列表页的日期就是发售日：老片（2022/2015…）被重新补种后也会顶到第一页，
-                # 想只要新片就在这里丢掉，连详情页都不用请求。
                 meta = node.css_first("div.meta")
                 date_text = meta.text(strip=True) if meta else ""
-                # 位次和发售日一起回写：同一个番号可能先在 nyaa 入库，那行的
-                # published_at 是上传时刻，站点视图得靠 release_at 才对得上站点
                 ranks.append((code, rank, _date_ts_or_none(date_text)))
                 if min_year:
                     year = _year_of(date_text)
                     if year and year < min_year:
                         continue
                 tags = {t.text(strip=True) for t in node.css("div.tags span.tag")}
-                # 站点按 UA 返回中文或英文界面：中文「含磁鏈」/英文「DL」都表示已有种子
                 if magnet_only and not ({"含磁鏈", "含磁链", "DL"} & tags):
                     continue
                 if fresh_only and not ({"今日新種", "今日首種", "Today", "New"} & tags):
                     continue
-                if has_code is not None and has_code(code):
-                    # 已知番号不进详情页，位次上面已经记过
+                parsed = parse_code(code)
+                code_key = parsed[1] if parsed else normalize_query(code)
+                if not code_key:
                     continue
-                # 已下载过的番号连详情页都不进：这一步省的是最贵的一跳
-                if skip_codes:
-                    from .numbering import normalize_query, parse_code
-
-                    parsed = parse_code(code)
-                    key = parsed[1] if parsed else normalize_query(code)
-                    if key and key in skip_codes:
-                        continue
                 img = node.css_first("div.cover img")
                 cover = (img.attributes.get("src") or "") if img else ""
                 title_node = node.css_first("div.video-title")
                 title = html.unescape(title_node.text(strip=True)) if title_node else code
-                found.append(
-                    {
-                        "view_url": _JD_BASE + href,
-                        "code": code,
-                        "title": title,
-                        "cover": cover,
-                        "date_text": date_text,
-                        "site_rank": rank,
-                        "site_rank_at": rank_at,
-                    }
-                )
+                found.append({
+                    "view_url": _JD_BASE + href,
+                    "code": code,
+                    "code_key": code_key,
+                    "title": title,
+                    "cover": cover,
+                    "date_text": date_text,
+                    "site_rank": rank,
+                    "site_rank_at": rank_at,
+                })
         return found, boxes, ranks
 
     candidates, boxes, ranks = await collect(headers)
     if boxes == 0 and cookie:
-        # Cookie 失效时站点会回登录页（0 个 .box），换匿名再试一次
         candidates, boxes, ranks = await collect(dict(_JD_HEADERS))
     if boxes == 0:
         raise RuntimeError(
             "JavDB 列表页一条都没解析到：登录态可能已失效，或列表路径/分类不可用（检查设置页的账号与列表路径）"
         )
-
     if rank_cb is not None and ranks:
-        # 位次一次性批量回写：被 has_code / skip_codes 跳过的条目也算在内
         try:
             rank_cb(ranks, rank_at)
         except Exception as exc:  # noqa: BLE001
             logger.warning("javdb rank write failed: %s", exc)
 
-    async def _detail(cand: dict[str, str]) -> dict[str, Any] | None:
+    # Dedupe detail identity across pages/categories within this run.
+    unique: dict[str, dict[str, Any]] = {}
+    for cand in candidates:
+        unique.setdefault(cand["code_key"], cand)
+    stats["works_scanned"] = len(candidates)
+
+    try:
+        ttl = max(3600, min(7 * 86400, int(settings_store.get("feed.javdb_recheck_ttl_sec") or 86400)))
+    except Exception:  # noqa: BLE001
+        ttl = 86400
+    now = int(time.time())
+    states: dict[str, dict[str, Any]] = {}
+    if source_id:
+        try:
+            with db.session() as conn:
+                for row in conn.execute(
+                    "SELECT * FROM detail_state WHERE source_id=?", (source_id,)
+                ).fetchall():
+                    states[str(row["detail_key"])] = dict(row)
+        except Exception:  # noqa: BLE001
+            states = {}
+
+    new_cands: list[dict[str, Any]] = []
+    due_known: list[dict[str, Any]] = []
+    for key, cand in unique.items():
+        state = states.get(key)
+        if not state or not state.get("last_attempt_at"):
+            new_cands.append(cand)
+            continue
+        next_at = int(state.get("next_recheck_at") or 0)
+        cooldown = int(state.get("cooldown_until") or 0)
+        if max(next_at, cooldown) <= now:
+            due_known.append(cand)
+        else:
+            stats["skipped_cooldown"] += 1
+
+    # New works first, but reserve a quarter of the budget for known-code rechecks.
+    reserve = min(max(1, max_details // 4), max_details)
+    new_quota = max(0, max_details - reserve)
+    plan = new_cands[:new_quota] + due_known[:reserve]
+    plan += new_cands[new_quota:] + due_known[reserve:]
+    plan = plan[:max_details]
+    planned_keys = {c["code_key"] for c in plan}
+    stats["details_planned"] = len(plan)
+    stats["skipped_budget"] = sum(
+        1 for c in new_cands + due_known if c["code_key"] not in planned_keys
+    )
+
+    def _state_write(key: str, **values: Any) -> None:
+        if not source_id:
+            return
+        try:
+            with db.session() as conn:
+                conn.execute(
+                    """INSERT INTO detail_state(source_id, detail_key, code_key, last_attempt_at,
+                           last_success_at, next_recheck_at, last_result, fail_count, cooldown_until)
+                       VALUES(?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(source_id, detail_key) DO UPDATE SET
+                           last_attempt_at=excluded.last_attempt_at,
+                           last_success_at=COALESCE(excluded.last_success_at, detail_state.last_success_at),
+                           next_recheck_at=excluded.next_recheck_at,
+                           last_result=excluded.last_result,
+                           fail_count=excluded.fail_count,
+                           cooldown_until=excluded.cooldown_until""",
+                    (
+                        source_id, key, values.get("code_key"),
+                        values.get("last_attempt_at"), values.get("last_success_at"),
+                        values.get("next_recheck_at", 0), values.get("last_result"),
+                        values.get("fail_count", 0), values.get("cooldown_until", 0),
+                    ),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("detail_state write failed: %s", exc)
+
+    _ABS_TIME_RE = re.compile(
+        r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?(Z|[+-]\d{2}:?\d{2})?$"
+    )
+    SRC_TZ = ZoneInfo("Asia/Shanghai")
+
+    def _parse_abs_time(text: str) -> tuple[int | None, str, str]:
+        raw = (text or "").strip()
+        if not raw or len(raw) > 40:
+            return None, "unknown", ""
+        m = _ABS_TIME_RE.match(raw)
+        if not m:
+            return None, "unknown", ""
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hh = int(m.group(4) or 0)
+        mm = int(m.group(5) or 0)
+        ss = int(m.group(6) or 0)
+        tz = m.group(7)
+        try:
+            if tz:
+                if tz == "Z":
+                    tzi = timezone.utc
+                else:
+                    sign = 1 if tz[0] == "+" else -1
+                    tz = tz[1:].replace(":", "")
+                    tzi = timezone(sign * __import__("datetime").timedelta(hours=int(tz[:2]), minutes=int(tz[2:])))
+            else:
+                tzi = SRC_TZ
+            dt = datetime(y, mo, d, hh, mm, ss, tzinfo=tzi)
+            precision = "day" if m.group(4) is None else "second"
+            return int(dt.timestamp()), precision, "javdb_detail"
+        except Exception:  # noqa: BLE001
+            return None, "unknown", ""
+
+    def _parse_size(raw: str, row_text: str = "") -> int:
+        text = (raw or "").strip()
+        candidates = [text]
+        if row_text:
+            candidates.append(row_text)
+        unit_re = re.compile(r"(\d+(?:\.\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB|B)\b", re.I)
+        for candidate in candidates:
+            if not candidate:
+                continue
+            m = unit_re.search(candidate)
+            if m:
+                value = float(m.group(1))
+                unit = m.group(2).lower()
+                mult = {
+                    "tib": 1024**4, "tb": 1024**4, "gib": 1024**3, "gb": 1024**3,
+                    "mib": 1024**2, "mb": 1024**2, "kib": 1024, "kb": 1024, "b": 1,
+                }[unit]
+                return int(round(value * mult))
+            try:
+                value = float(candidate)
+            except ValueError:
+                continue
+            if value > 0:
+                # Legacy JavDB data-size is a plain number in MiB.
+                return int(round(value * 1024 * 1024))
+        return 0
+
+    def _row_time(row: Any) -> str:
+        # ONLY a time that is actually present in this confirmed detail DOM row.
+        for attr in ("data-time", "data-timestamp", "data-created-at"):
+            if row.attributes.get(attr):
+                return str(row.attributes.get(attr))
+        for sel in ("time", "span.time", "span[data-time]", ".time"):
+            node = row.css_first(sel)
+            if node is not None:
+                raw = node.attributes.get("datetime") or node.attributes.get("data-time") or node.text(strip=True)
+                if raw:
+                    return str(raw)
+        return ""
+
+    async def _detail(cand: dict[str, Any]) -> tuple[list[dict[str, Any]], str, dict[str, int]]:
         d_proxy, d_slot = _pick(cand["view_url"])
+        detail_raw = None
         try:
             detail_raw, _c, _f = await net.get(
-                cand["view_url"],
-                delay=_JD_DETAIL_DELAY,
-                headers=headers,
-                timeout=config.HTTP_TIMEOUT,
-                proxy=d_proxy, slot=d_slot,
+                cand["view_url"], delay=_JD_DETAIL_DELAY, headers=headers,
+                timeout=config.HTTP_TIMEOUT, proxy=d_proxy, slot=d_slot,
             )
-        except Exception:
-            return None
+        except Exception as exc:  # noqa: BLE001
+            low = str(exc).lower()
+            if "429" in low:
+                return [], "rate_limited", {"fail": 1}
+            if "timeout" in low or "timed out" in low:
+                return [], "timeout", {"fail": 1}
+            if "401" in low or "403" in low or "login" in low:
+                return [], "auth_fail", {"fail": 1}
+            return [], "network_error", {"fail": 1}
         detail = HTMLParser(detail_raw.decode("utf-8", errors="replace"))
-        if not detail.css("div.magnet-name a[href^=magnet]") and headers.get("Cookie"):
-            # Cookie 失效时站点会回登录页（磁力块为空）→ 用匿名请求再试一次
+        anchors = detail.css("div.magnet-name a[href^=magnet]")
+        if not anchors and headers.get("Cookie"):
             try:
                 detail_raw, _c, _f = await net.get(
-                    cand["view_url"], delay=_JD_DETAIL_DELAY,
-                    headers=_JD_HEADERS, timeout=config.HTTP_TIMEOUT,
+                    cand["view_url"], delay=_JD_DETAIL_DELAY, headers=_JD_HEADERS,
+                    timeout=config.HTTP_TIMEOUT,
                 )
                 detail = HTMLParser(detail_raw.decode("utf-8", errors="replace"))
+                anchors = detail.css("div.magnet-name a[href^=magnet]")
             except Exception:  # noqa: BLE001
                 pass
-        # 一个番号常挂 3~20 条磁力（HD / 4K / 中字…），取体积最大的那条
-        best: tuple[int, str, Any] | None = None
-        for anchor in detail.css("div.magnet-name a[href^=magnet]"):
-            href = html.unescape(anchor.attributes.get("href") or "")
-            row = anchor.parent
-            size_mb = 0
-            node = anchor.parent
-            while row is not None:
-                raw_size = row.attributes.get("data-size")
-                if raw_size:
-                    try:
-                        size_mb = int(float(raw_size))
-                    except ValueError:
-                        size_mb = 0
-                    node = row
-                    break
-                row = row.parent
-            if best is None or size_mb > best[0]:
-                best = (size_mb, href, node)
-        if best is None:
-            return None
-        size_bytes = best[0] * 1024 * 1024
-        magnet = best[1]
-        magnet_tags = [
-            t.text(strip=True)
-            for t in best[2].css("span.tag")
-            if t.text(strip=True)
-        ]
-        match = re.search(r"urn:btih:([0-9a-zA-Z]{32,40})", magnet, re.I)
-        if not match:
-            return None
-        infohash = _hex_from_btih(match.group(1))
-        if not infohash:
-            return None
+        has_page = detail.css_first("h2.title") is not None or detail.css_first("div.panel-block") is not None
+        if not anchors:
+            return [], ("no_magnet" if has_page else "parse_error"), {"empty": 1, "fail": 0 if has_page else 1}
 
-        code = cand["code"]
         detail_title = detail.css_first("h2.title")
         full_title = html.unescape(detail_title.text(strip=True)) if detail_title else cand["title"]
+        code = cand["code"]
         if code and not full_title.startswith(code):
             full_title = f"{code} {full_title}"
         elif code and len(full_title) > len(code) and not full_title[len(code)].isspace():
-            # 详情页标题常写成 "AED-265近親相姦…"，补个空格更好读
             full_title = f"{code} {full_title[len(code):]}"
 
-        # 详情页「類別」一行：<a href="/tags?c4=17">巨乳</a>, <a href="/tags?c7=28">單體作品</a>…
         genres = [
-            a.text(strip=True)
-            for a in detail.css('a[href^="/tags?c"]')
+            a.text(strip=True) for a in detail.css('a[href^="/tags?c"]')
             if a.text(strip=True) and a.attributes.get("href") != "/tags?c10=1"
         ]
         maker = ""
@@ -431,60 +539,136 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 if link:
                     maker = link.text(strip=True)
                 break
-        tags = list(dict.fromkeys(magnet_tags + genres))
         samples = _parse_samples(detail)
         rating, rating_votes = _parse_rating(detail)
         if rating:
-            # 详情页已经在手上，评分是一分钱不用多花的副产品：顺手存进台账，
-            # 同一番号的其它种子（4K / 中字 / 720p）立刻共享这一个分。
             try:
-                from .numbering import normalize_query, parse_code
-
-                parsed = parse_code(code) if code else None
-                key = parsed[1] if parsed else normalize_query(code)
+                key = cand.get("code_key")
                 if key:
                     repo.set_rating(key, rating, rating_votes, url=cand["view_url"])
             except Exception as exc:  # noqa: BLE001
                 logger.warning("save rating failed for %s: %s", code, exc)
 
-        return {
-            "infohash": infohash,
-            "title": full_title,
-            "view_url": cand["view_url"],
-            "torrent_url": None,
-            "magnet": magnet,
-            "category_id": scope,
-            "category_name": JD_SCOPE_LABEL.get(scope, "JavDB"),
-            "tags": tags,
-            "maker": maker or None,
-            "samples": samples,
-            "size_bytes": size_bytes,
-            "seeders": 0,
-            "leechers": 0,
-            "completed": 0,
-            "published_at": _date_to_ts(cand["date_text"]),
-            # 站点上写的发售日（只有日期）；nyaa 那边同一条是上传时刻，两个都留着
-            "site_release_at": _date_ts_or_none(cand["date_text"]),
-            "trusted": True,
-            "remake": False,
-            # 封面直接塞进描述里，复用现有封面管线（两跳 + 转 WebP）
-            "desc_text": f'<p><img src="{cand["cover"]}" alt="{code}"></p>' if cand["cover"] else None,
-            "site_rank": cand.get("site_rank"),
-            "site_rank_at": cand.get("site_rank_at"),
-        }
+        release_ts = _date_ts_or_none(cand["date_text"])
+        counts = {"parsed": 0, "out_of_range": 0, "unknown_size": 0, "unknown_time": 0, "invalid_hash": 0}
+        items: list[dict[str, Any]] = []
+        # Bounded storage per work: DOM order, at most 40 rows; never random-drop.
+        for anchor in anchors[:40]:
+            href = html.unescape(anchor.attributes.get("href") or "")
+            row = anchor.parent
+            size_node = None
+            row_node = anchor.parent
+            while row is not None:
+                if row.attributes.get("data-size") or "magnet-name" in (row.attributes.get("class") or ""):
+                    size_node = row
+                    if row.attributes.get("data-size"):
+                        break
+                row = row.parent
+            size_raw = ""
+            if size_node is not None:
+                size_raw = size_node.attributes.get("data-size") or ""
+            row_node = anchor.parent
+            row_text = row_node.text(strip=True) if row_node is not None else ""
+            # Prefer the immediate row for size text; fall back to a small parent scope.
+            size_bytes = _parse_size(size_raw, row_text)
+            if not size_bytes and row_node is not None and row_node.parent is not None:
+                size_bytes = _parse_size("", row_node.parent.text(strip=True)[:200])
+            match = re.search(r"urn:btih:([0-9a-zA-Z]{32,40})", href, re.I)
+            if not match:
+                counts["invalid_hash"] += 1
+                continue
+            infohash = _hex_from_btih(match.group(1))
+            if not infohash or not re.fullmatch(r"[0-9a-f]{40}", infohash):
+                counts["invalid_hash"] += 1
+                continue
+            version_tags = [
+                t.text(strip=True) for t in anchor.parent.css("span.tag") if t.text(strip=True)
+            ] if anchor.parent is not None else []
+            anchor_label = html.unescape(anchor.text(strip=True)) if anchor is not None else ""
+            version_title = full_title
+            if anchor_label and anchor_label.lower() not in full_title.lower():
+                version_title = f"{full_title} [{anchor_label[:80]}]"
+            time_raw = _row_time(row_node) if row_node is not None else ""
+            t_post, t_prec, t_source = _parse_abs_time(time_raw)
+            if t_post is None:
+                counts["unknown_time"] += 1
+            if size_bytes <= 0:
+                counts["unknown_size"] += 1
+            elif not (1 * 1024**3 <= size_bytes < 10 * 1024**3):
+                counts["out_of_range"] += 1
+            counts["parsed"] += 1
+            items.append({
+                "infohash": infohash,
+                "title": version_title,
+                "view_url": cand["view_url"],
+                "torrent_url": None,
+                "magnet": href,
+                "category_id": scope,
+                "category_name": JD_SCOPE_LABEL.get(scope, "JavDB"),
+                "tags": list(dict.fromkeys(version_tags + genres)),
+                "version_tags": version_tags,
+                "code": code,
+                "code_key": cand.get("code_key"),
+                "maker": maker or None,
+                "samples": samples,
+                "size_bytes": size_bytes,
+                "seeders": 0,
+                "leechers": 0,
+                "completed": 0,
+                "published_at": release_ts or 0,
+                "site_release_at": release_ts,
+                "torrent_posted_at": t_post,
+                "source_published_at": t_post,
+                "time_kind": "source_published" if t_post is not None else "first_seen",
+                "time_precision": t_prec if t_post is not None else "second",
+                "time_source": t_source if t_post is not None else "first_seen_proxy",
+                "trusted": True,
+                "remake": False,
+                "desc_text": f'<p><img src="{cand["cover"]}" alt="{code}"></p>' if cand["cover"] else None,
+                "site_rank": cand.get("site_rank"),
+                "site_rank_at": cand.get("site_rank_at"),
+                "detail_key": cand["code_key"],
+                "work_title": full_title,
+            })
+        result = "stored" if items else ("all_out_of_range" if counts["parsed"] else "no_valid_versions")
+        return items, result, counts
 
-    if not candidates:
-        return []
-    # 串行抓详情：并发 1 + 每跳 2.5 秒。慢一点无所谓，被封号才是真的没法更新。
     out: list[dict[str, Any]] = []
-    for cand in candidates[:max_details]:
-        item = await _detail(cand)
-        if item:
-            out.append(item)
-        if len(out) >= limit:
-            break
+    for cand in plan:
+        key = cand["code_key"]
+        state = states.get(key) or {}
+        known = bool(state.get("last_attempt_at"))
+        if known:
+            stats["known_rechecks"] += 1
+        fail_count = int(state.get("fail_count") or 0)
+        _state_write(key, code_key=key, last_attempt_at=now, last_result="attempt",
+                     next_recheck_at=now + ttl, fail_count=fail_count, cooldown_until=0)
+        items, result, counts = await _detail(cand)
+        stats["magnets_parsed"] += counts.get("parsed", 0)
+        stats["out_of_range"] += counts.get("out_of_range", 0)
+        stats["unknown_size"] += counts.get("unknown_size", 0)
+        stats["unknown_time"] += counts.get("unknown_time", 0)
+        stats["invalid_hash"] += counts.get("invalid_hash", 0)
+        if result in ("rate_limited", "timeout", "auth_fail", "network_error", "parse_error"):
+            fail_count += 1
+            backoff = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6)))
+            stats["details_failed"] += 1
+            if known:
+                stats["known_recheck_failed"] += 1
+            _state_write(key, code_key=key, last_attempt_at=now, last_result=result,
+                         next_recheck_at=now + backoff, fail_count=fail_count,
+                         cooldown_until=now + backoff)
+            continue
+        if not items:
+            stats["details_empty"] += 1
+        else:
+            stats["details_success"] += 1
+        if known:
+            stats["known_recheck_success"] += 1
+        _state_write(key, code_key=key, last_attempt_at=now, last_success_at=now,
+                     last_result=result, next_recheck_at=now + ttl, fail_count=0, cooldown_until=0)
+        out.extend(items)
     return out
-
 
 def _year_of(text: str) -> int:
     """从 `2026-10-06` / `10/07/2026` 这类列表日期里取年份，取不到返回 0。"""
@@ -493,13 +677,18 @@ def _year_of(text: str) -> int:
 
 
 def _date_ts_or_none(text: str) -> int | None:
-    """`2026-10-06` → unix 秒（当地 0 点）；解析不出返回 None，别拿「现在」冒充发售日。"""
+    """Date-only work release date -> UTC seconds at 00:00 Asia/Shanghai.
+    Never depends on the host timezone; parse failure stays None (unknown)."""
     part = (text or "").strip()[:10]
     if not part:
         return None
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
         try:
-            return int(time.mktime(time.strptime(part, fmt)))
+            dt = datetime.strptime(part, fmt).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+            return int(dt.timestamp())
         except ValueError:
             continue
     return None

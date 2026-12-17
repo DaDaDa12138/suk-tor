@@ -61,27 +61,15 @@ def test_first_enabled_rule_wins() -> None:
     assert rules.match_rule(item(), [disabled]) is None
 
 
-# ---- 执行 -----------------------------------------------------------------
+# ---- 执行：规则只记录命中，绝不自动向 qB 发送 -----------------------------
 
 class FakeClient:
     def __init__(self) -> None:
         self.added: list[str] = []
 
-    async def ensure_category(self, name: str, savepath: str | None = None) -> None:
-        return None
-
     async def add(self, magnet: str, **kwargs: object) -> bool:
         self.added.append(magnet)
         return True
-
-    async def close(self) -> None:
-        return None
-
-
-@pytest.fixture(autouse=True)
-def _legacy_auto_delivery(monkeypatch) -> None:
-    """这些用例验证旧的投递分支；生产默认 AUTO_DELIVER=False。"""
-    monkeypatch.setattr(rules, "AUTO_DELIVER", True)
 
 
 @pytest.fixture()
@@ -93,38 +81,35 @@ def fresh_db() -> None:
         conn.execute("DELETE FROM download_log")
 
 
+def _seed(infohash: str, title: str, size: int = 3 * 1024**3) -> None:
+    repo.upsert_items([{
+        "infohash": infohash, "title": title, "view_url": "https://x/view/" + infohash[:8],
+        "magnet": "magnet:?xt=urn:btih:" + infohash, "size_bytes": size,
+        "seeders": 10, "published_at": int(time.time()),
+    }])
+
+
 @pytest.mark.asyncio
-async def test_apply_new_delivers_matching_item(fresh_db, monkeypatch) -> None:
-    repo.upsert_items([
-        {
-            "infohash": "1" * 40, "title": "+++ SIRO-5715 abc", "view_url": "https://x/view/1",
-            "magnet": "magnet:?xt=urn:btih:" + "1" * 40, "size_bytes": 3 * 1024**3,
-            "seeders": 10, "published_at": int(time.time()),
-        },
-    ])
+async def test_apply_new_records_hit_without_qbit_write(fresh_db, monkeypatch) -> None:
+    _seed("1" * 40, "+++ SIRO-5715 abc")
     rules.save_rule({"name": "追 SIRO", "pattern": "SIRO"})
     fake = FakeClient()
     monkeypatch.setattr(rules.qbit, "client_from_settings", lambda: fake)
 
     result = await rules.apply_new(["1" * 40])
 
-    assert [r["action"] for r in result] == ["added"]
-    assert fake.added and "1111" in fake.added[0]
+    assert [r["action"] for r in result] == ["dry"]
+    assert "仅记录命中" in result[0]["detail"]
+    assert fake.added == []
     hits = rules.recent_hits()
-    assert hits and hits[0]["action"] == "added" and hits[0]["rule_name"] == "追 SIRO"
+    assert hits and hits[0]["action"] == "dry" and hits[0]["rule_name"] == "追 SIRO"
 
 
 @pytest.mark.asyncio
-async def test_auto_delivery_is_off_by_default(fresh_db, monkeypatch) -> None:
-    repo.upsert_items([
-        {
-            "infohash": "9" * 40, "title": "+++ SIRO-5799 abc", "view_url": "https://x/view/9",
-            "magnet": "magnet:?xt=urn:btih:" + "9" * 40, "size_bytes": 3 * 1024**3,
-            "seeders": 10, "published_at": int(time.time()),
-        },
-    ])
+async def test_auto_delivery_is_off_and_never_writes_even_if_flag_true(fresh_db, monkeypatch) -> None:
+    _seed("9" * 40, "+++ SIRO-5799 abc")
     rules.save_rule({"name": "追 SIRO", "pattern": "SIRO"})
-    monkeypatch.setattr(rules, "AUTO_DELIVER", False)
+    monkeypatch.setattr(rules, "AUTO_DELIVER", True)
     fake = FakeClient()
     monkeypatch.setattr(rules.qbit, "client_from_settings", lambda: fake)
 
@@ -135,55 +120,26 @@ async def test_auto_delivery_is_off_by_default(fresh_db, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_dry_run_does_not_add(fresh_db, monkeypatch) -> None:
-    repo.upsert_items([
-        {
-            "infohash": "2" * 40, "title": "+++ SIRO-5716 abc", "view_url": "https://x/view/2",
-            "magnet": "magnet:?xt=urn:btih:" + "2" * 40, "size_bytes": 3 * 1024**3,
-            "seeders": 10, "published_at": int(time.time()),
-        },
-    ])
-    rules.save_rule({"name": "试跑", "pattern": "SIRO", "dry_run": True})
-    fake = FakeClient()
-    monkeypatch.setattr(rules.qbit, "client_from_settings", lambda: fake)
-
-    result = await rules.apply_new(["2" * 40])
-
-    assert [r["action"] for r in result] == ["dry"]
-    assert fake.added == []
-
-
-@pytest.mark.asyncio
 async def test_max_per_run_caps_matches(fresh_db, monkeypatch) -> None:
-    items = [
-        {
-            "infohash": str(i) * 40, "title": f"+++ IPX-{100 + i} x",
-            "view_url": f"https://x/view/{i}", "magnet": "magnet:?xt=urn:btih:" + str(i) * 40,
-            "size_bytes": 2 * 1024**3, "seeders": 5, "published_at": int(time.time()),
-        }
-        for i in (3, 4, 5)
-    ]
-    repo.upsert_items(items)
+    items = []
+    for i in (3, 4, 5):
+        _seed(str(i) * 40, f"+++ IPX-{100 + i} x", 2 * 1024**3)
+        items.append(str(i) * 40)
     rules.save_rule({"name": "IPX", "pattern": "IPX", "max_per_run": 2})
     fake = FakeClient()
     monkeypatch.setattr(rules.qbit, "client_from_settings", lambda: fake)
 
-    result = await rules.apply_new([str(i) * 40 for i in (3, 4, 5)])
+    result = await rules.apply_new(items)
 
     actions = [r["action"] for r in result]
-    assert actions.count("added") == 2
+    assert actions.count("dry") == 2
     assert actions.count("limit") == 1
+    assert fake.added == []
 
 
 @pytest.mark.asyncio
 async def test_apply_new_skips_already_downloaded(fresh_db, monkeypatch) -> None:
-    repo.upsert_items([
-        {
-            "infohash": "6" * 40, "title": "+++ SIRO-5717 abc", "view_url": "https://x/view/6",
-            "magnet": "magnet:?xt=urn:btih:" + "6" * 40, "size_bytes": 3 * 1024**3,
-            "seeders": 10, "published_at": int(time.time()),
-        },
-    ])
+    _seed("6" * 40, "+++ SIRO-5717 abc")
     repo.log_download("6" * 40, qbit_hash=None, savepath="/downloads", category="suk",
                       status="added")
     rules.save_rule({"name": "SIRO", "pattern": "SIRO"})
@@ -194,30 +150,6 @@ async def test_apply_new_skips_already_downloaded(fresh_db, monkeypatch) -> None
 
     assert [r["action"] for r in result] == ["dup"]
     assert fake.added == []
-
-
-@pytest.mark.asyncio
-async def test_rule_delivery_error_is_recorded_not_raised(fresh_db, monkeypatch) -> None:
-    repo.upsert_items([
-        {
-            "infohash": "7" * 40, "title": "+++ SIRO-5718 abc", "view_url": "https://x/view/7",
-            "magnet": "magnet:?xt=urn:btih:" + "7" * 40, "size_bytes": 3 * 1024**3,
-            "seeders": 10, "published_at": int(time.time()),
-        },
-    ])
-    rules.save_rule({"name": "SIRO", "pattern": "SIRO"})
-
-    class Boom(FakeClient):
-        async def add(self, magnet: str, **kwargs: object) -> bool:
-            raise RuntimeError("qBittorrent 挂了")
-
-    monkeypatch.setattr(rules.qbit, "client_from_settings", lambda: Boom())
-
-    result = await rules.apply_new(["7" * 40])
-
-    assert result[0]["action"] == "error"
-    assert "qBittorrent 挂了" in str(result[0]["detail"])
-    assert rules.recent_hits()[0]["action"] == "error"
 
 
 # ---- 标签 / 片商 / 评分条件（2026-11-24l 起） -------------------------------

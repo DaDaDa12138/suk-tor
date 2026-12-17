@@ -6,7 +6,7 @@ import email.utils
 import logging
 import re
 import time
-from datetime import timezone
+from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
@@ -92,6 +92,31 @@ def build_magnet(infohash: str, title: str, trackers: list[str] | None = None) -
     return "&".join(parts)
 
 
+def _parse_pub_time(pub: str) -> tuple[int | None, str, str]:
+    """Parse an RSS/Atom timestamp without ever substituting now(). Returns
+    (utc_seconds_or_None, precision, source). Date-only stays day precision."""
+    text = (pub or "").strip()
+    if not text:
+        return None, "unknown", ""
+    # Date-only strings must not be promoted to a precise midnight timestamp.
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            d = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return int(d.timestamp()), "day", "rss_date"
+        except ValueError:
+            return None, "unknown", ""
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            # RFC 2822 "-0000" means unknown offset; the configured Nyaa/Sukebei
+            # feed is documented as UTC, so interpret naive values as UTC.
+            dt = dt.replace(tzinfo=timezone.utc)
+        precision = "second" if (dt.hour or dt.minute or dt.second) else "day"
+        return int(dt.timestamp()), precision, "rss_pubdate"
+    except (TypeError, ValueError, OverflowError):
+        return None, "unknown", ""
+
+
 def parse_rss(xml_text: str) -> list[dict[str, Any]]:
     root = ET.fromstring(xml_text)
     items: list[dict[str, Any]] = []
@@ -103,15 +128,8 @@ def parse_rss(xml_text: str) -> list[dict[str, Any]]:
         infohash = (node.findtext("nyaa:infoHash", namespaces=NS) or "").strip().lower()
         if not infohash or not title:
             continue
-        try:
-            dt = email.utils.parsedate_to_datetime(pub)
-            if dt.tzinfo is None:
-                # RSS 写的是 "-0000"（RFC 2822 里表示"时区未知"），sukebei 实际就是 UTC。
-                # 不补 tzinfo 的话 .timestamp() 会按本机时区解释，整批时间会偏一个 UTC 偏移量。
-                dt = dt.replace(tzinfo=timezone.utc)
-            published = int(dt.timestamp())
-        except (TypeError, ValueError):
-            published = int(time.time())
+        published_ts, time_prec, time_src = _parse_pub_time(pub)
+        published = published_ts or 0
         size = parse_size(node.findtext("nyaa:size", namespaces=NS))
         seeders = int(node.findtext("nyaa:seeders", namespaces=NS) or 0)
         leechers = int(node.findtext("nyaa:leechers", namespaces=NS) or 0)
@@ -132,6 +150,11 @@ def parse_rss(xml_text: str) -> list[dict[str, Any]]:
                 "leechers": leechers,
                 "completed": completed,
                 "published_at": published,
+                "torrent_posted_at": published_ts,
+                "source_published_at": published_ts,
+                "time_kind": "source_published" if published_ts else "unknown",
+                "time_precision": time_prec,
+                "time_source": time_src,
                 "trusted": trusted,
                 "remake": remake,
             }
@@ -187,6 +210,7 @@ def parse_listing(html: str) -> list[dict[str, Any]]:
             published = int(cells[4].attributes.get("data-timestamp") or 0)
         except (TypeError, ValueError):
             published = 0
+        published_ts = published or None
         try:
             seeders = int(cells[5].text(strip=True) or 0)
             leechers = int(cells[6].text(strip=True) or 0)
@@ -206,7 +230,12 @@ def parse_listing(html: str) -> list[dict[str, Any]]:
                 "seeders": seeders,
                 "leechers": leechers,
                 "completed": completed,
-                "published_at": published or int(time.time()),
+                "published_at": published,
+                "torrent_posted_at": published_ts,
+                "source_published_at": published_ts,
+                "time_kind": "source_published" if published_ts else "unknown",
+                "time_precision": "second" if published_ts else "unknown",
+                "time_source": "nyaa_listing" if published_ts else "",
                 "trusted": "success" in (tr.attributes.get("class") or ""),
                 "remake": False,
             }
@@ -356,7 +385,14 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     RUNNING_SOURCE_NAME = name
     RUNNING_SINCE = time.time()
     # 已下载番号：抓取前一次性取出（约 2k 行），命中的直接不抓、不入库
-    blocked = repo.code_blocked_set() if settings_store.get("feed.skip_downloaded") else set()
+    # Downloaded-code filtering must not hide new versions on JavDB; it only applies to
+    # plain feeds where the code is the sole discovery key.
+    blocked = (
+        repo.code_blocked_set()
+        if settings_store.get("feed.skip_downloaded") and kind != "javdb"
+        else set()
+    )
+    stats: dict = {}
     try:
         if kind == "nyaa":
             items = await _fetch_nyaa_pages(url)
@@ -391,7 +427,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                         kind, source, limit=200,
                         cookie=javdb_auth.stored_cookie() if kind == "javdb" else "",
                         skip_codes=blocked, min_year=min_year,
-                        has_code=_known,
+                        has_code=_known, stats_out=stats,
                         rank_cb=(
                             lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
                                 pairs, at, sid, cat_id, cat_name
@@ -416,7 +452,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                     sites.fetch(
                         kind, source, limit=200,
                         cookie=javdb_auth.stored_cookie(), skip_codes=blocked, min_year=min_year,
-                        has_code=_known,
+                        has_code=_known, stats_out=stats,
                         rank_cb=lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
                             pairs, at, sid, cat_id, cat_name
                         ),
@@ -441,12 +477,24 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                     continue
                 kept.append(item)
             items = kept
-        oversize = 0
         if kind == "javdb":
-            # 20 GiB 以上的版本连入库都不做：JavDB 的 4K/合集种体积可以到几十 GiB，
-            # 既占队列又几乎不可能下完，留着只会污染列表和规则匹配。
-            items, oversize = _drop_oversize(items)
+            planned = int(stats.get("details_planned") or 0)
+            failed = int(stats.get("details_failed") or 0)
+            confirmed = int(stats.get("details_success") or 0) + int(stats.get("details_empty") or 0)
+            if planned and failed >= planned and confirmed == 0:
+                raise RuntimeError(
+                    f"JavDB 详情页全部失败（{failed}/{planned}），本次未确认任何版本"
+                )
+            if failed:
+                stats["partial_error"] = 1
+        oversize = 0
+        # Out-of-range/unknown-size versions are stored with exclusion reasons instead of
+        # being discarded here; selector enforces 1 GiB <= size < 10 GiB at recommendation
+        # and send time, and other valid versions in the same work must survive.
         new_hashes = repo.upsert_items(items, source_id=source.get("id"))
+        stats["versions_new"] = len(new_hashes)
+        stats["versions_updated"] = max(0, len(items) - len(new_hashes))
+        stats["items_returned"] = len(items)
         if kind == "javdb":
             # 老条目还没标签的话，顺手补一批（详情页顺带就把「類別 / 片商」带回来了）
             from . import sites
@@ -485,12 +533,26 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 translate_worker.enqueue_many(new_hashes)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("translate enqueue failed: %s", exc)
+        partial_error = None
+        if kind == "javdb" and int(stats.get("details_failed") or 0) > 0:
+            partial_error = (
+                f"部分详情页失败（{int(stats.get('details_failed') or 0)}/"
+                f"{int(stats.get('details_planned') or 0)}），本次结果不完整；"
+                "已保留成功抓取的版本，失败条目将在冷却后重试"
+            )
+        if partial_error:
+            repo.save_feed_state(url, error=partial_error, count=len(items))
+            sources.mark_run(source.get("id"), count=len(items), error=partial_error, stats=stats)
+            logger.warning("feed %s partial failure: %s", name, partial_error)
+            return {"source": name, "ok": False, "error": partial_error,
+                    "items": len(items), "new": len(new_hashes), "skipped": skipped,
+                    "hashes": new_hashes, "stats": stats}
         repo.save_feed_state(url, error=None, count=len(items))
-        sources.mark_run(source.get("id"), count=len(items), new=len(new_hashes))
+        sources.mark_run(source.get("id"), count=len(items), new=len(new_hashes), stats=stats)
         logger.info("feed %s: %d items, %d new, %d skipped, %d oversize", name,
                     len(items), len(new_hashes), skipped, oversize)
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
-                "skipped": skipped, "hashes": new_hashes}
+                "skipped": skipped, "hashes": new_hashes, "stats": stats}
     except Exception as exc:  # noqa: BLE001 - reported through feed_state
         # httpx 的超时/连接类异常 str() 是空的，日志会变成「failed: 」查不出是哪一步，
         # 所以没有消息时退回类名。

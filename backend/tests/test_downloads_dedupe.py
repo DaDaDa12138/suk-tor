@@ -1,8 +1,4 @@
-"""发送前的去重：同一颗种子、以及「同一个文件」的兄弟行，都不该再下一次。
-
-qBittorrent 收到重复的磁力不会报错，只是把同一份数据再下一遍——用户在
-列表里换个来源点下载，就会白占一份带宽和磁盘。
-"""
+"""发送前的去重：同一 infohash 是强去重；不同 hash 的同尺寸文件只提示「可能重复」。"""
 
 from __future__ import annotations
 
@@ -13,7 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
-from app import db, repo
+from app import db, repo, selector
 from app.api import downloads
 from app.main import app
 
@@ -31,7 +27,10 @@ class FakeQbit:
     async def info(self) -> list[dict[str, Any]]:
         return self.rows
 
-    async def ensure_category(self, *_args: Any, **_kwargs: Any) -> None:
+    async def categories(self) -> dict[str, Any]:
+        return {"suk": {}}
+
+    async def ensure_category_exists(self, name: str) -> None:
         return None
 
     async def add(self, magnet: str, **_kwargs: Any) -> bool:
@@ -63,10 +62,14 @@ def seeded():
     with db.session() as conn:
         conn.execute("DELETE FROM torrents")
         conn.execute("DELETE FROM source_items")
+        sid = int(conn.execute(
+            "INSERT INTO sources(name,url,enabled,kind,params,created_at) VALUES(?,?,?,?,?,?)",
+            ("nyaa", "https://sukebei.nyaa.si", 1, "nyaa", "{}", NOW),
+        ).lastrowid)
     repo.upsert_items([
         _item(ME, "SSIS-858 [HD] 1080p", 5 * GB),
         _item(MATE, "SSIS-858 [FHD] 1080p", 5 * GB + 10 * 1024**2),
-    ])
+    ], source_id=sid)
     yield
     with db.session() as conn:
         conn.execute("DELETE FROM torrents")
@@ -82,6 +85,12 @@ def post(payload: dict[str, Any]) -> httpx.Response:
     return asyncio.run(run())
 
 
+def _live(monkeypatch):
+    async def live(rows):
+        return {str(r["infohash"]): {"seeders": 9, "leechers": 1, "completed": 3} for r in rows}
+    monkeypatch.setattr(selector, "live_stats", live)
+
+
 def test_skips_when_hash_already_in_qbittorrent(seeded, monkeypatch) -> None:
     fake = FakeQbit([{"hash": ME.upper()}])
     monkeypatch.setattr(downloads, "shared_client", lambda: fake)
@@ -90,24 +99,25 @@ def test_skips_when_hash_already_in_qbittorrent(seeded, monkeypatch) -> None:
     assert body["already"] is True
     assert "任务列表" in body["reason"]
     assert fake.added == []
-    # 台账照样记一笔：用户要过这个番号
     assert repo.code_downloaded("SSIS858") is True
 
 
-def test_skips_when_same_file_is_already_downloading(seeded, monkeypatch) -> None:
+def test_same_file_sibling_is_only_possible_duplicate(seeded, monkeypatch) -> None:
     fake = FakeQbit([{"hash": MATE}])
     monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    _live(monkeypatch)
 
     body = post({"infohash": ME}).json()
-    assert body["already"] is True
-    assert "同一份文件" in body["reason"]
-    assert body["duplicate_of"] == MATE
-    assert fake.added == []
+    assert body["ok"] is True
+    assert body["already"] is False
+    assert MATE in body["possible_duplicates"]
+    assert len(fake.added) == 1
 
 
 def test_adds_when_nothing_matches(seeded, monkeypatch) -> None:
     fake = FakeQbit([])
     monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    _live(monkeypatch)
 
     body = post({"infohash": ME}).json()
     assert body["ok"] is True

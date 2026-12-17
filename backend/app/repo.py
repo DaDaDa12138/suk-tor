@@ -124,7 +124,13 @@ def _posted_at(item: dict[str, Any], now: int, kind: str) -> int:
 def upsert_items(
     items: Iterable[dict[str, Any]], source_id: int | None = None
 ) -> list[str]:
-    """Insert new torrents, refresh volatile fields. Returns newly added hashes."""
+    """Insert new torrents, refresh volatile fields. Returns newly added hashes.
+
+    Time columns are written explicitly: torrent_posted_at/source_published_at are only
+    real source times (or NULL), while first_seen is never overwritten. A higher-trust
+    explicit source time may replace a first_seen proxy, but a missing/low-precision
+    value never overwrites a verified one.
+    """
     items = list(items)
     now = int(time.time())
     new_hashes: list[str] = []
@@ -134,37 +140,78 @@ def upsert_items(
             src = conn.execute("SELECT kind FROM sources WHERE id = ?", (source_id,)).fetchone()
             kind = str(src["kind"] or "") if src else ""
         for item in items:
-            code, code_key = parse_code(item["title"]) or (None, None)
+            code = item.get("code") or None
+            code_key = item.get("code_key") or None
+            if not code or not code_key:
+                parsed_code, parsed_key = parse_code(item.get("title") or "") or (None, None)
+                code = code or parsed_code
+                code_key = code_key or parsed_key
             thash = title_hash(item["title"])
             exists = conn.execute(
-                "SELECT title FROM torrents WHERE infohash=?", (item["infohash"],)
+                """SELECT title, time_kind, time_precision, time_source,
+                          torrent_posted_at, source_published_at, version_tags
+                     FROM torrents WHERE infohash=?""",
+                (item["infohash"],),
             ).fetchone()
+
+            t_post = item.get("torrent_posted_at")
+            s_pub = item.get("source_published_at")
+            if kind != "javdb":
+                legacy_ts = item.get("published_at") or None
+                t_post = t_post if t_post is not None else (s_pub if s_pub is not None else legacy_ts)
+                s_pub = s_pub if s_pub is not None else legacy_ts
+                if t_post is not None and int(t_post) <= 0:
+                    t_post = None
+                if s_pub is not None and int(s_pub) <= 0:
+                    s_pub = None
+                t_kind = item.get("time_kind") or ("source_published" if t_post is not None else "unknown")
+                t_prec = item.get("time_precision") or ("second" if t_post is not None else "unknown")
+                t_src = item.get("time_source") or ("source" if t_post is not None else "unknown")
+            else:
+                t_post = t_post if t_post is not None else None
+                s_pub = s_pub if s_pub is not None else None
+                t_kind = item.get("time_kind") or ("source_published" if t_post is not None else "first_seen")
+                t_prec = item.get("time_precision") or "second"
+                t_src = item.get("time_source") or ("javdb_detail" if t_post is not None else "first_seen_proxy")
+            t_kind = t_kind or "unknown"
+            t_prec = t_prec or "unknown"
+            t_src = t_src or "unknown"
+            # JavDB 没有逐条可信发布时间时不写 legacy source_posted_at（保持 NULL），
+            # 否则源站视图会把「首次发现」误当成种子发布时间。
+            legacy_posted = (
+                None if kind == "javdb"
+                else int(s_pub or item.get("published_at") or now)
+            )
+            version_tags = _tag_blob(item.get("version_tags") or [])
+
             if not exists:
                 new_hashes.append(item["infohash"])
                 conn.execute(
                     """INSERT INTO torrents (
                         infohash, title, view_url, torrent_url, magnet, category_id, category_name,
                         code, code_key, size_bytes, seeders, leechers, completed, published_at,
-                        source_posted_at, trusted, remake, first_seen, last_seen, source_id,
+                        source_posted_at, torrent_posted_at, source_published_at, version_tags,
+                        time_kind, time_precision, time_source,
+                        trusted, remake, first_seen, last_seen, source_id,
                         desc_text, tags, maker, samples, title_src_hash, title_zh_status,
                         site_rank, site_rank_at, payload_key, primary_key, sort_added, source_scope)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         item["infohash"], item["title"], item["view_url"], item.get("torrent_url"),
                         item.get("magnet"), item.get("category_id"), item.get("category_name"),
                         code, code_key,
                         item.get("size_bytes", 0), item.get("seeders", 0), item.get("leechers", 0),
-                        item.get("completed", 0), item["published_at"],
-                        _posted_at(item, now, kind),
+                        item.get("completed", 0), item.get("published_at") or 0,
+                        legacy_posted, t_post, s_pub, version_tags,
+                        t_kind, t_prec, t_src,
                         1 if item.get("trusted") else 0, 1 if item.get("remake") else 0,
                         now, now, source_id, item.get("desc_text"),
                         _tag_blob(item.get("tags")), item.get("maker"), _samples_blob(item.get("samples")),
                         thash, "pending",
                         item.get("site_rank"), item.get("site_rank_at") or (now if item.get("site_rank") is not None else None),
                         make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
-                        item.get("code_key") or code_key or f"h:{item['infohash']}",
+                        code_key or f"h:{item['infohash']}",
                         _sort_added(item, now),
-                        # 番号站的分类口径单独存一列，见 apply_source_scope 的注释
                         (item.get("category_id") or "")
                         if (item.get("category_id") or "") in ("ranking", "censored", "uncensored",
                                                               "western", "fc2", "anime")
@@ -172,9 +219,27 @@ def upsert_items(
                     ),
                 )
             else:
-                # title 单独更新：FTS5 的 AFTER UPDATE OF title 触发器只要 SET 里
-                # 提到 title 就会删/插一遍 trigram 索引。抓取每轮都会更新 seeders，
-                # 但标题几乎不变；把 title 拆出去后，常态轮询不再重写 FTS。
+                # Higher-trust explicit time may replace a first_seen proxy; never
+                # overwrite a verified source_published value with a proxy.
+                old_kind = exists["time_kind"] or ""
+                adopt_time = False
+                if t_kind == "source_published":
+                    if old_kind != "source_published":
+                        adopt_time = True
+                    elif t_prec == "second" and (exists["time_precision"] or "") != "second":
+                        adopt_time = True
+                elif not old_kind and t_kind:
+                    adopt_time = True
+                new_kind = t_kind if adopt_time else old_kind
+                new_prec = t_prec if adopt_time else (exists["time_precision"] or "unknown")
+                new_src = t_src if adopt_time else (exists["time_source"] or "unknown")
+                new_t_post = t_post if (adopt_time or exists["torrent_posted_at"] is None) else exists["torrent_posted_at"]
+                new_s_pub = s_pub if (adopt_time or exists["source_published_at"] is None) else exists["source_published_at"]
+                if new_t_post is None and exists["torrent_posted_at"] is not None:
+                    new_t_post = exists["torrent_posted_at"]
+                if new_s_pub is None and exists["source_published_at"] is not None:
+                    new_s_pub = exists["source_published_at"]
+
                 same_title = (exists["title"] or "") == (item["title"] or "")
                 conn.execute(
                     """UPDATE torrents SET seeders=?, leechers=?, completed=?, last_seen=?,
@@ -182,6 +247,11 @@ def upsert_items(
                            desc_text=COALESCE(desc_text, ?),
                            tags=COALESCE(?, tags), maker=COALESCE(?, maker),
                            samples=COALESCE(?, samples),
+                           version_tags=COALESCE(?, version_tags),
+                           published_at=CASE WHEN COALESCE(published_at,0)=0 THEN COALESCE(?,0) ELSE published_at END,
+                           source_posted_at=COALESCE(source_posted_at, ?),
+                           torrent_posted_at=?, source_published_at=?,
+                           time_kind=?, time_precision=?, time_source=?,
                            category_id=CASE WHEN source_id = ? OR category_id IS NULL
                                             THEN COALESCE(?, category_id) ELSE category_id END,
                            category_name=CASE WHEN source_id = ? OR category_name IS NULL
@@ -201,7 +271,9 @@ def upsert_items(
                         item.get("seeders", 0), item.get("leechers", 0),
                         item.get("completed", 0), now, code, code_key,
                         item.get("desc_text"), _tag_blob(item.get("tags")), item.get("maker"),
-                        _samples_blob(item.get("samples")),
+                        _samples_blob(item.get("samples")), version_tags,
+                        item.get("published_at") or 0, legacy_posted,
+                        new_t_post, new_s_pub, new_kind, new_prec, new_src,
                         source_id, item.get("category_id"),
                         source_id, item.get("category_name"),
                         item.get("site_rank"), item.get("site_rank"), item.get("site_rank_at") or now,
@@ -211,7 +283,7 @@ def upsert_items(
                                                               "western", "fc2", "anime")
                         else None,
                         make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
-                        code_key or item.get("code_key") or f"h:{item['infohash']}",
+                        code_key or f"h:{item['infohash']}",
                         _sort_added(item, now),
                         item["infohash"],
                     ),
@@ -223,33 +295,68 @@ def upsert_items(
                            WHERE infohash=?""",
                         (item["title"], thash, item["infohash"]),
                     )
-        # 折叠物化：本批涉及的番号重算「留哪一条」。全表重算 150ms，
-        # 这里只碰本批的几十个 key，毫秒级，入库后首页立刻正确。
         _refresh_primary(
             conn,
-            [(parse_code(it["title"]) or (None, None))[1] or f"h:{it['infohash']}" for it in items],
+            [
+                (it.get("code_key") or (parse_code(it.get("title") or "") or (None, None))[1]
+                 or f"h:{it['infohash']}")
+                for it in items
+            ],
         )
     if source_id:
-        # 多对多：同一个种子被「最新 / 榜单 / 标签页」都抓到时要能同时出现在各自源里
+        # Multi-source relation with its own time semantics; per-row source evidence
+        # is kept even when the same infohash was first discovered elsewhere.
         with db.session() as conn:
+            rows = []
+            for item in items:
+                code_key = item.get("code_key") or (parse_code(item.get("title") or "") or (None, None))[1]
+                t_post = item.get("torrent_posted_at")
+                s_pub = item.get("source_published_at")
+                if kind != "javdb":
+                    raw_posted = t_post if t_post is not None else (s_pub if s_pub is not None else (item.get("published_at") or None))
+                    posted = int(raw_posted) if raw_posted and int(raw_posted) > 0 else now
+                    si_kind = item.get("time_kind") or ("source_published" if raw_posted and int(raw_posted) > 0 else "unknown")
+                    si_prec = item.get("time_precision") or ("second" if raw_posted and int(raw_posted) > 0 else "unknown")
+                    si_src = item.get("time_source") or ("source" if raw_posted and int(raw_posted) > 0 else "unknown")
+                else:
+                    posted = int(t_post if t_post is not None else now)
+                    si_kind = item.get("time_kind") or ("source_published" if t_post is not None else "first_seen")
+                    si_prec = item.get("time_precision") or "second"
+                    si_src = item.get("time_source") or ("javdb_detail" if t_post is not None else "first_seen_proxy")
+                rows.append((
+                    source_id, item["infohash"], now, posted,
+                    item.get("title"), item.get("view_url"),
+                    si_kind, si_prec, si_src,
+                ))
             conn.executemany(
-                """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url)
-                   VALUES (?,?,?,?,?,?)
+                """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
+                                            time_kind, time_precision, time_source)
+                   VALUES (?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
-                     url   = COALESCE(excluded.url, source_items.url)
+                     url   = COALESCE(excluded.url, source_items.url),
+                     posted_at = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
+                                           AND excluded.time_kind = 'source_published'
+                                      THEN excluded.posted_at ELSE source_items.posted_at END,
+                     time_kind = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
+                                            AND excluded.time_kind = 'source_published'
+                                       THEN excluded.time_kind ELSE source_items.time_kind END,
+                     time_precision = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
+                                                AND excluded.time_kind = 'source_published'
+                                           THEN excluded.time_precision ELSE source_items.time_precision END,
+                     time_source = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
+                                             AND excluded.time_kind = 'source_published'
+                                        THEN excluded.time_source ELSE source_items.time_source END
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
-                      OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')""",
-                [
-                    (source_id, item["infohash"], now, _posted_at(item, now, kind),
-                     item.get("title"), item.get("view_url"))
-                    for item in items
-                ],
+                      OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')
+                      OR (COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
+                          AND excluded.time_kind = 'source_published')""",
+                rows,
             )
     if source_id:
         ranked = []
         for item in items:
-            key = (parse_code(item["title"]) or (None, None))[1] or item.get("code_key")
+            key = item.get("code_key") or (parse_code(item.get("title") or "") or (None, None))[1]
             if key and item.get("site_rank") is not None:
                 ranked.append((
                     key, item["site_rank"], item.get("site_rank_at") or now,
@@ -268,7 +375,6 @@ def upsert_items(
                     [(key, source_id, rank, at, at, rel) for key, rank, at, rel in ranked],
                 )
     return new_hashes
-
 
 def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
                     source_id: int | None = None, category_id: str | None = None,
@@ -391,11 +497,39 @@ def category_counts() -> dict[str, int]:
     return {r["category_id"]: int(r["c"]) for r in rows}
 
 
+def versions_for_codes(code_keys: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Batch version rows for card recommendations (avoids one query per code)."""
+    keys = [str(k) for k in dict.fromkeys(code_keys) if k]
+    if not keys:
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
+    with db.session() as conn:
+        for start in range(0, len(keys), 200):
+            chunk = keys[start:start + 200]
+            marks = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""SELECT t.*, (
+                           SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
+                           WHERE si.infohash=t.infohash AND s.kind='javdb' LIMIT 1
+                       ) AS source_kind
+                    FROM torrents t WHERE t.code_key IN ({marks})
+                    ORDER BY t.code_key, t.size_bytes DESC""",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                out.setdefault(row["code_key"], []).append(dict(row))
+    return out
+
+
 def versions(code_key: str) -> list[dict[str, Any]]:
     """同一番号的所有版本，按体积从大到小。"""
     with db.session() as conn:
         rows = conn.execute(
-            f"""SELECT t.*, EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=t.infohash
+            f"""SELECT t.*, (
+                       SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
+                       WHERE si.infohash=t.infohash AND s.kind='javdb' LIMIT 1
+                   ) AS source_kind,
+                   EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=t.infohash
                                    AND d.status IN {_STATUS_SQL}) AS downloaded,
                        (SELECT d.status FROM download_log d
                          WHERE d.infohash = t.infohash

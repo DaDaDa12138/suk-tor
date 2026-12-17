@@ -18,6 +18,15 @@ def _reset() -> None:
     db.init_db()
     with db.session() as conn:
         conn.execute("DELETE FROM deferred_downloads")
+        row = conn.execute("SELECT id FROM sources ORDER BY id LIMIT 1").fetchone()
+        if not row:
+            conn.execute(
+                "INSERT INTO sources(name,url,enabled,kind,params,created_at) VALUES(?,?,?,?,?,?)",
+                ("test-source", "https://example.invalid", 1, "javdb", "{}", int(time.time())),
+            )
+        _reset.source_id = int(conn.execute(
+            "SELECT id FROM sources ORDER BY id LIMIT 1"
+        ).fetchone()["id"])
 
 
 def _row(h: str, *, title: str | None = None) -> dict[str, Any]:
@@ -27,6 +36,8 @@ def _row(h: str, *, title: str | None = None) -> dict[str, Any]:
         "code": f"TEST-{h[:6]}",
         "title": title or f"候补 {h[:8]}",
         "size_bytes": 8 * 1024**3,
+        "source_id": getattr(_reset, "source_id", None),
+        "source_kind": "javdb",
         "seeders": 0,
         "leechers": 0,
         "completed": 0,
@@ -349,31 +360,24 @@ def test_send_timeout_uncertain_reschedules_with_sanitized_error(monkeypatch) ->
     assert item["last_advice"]
 
 
-def test_bulk_action_reports_partial_results_and_rejects_bad_input(monkeypatch) -> None:
-    h1, h2 = "5" * 40, "6" * 40
+def test_legacy_qbit_control_routes_are_gone(monkeypatch) -> None:
+    calls: list[str] = []
 
     class BulkQbit:
-        def __init__(self) -> None:
-            self.stopped: list[str] = []
-
         async def stop(self, hashes: list[str]) -> None:
-            if hashes[0] == h2:
-                raise RuntimeError("http://user:pass@qbit.example token=secret")
-            self.stopped.extend(hashes)
+            calls.append("stop")
 
         async def start(self, hashes: list[str]) -> None:
-            self.stopped.extend(hashes)
+            calls.append("start")
 
-    fake = BulkQbit()
-    monkeypatch.setattr(downloads_api, "shared_client", lambda: fake)
-    response = _call("POST", "/api/downloads/bulk", json={"action": "stop", "hashes": [h1, h2, h1]})
-    assert response.status_code == 200
-    body = response.json()
-    assert body["succeeded"] == [h1]
-    assert [item["infohash"] for item in body["failed"]] == [h2]
-    assert "user:pass" not in body["failed"][0]["error"]
-    assert "secret" not in body["failed"][0]["error"]
-
-    assert _call("POST", "/api/downloads/bulk", json={"action": "delete", "hashes": [h1]}).status_code == 400
-    assert _call("POST", "/api/downloads/bulk", json={"action": "stop", "hashes": ["bad"]}).status_code == 400
-    assert _call("POST", "/api/downloads/bulk", json={"action": "stop", "hashes": []}).status_code == 400
+    monkeypatch.setattr(downloads_api, "shared_client", lambda: BulkQbit())
+    for path, payload in (
+        ("/api/downloads/bulk", {"action": "stop", "hashes": ["5" * 40]}),
+        ("/api/downloads/bulk", {"action": "start", "hashes": ["5" * 40]}),
+        ("/api/downloads/limit", {"limit": 10}),
+        ("/api/downloads/filter-all", {}),
+    ):
+        response = _call("POST", path, json=payload)
+        assert response.status_code == 410
+        assert response.json()["code"] == "qbit_control_removed"
+    assert calls == []

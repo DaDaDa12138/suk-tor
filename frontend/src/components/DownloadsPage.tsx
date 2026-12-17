@@ -57,7 +57,6 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
   const [filter, setFilter] = useState<LiveFilter>("all");
   const [liveQuery, setLiveQuery] = useState("");
   const [liveSort, setLiveSort] = useState<LiveSort>("added_on");
-  const [bulkBusy, setBulkBusy] = useState(false);
 
   const [deferred, setDeferred] = useState<DeferredItem[]>([]);
   const [deferredStats, setDeferredStats] = useState<DeferredStats | null>(null);
@@ -188,17 +187,6 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
     }, 30000);
   };
 
-  const act = async (label: string, fn: () => Promise<unknown>) => {
-    try {
-      await fn();
-      toast("ok", label);
-      void loadLive();
-    } catch (err) {
-      toast("err", (err as Error).message);
-      void loadLive();
-    }
-  };
-
   const isPaused = (item: DownloadItem) =>
     (item.state ?? "").startsWith("paused") || (item.state ?? "").startsWith("stopped");
   const isDone = (item: DownloadItem) => (item.progress ?? 0) >= 1;
@@ -242,36 +230,6 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
     }
     return (b.added_on ?? 0) - (a.added_on ?? 0) || a.infohash.localeCompare(b.infohash);
   });
-
-  const liveActionsDisabled = Boolean(liveError);
-  const pauseScope = visible.filter((item) => !isPaused(item) && !isDone(item));
-  const continueScope = visible.filter(isPaused);
-
-  const bulk = async (action: "stop" | "start", list: DownloadItem[]) => {
-    if (!list.length) return;
-    const verb = action === "stop" ? "暂停" : "继续";
-    if (!window.confirm(
-      `将对当前搜索和筛选结果中的 ${list.length} 个任务执行「${verb}」；筛选外的任务不会受影响。继续？`,
-    )) return;
-    setBulkBusy(true);
-    try {
-      const result = await api.bulkDownload(action, list.map((item) => item.infohash));
-      const succeeded = result.succeeded?.length ?? 0;
-      const failed = result.failed ?? [];
-      if (failed.length) {
-        toast("err", `已${verb} ${succeeded} 个，失败 ${failed.length} 个：${failed[0].error}`);
-      } else if (!result.ok) {
-        toast("err", `${verb}任务失败`);
-      } else {
-        toast("ok", `已${verb} ${succeeded} 个（仅当前筛选范围）`);
-      }
-    } catch (err) {
-      toast("err", (err as Error).message);
-    } finally {
-      setBulkBusy(false);
-      void loadLive();
-    }
-  };
 
   const setDeferredBusy = (infohash: string, busy: boolean) => {
     if (busy) deferredPendingRef.current.add(infohash);
@@ -330,8 +288,8 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
         ? "运行中"
         : "worker 未运行";
   const liveSubtitle = tab === "live"
-    ? `每 5 秒刷新 · 共 ${items.length} 个 · 进行中 ${counts.active}`
-    : `每 20 秒刷新（检查中会加快） · 候补等待 ${deferredStats?.waiting ?? "…"} 条`;
+    ? `只读同步 · 每 5 秒刷新 · 共 ${items.length} 个 · 进行中 ${counts.active}`
+    : `本地待发送队列 · 每 20 秒刷新（检查中会加快） · 候补等待 ${deferredStats?.waiting ?? "…"} 条`;
 
   return (
     <div className="page downloads">
@@ -339,44 +297,13 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
         title="下载任务"
         subtitle={liveSubtitle}
         actions={
-          tab === "live" ? (
-            <>
-              <button
-                className="ghost-btn"
-                onClick={() => void bulk("stop", pauseScope)}
-                disabled={!pauseScope.length || bulkBusy || liveActionsDisabled}
-                title={`仅暂停当前搜索/筛选后的 ${pauseScope.length} 个未完成且未暂停任务`}
-              >
-                暂停筛选内 ({pauseScope.length})
-              </button>
-              <button
-                className="ghost-btn"
-                onClick={() => void bulk("start", continueScope)}
-                disabled={!continueScope.length || bulkBusy || liveActionsDisabled}
-                title={`仅继续当前搜索/筛选后的 ${continueScope.length} 个已暂停任务`}
-              >
-                继续筛选内 ({continueScope.length})
-              </button>
-              <button
-                className="ghost-btn"
-                title="按当前「只下视频」设置重新过滤所有任务"
-                onClick={() => {
-                  if (!window.confirm("按当前「只下视频」设置重新过滤所有任务？可能改变全部任务的下载文件选择。")) return;
-                  void act("已重新排队过滤", () => api.filterAll());
-                }}
-                disabled={liveActionsDisabled}
-              >
-                重新套用过滤
-              </button>
-              <button className="icon-btn" title="立即刷新下载任务" onClick={() => void loadLive()}>
-                ↻
-              </button>
-            </>
-          ) : (
-            <button className="icon-btn" title="立即刷新候补队列" onClick={() => void loadDeferred()}>
-              ↻
-            </button>
-          )
+          <button
+            className="icon-btn"
+            title={tab === "live" ? "立即刷新只读任务" : "立即刷新候补队列"}
+            onClick={() => void (tab === "live" ? loadLive() : loadDeferred())}
+          >
+            ↻
+          </button>
         }
       />
 
@@ -398,7 +325,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
           className={`dl-tab${tab === "live" ? " active" : ""}`}
           onClick={() => setTab("live")}
         >
-          实时任务
+          qB 实时状态（只读）
           <span className="cat-count">{items.length}</span>
         </button>
         <button
@@ -407,7 +334,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
           className={`dl-tab${tab === "deferred" ? " active" : ""}`}
           onClick={() => setTab("deferred")}
         >
-          候补队列
+          待发送 / 种子候补
           <span className="cat-count">{deferredStats?.waiting ?? "…"}</span>
         </button>
       </div>
@@ -418,7 +345,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
             <div className="feed-error" role="alert">
               <span>
                 qBittorrent 连接异常：{liveError}
-                {liveGoodAt ? `（保留 ${stamp(liveGoodAt)} 的数据，qB 相关操作已停用）` : ""}
+                {liveGoodAt ? `（保留 ${stamp(liveGoodAt)} 的只读快照）` : ""}
               </span>
               <button className="ghost-btn" onClick={() => void loadLive()}>
                 重试
@@ -485,13 +412,13 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
           {!liveLoading && items.length === 0 && !liveError ? (
             <div className="empty-state">
               <p>还没有任务</p>
-              <p className="muted small">去种子库点「下载」，任务会出现在这里；没有做种的种子会登记到候补队列。</p>
+              <p className="muted small">种子库点「下载」并成功送入 qB 后，任务会出现在这里；做种未确认时会登记到待发送 / 种子候补。</p>
             </div>
           ) : null}
           {liveError && items.length === 0 ? (
             <div className="empty-state">
               <p>qBittorrent 当前不可用</p>
-              <p className="muted small">可切到「候补队列」查看登记与历史记录；恢复连接后任务列表会自动更新。</p>
+              <p className="muted small">可切到「待发送 / 种子候补」查看本地登记与历史记录；恢复连接后只读任务列表会自动更新。</p>
             </div>
           ) : null}
           {items.length > 0 && visible.length === 0 ? (
@@ -520,7 +447,6 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
               const paused = isPaused(item);
               const done = isDone(item);
               const bad = isErrorState(item);
-              const disabled = liveActionsDisabled;
               return (
                 <div className={`download${bad ? " is-error" : paused ? " is-paused" : done ? " is-done" : ""}`} key={item.infohash}>
                   <img
@@ -564,85 +490,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
                       {item.added_on ? <span>加入于 {dateTime(item.added_on)}</span> : null}
                     </div>
 
-                    <div className="download-actions">
-                      <label className="limit-select">
-                        <span>限速</span>
-                        <select
-                          value={String(Math.round((item.dl_limit ?? 0) / 1048576))}
-                          disabled={disabled}
-                          onChange={(event) => {
-                            const mbps = Number(event.target.value);
-                            void act(
-                              mbps ? `已限速 ${mbps} MB/s` : "已取消限速",
-                              () => api.setLimit(item.infohash, mbps ? mbps * 1024 * 1024 : 0),
-                            );
-                          }}
-                        >
-                          <option value="0">全局</option>
-                          <option value="1">1 MB/s</option>
-                          <option value="5">5 MB/s</option>
-                          <option value="10">10 MB/s</option>
-                          <option value="20">20 MB/s</option>
-                          {item.dl_limit && ![1, 5, 10, 20].includes(Math.round(item.dl_limit / 1048576)) ? (
-                            <option value={String(Math.round(item.dl_limit / 1048576))}>
-                              {(item.dl_limit / 1048576).toFixed(1)} MB/s
-                            </option>
-                          ) : null}
-                        </select>
-                      </label>
-                      <button
-                        className="ghost-btn"
-                        title="把 jpg / url / nfo 等非视频文件设为不下载"
-                        disabled={disabled}
-                        onClick={() =>
-                          act("已提交过滤", async () => {
-                            const result = await api.filterTask(item.infohash);
-                            if (result.result === "no-metadata") throw new Error("元数据还没到，稍后再试");
-                            if (result.result === "no-video") throw new Error("这个种子里没有视频文件");
-                            return result;
-                          })
-                        }
-                      >
-                        只下视频
-                      </button>
-                      {paused ? (
-                        <button
-                          className="ghost-btn"
-                          disabled={disabled}
-                          onClick={() => act("已继续", () => api.start(item.infohash))}
-                        >
-                          继续
-                        </button>
-                      ) : (
-                        <button
-                          className="ghost-btn"
-                          disabled={disabled}
-                          onClick={() => act("已暂停", () => api.stop(item.infohash))}
-                        >
-                          暂停
-                        </button>
-                      )}
-                      <button
-                        className="ghost-btn danger"
-                        disabled={disabled}
-                        onClick={() => {
-                          if (!window.confirm(`从 qBittorrent 移除任务（保留文件）？\n${item.name ?? item.infohash}`)) return;
-                          void act("已移除任务", () => api.remove(item.infohash, false));
-                        }}
-                      >
-                        移除
-                      </button>
-                      <button
-                        className="ghost-btn danger"
-                        disabled={disabled}
-                        onClick={() => {
-                          if (!window.confirm(`删除任务并删除已下载文件？不可恢复。\n${item.name ?? item.infohash}`)) return;
-                          void act("已移除任务与文件", () => api.remove(item.infohash, true));
-                        }}
-                      >
-                        删除文件
-                      </button>
-                    </div>
+                    <div className="download-readonly muted small">下载、暂停、限速、删除等操作请在 qBittorrent 中完成；本页仅展示只读状态。</div>
                   </div>
                 </div>
               );

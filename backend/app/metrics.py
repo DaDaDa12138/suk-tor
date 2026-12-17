@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 
 from . import (config, covers, db, feed, mem, notify, observability, repo, sources, translate_worker,
-               translator, videofilter)
+               translator)
 
 START = time.time()
 
@@ -99,11 +99,6 @@ def render() -> str:
     metric("suk_rule_hits_total", "counter", "规则命中记录数")
     value("suk_rule_hits_total", hits)
 
-    filter_state = videofilter.status()
-    metric("suk_videofilter_runs_total", "counter", "只下视频过滤执行次数")
-    value("suk_videofilter_runs_total", filter_state.get("runs", 0))
-    metric("suk_ad_video_max_bytes", "gauge", "广告小视频过滤阈值（0 = 关闭）")
-    value("suk_ad_video_max_bytes", filter_state.get("ad_max_bytes", 0))
     notify_state = notify.status()
     metric("suk_notify_completed_total", "counter", "完成通知条数")
     value("suk_notify_completed_total", notify_state.get("completed", 0))

@@ -3,7 +3,6 @@ import type {
   SourcePresets,
   DownloadItem,
   DownloadsResponse,
-  BulkDownloadResponse,
   DeferredItem,
   DeferredResponse,
   CodeVersions,
@@ -381,14 +380,22 @@ export const api = {
       { method: "POST", body: JSON.stringify({ action }) },
     );
   },
+  waitDeferred(infohash: string) {
+    return req<{ ok: boolean; started?: boolean; action?: string; item?: DeferredItem }>(
+      "/api/deferred/wait",
+      { method: "POST", body: JSON.stringify({ infohash }) },
+    );
+  },
   download(infohash: string) {
     return req<{
       ok: boolean;
       name: string;
       already?: boolean;
-      /** 没加进去时给用户看的原因（已在任务列表 / 同一份文件已在下载） */
+      /** 没加进去时给用户看的原因（已在任务列表 / 做种未确认已登记候补） */
       reason?: string;
       duplicate_of?: string | null;
+      deferred?: boolean;
+      possible_duplicates?: { infohash: string; title?: string; size_bytes?: number }[];
     }>("/api/downloads", {
       method: "POST",
       body: JSON.stringify({ infohash }),
@@ -396,24 +403,6 @@ export const api = {
   },
   downloads() {
     return req<DownloadsResponse>("/api/downloads");
-  },
-  bulkDownload(action: "stop" | "start", hashes: string[]) {
-    return req<BulkDownloadResponse>("/api/downloads/bulk", {
-      method: "POST",
-      body: JSON.stringify({ action, hashes }),
-    });
-  },
-  stop(infohash: string) {
-    return req<{ ok: boolean }>(`/api/downloads/${infohash}/stop`, { method: "POST" });
-  },
-  start(infohash: string) {
-    return req<{ ok: boolean }>(`/api/downloads/${infohash}/start`, { method: "POST" });
-  },
-  remove(infohash: string, deleteFiles = false) {
-    return req<{ ok: boolean }>(
-      `/api/downloads/${infohash}?delete_files=${deleteFiles ? "true" : "false"}`,
-      { method: "DELETE" },
-    );
   },
   downloadedCodes(query = "", page = 1, limit = 50) {
     const params = new URLSearchParams({ page: String(page), limit: String(limit) });
@@ -505,20 +494,6 @@ export const api = {
     return req<SourceRetryResponse>(`/api/sources/${id}/retry`, {
       method: "POST",
       body: JSON.stringify({}),
-    });
-  },
-  setLimit(infohash: string, bps: number) {
-    return req<{ ok: boolean; bps: number }>(`/api/downloads/${infohash}/limit`, {
-      method: "POST",
-      body: JSON.stringify({ bps }),
-    });
-  },
-  filterAll() {
-    return req<{ ok: boolean; requeued: number }>("/api/downloads/filter-all", { method: "POST" });
-  },
-  filterTask(infohash: string) {
-    return req<{ ok: boolean; result: string }>(`/api/downloads/${infohash}/filter`, {
-      method: "POST",
     });
   },
   maintenance() {

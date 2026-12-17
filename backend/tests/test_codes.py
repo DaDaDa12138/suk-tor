@@ -129,12 +129,19 @@ def live_cache():
 def _live_fixture(monkeypatch, api, *, delay: float = 0.0, stats_calls: dict | None = None,
                   active: dict | None = None):
     def fake_rows(key: str):
-        infohash = (key * 8)[:40]
+        import hashlib
+        infohash = hashlib.sha1(key.encode()).hexdigest()
         return [{
             "infohash": infohash,
-            "title": f"title {key}",
-            "size_bytes": 2048,
+            "title": f"[1080p] title {key}",
+            "size_bytes": 2 * 1024**3,
             "published_at": 123,
+            "code": key,
+            "code_key": key,
+            "source_kind": "javdb",
+            "time_kind": "first_seen",
+            "first_seen": 100,
+            "peers_at": None,
         }]
 
     async def fake_stats(rows):
@@ -153,6 +160,7 @@ def _live_fixture(monkeypatch, api, *, delay: float = 0.0, stats_calls: dict | N
         }
 
     monkeypatch.setattr(api.selector, "candidate_rows", fake_rows)
+    monkeypatch.setattr(api.selector, "version_rows", lambda key, limit=60: fake_rows(key))
     monkeypatch.setattr(api.selector, "live_stats", fake_stats)
 
 

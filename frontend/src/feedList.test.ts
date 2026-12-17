@@ -1,25 +1,64 @@
 import { describe, expect, it } from "vitest";
-import { markViewed, mergeTopItems, shouldDeferMerge } from "./feedList";
+import { markViewed, mergeTopItems, shouldDeferMerge, torrentGroupKey } from "./feedList";
 import type { Torrent } from "./types";
 
-function item(infohash: string, viewed = false): Torrent {
-  return { infohash, title: infohash, viewed } as Torrent;
+function item(infohash: string, over: Partial<Torrent> = {}): Torrent {
+  return { infohash, title: infohash, viewed: false, ...over } as Torrent;
 }
 
 describe("mergeTopItems", () => {
-  it("只插入新条目，已有条目的相对顺序不变", () => {
-    const prev = [item("a"), item("b"), item("c")];
-    const incoming = [item("x"), item("c"), item("b")];
-    const { items, added } = mergeTopItems(prev, incoming);
+  it("只在首个已有分组之前插入真正的新头部内容", () => {
+    const prev = [item("a", { code_key: "A" }), item("b", { code_key: "B" }), item("c", { code_key: "C" })];
+    const incoming = [
+      item("x", { code_key: "X" }),
+      item("c", { code_key: "C" }),
+      item("b", { code_key: "B" }),
+      item("y", { code_key: "Y" }),
+    ];
+    const { items, added, changed } = mergeTopItems(prev, incoming);
     expect(added).toBe(1);
+    expect(changed).toBe(1);
     expect(items.map((row) => row.infohash)).toEqual(["x", "a", "b", "c"]);
   });
 
-  it("没有新条目时返回原数组引用，避免无意义重渲染", () => {
-    const prev = [item("a"), item("b")];
-    const { items, added } = mergeTopItems(prev, [item("b"), item("a")]);
+  it("已有分组原地更新字段，不换代表种子、不新增卡片", () => {
+    const prev = [item("a", { code_key: "A", group_key: "c:A", recommended_version: null, seeders: 1 })];
+    const nextA = item("other-hash", {
+      code_key: "A",
+      group_key: "c:A",
+      seeders: 9,
+      recommended_version: { infohash: "other-hash", size_bytes: 6 * 1024 ** 3, quality_label: "1080p", quality_tier: 3, quality_confidence: "high", quality_evidence: ["1080p"], eligible: true },
+    });
+    const { items, added, updated, changed } = mergeTopItems(prev, [nextA]);
+    expect(added).toBe(0);
+    expect(updated).toBe(1);
+    expect(changed).toBe(1);
+    expect(items).toHaveLength(1);
+    expect(items[0].seeders).toBe(9);
+    expect(torrentGroupKey(items[0])).toBe("c:A");
+  });
+
+  it("首个已有分组之后出现的未见分组视为翻页回填，不插到顶部", () => {
+    const prev = [item("a", { code_key: "A" }), item("b", { code_key: "B" })];
+    const incoming = [item("b", { code_key: "B" }), item("old-backfill", { code_key: "Z" })];
+    const { items, added } = mergeTopItems(prev, incoming);
     expect(added).toBe(0);
     expect(items).toBe(prev);
+  });
+
+  it("没有新增或更新时返回原数组引用，避免无意义重渲染", () => {
+    const prev = [item("a", { code_key: "A" }), item("b", { code_key: "B" })];
+    const { items, added, updated } = mergeTopItems(prev, [item("b", { code_key: "B" }), item("a", { code_key: "A" })]);
+    expect(added).toBe(0);
+    expect(updated).toBe(0);
+    expect(items).toBe(prev);
+  });
+
+  it("无番号条目按 infohash 分组", () => {
+    const prev = [item("h1")];
+    const { items, updated } = mergeTopItems(prev, [item("h1", { seeders: 5 })]);
+    expect(updated).toBe(1);
+    expect(items[0].seeders).toBe(5);
   });
 });
 
@@ -33,7 +72,7 @@ describe("markViewed", () => {
   });
 
   it("没有命中时返回原引用", () => {
-    const prev = [item("a", true)];
+    const prev = [item("a", { viewed: true })];
     expect(markViewed(prev, ["a"])).toBe(prev);
   });
 });

@@ -60,7 +60,17 @@ export const FEED_DEFAULTS: FeedState = {
 };
 
 const STORAGE_KEY = ["suk", "feed", "filters", "v3"].join(".");
-const SORTS = new Set(["date", "added", "rating", "seeders", "leechers", "size"]);
+const SORTS = new Set([
+  "date",
+  "published",
+  "first_seen",
+  "source_order",
+  "added",
+  "rating",
+  "seeders",
+  "leechers",
+  "size",
+]);
 const SIZES = new Set([0, 1024 ** 3, 3 * 1024 ** 3, 5 * 1024 ** 3, 10 * 1024 ** 3]);
 
 function num(value: string | null, fallback: number): number {

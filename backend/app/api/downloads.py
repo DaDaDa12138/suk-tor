@@ -9,22 +9,16 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
-from .. import deferred, feed, notify, qbit, redact, repo, selector, settings_store, videofilter
+from .. import deferred, feed, notify, qbit, redact, repo, selector, settings_store
 
 router = APIRouter()
 
 _shared: qbit.QbitClient | None = None
 _shared_key: tuple[str, str, str] | None = None
-# hashes added recently: qBittorrent may not list them yet
 _recent: dict[str, float] = {}
-# qBittorrent 是远端服务，一次列表要 1 秒左右；前端每 3 秒轮一次。
-# 这里做 5 秒的短缓存 + ETag：轮询时多数请求直接命中缓存，内容没变就是 304。
 _CACHE_TTL = 5.0
-# 缓存的是「qBittorrent 的原始任务列表」这一份远端快照，
-# 不是最终响应：本地 download_log 会随轮询被清理（mark_removed），
-# 若把 local 集合算进 key，第二秒的请求就会因为 key 变了而白跑一趟。
 _cache: dict[str, Any] = {"key": None, "at": 0.0, "rows": None}
 
 
@@ -53,17 +47,10 @@ def reset_shared() -> None:
 
 
 class DownloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     infohash: str
     savepath: str | None = None
     category: str | None = None
-    tags: str | None = None
-    start_paused: bool | None = None
-    only_video: bool | None = None
-
-
-class BulkRequest(BaseModel):
-    action: str
-    hashes: list[str] = []
 
 
 class RetryRequest(BaseModel):
@@ -77,260 +64,203 @@ def _safe_detail(value: Any) -> str:
     return redact.sanitize_error(value, limit=240)
 
 
-async def _find_duplicate(
-    client: qbit.QbitClient, row: dict[str, Any]
-) -> tuple[str, dict[str, Any] | None] | None:
-    """这个种子（或同一份文件的兄弟行）是不是已经在 qBittorrent 里了。
-
-    qBittorrent 连不上时返回 None（照常添加）——排查连接问题不该顺带堵住下载。
-    """
+async def _find_duplicate(client: qbit.QbitClient, row: dict[str, Any]) -> bool | None:
+    """Only the same infohash is a strong duplicate. Approximate-size siblings are
+    reported as possible duplicates but never block an explicit send."""
     try:
         rows = await client.info()
-    except Exception:  # noqa: BLE001 - 与原先 QbitError 一样，交给后面的添加路径报错
+    except Exception:  # noqa: BLE001
         return None
-    existing = {(item.get("hash") or "").lower() for item in rows}
-    me = (row.get("infohash") or "").lower()
-    if me in existing:
-        return ("已在 qBittorrent 任务列表里", None)
-    for mate in repo.payload_siblings(row.get("payload_key"), me):
-        if (mate.get("infohash") or "").lower() in existing:
-            label = mate.get("code") or (mate.get("title") or "")[:40]
-            return (f"同一份文件已在下载列表（{label}，体积几乎一样）", mate)
-    return None
+    return (row.get("infohash") or "").lower() in {
+        str(item.get("hash") or "").lower() for item in rows
+    }
+
+
+def _possible_duplicates(row: dict[str, Any]) -> list[dict[str, Any]]:
+    try:
+        return repo.payload_siblings(row.get("payload_key"), str(row.get("infohash") or "").lower())
+    except Exception:  # noqa: BLE001
+        return []
 
 
 @router.post("/api/downloads")
 async def add_download(body: DownloadRequest) -> dict[str, Any]:
-    row = repo.get(body.infohash.lower())
+    infohash = str(body.infohash or "").strip().lower()
+    if not _HASH_RE.fullmatch(infohash):
+        raise HTTPException(status_code=400, detail="infohash 无效")
+    row = repo.get(infohash)
     if not row:
         raise HTTPException(status_code=404, detail="torrent not found")
 
     settings = settings_store.get_all()
     savepath = body.savepath if body.savepath is not None else str(settings.get("qbit.savepath") or "")
     category = body.category if body.category is not None else str(settings.get("qbit.category") or "")
-    tags = body.tags if body.tags is not None else str(settings.get("qbit.tags") or "")
-    start_paused = (
-        body.start_paused
-        if body.start_paused is not None
-        else bool(settings.get("qbit.start_paused"))
-    )
 
-    only_video = (
-        body.only_video
-        if body.only_video is not None
-        else bool(settings.get("qbit.only_video"))
-    )
+    # Hard policy validation before any network call: hash, size (1 GiB <= size < 10 GiB),
+    # source relevance and matching code. No 15/20 GiB legacy rules remain.
+    prescreen = selector.recommend([row], {}, threshold=selector.min_seeders())
+    item = prescreen["items"][0]
+    if not item.get("eligible"):
+        raise HTTPException(status_code=400, detail=item.get("reason_text") or "该版本不符合发送策略")
 
     magnet = row.get("magnet") or ""
-    javdb = row.get("source_kind") == "javdb"
-    if javdb:
-        # 20 GiB 以上不发送；JavDB 的裸磁力补公共 tracker，否则 qB 只能靠 DHT。
-        if int(row.get("size_bytes") or 0) > selector.HARD_MAX_BYTES:
-            raise HTTPException(status_code=400, detail="该种子超过 20 GiB，已拒绝发送")
-        if not magnet or "tr=" not in magnet:
-            magnet = feed.build_magnet(row["infohash"], row["title"])
-    if not magnet:
-        magnet = feed.build_magnet(row["infohash"], row["title"])
+    if not magnet or "tr=" not in magnet:
+        magnet = feed.build_magnet(infohash, row.get("title") or infohash)
     client = shared_client()
 
-    # 手动发送与后台复检/取消/重新登记共用一把锁：发送前重新去重，发送后按真实
-    # 结果落账，避免「快照还没更新时取消/补发同时发生」互相覆盖。
     async with deferred.mutation_lock():
-        # 发送前先去重：qBittorrent 收下重复的种子不会报错，但会把同一份数据再下一遍。
-        # 两种情况都算重复——① 这个 hash 已经在任务列表里；② 番号相同、体积几乎相同
-        # （同一个文件被两个站各发一遍，payload_key 相同）的兄弟行已经在列表里。
         duplicate = await _find_duplicate(client, row)
-        if duplicate is not None:
-            reason, mate = duplicate
+        if duplicate:
+            reason = "已在 qBittorrent 任务列表里"
             repo.log_download(
-                row["infohash"], qbit_hash=row["infohash"], savepath=savepath,
-                category=category, status="exists", error=reason[:300],
+                infohash, qbit_hash=infohash, savepath=savepath, category=category,
+                status="exists", error=reason,
             )
-            # 台账照样记一笔：用户确实要过这个番号，只是这份文件已经有了
-            repo.record_code_for(row["infohash"], status="exists")
-            deferred.mark(row["infohash"], "sent", error=reason)
-            return {
-                "ok": True,
-                "infohash": row["infohash"],
-                "name": row["title"],
-                "already": True,
-                "reason": reason,
-                "duplicate_of": (mate or {}).get("infohash"),
-            }
+            repo.record_code_for(infohash, status="exists")
+            deferred.mark(infohash, "sent", error=reason)
+            return {"ok": True, "infohash": infohash, "name": row.get("title"),
+                    "already": True, "reason": reason}
 
-        if javdb:
-            # 发送前确认一次：没有做种的裸磁力不再交给 qB，避免任务列表里堆死种。
-            stats = await selector.live_stats([row])
-            stat = stats.get(row["infohash"])
-            if not stat or int(stat.get("seeders") or 0) < selector.MIN_LIVE_SEEDERS:
-                queued = dict(row)
-                queued.update(
-                    seeders=int((stat or {}).get("seeders") or 0),
-                    leechers=int((stat or {}).get("leechers") or 0),
-                    completed=int((stat or {}).get("completed") or 0),
-                )
-                deferred.enqueue(
-                    queued, error="手动发送时 tracker 无做种", checked=True,
-                    seeders_known=stat is not None,
-                )
-                raise HTTPException(
-                    status_code=409,
-                    detail="当前 tracker 未发现可用做种，已登记候补；后台会定期复检，活跃后自动发送",
-                )
+        # Fresh bounded live probe; cached seeders are never treated as confirmed.
+        stats = await selector.live_stats([row])
+        decision = selector.recommend([row], stats, threshold=selector.min_seeders())
+        decided = decision["items"][0]
+        if not decided.get("sendable"):
+            queued = dict(row)
+            stat = stats.get(infohash) or {}
+            queued.update(
+                seeders=int(stat.get("seeders") or 0),
+                leechers=int(stat.get("leechers") or 0),
+                completed=int(stat.get("completed") or 0),
+            )
+            deferred.enqueue(
+                queued, error="手动发送时未确认足够做种", checked=True,
+                seeders_known=bool(stat),
+            )
+            reason = decided.get("reason_text") or "当前未确认足够做种"
+            raise HTTPException(
+                status_code=409,
+                detail=f"{reason}；已按这个原始 infohash 登记候补，后台复检达到阈值后才会发送",
+            )
 
         try:
-            await client.ensure_category(category, savepath)
-            added = await client.add(
-                magnet, savepath=savepath, category=category, tags=tags,
-                start_paused=start_paused,
-            )
-        except Exception as exc:  # noqa: BLE001 - 超时/断线可能已经送达，先核对再报错
+            if category:
+                await client.ensure_category_exists(category)
+            added = await client.add(magnet, savepath=savepath, category=category)
+        except Exception as exc:  # noqa: BLE001 - timeout may already have delivered; verify read-only
             safe = _safe_detail(str(exc))
             exists = False
             try:
                 current = await client.info()
-                present = {str(item.get("hash") or "").lower() for item in current}
-                mates = (
-                    repo.payload_siblings(row.get("payload_key"), row["infohash"].lower())
-                    if row.get("payload_key") else []
-                )
-                exists = row["infohash"].lower() in present or any(
-                    str(m.get("infohash") or "").lower() in present for m in mates
-                )
-            except Exception:  # noqa: BLE001 - 查不到就按失败记录，交给用户重试
+                present = {str(x.get("hash") or "").lower() for x in current}
+                exists = infohash in present
+            except Exception:  # noqa: BLE001
                 exists = False
             if exists:
                 reason = "发送异常后确认 qB 中已存在"
                 repo.log_download(
-                    row["infohash"], qbit_hash=row["infohash"], savepath=savepath,
-                    category=category, status="exists", error=reason,
+                    infohash, qbit_hash=infohash, savepath=savepath, category=category,
+                    status="exists", error=reason,
                 )
-                repo.record_code_for(row["infohash"], status="exists")
-                deferred.mark(row["infohash"], "sent", error=reason)
-                _recent[row["infohash"]] = time.time()
+                repo.record_code_for(infohash, status="exists")
+                deferred.mark(infohash, "sent", error=reason)
+                _recent[infohash] = time.time()
                 invalidate_cache()
-                return {
-                    "ok": True,
-                    "infohash": row["infohash"],
-                    "name": row["title"],
-                    "already": True,
-                    "reason": reason,
-                }
+                return {"ok": True, "infohash": infohash, "name": row.get("title"),
+                        "already": True, "reason": reason}
             repo.log_download(
-                row["infohash"], qbit_hash=None, savepath=savepath, category=category,
+                infohash, qbit_hash=None, savepath=savepath, category=category,
                 status="failed", error=safe,
             )
             raise HTTPException(status_code=502, detail=safe) from exc
 
         repo.log_download(
-            row["infohash"], qbit_hash=row["infohash"], savepath=savepath,
-            category=category, status="added", only_video=only_video,
+            infohash, qbit_hash=infohash, savepath=savepath,
+            category=category, status="added",
         )
-        # 台账：按番号记一笔（只记番号，重复发送只累加次数）
-        repo.record_code_for(row["infohash"], status="added")
-        deferred.mark(row["infohash"], "sent", error="手动发送成功")
-        _recent[row["infohash"]] = time.time()
+        repo.record_code_for(infohash, status="added")
+        deferred.mark(infohash, "sent", error="手动发送成功")
+        _recent[infohash] = time.time()
         invalidate_cache()
+        possible = _possible_duplicates(row)
         return {
             "ok": True,
-            "infohash": row["infohash"],
-            "name": row["title"],
+            "infohash": infohash,
+            "name": row.get("title"),
             "already": not added,
+            "possible_duplicates": [m.get("infohash") for m in possible],
         }
 
 
+# Legacy control endpoints are intentionally gone. They return an explicit 403/410
+# (auth still applies globally) and never reach qBittorrent.
+@router.post("/api/downloads/limit")
+async def set_global_limit_legacy(body: dict[str, Any] | None = None) -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "全局限速设置已移除；qBittorrent 配置只读，请在 qBittorrent 中自行管理",
+    })
+
+
 @router.post("/api/downloads/{infohash}/limit")
-async def set_limit(infohash: str, body: dict[str, Any]) -> dict[str, Any]:
-    """单任务限速；bps <= 0 表示跟随全局。"""
-    try:
-        bps = int(body.get("bps") or 0)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="bps 必须是整数") from None
-    client = shared_client()
-    try:
-        await client.set_download_limit([infohash.lower()], bps)
-    except qbit.QbitError as exc:
-        raise HTTPException(status_code=502, detail=_safe_detail(str(exc))) from exc
-    return {"ok": True, "infohash": infohash.lower(), "bps": max(0, bps)}
+async def set_limit(infohash: str, body: dict[str, Any] | None = None) -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "qBittorrent 仅支持只读查询与提交种子；限速请在 qBittorrent 中自行管理",
+    })
 
 
 @router.post("/api/downloads/bulk")
-async def bulk_action(body: BulkRequest) -> dict[str, Any]:
-    """批量暂停/继续：范围由调用方明确给出，逐项汇报部分失败。"""
-    action = str(body.action or "").strip().lower()
-    if action not in ("stop", "start"):
-        raise HTTPException(status_code=400, detail="action 只能是 stop 或 start")
-    seen: set[str] = set()
-    hashes: list[str] = []
-    for raw in body.hashes:
-        h = str(raw or "").strip().lower()
-        if not _HASH_RE.fullmatch(h):
-            raise HTTPException(status_code=400, detail="hashes 中包含无效的 infohash")
-        if h not in seen:
-            seen.add(h)
-            hashes.append(h)
-    if not hashes:
-        raise HTTPException(status_code=400, detail="没有要操作的任务")
-    if len(hashes) > 500:
-        raise HTTPException(status_code=400, detail="一次最多操作 500 个任务")
-
-    client = shared_client()
-    sem = asyncio.Semaphore(4)
-
-    async def one(h: str) -> tuple[str, str | None]:
-        async with sem:
-            try:
-                if action == "stop":
-                    await client.stop([h])
-                else:
-                    await client.start([h])
-                return h, None
-            except Exception as exc:  # noqa: BLE001 - 单个失败不影响其余任务
-                return h, _safe_detail(str(exc)) or "操作失败"
-
-    results = await asyncio.gather(*(one(h) for h in hashes))
-    succeeded = [h for h, err in results if err is None]
-    failed = [{"infohash": h, "error": err} for h, err in results if err is not None]
-    if succeeded:
-        invalidate_cache()
-    return {
-        "ok": True,
-        "action": action,
-        "total": len(hashes),
-        "succeeded": succeeded,
-        "failed": failed,
-    }
+async def bulk_action(body: dict[str, Any] | None = None) -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "批量暂停/继续已移除；本应用只读查询并提交种子，任务控制请在 qBittorrent 中操作",
+    })
 
 
 @router.post("/api/downloads/filter-all")
-async def filter_all() -> dict[str, Any]:
-    """改了阈值/开关之后，把现有任务全部重新过滤一遍（30 秒内由后台 worker 执行）。"""
-    return {"ok": True, "requeued": videofilter.requeue()}
+async def filter_all() -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "视频过滤（跳过文件）已移除，不再修改 qBittorrent 任务文件优先级",
+    })
 
 
 @router.post("/api/downloads/{infohash}/filter")
-async def apply_filter(infohash: str) -> dict[str, Any]:
-    """手动对某个任务套用「只下视频」（元数据未到时返回 no-metadata）。"""
-    client = shared_client()
-    try:
-        result = await videofilter.apply_video_filter(
-            client, infohash.lower(), ad_max_bytes=videofilter.ad_bytes()
-        )
-    except qbit.QbitError as exc:
-        raise HTTPException(status_code=502, detail=_safe_detail(str(exc))) from exc
-    if result not in ("no-metadata",):
-        videofilter.mark_filtered(infohash.lower(), result)
-    invalidate_cache()
-    return {"ok": True, "result": result}
+async def apply_filter(infohash: str) -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "视频过滤（跳过文件）已移除，不再修改 qBittorrent 任务文件优先级",
+    })
+
+
+@router.post("/api/downloads/{infohash}/stop")
+async def stop_download(infohash: str) -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "暂停任务已移除；请在 qBittorrent 中操作",
+    })
+
+
+@router.post("/api/downloads/{infohash}/start")
+async def start_download(infohash: str) -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "继续任务已移除；请在 qBittorrent 中操作",
+    })
+
+
+@router.delete("/api/downloads/{infohash}")
+async def delete_download(infohash: str, delete_files: bool = False) -> JSONResponse:
+    return JSONResponse(status_code=410, content={
+        "ok": False, "code": "qbit_control_removed",
+        "error": "删除任务已移除；本应用不会删除 qBittorrent 任务或文件",
+    })
 
 
 @router.get("/api/deferred")
 async def list_deferred(status: str = "waiting", limit: int = 100, offset: int = 0,
                         q: str = "", sort: str = "next_at") -> dict[str, Any]:
-    """死种候补列表：默认只看等待复检的，status 传空串看全部。
-
-    分页 + 搜索 + 白名单排序；stats 始终是全局计数，total 是当前筛选的匹配数。
-    """
     try:
         page = deferred.list_page(status=status, limit=limit, offset=offset, q=q, sort=sort)
     except ValueError as exc:
@@ -347,6 +277,37 @@ async def list_deferred(status: str = "waiting", limit: int = 100, offset: int =
         "sort": page["sort"],
         "has_more": page["has_more"],
     }
+
+
+class WaitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    infohash: str
+
+
+@router.post("/api/deferred/wait")
+async def wait_deferred(body: WaitRequest) -> JSONResponse:
+    """User explicitly chooses to wait for this exact hash (e.g. a higher-quality
+    candidate that is not yet verified available). Never a general auto-send grant."""
+    infohash = str(body.infohash or "").strip().lower()
+    if not _HASH_RE.fullmatch(infohash):
+        raise HTTPException(status_code=400, detail="infohash 无效")
+    row = repo.get(infohash)
+    if not row:
+        raise HTTPException(status_code=404, detail="torrent not found")
+    evaluated = selector.evaluate([row], {})[0]
+    if not evaluated.get("eligible"):
+        raise HTTPException(status_code=400, detail=evaluated.get("reason_text") or "该版本不符合候补策略")
+    result = await deferred.register_wait(row)
+    if not result.get("ok"):
+        raise HTTPException(status_code=int(result.get("http") or 400),
+                            detail=result.get("error") or "登记候补失败")
+    return JSONResponse(status_code=202, content={
+        "ok": True,
+        "infohash": infohash,
+        "started": bool(result.get("started")),
+        "action": result.get("action"),
+        "item": result.get("item"),
+    })
 
 
 @router.delete("/api/deferred/{infohash}")
@@ -381,14 +342,6 @@ async def retry_deferred(infohash: str,
 
 
 def _sync_ledger(rows: list[dict[str, Any]], local: list[str], found: set[str]) -> set[str]:
-    """把 qBittorrent 快照对到本地台账；返回最新的「本地已下过」集合。
-
-    在 ``asyncio.to_thread`` 里跑，内部全是同步 SQLite 调用。
-
-    关键点：qBittorrent 可能在完成瞬间就把任务删掉（种子自动清理），
-    所以进度必须每一轮都落库；任务消失时用最后一次进度判断是
-    「下完了」还是「刚添加就被删」。
-    """
     local_set = set(local)
     completed: list[str] = []
     known = repo.known_hashes(h for h in found if h not in local_set)
@@ -405,7 +358,6 @@ def _sync_ledger(rows: list[dict[str, Any]], local: list[str], found: set[str]) 
             if value >= 0.999:
                 completed.append(h)
         elif h in known:
-            # 用户在 qBittorrent 里手动加过、但本站没记过：补一条，首页才能标「已添加」
             done = value >= 0.999
             if repo.adopt_download(
                 h,
@@ -416,8 +368,6 @@ def _sync_ledger(rows: list[dict[str, Any]], local: list[str], found: set[str]) 
                 local_set.add(h)
                 progress.append((h, value))
         elif value >= 0.999:
-            # 不是本站发起的任务也要记进度：用户在 qB 里放进来、完成后再删，
-            # 至少能补一条「已下载」而不是完全看不见。
             progress.append((h, value))
     if progress:
         repo.set_download_progress(progress)
@@ -426,7 +376,6 @@ def _sync_ledger(rows: list[dict[str, Any]], local: list[str], found: set[str]) 
     now = time.time()
     stale = [h for h in local if h not in found and now - _recent.get(h, 0) > 120]
     if stale:
-        # 本轮的快照里已经没有这些任务了：进度只能查上一轮落库的值
         saved = repo.download_progress(stale)
         done = [h for h in stale if max(last_progress.get(h, 0), saved.get(h, 0)) >= 0.999]
         gone = [h for h in stale if h not in done]
@@ -448,20 +397,16 @@ async def list_downloads(request: Request) -> Response:
     else:
         client = shared_client()
         try:
-            # 一次请求拿全部：原来 local + category 要打两次 qBittorrent（远端单程 ~0.5s）
             rows = await client.info()
-        except qbit.QbitError as exc:
+        except Exception as exc:  # noqa: BLE001
             return _respond(request, {"ok": False, "error": _safe_detail(str(exc)), "items": []})
         _cache.update({"key": key, "at": now, "rows": rows})
 
     found = {(row.get("hash") or "").lower() for row in rows}
-    # 本地台账对账涉及多次 SQLite 读写，放到线程池，别卡事件循环
     local_set = await asyncio.to_thread(_sync_ledger, rows, local, found)
 
-    # 只要「本项目下过的」或「设置里那个分类」的任务；qBittorrent 里别人的任务不显示
     rows = [
-        row
-        for row in rows
+        row for row in rows
         if (row.get("hash") or "").lower() in local_set
         or (category and row.get("category") == category)
     ]
@@ -473,57 +418,35 @@ async def list_downloads(request: Request) -> Response:
     for info in rows:
         h = (info.get("hash") or "").lower()
         code_info = codes.get(h) or {}
-        items.append(
-            {
-                "infohash": h,
-                "name": info.get("name"),
-                "state": info.get("state"),
-                "progress": info.get("progress", 0),
-                "size": info.get("size", 0),
-                "downloaded": info.get("downloaded", 0),
-                "dlspeed": info.get("dlspeed", 0),
-                "upspeed": info.get("upspeed", 0),
-                "eta": info.get("eta", 0),
-                "num_seeds": info.get("num_seeds", 0),
-                "num_leechs": info.get("num_leechs", 0),
-                "save_path": info.get("save_path"),
-                "category": info.get("category"),
-                "dl_limit": info.get("dl_limit", 0),
-                "tracked": h in local_set,
-                "code": code_info.get("code") or "",
-                "code_key": code_info.get("code_key") or "",
-                "added_on": info.get("added_on", 0),
-            }
-        )
-    return _respond(request, {"ok": True, "items": items})
-
-
-@router.post("/api/downloads/{infohash}/stop")
-async def stop_download(infohash: str) -> dict[str, Any]:
-    await _call(lambda c: c.stop([infohash.lower()]))
-    return {"ok": True}
-
-
-@router.post("/api/downloads/{infohash}/start")
-async def start_download(infohash: str) -> dict[str, Any]:
-    await _call(lambda c: c.start([infohash.lower()]))
-    return {"ok": True}
-
-
-@router.delete("/api/downloads/{infohash}")
-async def delete_download(infohash: str, delete_files: bool = False) -> dict[str, Any]:
-    await _call(lambda c: c.delete([infohash.lower()], delete_files=delete_files))
-    repo.mark_removed(infohash.lower())
-    return {"ok": True}
+        items.append({
+            "infohash": h,
+            "name": info.get("name"),
+            "state": info.get("state"),
+            "progress": info.get("progress", 0),
+            "size": info.get("size", 0),
+            "downloaded": info.get("downloaded", 0),
+            "dlspeed": info.get("dlspeed", 0),
+            "upspeed": info.get("upspeed", 0),
+            "eta": info.get("eta", 0),
+            "num_seeds": info.get("num_seeds", 0),
+            "num_leechs": info.get("num_leechs", 0),
+            "save_path": info.get("save_path"),
+            "category": info.get("category"),
+            "dl_limit": info.get("dl_limit", 0),
+            "tracked": h in local_set,
+            "code": code_info.get("code") or "",
+            "code_key": code_info.get("code_key") or "",
+            "added_on": info.get("added_on", 0),
+        })
+    return _respond(request, {"ok": True, "items": items, "readonly": True})
 
 
 @router.post("/api/downloads/reconcile")
 async def reconcile() -> dict[str, Any]:
-    """拿 qBittorrent 现在真正在的任务，把本地下载日志的错账纠正过来。"""
     client = shared_client()
     try:
         rows = await client.info()
-    except qbit.QbitError as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": _safe_detail(str(exc))}
     present = {(row.get("hash") or "").lower() for row in rows}
     stats = repo.reconcile_downloads(present)
@@ -539,12 +462,3 @@ def _respond(request: Request, payload: dict[str, Any]) -> Response:
     if inm and (inm.strip() == etag or etag in [part.strip() for part in inm.split(",")]):
         return Response(status_code=304, headers=headers)
     return Response(content=body, media_type="application/json", headers=headers)
-
-
-async def _call(fn) -> None:
-    client = shared_client()
-    try:
-        await fn(client)
-    except qbit.QbitError as exc:
-        raise HTTPException(status_code=502, detail=_safe_detail(str(exc))) from exc
-    invalidate_cache()

@@ -76,6 +76,21 @@ def list_torrents(
     if code_source_id:
         join += " LEFT JOIN site_codes sc ON sc.code_key = t.code_key AND sc.source_id = ?"
         join_params.append(code_source_id)
+    # Explicit trusted time expressions. Never use work release date / site rank / now
+    # as a torrent publish time; missing publish time falls back to first_seen proxy only
+    # for the mixed default ordering.
+    def _publish_expr() -> str:
+        # Source view: only this source's own confirmed publish time. Never borrow
+        # another source's global time; unknown stays NULL and may fall back to this
+        # source's first-seen proxy only in the mixed default order.
+        if source_id or code_source_id:
+            return "CASE WHEN COALESCE(si.time_kind,'') = 'source_published' THEN si.posted_at ELSE NULL END"
+        return ("COALESCE(t.torrent_posted_at, t.source_published_at, "
+                "CASE WHEN t.time_kind = 'source' AND t.published_at > 0 THEN t.published_at ELSE NULL END)")
+
+    def _first_expr() -> str:
+        return "si.first_at" if (source_id or code_source_id) else "t.first_seen"
+
     # 观众评分按番号 JOIN 进来（1:1，不影响下面的折叠窗口函数，也不改 total 口径）。
     # 没有 code_key 的行（素人 / 无码散图）天然 JOIN 不上，也就没有评分，符合预期。
     join += " LEFT JOIN code_ratings cr ON cr.code_key = t.code_key"
@@ -168,15 +183,15 @@ def list_torrents(
         params.append(int(_time.mktime((min_year, 1, 1, 0, 0, 0, 0, 0, -1))))
 
     if days > 0:
-        # 「最近 N 天」按「我们什么时候第一次见到它」算：JavDB 会新收录十几年前的老片，
-        # 用发行日期算的话这些刚入库的条目会被判成「很久以前」而筛掉。
-        # nyaa 的「时间」就是发布/回溯到的日期；番号站（kind != nyaa）用收录时间，
-        # 否则 JavDB 新收录的老片会被「最近 24 小时」筛掉。
-        where.append(
-            """(CASE WHEN COALESCE((SELECT s.kind FROM sources s WHERE s.id = t.source_id), '')
-                          = 'nyaa' THEN t.published_at
-                     ELSE COALESCE(t.first_seen, t.published_at) END) >= ?"""
-        )
+        # 最近 N 天 must use the selected time dimension, never a hidden mix.
+        pub = _publish_expr()
+        first = _first_expr()
+        if sort == "first_seen":
+            where.append(f"({first}) >= ?")
+        elif sort == "published":
+            where.append(f"({pub}) >= ?")
+        else:
+            where.append(f"COALESCE({pub}, {first}) >= ?")
         params.append(int(time.time()) - days * 86400)
     if lang == "zh":
         where.append("title_zh IS NOT NULL AND title_zh != ''")
@@ -242,14 +257,33 @@ def list_torrents(
             ("COALESCE(cr.votes, 0)", "desc"),
             ("t.rowid", "desc"),
         ]
-    else:
-        # 「最新发布」按源站上架时间：nyaa 是 RSS 发帖时刻；番号站没有精确发帖时间，
-        # 用本源第一次看到它的时刻。published_at 对番号站是发售日，老片补种会被
-        # 排到错误的位置，不能拿来当默认排序。
-        posted = "COALESCE(si.posted_at, t.source_posted_at)" if (source_id or code_source_id) else "t.source_posted_at"
+    elif sort == "source_order":
         rank = "COALESCE(sc.site_rank, t.site_rank, 1000000)" if code_source_id else "COALESCE(t.site_rank, 1000000)"
-        # 同一批抓取里 posted 相同（番号站尤其常见），再按站点位次还原列表顺序。
-        keys = [(posted, "desc"), (rank, "asc"), ("t.rowid", "desc")]
+        rank_at = "COALESCE(sc.site_rank_at, t.site_rank_at, t.first_seen)" if code_source_id else "COALESCE(t.site_rank_at, t.first_seen)"
+        keys = [(rank, "asc"), (rank_at, "desc"), ("t.rowid", "desc")]
+    else:
+        # Default "date": trusted torrent publish time with a clearly-labeled first_seen
+        # proxy for rows whose source has no publish time. published/first_seen select
+        # one dimension explicitly. Folded cards use the group's max time so the card
+        # time never jumps when the representative/recommended version changes.
+        pub = _publish_expr()
+        first = _first_expr()
+        if sort == "published":
+            # NULLs (unknown publish time) sort last and participate safely in keyset cursors.
+            time_expr = f"COALESCE({pub}, -1)"
+        elif sort == "first_seen":
+            time_expr = first
+        else:
+            time_expr = f"COALESCE({pub}, {first})"
+        group_expr = "COALESCE(t.code_key, 'h:' || t.infohash)"
+        if all_versions:
+            keys = [(time_expr, "desc"), ("t.infohash", "asc"), ("t.rowid", "desc")]
+        else:
+            keys = [
+                (f"MAX({time_expr}) OVER (PARTITION BY {group_expr})", "desc"),
+                (group_expr, "asc"),
+                ("t.rowid", "desc"),
+            ]
     dirs = [d for _e, d in keys]
     while len(keys) < 3:
         keys.append(("t.rowid", dirs[-1]))
@@ -265,9 +299,19 @@ def list_torrents(
     cursor_params: list[Any] = []
     if cursor:
         try:
-            vals = [int(v) for v in json.loads(cursor)]
-            if len(vals) != 3:
+            raw_vals = json.loads(cursor)
+            if not isinstance(raw_vals, list) or len(raw_vals) != 3:
                 raise ValueError
+            vals = raw_vals
+            if not isinstance(vals[0], int) or not isinstance(vals[2], int):
+                raise ValueError
+            if sort in ("date", "published", "first_seen"):
+                # v2 keyset cursor for time sorts: (time, group-key/infohash, rowid).
+                # Old numeric 3-key cursors are invalidated rather than silently reused.
+                if not isinstance(vals[1], str):
+                    raise ValueError
+            else:
+                vals = [int(v) for v in vals]
         except (ValueError, TypeError, json.JSONDecodeError):
             vals = []
         if vals:
@@ -284,9 +328,15 @@ def list_torrents(
 
     offset = max(0, (page - 1) * limit)
     site_cols = ""
+    if source_id or code_source_id:
+        site_cols += """,
+                       CASE WHEN COALESCE(si.time_kind,'') = 'source_published' THEN si.posted_at ELSE NULL END AS site_posted_at,
+                       si.first_at AS site_first_at,
+                       si.time_kind AS site_time_kind,
+                       si.time_precision AS site_time_precision,
+                       si.time_source AS site_time_source"""
     if code_source_id:
-        site_cols = """,
-                       si.posted_at AS site_posted_at,
+        site_cols += """,
                        sc.category_id AS site_category_id,
                        t.source_scope AS source_scope,
                        sc.category_name AS site_category_name,
@@ -314,6 +364,7 @@ def list_torrents(
         or lang or days or min_year or filter_id
         or source_id or code_source_id
         or (cover and cover != "any") or hide_viewed or hide_downloaded
+        or sort in ("date", "published", "first_seen")
     )
     fast = not all_versions and not row_level
     rn_col = ""
@@ -369,6 +420,10 @@ def list_torrents(
             select_cols = (
                 "t2.*, x._k1 AS _k1, x._k2 AS _k2, x._rid AS _rid, "
                 "x.site_posted_at AS site_posted_at, "
+                "x.site_first_at AS site_first_at, "
+                "x.site_time_kind AS site_time_kind, "
+                "x.site_time_precision AS site_time_precision, "
+                "x.site_time_source AS site_time_source, "
                 "x.site_category_id AS site_category_id, "
                 "x.site_category_name AS site_category_name, "
                 "x._sc_rank AS _sc_rank, x._sc_rank_at AS _sc_rank_at, "
@@ -433,6 +488,10 @@ def list_torrents(
                 "source_scope": r["source_scope"],
                 "site_rank": r["_sc_rank"] if r["_sc_rank"] is not None else r["site_rank"],
                 "site_rank_at": r["_sc_rank_at"] if r["_sc_rank_at"] is not None else r["site_rank_at"],
+                "site_first_at": r["site_first_at"],
+                "site_time_kind": r["site_time_kind"],
+                "site_time_precision": r["site_time_precision"],
+                "site_time_source": r["site_time_source"],
                 "site_title": (site_meta.get(r["infohash"]) or {}).get("title"),
                 "site_url": (site_meta.get(r["infohash"]) or {}).get("url"),
                 "site_kind": site_kind,

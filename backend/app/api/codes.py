@@ -51,33 +51,27 @@ def _live_semaphore() -> asyncio.Semaphore:
 
 async def _fetch_live(code: str, key: str) -> dict[str, Any]:
     async with _live_semaphore():
-        rows = selector.candidate_rows(key)
-        stats = await selector.live_stats(rows)
-        now = time.time()
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            stat = stats.get(row["infohash"])
-            if not stat:
-                continue
-            items.append({
-                "infohash": row["infohash"],
-                "title": row.get("title") or "",
-                "size_bytes": int(row.get("size_bytes") or 0),
-                "seeders": int(stat.get("seeders") or 0),
-                "leechers": int(stat.get("leechers") or 0),
-                "completed": int(stat.get("completed") or 0),
-                "published_at": row.get("published_at"),
-            })
-        items.sort(
-            key=lambda item: (item["seeders"], item["completed"], item["size_bytes"]),
-            reverse=True,
-        )
-        payload = {"code": code, "code_key": key, "items": items, "checked_at": int(now)}
-        _LIVE_CACHE[key] = (now, payload)
+        rows = selector.version_rows(key)
+        in_range = [r for r in rows if selector.size_eligible(r.get("size_bytes"))]
+        stats = await selector.live_stats(in_range) if in_range else {}
+        now = int(time.time())
+        rec = selector.recommend(rows, stats, now=now)
+        items = rec["items"]
+        # Best sendable first, then remaining versions; hash ascending stable tie-break.
+        items.sort(key=lambda r: str(r.get("infohash") or ""))
+        items.sort(key=selector.sort_key, reverse=True)
+        payload = {
+            "code": code,
+            "code_key": key,
+            "items": items,
+            "recommended_hash": rec.get("recommended_hash"),
+            "threshold": rec.get("threshold"),
+            "checked_at": now,
+        }
+        _LIVE_CACHE[key] = (float(now), payload)
         _LIVE_CACHE.move_to_end(key)
-        _prune_live_cache(now)
+        _prune_live_cache(float(now))
         return payload
-
 
 def _start_live(code: str, key: str) -> asyncio.Task:
     """同一番号只跑一个探测任务；后来者等待同一个 Future 的结果。"""
@@ -118,7 +112,7 @@ def _key_of(text: str) -> tuple[str, str] | None:
 
 @router.get("/api/codes/{code_key}/live")
 async def code_live(code_key: str, refresh: int = 0) -> dict[str, Any]:
-    """按需探测同番号 1–20 GiB 版本的实时做种数（手动选版本用）。"""
+    """按需探测同番号版本的实时做种数，返回 1–10 GiB 规则下的排序、排除原因与推荐（手动选版本用）。"""
     parsed = _key_of(code_key)
     if not parsed:
         raise HTTPException(status_code=400, detail="识别不出番号")

@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from . import health as health_mod
 from . import (auth, config, covers, db, deferred, feed, gallery, javdb_auth, maintenance, metrics, net,
                notify, ratings, observability, peers, proxy_pool, proxycore, repo, settings_store,
-               sources, translate_worker, translator, videofilter)
+               sources, translate_worker, translator)
 from .api import bootstrap as bootstrap_api
 from .api import auth as auth_api
 from .api import javdb as javdb_api
@@ -124,7 +124,6 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_supervise("done-watcher", notify.watcher_loop), name="done-watcher"),
             asyncio.create_task(_supervise("peers", peers.loop), name="peers"),
             asyncio.create_task(_supervise("javdb-auth", javdb_auth.loop), name="javdb-auth"),
-            asyncio.create_task(_supervise("video-filter", videofilter.filter_loop), name="video-filter"),
             asyncio.create_task(_supervise("maintenance", maintenance.daily_loop), name="maintenance"),
             asyncio.create_task(_supervise("backup", maintenance.backup_loop), name="backup"),
             asyncio.create_task(_supervise("ratings", ratings.loop), name="ratings"),

@@ -271,4 +271,33 @@ describe("SourceHealthPanel", () => {
       await Promise.resolve();
     });
   });
+
+  it("展示最近一轮版本与详情统计，缺失指标显示破折号而非 0", async () => {
+    sourceHealth.mockResolvedValue(
+      snapshot([
+        item({
+          last_stats: {
+            lists_scanned: 1,
+            works_scanned: 12,
+            details_planned: 8,
+            details_success: 6,
+            details_failed: 1,
+            details_empty: 1,
+            magnets_parsed: 9,
+            versions_new: 3,
+            out_of_range: 2,
+            known_rechecks: 4,
+          },
+        }),
+      ]),
+    );
+    renderPanel();
+    const details = await screen.findByText("最近一轮版本与详情统计（上次运行）");
+    await userEvent.setup().click(details);
+    expect(screen.getByText("计划详情")).toBeInTheDocument();
+    expect(screen.getByText("8")).toBeInTheDocument();
+    expect(screen.getByText("已知番号复检")).toBeInTheDocument();
+    expect(screen.getByText("冷却跳过")).toBeInTheDocument();
+    expect(screen.getAllByText("—").length).toBeGreaterThan(0);
+  });
 });

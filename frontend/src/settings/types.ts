@@ -15,13 +15,6 @@ export type Form = {
   trackers: string;
   savepath: string;
   category: string;
-  tags: string;
-  startPaused: boolean;
-  onlyVideo: boolean;
-  dropSmallVideos: boolean;
-  smallVideoMb: number;
-  maxActive: number;
-  globalLimit: number;
   deferredEnabled: boolean;
   deferredMinSeeders: number;
   deferredInterval: number;
@@ -53,13 +46,6 @@ export const EMPTY: Form = {
   trackers: "",
   savepath: "",
   category: "suk",
-  tags: "suk",
-  startPaused: false,
-  onlyVideo: true,
-  dropSmallVideos: true,
-  smallVideoMb: 200,
-  maxActive: 0,
-  globalLimit: 0,
   deferredEnabled: true,
   deferredMinSeeders: 2,
   deferredInterval: 10,
@@ -102,13 +88,6 @@ export function fromSettings(settings: SettingsMap): Form {
     password: "",
     savepath: str("qbit.savepath"),
     category: str("qbit.category", EMPTY.category),
-    tags: str("qbit.tags", EMPTY.tags),
-    startPaused: bool("qbit.start_paused", false),
-    onlyVideo: bool("qbit.only_video", true),
-    dropSmallVideos: bool("qbit.drop_small_videos", true),
-    smallVideoMb: num("qbit.small_video_mb", 200),
-    maxActive: num("qbit.max_active", 0),
-    globalLimit: num("qbit.global_dl_limit", 0),
     deferredEnabled: bool("qbit.deferred_enabled", true),
     deferredMinSeeders: num("qbit.deferred_min_seeders", 2),
     deferredInterval: num("qbit.deferred_interval", 10),

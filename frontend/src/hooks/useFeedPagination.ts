@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { mergeTopItems, shouldDeferMerge } from "../feedList";
+import { mergeTopItems, shouldDeferMerge, torrentGroupKey } from "../feedList";
 import type { FeedResponse, Torrent } from "../types";
 
 export type DownloadPatch = {
@@ -104,8 +104,8 @@ export function useFeedPagination({
       cursorRef.current = result.next_cursor || "";
       if (!result.next_cursor) setDone(true);
       setItems((prev) => {
-        const seen = new Set(prev.map((item) => item.infohash));
-        const extra = result.items.filter((item) => !seen.has(item.infohash));
+        const seen = new Set(prev.map((item) => torrentGroupKey(item)));
+        const extra = result.items.filter((item) => !seen.has(torrentGroupKey(item)));
         return extra.length ? [...prev, ...extra] : prev;
       });
       setTotal(result.total);
@@ -124,17 +124,18 @@ export function useFeedPagination({
     }
   }, [loading, loaded, done]);
 
-  // 静默刷新只把「新」条目插到最前，绝不重排已有内容；用户已经滚离顶部时
-  // 先挂横幅，等人回顶或点横幅再并入，避免正在看的卡片被顶走。
+  // 静默刷新按后端分组键合并：已有分组原地更新，只有真正的新头部内容才
+  // 插到最前；用户已经滚离顶部时先挂横幅，等人回顶或点横幅后由服务端
+  // 权威第一页重建列表，避免正在看的卡片被顶走。
   const mergeTop = useCallback(async () => {
     const id = seq.current;
     try {
       const result = await fetchRef.current(1);
       if (id !== seq.current) return;
       const merged = mergeTopItems(itemsRef.current, result.items);
-      if (merged.added > 0) {
-        if (shouldDeferMerge(window.scrollY, merged.added)) {
-          setPendingNew((value) => value + merged.added);
+      if (merged.changed > 0) {
+        if (shouldDeferMerge(window.scrollY, merged.changed)) {
+          setPendingNew((value) => value + merged.changed);
         } else {
           setItems(merged.items);
         }

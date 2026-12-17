@@ -115,6 +115,14 @@ def set_many(values: dict[str, Any]) -> None:
     invalidate()
 
 
+OBSOLETE_QBIT_KEYS = (
+    "qbit.tags", "qbit.start_paused", "qbit.only_video", "qbit.drop_small_videos",
+    "qbit.small_video_mb", "qbit.max_active", "qbit.global_dl_limit",
+    "qbit.applied_max_active", "qbit.applied_global_limit", "qbit.orig_max_active",
+    "qbit.orig_global_limit",
+)
+
+
 def public_settings() -> dict[str, Any]:
     """Settings safe to hand to the browser (never a password / hash / key)."""
     data = get_all()
@@ -124,6 +132,9 @@ def public_settings() -> dict[str, Any]:
     javdb_password = data.pop("javdb.password_enc", None)
     javdb_cookie = data.pop("javdb.cookie_enc", None)
     token = str(data.pop("auth.token", "") or "")
+    for key in OBSOLETE_QBIT_KEYS:
+        data.pop(key, None)
+    data["qbit.legacy_ignored"] = True
     data["qbit.password_set"] = bool(password_enc)
     data["qbit.api_key_set"] = bool(api_key_enc)
     # 访问口令本身不回给浏览器，只回「有没有设」

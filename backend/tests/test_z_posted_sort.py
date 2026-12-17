@@ -53,11 +53,19 @@ def test_default_sort_uses_source_posted_time_not_release_date() -> None:
     rows, total = repo.list_torrents(limit=10, sort="date")
     assert total == 2
     assert [r["infohash"] for r in rows] == ["9" * 40, "8" * 40]
-    assert rows[0]["source_posted_at"] >= now - 5
+    # JavDB 没有可信的种子发布时间：不伪造，只能以 first_seen 作为明确标注的代理。
+    assert rows[0]["torrent_posted_at"] is None
+    assert rows[0]["source_posted_at"] is None
+    assert rows[0]["time_kind"] == "first_seen"
+    assert rows[0]["first_seen"] >= now - 5
+    assert rows[1]["torrent_posted_at"] == now - 100
+    assert rows[1]["time_kind"] == "source_published"
 
-    # 站点视图同样按本源上架时间：JavDB 的 site_posted_at 来自 source_items
+    # 源站视图的种子发布时间只认本源确认的 source_published；JavDB 无此证据 => NULL
     site_rows, _ = repo.list_torrents(limit=10, sort="date", code_source_id=JD_ID)
-    assert site_rows[0]["site_posted_at"] >= now - 5
+    assert site_rows[0]["site_posted_at"] is None
+    assert site_rows[0]["site_first_at"] >= now - 5
+    assert site_rows[0]["site_time_kind"] == "first_seen"
 
     with db.session() as conn:
         conn.execute("DELETE FROM torrents WHERE infohash IN (?, ?)", ("9" * 40, "8" * 40))

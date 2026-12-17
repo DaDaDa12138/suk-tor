@@ -1,4 +1,4 @@
-"""JavDB 手动下载：补 tracker、20 GiB 硬上限、发送前确认活种。"""
+"""JavDB 手动发送：仅提交，1–10 GiB 策略，发送前确认活种；无活种登记候补。"""
 
 from __future__ import annotations
 
@@ -24,10 +24,15 @@ class FakeQbit:
     async def info(self) -> list[dict[str, Any]]:
         return []
 
-    async def ensure_category(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
+    async def categories(self) -> dict[str, Any]:
+        return {"suk": {}}
 
-    async def add(self, magnet: str, **_kwargs: Any) -> bool:
+    async def ensure_category_exists(self, name: str) -> None:
+        if name and name not in {"suk"}:
+            raise RuntimeError("所选分类在 qBittorrent 中不存在")
+
+    async def add(self, magnet: str, **kwargs: Any) -> bool:
+        assert set(kwargs) <= {"savepath", "category"}, kwargs
         self.added.append(magnet)
         return True
 
@@ -38,6 +43,7 @@ def javdb_item():
     with db.session() as conn:
         conn.execute("DELETE FROM deferred_downloads")
         conn.execute("DELETE FROM torrents")
+        conn.execute("DELETE FROM source_items")
         sid = int(conn.execute(
             "INSERT INTO sources(name,url,enabled,kind,params,created_at) VALUES(?,?,?,?,?,?)",
             ("jd", "https://javdb.com", 1, "javdb", "{}", int(time.time())),
@@ -50,6 +56,8 @@ def javdb_item():
     yield
     with db.session() as conn:
         conn.execute("DELETE FROM torrents")
+        conn.execute("DELETE FROM source_items")
+        conn.execute("DELETE FROM deferred_downloads")
 
 
 def post(payload: dict[str, Any]) -> httpx.Response:
@@ -61,7 +69,7 @@ def post(payload: dict[str, Any]) -> httpx.Response:
     return asyncio.run(run())
 
 
-def test_javdb_download_adds_trackers_and_live_seed(javdb_item, monkeypatch) -> None:
+def test_javdb_download_sends_submit_only_payload(javdb_item, monkeypatch) -> None:
     fake = FakeQbit()
     monkeypatch.setattr(downloads, "shared_client", lambda: fake)
 
@@ -87,19 +95,34 @@ def test_javdb_download_rejects_when_no_live_seed(javdb_item, monkeypatch) -> No
     response = post({"infohash": HASH})
 
     assert response.status_code == 409
-    assert "已登记候补" in response.json()["detail"]
+    assert "已按这个原始 infohash 登记候补" in response.json()["detail"]
     assert fake.added == []
     waiting = deferred.list_rows("waiting")
     assert [row["infohash"] for row in waiting] == [HASH]
 
 
-def test_javdb_download_rejects_over_20_gib(javdb_item, monkeypatch) -> None:
-    with db.session() as conn:
-        conn.execute("UPDATE torrents SET size_bytes=? WHERE infohash=?", (21 * GB, HASH))
+def test_javdb_download_rejects_out_of_range(javdb_item, monkeypatch) -> None:
     fake = FakeQbit()
     monkeypatch.setattr(downloads, "shared_client", lambda: fake)
 
-    response = post({"infohash": HASH})
+    for size in (10 * GB, 21 * GB, 512 * 1024**2, 0):
+        with db.session() as conn:
+            conn.execute("UPDATE torrents SET size_bytes=? WHERE infohash=?", (size, HASH))
+        response = post({"infohash": HASH})
+        assert response.status_code == 400
+        assert fake.added == []
 
-    assert response.status_code == 400
+
+def test_javdb_download_requires_existing_category(javdb_item, monkeypatch) -> None:
+    fake = FakeQbit()
+    monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+
+    async def live(rows):
+        return {HASH: {"seeders": 7, "leechers": 1, "completed": 20}}
+
+    monkeypatch.setattr(selector, "live_stats", live)
+    response = post({"infohash": HASH, "category": "does-not-exist"})
+
+    assert response.status_code == 502
+    assert "不存在" in response.json()["detail"]
     assert fake.added == []

@@ -1,4 +1,5 @@
-// qBittorrent 连接面板：WebUI 地址与账号、保存路径/分类/标签、限速与连接探活。
+// qBittorrent 连接面板：WebUI 地址与账号、只读探活、本地投递属性与候补策略。
+// 本应用对 qBittorrent 只读 + 仅提交种子（POST torrents/add）；不修改远端分类、限速、暂停或偏好设置。
 import { useState } from "react";
 import { api } from "../../api";
 import { bytes } from "../../format";
@@ -45,6 +46,7 @@ export function QbitPanel({
           <h2>qBittorrent</h2>
           <p className="muted small">
             服务端代理登录，浏览器不直接访问 qBittorrent；密码加密保存在本地数据库。
+            对 qBittorrent 只读查询并仅提交种子，不改动远端分类、限速、暂停或偏好设置。
           </p>
         </div>
         <button className="ghost-btn" onClick={testQbit} disabled={testing}>
@@ -132,77 +134,15 @@ export function QbitPanel({
             placeholder="suk"
             spellCheck={false}
           />
-          <em>不存在时自动创建</em>
+          <em>只使用 qBittorrent 中已存在的分类；不会自动创建或修改远端分类。留空则使用远端默认分类。</em>
         </label>
 
-        <label>
-          <span>标签</span>
-          <input
-            value={form.tags}
-            onChange={(event) => set("tags", event.target.value)}
-            placeholder="suk"
-            spellCheck={false}
-          />
-        </label>
       </div>
 
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={form.startPaused}
-          onChange={(event) => set("startPaused", event.target.checked)}
-        />
-        添加后暂停（stopped 状态，手动开始）
-      </label>
-
-      <div className="form-grid" style={{ marginTop: 18 }}>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={form.onlyVideo}
-            onChange={(event) => set("onlyVideo", event.target.checked)}
-          />
-          只下载视频文件（自动过滤 jpg / nfo / url 等）
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={form.dropSmallVideos}
-            onChange={(event) => set("dropSmallVideos", event.target.checked)}
-          />
-          过滤小体积广告视频
-        </label>
-        <label>
-          <span>广告视频阈值（MB）</span>
-          <input
-            type="number"
-            min={1}
-            max={4096}
-            value={form.smallVideoMb}
-            onChange={(event) => set("smallVideoMb", Number(event.target.value))}
-          />
-        </label>
-        <label>
-          <span>最大同时下载（0 = 不改）</span>
-          <input
-            type="number"
-            min={0}
-            max={50}
-            value={form.maxActive}
-            onChange={(event) => set("maxActive", Number(event.target.value))}
-          />
-        </label>
-        <label>
-          <span>全局下载限速 MB/s（0 = 不限）</span>
-          <input
-            type="number"
-            min={0}
-            max={10000}
-            value={form.globalLimit}
-            onChange={(event) => set("globalLimit", Number(event.target.value))}
-          />
-        </label>
-      </div>
+      <p className="muted small" style={{ marginTop: 14 }}>
+        旧版的标签、添加后暂停、只下载视频、小视频过滤、最大同时下载与全局限速已不再管理；
+        这些 qBittorrent 偏好请直接在 qBittorrent 中设置。升级不会恢复或改写远端配置。
+      </p>
 
       <div className="form-grid" style={{ marginTop: 18 }}>
         <label className="check">
@@ -211,7 +151,7 @@ export function QbitPanel({
             checked={form.deferredEnabled}
             onChange={(event) => set("deferredEnabled", event.target.checked)}
           />
-          死种候补自动补发
+          允许已明确授权的待发送候补自动补发
         </label>
         <label>
           <span>候补做种阈值</span>

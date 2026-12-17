@@ -4296,3 +4296,65 @@ section.panel {
   .deferred-workbench .deferred-actions .ghost-btn { width: 100%; }
 }
 
+
+/* v2026-12-17c: 时间语义、推荐版本、候补复核标记 */
+.card-time-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; }
+.card-time-kind {
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+.card-time-note { color: var(--muted); font-size: 12px; }
+.card-reco {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  margin-top: 3px;
+  font-size: 12px;
+}
+.card-reco-label { color: var(--ok); font-weight: 600; white-space: nowrap; }
+.card-reco.empty .card-reco-label { color: var(--muted); font-weight: 500; }
+.deferred-badge.policy-review { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.version.excluded { opacity: 0.78; }
+.version-excluded { margin-top: var(--s4); border-top: 1px solid var(--line); padding-top: var(--s3); }
+.version-excluded > summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: var(--s2); }
+
+.src-health-stats-detail {
+  margin-top: 8px;
+  border-top: 1px dashed var(--line);
+  padding-top: 8px;
+  font-size: 12px;
+}
+.src-health-stats-detail summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.src-health-stats-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 8px 0 4px;
+}
+.src-health-stats-grid b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .version {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .version-title {
+    white-space: normal;
+  }
+  .version > .primary-btn,
+  .version > .ghost-btn,
+  .version > .muted {
+    align-self: flex-end;
+  }
+}

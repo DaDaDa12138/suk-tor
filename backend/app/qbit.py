@@ -25,6 +25,34 @@ class QbitAuthError(QbitError):
     """qBittorrent rejected the credentials."""
 
 
+# Single source of truth for every outbound qBittorrent WebUI request.
+# Reads + login + one business write (torrents/add). Everything else fails closed.
+ALLOWED_REQUESTS: frozenset[tuple[str, str]] = frozenset({
+    ("POST", "/api/v2/auth/login"),
+    ("GET", "/api/v2/app/version"),
+    ("GET", "/api/v2/app/webapiVersion"),
+    ("GET", "/api/v2/torrents/info"),
+    ("GET", "/api/v2/sync/maindata"),
+    ("GET", "/api/v2/torrents/categories"),
+    ("GET", "/api/v2/torrents/files"),
+    ("GET", "/api/v2/torrents/properties"),
+    ("POST", "/api/v2/torrents/add"),
+})
+ALLOWED_READ_PATHS: frozenset[str] = frozenset(p for m, p in ALLOWED_REQUESTS if m == "GET")
+ALLOWED_WRITE_PATHS: frozenset[str] = frozenset({"/api/v2/torrents/add"})
+
+
+def check_request_allowed(method: str, path: str) -> str:
+    """Normalize and validate one outbound request; raise before any network I/O."""
+    clean = "/" + str(path or "").split("?", 1)[0].lstrip("/")
+    verb = str(method or "").upper()
+    if (verb, clean) not in ALLOWED_REQUESTS:
+        raise QbitError(
+            f"qBittorrent 操作不在只读+提交白名单内，已拒绝：{verb} {clean}"
+        )
+    return clean
+
+
 def _version_tuple(text: str) -> tuple[int, ...]:
     parts: list[int] = []
     for chunk in (text or "").strip().lstrip("v").split("."):
@@ -91,6 +119,7 @@ class QbitClient:
                 headers=self._headers(),
                 follow_redirects=False,
             )
+        check_request_allowed("POST", "/api/v2/auth/login")
         try:
             resp = await self._client.post(
                 "api/v2/auth/login",
@@ -121,9 +150,10 @@ class QbitClient:
         self._logged_in = True
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        clean = check_request_allowed(method, path)
         client = await self._ensure()
         try:
-            resp = await client.request(method, path.lstrip("/"), **kwargs)
+            resp = await client.request(method, clean, **kwargs)
         except httpx.HTTPError as exc:
             raise QbitError(f"qBittorrent 请求失败: {exc}") from exc
         if resp.status_code in (401, 403):
@@ -153,51 +183,29 @@ class QbitClient:
     async def categories(self) -> dict[str, Any]:
         return (await self._request("GET", "/api/v2/torrents/categories")).json()
 
-    async def ensure_category(self, name: str, save_path: str = "") -> None:
+    async def ensure_category_exists(self, name: str) -> None:
+        """Read-only category validation; never creates or edits remote categories."""
         if not name:
             return
         existing = await self.categories()
-        if name in existing:
-            return
-        try:
-            await self._request(
-                "POST",
-                "/api/v2/torrents/createCategory",
-                data={"category": name, "savePath": save_path},
+        if name not in existing:
+            raise QbitError(
+                f"所选分类「{name}」在 qBittorrent 中不存在；请在 qBittorrent 中自行创建，"
+                "或把投递分类留空使用远端默认"
             )
-        except QbitError as exc:
-            # 5.3+ answers 409 when the category appeared in the meantime
-            if "409" not in str(exc):
-                raise
-            return
-        logger.info("created qBittorrent category %s", name)
 
-    async def add(
-        self,
-        url: str,
-        *,
-        savepath: str = "",
-        category: str = "",
-        tags: str = "",
-        start_paused: bool = False,
-    ) -> bool:
-        data: dict[str, str] = {
-            "urls": url,
-            "autoTMM": "false",
-            "sequentialDownload": "false",
-            "firstLastPiecePrio": "false",
-        }
+    async def add(self, url: str, *, savepath: str = "", category: str = "") -> bool:
+        """Submit exactly one already-authorized torrent with minimal payload.
+
+        No paused/stopped, autoTMM, sequentialDownload, firstLastPiecePrio, tags,
+        limits, priorities or file selection: qB decides its own scheduling.
+        """
+        data: dict[str, str] = {"urls": url}
         if savepath:
             data["savepath"] = savepath
         if category:
+            await self.ensure_category_exists(category)
             data["category"] = category
-        if tags:
-            data["tags"] = tags
-        webapi = await self.webapi_version()
-        if webapi >= (2, 11, 0):
-            data["stopped"] = "true" if start_paused else "false"
-        else:
-            data["paused"] = "true" if start_paused else "false"
         try:
             resp = await self._request("POST", "/api/v2/torrents/add", data=data)
         except QbitError as exc:
@@ -214,7 +222,6 @@ class QbitClient:
             payload = json.loads(body)
         except ValueError:
             raise QbitError(f"qBittorrent 返回无法识别的响应: {body[:160]}") from None
-        # qBittorrent 5.3+ / Web API 2.16 answers JSON instead of "Ok."
         added = payload.get("added_torrent_ids") or []
         failed = int(payload.get("failure_count") or 0)
         if failed or (not added and not int(payload.get("success_count") or 0)):
@@ -229,19 +236,11 @@ class QbitClient:
             params["hashes"] = _hash_param(hashes)
         if category:
             params["category"] = category
-        # 不带参数就是"全部任务"，这是 qBittorrent 的原生语义；早先这里返回 []，
-        # 结果清理脚本把"服务器上还有 31 个任务"误读成"已经空了"。
         resp = await self._request("GET", "/api/v2/torrents/info", params=params)
         return resp.json()
 
     async def maindata(self) -> dict[str, Any]:
         return (await self._request("GET", "/api/v2/sync/maindata")).json()
-
-    async def stop(self, hashes: list[str] | str) -> None:
-        await self._request("POST", "/api/v2/torrents/stop", data={"hashes": _hash_param(hashes)})
-
-    async def start(self, hashes: list[str] | str) -> None:
-        await self._request("POST", "/api/v2/torrents/start", data={"hashes": _hash_param(hashes)})
 
     async def files(self, infohash: str) -> list[dict[str, Any]]:
         resp = await self._request(
@@ -249,121 +248,16 @@ class QbitClient:
         )
         return resp.json()
 
-    async def skip_files(self, infohash: str, ids: list[int]) -> None:
-        """priority=0 = 不下载。元数据还没到时 qBittorrent 会返回 400。"""
-        if not ids:
-            return
-        await self._request(
-            "POST",
-            "/api/v2/torrents/filePrio",
-            data={"hash": infohash, "id": "|".join(str(i) for i in ids), "priority": "0"},
+    async def properties(self, infohash: str) -> dict[str, Any]:
+        resp = await self._request(
+            "GET", "/api/v2/torrents/properties", params={"hash": infohash}
         )
-
-    async def set_download_limit(self, hashes: list[str], bytes_per_sec: int) -> None:
-        """bytes_per_sec <= 0 表示恢复全局限速。"""
-        await self._request(
-            "POST",
-            "/api/v2/torrents/setDownloadLimit",
-            data={"hashes": "|".join(hashes), "limit": str(max(0, bytes_per_sec))},
-        )
-
-    async def preferences(self) -> dict[str, Any]:
-        return (await self._request("GET", "/api/v2/app/preferences")).json()
-
-    async def set_preferences(self, prefs: dict[str, Any]) -> None:
-        await self._request(
-            "POST", "/api/v2/app/setPreferences", data={"json": json.dumps(prefs)}
-        )
-
-    async def set_global_download_limit(self, bytes_per_sec: int) -> None:
-        """0 表示不限速（qBittorrent 用 0 而不是 -1 表示全局无限制）。"""
-        await self._request(
-            "POST",
-            "/api/v2/transfer/setDownloadLimit",
-            data={"limit": str(max(0, bytes_per_sec))},
-        )
-
-    async def delete(self, hashes: list[str] | str, *, delete_files: bool = False) -> None:
-        await self._request(
-            "POST",
-            "/api/v2/torrents/delete",
-            data={"hashes": _hash_param(hashes), "deleteFiles": "true" if delete_files else "false"},
-        )
+        return resp.json()
 
     async def close(self) -> None:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
-
-
-async def global_download_limit() -> int:
-    client = client_from_settings()
-    try:
-        resp = await client._request("GET", "/api/v2/transfer/downloadLimit")
-        return int((resp.text or "0").strip() or 0)
-    finally:
-        await client.close()
-
-
-async def apply_global_limits() -> dict[str, Any]:
-    """把「最大同时下载数」和「全局限速」推到 qBittorrent。
-
-    0 表示放手不管，但**不是**什么都不做：如果之前推过值，现在填 0 就要把
-    qBittorrent 恢复成我们改之前的样子。所以第一次写之前把原值记在设置里
-    （``qbit.orig_max_active`` / ``qbit.orig_global_limit``），填 0 时按原值
-    还原并把记录清掉 —— 否则用户的 WebUI 设置会被我们永久改掉。
-    """
-    from . import settings_store
-
-    max_active = int(settings_store.get("qbit.max_active") or 0)
-    limit_mb = float(settings_store.get("qbit.global_dl_limit") or 0)
-    touched_active = settings_store.get("qbit.applied_max_active") == "1"
-    touched_limit = settings_store.get("qbit.applied_global_limit") == "1"
-    if not max_active and not limit_mb and not touched_active and not touched_limit:
-        return {"ok": True, "applied": []}
-
-    client = client_from_settings()
-    applied: list[str] = []
-    restore: dict[str, str] = {}
-    try:
-        if max_active:
-            if not touched_active:
-                prefs = await client.preferences()
-                orig = prefs.get("max_active_downloads")
-                if isinstance(orig, int):
-                    restore["qbit.orig_max_active"] = str(orig)
-            await client.set_preferences(
-                {"queueing_enabled": True, "max_active_downloads": max_active}
-            )
-            applied.append(f"max_active={max_active}")
-            restore["qbit.applied_max_active"] = "1"
-        elif touched_active:
-            orig = int(settings_store.get("qbit.orig_max_active") or 0)
-            if orig > 0:
-                await client.set_preferences({"max_active_downloads": orig})
-                applied.append(f"max_active 还原为 {orig}")
-            restore.pop("qbit.orig_max_active", None)
-            restore["qbit.applied_max_active"] = "0"
-
-        if limit_mb:
-            if not touched_limit:
-                current = int((await client._request(
-                    "GET", "/api/v2/transfer/downloadLimit")).text.strip() or 0)
-                restore["qbit.orig_global_limit"] = str(current)
-            await client.set_global_download_limit(int(limit_mb * 1024 * 1024))
-            applied.append(f"global_limit={limit_mb}MB/s")
-            restore["qbit.applied_global_limit"] = "1"
-        elif touched_limit:
-            orig = int(settings_store.get("qbit.orig_global_limit") or 0)
-            await client.set_global_download_limit(orig)
-            applied.append(f"global_limit 还原为 {orig} B/s")
-            restore.pop("qbit.orig_global_limit", None)
-            restore["qbit.applied_global_limit"] = "0"
-    finally:
-        await client.close()
-        if restore:
-            settings_store.set_many(restore)
-    return {"ok": True, "applied": applied}
 
 
 def client_from_settings() -> QbitClient:
@@ -408,6 +302,7 @@ async def probe(url: str | None = None, username: str | None = None,
                 "free_space": free, "latency_ms": latency, "url": client.base_url,
                 "auth": client.auth_mode}
     except Exception as exc:  # noqa: BLE001 - surfaced to the settings page
-        return {"ok": False, "error": str(exc), "url": client.base_url}
+        from . import redact
+        return {"ok": False, "error": redact.sanitize_error(str(exc)), "url": client.base_url}
     finally:
         await client.close()

@@ -26,7 +26,10 @@ const SIZES = [
 ];
 
 const SORTS = [
-  { value: "date", label: "最新发布" },
+  { value: "date", label: "最新种子（发布优先）" },
+  { value: "published", label: "种子发布（仅已知）" },
+  { value: "first_seen", label: "首次发现" },
+  { value: "source_order", label: "源站顺序" },
   { value: "added", label: "最近收录" },
   { value: "rating", label: "评分最高" },
   { value: "seeders", label: "做种最多" },
@@ -120,7 +123,11 @@ export function FeedToolbar(props: FeedToolbarProps) {
           <select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="排序">
             {SORTS.map((item) => (
               <option key={item.value} value={item.value}>
-                {item.value === "added" && isJavdb ? "站点最新" : item.label}
+                {item.value === "added" && isJavdb
+                  ? "站点最新（源站顺序）"
+                  : item.value === "date" && isJavdb
+                    ? "最新种子（发布优先，未知用首次发现）"
+                    : item.label}
               </option>
             ))}
           </select>
@@ -148,8 +155,8 @@ export function FeedToolbar(props: FeedToolbarProps) {
           <select
             value={days}
             onChange={(event) => setDays(Number(event.target.value))}
-            title="只显示最近一段时间发布的种子"
-            aria-label="发布时间"
+            title="时间范围：按当前排序的时间维度筛选；未知发布时间不计入最近 N 天"
+            aria-label="时间范围"
           >
             {DAYS.map((item) => (
               <option key={item.value} value={item.value}>
@@ -206,7 +213,11 @@ export function FeedToolbar(props: FeedToolbarProps) {
                 <select value={sort} onChange={(event) => setSort(event.target.value)}>
                   {SORTS.map((item) => (
                     <option key={item.value} value={item.value}>
-                      {item.value === "added" && isJavdb ? "站点最新" : item.label}
+                      {item.value === "added" && isJavdb
+                  ? "站点最新（源站顺序）"
+                  : item.value === "date" && isJavdb
+                    ? "最新种子（发布优先，未知用首次发现）"
+                    : item.label}
                     </option>
                   ))}
                 </select>
@@ -301,7 +312,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
               <label
                 className="check"
-                title="同一个番号的 4K / 中字 / 720p 各显示一张卡；默认只留做种最多的一条，其余在详情里看「版本」"
+                title="同一个番号的 4K / 中字 / 720p 各显示一张卡；默认按清晰度与当前可用性合并展示推荐版本，其余在详情里看「版本」"
               >
                 <input
                   type="checkbox"

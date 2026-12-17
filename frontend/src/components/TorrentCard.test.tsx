@@ -1,0 +1,107 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { Torrent } from "../types";
+import { dateOnly } from "../format";
+import { TorrentCard } from "./TorrentCard";
+
+function torrent(over: Partial<Torrent> = {}): Torrent {
+  return {
+    infohash: "a".repeat(40),
+    title: "ABC-001 测试标题",
+    size_bytes: 6 * 1024 ** 3,
+    seeders: 0,
+    leechers: 0,
+    completed: 0,
+    downloaded: false,
+    first_seen: 1_800_000_000,
+    source_kind: "javdb",
+    ...over,
+  } as Torrent;
+}
+
+function renderCard(item: Torrent) {
+  return render(
+    <TorrentCard
+      item={item}
+      blur={false}
+      busy={false}
+      onOpen={() => {}}
+      onDownload={() => {}}
+    />,
+  );
+}
+
+describe("TorrentCard 时间与推荐", () => {
+  it("已知种子发布（日期精度）显示日期，不伪造时刻，并与作品发售区分", () => {
+    const ts = 1_799_000_000;
+    renderCard(
+      torrent({
+        torrent_posted_at: ts,
+        time_kind: "source_published",
+        time_precision: "day",
+        time_is_proxy: false,
+        site_release_at: 1_790_000_000,
+      }),
+    );
+    expect(screen.getByText("种子发布")).toBeTruthy();
+    expect(screen.getByText(dateOnly(ts))).toBeTruthy();
+    expect(screen.queryByText("发布时间未知")).toBeNull();
+    expect(screen.getByText(`· 作品发售 ${dateOnly(1_790_000_000)}`)).toBeTruthy();
+  });
+
+  it("发布时间未知时用首次发现并明确标注代理", () => {
+    renderCard(torrent({ time_kind: "first_seen", time_is_proxy: true, torrent_posted_at: null }));
+    expect(screen.getByText("首次发现")).toBeTruthy();
+    expect(screen.getByText("发布时间未知")).toBeTruthy();
+    expect(screen.queryByText("种子发布")).toBeNull();
+  });
+
+  it("只有作品发售日期时显示时间未知，不把发售日当种子发布时间", () => {
+    renderCard(
+      torrent({
+        first_seen: 0,
+        site_release_at: 1_790_000_000,
+        time_kind: "unknown",
+        time_is_proxy: true,
+        torrent_posted_at: null,
+        source_published_at: null,
+      }),
+    );
+    expect(screen.getAllByText("时间未知").length).toBeGreaterThan(0);
+    expect(screen.getByText(`作品发售 ${dateOnly(1_790_000_000)}`)).toBeTruthy();
+  });
+
+  it("卡片显示静态推荐版本的质量与体积，不触发实测", () => {
+    renderCard(
+      torrent({
+        recommended_version: {
+          infohash: "b".repeat(40),
+          size_bytes: 6 * 1024 ** 3,
+          quality_label: "1080p",
+          quality_tier: 3,
+          quality_confidence: "high",
+          quality_evidence: ["1080p"],
+          eligible: true,
+        },
+        version_count: 3,
+      }),
+    );
+    expect(screen.getByText(/推荐 1080p · 6\.0 GB · 3 个版本/)).toBeTruthy();
+  });
+
+  it("候补登记按钮为立即检查", () => {
+    const onDownload = vi.fn();
+    render(
+      <TorrentCard
+        item={torrent({ deferred: true })}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={onDownload}
+      />,
+    );
+    expect(screen.getByText("⏳ 候补已登记")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "立即检查" }));
+    expect(onDownload).toHaveBeenCalledTimes(1);
+  });
+});

@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS torrents (
     -- 源站「发帖/上架」时间：nyaa 是 RSS pubDate；番号站没有精确发帖时间，
     -- 用本源第一次看到它的时刻（first_seen）近似，绝不能用番号发售日。
     source_posted_at INTEGER,
+    torrent_posted_at INTEGER,
+    source_published_at INTEGER,
+    version_tags TEXT,
+    time_kind TEXT,
+    time_precision TEXT,
+    time_source TEXT,
     trusted        INTEGER DEFAULT 0,
     remake         INTEGER DEFAULT 0,
     submitter      TEXT,
@@ -101,7 +107,8 @@ CREATE TABLE IF NOT EXISTS sources (
     last_count       INTEGER,
     last_error       TEXT,
     last_ok          INTEGER,
-    last_new         INTEGER
+    last_new         INTEGER,
+    last_stats       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rules (
@@ -196,7 +203,9 @@ CREATE TABLE IF NOT EXISTS deferred_downloads (
     seeders_known  INTEGER NOT NULL DEFAULT 0,
     claim_at       INTEGER NOT NULL DEFAULT 0,
     claim_owner    TEXT,
-    priority       INTEGER NOT NULL DEFAULT 0
+    priority       INTEGER NOT NULL DEFAULT 0,
+    policy_state   TEXT NOT NULL DEFAULT 'legacy_review',
+    policy_reason  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
 
@@ -232,9 +241,27 @@ CREATE TABLE IF NOT EXISTS source_items (
     -- 站点视图要用本源自己的标题与链接，不能把 nyaa 的地址带过去。
     title     TEXT,
     url       TEXT,
+    time_kind TEXT,
+    time_precision TEXT,
+    time_source TEXT,
     PRIMARY KEY (source_id, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);
+
+-- Incremental JavDB detail state: bounded TTL/cooldown per normalized detail identity.
+CREATE TABLE IF NOT EXISTS detail_state (
+    source_id INTEGER NOT NULL,
+    detail_key TEXT NOT NULL,
+    code_key TEXT,
+    last_attempt_at INTEGER,
+    last_success_at INTEGER,
+    next_recheck_at INTEGER NOT NULL DEFAULT 0,
+    last_result TEXT,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    cooldown_until INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_id, detail_key)
+);
+CREATE INDEX IF NOT EXISTS idx_detail_recheck ON detail_state(source_id, next_recheck_at);
 
 CREATE INDEX IF NOT EXISTS idx_dc_last ON downloaded_codes(last_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dc_blocked ON downloaded_codes(blocked);

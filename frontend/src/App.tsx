@@ -159,6 +159,13 @@ function Shell() {
     async (item: Torrent): Promise<boolean> => {
       setBusy((prev) => new Set(prev).add(item.infohash));
       try {
+        if (item.deferred) {
+          // 已在候补队列：只安排立即复检，保留 first_at/attempts/授权记录，
+          // 不能再次走 /api/downloads 重新登记。
+          await api.retryDeferred(item.infohash, "retry");
+          toast("ok", "已安排立即复检；达到做种阈值后才会送入 qB");
+          return true;
+        }
         const result = await api.download(item.infohash);
         const label = result.name?.slice(0, 40) ?? item.title.slice(0, 40);
         toast(
@@ -180,8 +187,8 @@ function Shell() {
         window.setTimeout(() => setJustAdded(null), 2400);
         return true;
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          // 死种已登记到后台候补：卡片要立刻变成「已登记」，不用等列表刷新。
+        if (err instanceof ApiError && err.status === 409 && err.message.includes("登记候补")) {
+          // 做种未确认：已按原始 infohash 登记到待发送 / 种子候补，卡片立刻标记。
           setPatch({
             infohash: item.infohash,
             status: "deferred",
@@ -189,7 +196,7 @@ function Shell() {
             deferred: true,
             at: Date.now(),
           });
-          toast("ok", "已登记为待补种；稍后可在下载页点「重试发送」");
+          toast("ok", "已登记到待发送 / 种子候补（保留原 infohash）；可在下载页查看状态");
           return true;
         }
         toast("err", (err as Error).message);

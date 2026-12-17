@@ -310,7 +310,7 @@ def test_sibling_version_marks_code_downloaded() -> None:
 def test_days_filter_keeps_only_recent_items():
     now = int(time.time())
     with db.session() as conn:
-        # days 现在按 first_seen（第一次收录）算，published_at 已经不作数
+        # 最近 N 天按当前选择的时间维度算；这里显式按 first_seen 验证。
         conn.execute(
             "UPDATE torrents SET first_seen=?, published_at=? WHERE infohash=?",
             (now - 3600, now - 3600, "a" * 40),
@@ -320,11 +320,11 @@ def test_days_filter_keeps_only_recent_items():
             (now - 40 * 86400, now - 40 * 86400, "b" * 40),
         )
     try:
-        fresh = call("GET", "/api/feed?days=1")
+        fresh = call("GET", "/api/feed?days=1&sort=first_seen")
         hashes = {item["infohash"] for item in fresh.json()["items"]}
         assert "a" * 40 in hashes
         assert "b" * 40 not in hashes
-        week = call("GET", "/api/feed?days=7")
+        week = call("GET", "/api/feed?days=7&sort=first_seen")
         week_hashes = {item["infohash"] for item in week.json()["items"]}
         assert "a" * 40 in week_hashes and "b" * 40 not in week_hashes
         bad = call("GET", "/api/feed?days=999")
@@ -506,7 +506,7 @@ def test_added_sort_and_days_use_first_seen():
     try:
         body = call("GET", "/api/feed?sort=added&all_versions=1&limit=5").json()
         assert [item["infohash"] for item in body["items"]][0] == "a" * 40
-        body = call("GET", "/api/feed?days=1&all_versions=1&limit=5").json()
+        body = call("GET", "/api/feed?days=1&sort=first_seen&all_versions=1&limit=5").json()
         hashes = {item["infohash"] for item in body["items"]}
         assert "a" * 40 in hashes and "b" * 40 not in hashes
     finally:
@@ -846,12 +846,12 @@ def test_code_live_sorts_by_live_seeders(monkeypatch) -> None:
     monkeypatch.setattr(codes_api, "_key_of", lambda text: ("ABC-001", "ABC001"))
     monkeypatch.setattr(
         codes_api.selector,
-        "candidate_rows",
-        lambda key: [
-            {"infohash": "1" * 40, "title": "small", "size_bytes": 2 * 1024**3,
-             "published_at": NOW},
-            {"infohash": "2" * 40, "title": "big", "size_bytes": 8 * 1024**3,
-             "published_at": NOW},
+        "version_rows",
+        lambda key, limit=60: [
+            {"infohash": "1" * 40, "title": "[1080p] small", "size_bytes": 2 * 1024**3,
+             "published_at": NOW, "code": "ABC-001", "code_key": "ABC001", "source_kind": "javdb"},
+            {"infohash": "2" * 40, "title": "[1080p] big", "size_bytes": 8 * 1024**3,
+             "published_at": NOW, "code": "ABC-001", "code_key": "ABC001", "source_kind": "javdb"},
         ],
     )
 

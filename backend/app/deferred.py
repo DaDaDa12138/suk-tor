@@ -194,8 +194,9 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    infohash, code_key, code, title, size_bytes, source_id, payload_key,
                    seeders, leechers, completed, status, attempts,
                    first_at, last_at, next_at, sent_at, error,
-                   last_check_at, seeders_known, claim_at, claim_owner, priority)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0)
+                   last_check_at, seeders_known, claim_at, claim_owner, priority,
+                   policy_state, policy_reason)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0,'authorized',NULL)
                ON CONFLICT(infohash) DO UPDATE SET
                    code_key=excluded.code_key,
                    code=excluded.code,
@@ -217,7 +218,9 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    seeders_known=excluded.seeders_known,
                    claim_at=0,
                    claim_owner=NULL,
-                   priority=0
+                   priority=0,
+                   policy_state='authorized',
+                   policy_reason=NULL
                  WHERE deferred_downloads.status <> 'sent'""",
             (
                 infohash,
@@ -245,7 +248,7 @@ def due(limit: int = BATCH, *, now: int | float | None = None) -> list[dict[str,
     with db.session() as conn:
         rows = conn.execute(
             """SELECT * FROM deferred_downloads
-               WHERE status='waiting' AND next_at<=?
+               WHERE status='waiting' AND policy_state='authorized' AND next_at<=?
                ORDER BY priority DESC, next_at, attempts, first_at, infohash
                LIMIT ?""",
             (at, max(1, min(limit, 200))),
@@ -322,6 +325,59 @@ def _claim(infohash: str, at: int) -> bool:
         return cur.rowcount > 0
 
 
+async def register_wait(row: dict[str, Any]) -> dict[str, Any]:
+    """Explicit user choice: wait for this exact hash. New records are authorized;
+    existing waiting records keep first_at/attempts/validity and are only nudged.
+    Terminal records are explicitly re-registered; sent records never revive."""
+    infohash = str(row.get("infohash") or "").lower()
+    if not _enabled():
+        return {"ok": False, "http": 409, "code": "disabled",
+                "error": "死种候补已禁用，请先在设置中开启"}
+    if not worker_alive():
+        return {"ok": False, "http": 503, "code": "worker_stopped",
+                "error": "后台 worker 未运行，自动复检已暂停"}
+    at = _now()
+    async with mutation_lock():
+        current = _get_row(infohash)
+        if current and str(current.get("status") or "") == "sent":
+            return {"ok": False, "http": 409, "code": "already_sent",
+                    "error": "已送入 qB，不能重复登记，避免重复提交",
+                    "item": public_item(current, now=at)}
+        ok, reason = _policy_authorize(row)
+        if not ok:
+            if current and str(current.get("status") or "") == "waiting":
+                with db.session() as conn:
+                    conn.execute(
+                        "UPDATE deferred_downloads SET policy_state='blocked', policy_reason=? WHERE infohash=?",
+                        (reason, infohash),
+                    )
+            return {"ok": False, "http": 409, "code": "policy_blocked", "error": reason}
+        if current and str(current.get("status") or "") == "waiting":
+            if _claim_is_live(current, at) and worker_alive():
+                return {"ok": False, "http": 409, "code": "checking",
+                        "error": "正在复检或发送，请等待本轮结果",
+                        "item": public_item(current, now=at)}
+            with db.session() as conn:
+                conn.execute(
+                    """UPDATE deferred_downloads
+                          SET policy_state='authorized', policy_reason=NULL,
+                              next_at=?, priority=1, claim_at=0, claim_owner=NULL
+                        WHERE infohash=? AND status='waiting'""",
+                    (at, infohash),
+                )
+            _wake()
+            fresh = _get_row(infohash) or current
+            return {"ok": True, "http": 202, "started": True, "action": "wait",
+                    "item": public_item(fresh, now=at)}
+        # New or terminal (cancelled/expired): explicit registration is a fresh start.
+        enqueue(row, error="用户明确选择等待此版本", now=at, checked=False,
+                seeders_known=False)
+        _wake()
+        fresh = _get_row(infohash) or row
+        return {"ok": True, "http": 202, "started": True, "action": "wait",
+                "item": public_item(fresh, now=at)}
+
+
 async def cancel(infohash: str) -> dict[str, Any]:
     """取消等待中的候补；已经送入 qB 的记录绝不被静默改回 cancelled。"""
     infohash = infohash.lower()
@@ -344,6 +400,21 @@ async def cancel(infohash: str) -> dict[str, Any]:
             return {"ok": True, "http": 200, "already": True, "item": public_item(row, now=at)}
         mark(infohash, "cancelled", error="已手动取消", now=at)
         return {"ok": True, "http": 200, "item": public_item(_get_row(infohash) or row, now=at)}
+
+
+def _policy_authorize(row: dict[str, Any]) -> tuple[bool, str]:
+    """Explicit re-registration must satisfy the current 1–10 GiB policy."""
+    infohash = str(row.get("infohash") or "").lower()
+    size = int(row.get("size_bytes") or 0)
+    if len(infohash) != 40 or any(c not in "0123456789abcdef" for c in infohash):
+        return False, "不符合新策略：infohash 无效，保留记录但不发送"
+    if size <= 0:
+        return False, "不符合新策略：体积未知，保留记录但不发送"
+    if not selector.size_eligible(size):
+        return False, "不符合新策略：体积不在 1 GiB ≤ 大小 < 10 GiB，保留记录但不发送"
+    if not selector.source_eligible(row):
+        return False, "不符合新策略：来源或标题疑似样片/无关包，保留记录但不发送"
+    return True, ""
 
 
 async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
@@ -371,10 +442,27 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                     "error": "已送入 qB，不能重新登记，避免重复提交",
                     "item": public_item(row, now=at)}
         if status == "waiting":
-            if action == "requeue":
+            policy_state = str(row.get("policy_state") or "authorized")
+            if action == "requeue" and policy_state == "authorized":
                 return {"ok": False, "http": 409, "code": "not_terminal",
                         "error": "记录仍在等待复检，不需要重新登记；可直接安排复检",
                         "item": public_item(row, now=at)}
+            if action == "requeue" and policy_state != "authorized":
+                ok, reason = _policy_authorize(row)
+                with db.session() as conn:
+                    conn.execute(
+                        """UPDATE deferred_downloads
+                              SET policy_state=?, policy_reason=?, next_at=?, priority=1,
+                                  claim_at=0, claim_owner=NULL
+                            WHERE infohash=? AND status='waiting'""",
+                        ("authorized" if ok else "blocked", None if ok else reason, at, infohash),
+                    )
+                if not ok:
+                    return {"ok": False, "http": 409, "code": "policy_blocked",
+                            "error": reason, "item": public_item(_get_row(infohash) or row, now=at)}
+                _wake()
+                return {"ok": True, "http": 202, "started": True, "action": "requeue",
+                        "item": public_item(_get_row(infohash) or row, now=at)}
             if _claim_is_live(row, at) and worker_alive():
                 return {"ok": False, "http": 409, "code": "checking",
                         "error": "正在复检或发送，请等待本轮结果",
@@ -391,12 +479,22 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                 return {"ok": False, "http": 409, "code": "requeue_required",
                         "error": "该记录已终止，需要明确重新登记后才能继续复检",
                         "item": public_item(row, now=at)}
+            ok, reason = _policy_authorize(row)
+            if not ok:
+                with db.session() as conn:
+                    conn.execute(
+                        """UPDATE deferred_downloads SET policy_state='blocked', policy_reason=?
+                            WHERE infohash=?""", (reason, infohash),
+                    )
+                return {"ok": False, "http": 409, "code": "policy_blocked",
+                        "error": reason, "item": public_item(_get_row(infohash) or row, now=at)}
             with db.session() as conn:
                 conn.execute(
                     """UPDATE deferred_downloads
                           SET status='waiting', attempts=0, first_at=?, last_at=?,
                               next_at=?, sent_at=NULL, error=NULL, last_check_at=NULL,
-                              seeders_known=0, claim_at=0, claim_owner=NULL, priority=1
+                              seeders_known=0, claim_at=0, claim_owner=NULL, priority=1,
+                              policy_state='authorized', policy_reason=NULL
                         WHERE infohash=? AND status IN ('cancelled','expired')""",
                     (at, at, at, infohash),
                 )
@@ -486,9 +584,20 @@ def public_item(row: dict[str, Any], *, now: int | float | None = None,
     enabled = _enabled() if enabled is None else enabled
     alive = worker_alive() if alive is None else alive
     status = str(row.get("status") or "waiting")
+    policy_state = str(row.get("policy_state") or "authorized")
+    policy_reason = row.get("policy_reason")
     error = _safe_error(row.get("error")) if row.get("error") else None
     checking = bool(status == "waiting" and alive and _claim_is_live(row, at))
-    if status == "waiting":
+    if status == "waiting" and policy_state != "authorized":
+        if not enabled:
+            retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
+        elif not alive:
+            retry_allowed, retry_action, retry_reason = False, None, "后台 worker 未运行，自动复检已暂停"
+        elif checking:
+            retry_allowed, retry_action, retry_reason = False, None, "正在复检或发送，请等待本轮结果"
+        else:
+            retry_allowed, retry_action, retry_reason = True, "requeue", policy_reason or "旧候补需按 1–10 GiB 规则复核；确认后重新登记"
+    elif status == "waiting":
         if not enabled:
             retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
         elif not alive:
@@ -537,8 +646,10 @@ def public_item(row: dict[str, Any], *, now: int | float | None = None,
         "error": error,
         "last_advice": redact.advice_for_error(row.get("error")) if error and status == "waiting" else None,
         "checking": checking,
-        "auto_execute": bool(status == "waiting" and enabled and alive),
-        "retry_allowed": retry_allowed,
+        "policy_state": policy_state,
+        "policy_reason": policy_reason,
+        "auto_execute": bool(status == "waiting" and policy_state == "authorized" and enabled and alive),
+        "retry_allowed": retry_allowed and (status != "waiting" or policy_state == "authorized" or retry_action == "requeue"),
         "retry_action": retry_action,
         "retry_reason": retry_reason,
     }
@@ -559,8 +670,11 @@ def stats() -> dict[str, Any]:
             "SELECT status, COUNT(*) AS c FROM deferred_downloads GROUP BY status"
         )}
         due_count = int(conn.execute(
-            "SELECT COUNT(*) AS c FROM deferred_downloads WHERE status='waiting' AND next_at<=?",
+            "SELECT COUNT(*) AS c FROM deferred_downloads WHERE status='waiting' AND policy_state='authorized' AND next_at<=?",
             (at,),
+        ).fetchone()["c"])
+        review_count = int(conn.execute(
+            "SELECT COUNT(*) AS c FROM deferred_downloads WHERE status='waiting' AND policy_state<>'authorized'",
         ).fetchone()["c"])
     return {
         "enabled": _enabled(),
@@ -570,6 +684,7 @@ def stats() -> dict[str, Any]:
         "cancelled": counts.get("cancelled", 0),
         "expired": counts.get("expired", 0),
         "due": due_count,
+        "review": review_count,
         "min_seeders": _min_seeders(),
         "interval": _interval() // 60,
         "days": _days(),
@@ -632,17 +747,10 @@ async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict
     magnet = feed.build_magnet(infohash, str(row.get("title") or infohash))
     savepath = str(settings.get("qbit.savepath") or "")
     category = str(settings.get("qbit.category") or "")
-    tags = str(settings.get("qbit.tags") or "")
-    start_paused = bool(settings.get("qbit.start_paused"))
-    only_video = bool(settings.get("qbit.only_video"))
-    await client.ensure_category(category, savepath)
-    added = await client.add(
-        magnet, savepath=savepath, category=category, tags=tags,
-        start_paused=start_paused,
-    )
+    added = await client.add(magnet, savepath=savepath, category=category)
     repo.log_download(
         infohash, qbit_hash=infohash, savepath=savepath, category=category,
-        status="added", only_video=only_video,
+        status="added",
     )
     repo.record_code_for(infohash, status="added")
     return bool(added)
@@ -670,8 +778,17 @@ async def tick(client: qbit.QbitClient | None = None,
             if not current or str(current.get("status") or "") != "waiting":
                 continue
             size = int(current.get("size_bytes") or 0)
-            if size < selector.MIN_BYTES or size > selector.HARD_MAX_BYTES:
-                mark(infohash, "expired", error="体积不在 1–20 GiB 范围", now=at)
+            if not selector.size_eligible(size) or not selector.source_eligible(current):
+                reason = ("体积不在 1 GiB ≤ 大小 < 10 GiB 范围" if not selector.size_eligible(size)
+                          else "来源或标题疑似样片/无关包")
+                with db.session() as conn:
+                    conn.execute(
+                        """UPDATE deferred_downloads
+                              SET policy_state='blocked', policy_reason=?, claim_at=0,
+                                  claim_owner=NULL, priority=0
+                            WHERE infohash=? AND status='waiting'""",
+                        (f"不符合新策略：{reason}，保留记录但不发送", infohash),
+                    )
                 continue
             if _days() and at - int(current.get("first_at") or at) > _days() * 86400:
                 mark(infohash, "expired", error=f"超过 {_days()} 天仍未活跃", now=at)
@@ -757,10 +874,7 @@ async def tick(client: qbit.QbitClient | None = None,
                         error=qbit_error, now=at, checked=True, seeders_known=True,
                     )
                     continue
-                mates = repo.payload_siblings(current.get("payload_key"), infohash) \
-                    if current.get("payload_key") else []
-                mate_hashes = {str(m.get("infohash") or "").lower() for m in mates}
-                if infohash in fresh or (mate_hashes & fresh):
+                if infohash in fresh:
                     mark(infohash, "sent", error="qB 中已存在", now=at)
                     continue
                 if not _claim(infohash, at):
@@ -773,7 +887,7 @@ async def tick(client: qbit.QbitClient | None = None,
                     exists = False
                     try:
                         after = {str(r.get("hash") or "").lower() for r in await client.info()}
-                        exists = infohash in after or bool(mate_hashes & after)
+                        exists = infohash in after
                     except Exception:  # noqa: BLE001
                         exists = False
                     if exists:

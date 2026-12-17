@@ -35,38 +35,6 @@ def test_login_failure_is_reported():
         raise AssertionError("expected QbitAuthError")
 
 
-@respx.mock
-def test_add_uses_stopped_flag_on_webapi_2_11():
-    respx.post(f"{BASE}/api/v2/auth/login").mock(return_value=httpx.Response(200, text="Ok."))
-    respx.get(f"{BASE}/api/v2/app/webapiVersion").mock(
-        return_value=httpx.Response(200, text="2.11.4")
-    )
-    respx.get(f"{BASE}/api/v2/torrents/categories").mock(
-        return_value=httpx.Response(200, json={})
-    )
-    respx.post(f"{BASE}/api/v2/torrents/createCategory").mock(
-        return_value=httpx.Response(200, text="")
-    )
-    add = respx.post(f"{BASE}/api/v2/torrents/add").mock(
-        return_value=httpx.Response(200, text="Ok.")
-    )
-
-    client = QbitClient(BASE, "admin", "secret")
-
-    async def go():
-        try:
-            await client.ensure_category("suk", "/downloads")
-            await client.add("magnet:?xt=urn:btih:" + "a" * 40, category="suk",
-                            savepath="/downloads", start_paused=True)
-        finally:
-            await client.close()
-
-    run(go())
-    payload = add.calls[0].request.content.decode()
-    assert "stopped=true" in payload
-    assert "paused=" not in payload
-    assert "category=suk" in payload
-
 
 @respx.mock
 def test_add_fails_body_raises():
@@ -130,34 +98,6 @@ def test_login_401_is_auth_error():
         raise AssertionError("expected QbitAuthError")
 
 
-@respx.mock
-def test_add_accepts_5_3_json_response():
-    respx.post(f"{BASE}/api/v2/auth/login").mock(return_value=httpx.Response(204))
-    respx.get(f"{BASE}/api/v2/app/webapiVersion").mock(
-        return_value=httpx.Response(200, text="2.16.2")
-    )
-    add = respx.post(f"{BASE}/api/v2/torrents/add").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "added_torrent_ids": ["a" * 40],
-                "failure_count": 0,
-                "pending_count": 0,
-                "success_count": 1,
-            },
-        )
-    )
-    client = QbitClient(BASE, "admin", "secret")
-
-    async def go():
-        try:
-            return await client.add("magnet:?xt=urn:btih:" + "a" * 40)
-        finally:
-            await client.close()
-
-    assert run(go()) is True
-    assert "stopped=false" in add.calls[0].request.content.decode()
-
 
 @respx.mock
 def test_add_409_means_already_present():
@@ -205,43 +145,8 @@ HASH = "b4ba957e128d0a6e459a9b25fc511cadd5774613"
 
 
 @pytest.mark.asyncio
-async def test_delete_accepts_single_hash_string(monkeypatch) -> None:
-    async def no_login(self):
-        return None
-
-    monkeypatch.setattr(qbit.QbitClient, "login", no_login)
-    client = qbit.QbitClient("http://127.0.0.1:8080", "admin", "x")
-    with respx.mock(assert_all_called=False) as mock:
-        route = mock.post("http://127.0.0.1:8080/api/v2/torrents/delete").mock(
-            return_value=httpx.Response(200)
-        )
-        await client.delete(HASH, delete_files=True)
-        await client.close()
-    body = route.calls[0].request.content.decode()
-    assert f"hashes={HASH}" in body
-    assert "deleteFiles=true" in body
-
 
 @pytest.mark.asyncio
-async def test_stop_and_start_accept_list(monkeypatch) -> None:
-    async def no_login(self):
-        return None
-
-    monkeypatch.setattr(qbit.QbitClient, "login", no_login)
-    client = qbit.QbitClient("http://127.0.0.1:8080", "admin", "x")
-    with respx.mock(assert_all_called=False) as mock:
-        stop = mock.post("http://127.0.0.1:8080/api/v2/torrents/stop").mock(
-            return_value=httpx.Response(200)
-        )
-        start = mock.post("http://127.0.0.1:8080/api/v2/torrents/start").mock(
-            return_value=httpx.Response(200)
-        )
-        await client.stop([HASH, "a" * 40])
-        await client.start(HASH)
-        await client.close()
-    assert f"hashes={HASH}%7C{'a' * 40}" in stop.calls[0].request.content.decode()
-    assert f"hashes={HASH}" in start.calls[0].request.content.decode()
-
 
 @pytest.mark.asyncio
 async def test_info_without_params_lists_everything(monkeypatch) -> None:
@@ -314,3 +219,68 @@ def test_probe_reports_auth_mode(monkeypatch):
     )
     result = run(qbit.probe())
     assert result["ok"] is True and result["auth"] == "api_key"
+
+
+@respx.mock
+def test_allowlist_only_submit_payload_and_no_remote_config():
+    login = respx.post(f"{BASE}/api/v2/auth/login").mock(return_value=httpx.Response(200, text="Ok."))
+    respx.get(f"{BASE}/api/v2/app/webapiVersion").mock(return_value=httpx.Response(200, text="2.16.2"))
+    cats = respx.get(f"{BASE}/api/v2/torrents/categories").mock(
+        return_value=httpx.Response(200, json={"suk": {"name": "suk", "savePath": ""}})
+    )
+    add = respx.post(f"{BASE}/api/v2/torrents/add").mock(return_value=httpx.Response(200, text="Ok."))
+    client = QbitClient(BASE, "admin", "secret")
+
+    async def go():
+        try:
+            await client.add("magnet:?xt=urn:btih:" + "a" * 40, category="suk", savepath="/downloads")
+        finally:
+            await client.close()
+
+    run(go())
+    body = add.calls[0].request.content.decode()
+    assert "category=suk" in body and "savepath=%2Fdownloads" in body
+    for banned in ("stopped", "paused", "autoTMM", "sequentialDownload", "firstLastPiecePrio", "tags", "priority", "filePrio"):
+        assert banned not in body
+    assert cats.called
+    paths = [str(call.request.url.path) for call in respx.calls]
+    assert not any(("createCategory" in p or "setPreferences" in p) for p in paths)
+
+
+@respx.mock
+def test_add_rejects_missing_remote_category_without_creating_it():
+    respx.post(f"{BASE}/api/v2/auth/login").mock(return_value=httpx.Response(200, text="Ok."))
+    respx.get(f"{BASE}/api/v2/app/webapiVersion").mock(return_value=httpx.Response(200, text="2.16.2"))
+    respx.get(f"{BASE}/api/v2/torrents/categories").mock(return_value=httpx.Response(200, json={}))
+    add = respx.post(f"{BASE}/api/v2/torrents/add").mock(return_value=httpx.Response(200, text="Ok."))
+    client = QbitClient(BASE, "admin", "secret")
+
+    async def go():
+        try:
+            await client.add("magnet:?xt=urn:btih:" + "a" * 40, category="missing")
+        finally:
+            await client.close()
+
+    with pytest.raises(QbitError) as exc:
+        run(go())
+    assert "不存在" in str(exc.value)
+    assert not add.called
+
+
+@respx.mock
+def test_unknown_control_method_fails_closed_before_network():
+    respx.post(f"{BASE}/api/v2/auth/login").mock(return_value=httpx.Response(200, text="Ok."))
+    respx.get(f"{BASE}/api/v2/app/webapiVersion").mock(return_value=httpx.Response(200, text="2.16.2"))
+    delete = respx.post(f"{BASE}/api/v2/torrents/delete").mock(return_value=httpx.Response(200))
+    client = QbitClient(BASE, "admin", "secret")
+
+    async def go():
+        try:
+            await client._request("POST", "/api/v2/torrents/delete", data={"hashes": "x"})
+        finally:
+            await client.close()
+
+    with pytest.raises(QbitError) as exc:
+        run(go())
+    assert "白名单" in str(exc.value)
+    assert not delete.called

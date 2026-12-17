@@ -7,6 +7,7 @@ import { VersionsModal } from "./VersionsModal";
 import { SourceHealthPanel } from "./SourceHealthPanel";
 import { useToast } from "../ui";
 import { feedQueryFrom } from "../feedQuery";
+import { torrentGroupKey } from "../feedList";
 import { activeFilters } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
 import { useFeedPagination } from "../hooks/useFeedPagination";
@@ -92,7 +93,7 @@ export function FeedPage({
   onOpen: (item: Torrent, list?: Torrent[]) => void;
   /** 把「当前列表 / 还能不能再拉」交给上层，详情弹窗翻到末尾时能自动续页 */
   onFeedApi?: (api: { list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean }) => void;
-  onDownload: (item: Torrent) => void;
+  onDownload: (item: Torrent) => Promise<boolean>;
   busy: Set<string>;
   justAdded?: string | null;
   /** 下载成功后就地更新那一张卡（不重拉列表，避免滚动位置被重置） */
@@ -309,13 +310,13 @@ export function FeedPage({
     blockHeights.current.set(id, height);
   }, []);
 
-  // 块的 id 取块首 infohash：用序号当 key 的话，前面插入/删除一条会让同一序号
-  // 对应的内容整体换掉，高度缓存和挂载状态全对不上，回滚时就会跳。
+  // 块的 id 取块首分组键（而非代表 infohash）：同一番号推荐版本变化时
+  // 代表种子会换，用分组键才能让高度缓存和挂载状态保持稳定，不跳屏。
   const blocks = useMemo(() => {
     const out: { id: string; rows: Torrent[] }[] = [];
     for (let i = 0; i < items.length; i += pageSize) {
       const rows = items.slice(i, i + pageSize);
-      out.push({ id: rows[0]?.infohash || `block-${i}`, rows });
+      out.push({ id: rows[0] ? torrentGroupKey(rows[0]) : `block-${i}`, rows });
     }
     return out;
   }, [items, pageSize]);
@@ -445,7 +446,7 @@ export function FeedPage({
 
       {pendingNew > 0 ? (
         <button type="button" className="new-items-banner" onClick={applyPending}>
-          有 {pendingNew} 条新内容 · 回顶查看
+          有 {pendingNew} 条新增或更新 · 回顶查看
         </button>
       ) : null}
 

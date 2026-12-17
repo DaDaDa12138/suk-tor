@@ -23,7 +23,6 @@ from . import (
     repo,
     settings_store,
     translate_worker,
-    videofilter,
 )
 
 
@@ -39,7 +38,6 @@ async def snapshot(probe_qbit: bool = False) -> dict[str, Any]:
         "notify": notify.status(),
         "peers": peers.status(),
         "javdb": javdb_auth.status(),
-        "videofilter": videofilter.status(),
         "gallery": gallery.status(),
         "maintenance": maintenance.status(),
         "translate": translate_worker.status(),

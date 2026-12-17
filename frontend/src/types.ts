@@ -45,6 +45,7 @@ export type SourceHealthItem = {
   retry_allowed: boolean;
   retry_reason: string | null;
   retry_after: number | null;
+  last_stats?: Record<string, number> | null;
 };
 
 export type SourceHealthSnapshot = {
@@ -85,8 +86,24 @@ export type SourceRetryResponse = {
 
 export type DownloadStatus = "added" | "exists" | "completed" | "removed" | "stalled";
 
+export type RecommendedVersion = {
+  infohash: string;
+  size_bytes: number;
+  quality_label: string;
+  quality_tier: number;
+  quality_confidence: string;
+  quality_evidence: string[];
+  eligible: boolean;
+};
+
 export type Torrent = {
   infohash: string;
+  /** 后端分组键：有番号用 c:<code_key>，否则 h:<infohash> */
+  group_key?: string;
+  /** 卡片静态推荐版本（只依据存储的元数据，不做实时探测） */
+  recommended_version?: RecommendedVersion | null;
+  /** 同番号版本总数 */
+  version_count?: number;
   title: string;
   /** 机器翻译的中文标题；null = 还没翻或不需要翻 */
   title_zh?: string | null;
@@ -97,10 +114,27 @@ export type Torrent = {
   leechers: number;
   completed: number;
   published_at: number;
-  /** 源站上架/发帖时间：nyaa 是 RSS 发布时刻；番号站用首次看到它的时间 */
+  /** 兼容字段：可信种子发布时间；没有时回退到已标注的首次发现时间 */
   posted_at?: number;
+  /** 种子自身发布时间（仅源站明确给出时）；未知为 null */
+  torrent_posted_at?: number | null;
+  /** 源站发布/上传时间（RSS/API/HTML 明确给出时）；未知为 null */
+  source_published_at?: number | null;
+  /** source_published / source / first_seen / unknown */
+  time_kind?: string | null;
+  /** second / day / unknown */
+  time_precision?: string | null;
+  time_source?: string | null;
+  /** posted_at 只是首次发现代理，不是真实发布时间 */
+  time_is_proxy?: boolean;
+  /** 当前行是否来自指定来源视图（来源视图只使用该来源自己的时间） */
+  source_view?: boolean;
   /** 我们第一次见到这条种子的时间（JavDB 会新收录很老的片，用它算「收录多久前」） */
   first_seen?: number;
+  global_first_seen_at?: number;
+  source_first_seen_at?: number | null;
+  /** 作品发售日（仅日期精度，不是种子发布时间） */
+  release_date?: number | null;
   site_rank?: number | null;
   site_rank_at?: number | null;
   /** 站点列表上写的发售日（JavDB 只有日期）；nyaa 那边 published_at 是上传时刻 */
@@ -149,6 +183,19 @@ export type Torrent = {
   /** 发售日在未来（预发布），列表里单独提示 */
   upcoming?: boolean;
   viewed?: boolean;
+  /** 选择器评估结果（静态元数据预检；live 后为最新实测） */
+  quality_label?: string;
+  quality_tier?: number;
+  quality_evidence?: string[];
+  quality_confidence?: string;
+  eligible?: boolean;
+  sendable?: boolean;
+  availability?: "available" | "insufficient" | "unprobed" | "expired" | string;
+  checked_at?: number | null;
+  reasons?: string[];
+  reason_text?: string;
+  recommended?: boolean;
+  wait_candidate?: boolean;
   cover_w?: number | null;
   cover_h?: number | null;
   source_id?: number | null;
@@ -191,6 +238,9 @@ export type CodeVersions = {
   code: string;
   code_key: string;
   items: Torrent[];
+  recommended_hash?: string | null;
+  threshold?: number;
+  probed?: boolean;
 };
 
 export type LiveVersion = {
@@ -201,6 +251,18 @@ export type LiveVersion = {
   leechers: number;
   completed: number;
   published_at?: number | null;
+  quality_label?: string;
+  quality_tier?: number;
+  quality_evidence?: string[];
+  quality_confidence?: string;
+  eligible?: boolean;
+  sendable?: boolean;
+  availability?: string;
+  checked_at?: number | null;
+  reasons?: string[];
+  reason_text?: string;
+  recommended?: boolean;
+  wait_candidate?: boolean;
 };
 
 export type CodeLive = {
@@ -209,6 +271,8 @@ export type CodeLive = {
   items: LiveVersion[];
   checked_at: number;
   cached: boolean;
+  recommended_hash?: string | null;
+  threshold?: number;
 };
 
 export type FeedResponse = {
@@ -277,6 +341,8 @@ export type DeferredItem = {
   retry_allowed?: boolean;
   retry_action?: "retry" | "requeue" | null;
   retry_reason?: string | null;
+  policy_state?: string;
+  policy_reason?: string | null;
 };
 
 export type DeferredStats = {
@@ -288,6 +354,7 @@ export type DeferredStats = {
   cancelled: number;
   expired: number;
   due: number;
+  review?: number;
   interval: number;
   days: number;
   last_run?: number;

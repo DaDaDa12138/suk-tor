@@ -247,48 +247,12 @@ AUTO_DELIVER = False
 
 
 async def _deliver(item: dict[str, Any], rule: dict[str, Any]) -> tuple[str, str]:
-    """把一条种子交给 qBittorrent；返回 (action, detail)。"""
-    if not AUTO_DELIVER:
-        return "dry", "自动发送已关闭，仅记录命中"
+    """规则只记录命中与通知，永不直接向 qBittorrent 写请求。
+    只有用户手动发送或已明确授权的 deferred 候补才能提交种子。"""
     settings = settings_store.get_all()
     savepath = str(rule.get("savepath") or settings.get("qbit.savepath") or "")
     category = str(rule.get("category") or settings.get("qbit.category") or "")
-    tags = str(rule.get("tags") or settings.get("qbit.tags") or "")
-    start_paused = rule.get("start_paused")
-    if start_paused is None:
-        start_paused = bool(settings.get("qbit.start_paused"))
-
-    if rule.get("dry_run"):
-        return "dry", f"{category or '-'} / {savepath or '-'}"
-
-    client = qbit.client_from_settings()
-    try:
-        if category:
-            await client.ensure_category(category, savepath or None)
-        magnet = _magnet_for(item)
-        added = await client.add(
-            magnet,
-            savepath=savepath or None,
-            category=category or None,
-            tags=tags or None,
-            start_paused=bool(start_paused),
-        )
-        repo.log_download(
-            item["infohash"], qbit_hash=None, savepath=savepath, category=category,
-            status="added" if added else "exists",
-            only_video=bool(settings_store.get("qbit.only_video")),
-        )
-        repo.record_code_for(item["infohash"], status="added" if added else "exists")
-        return ("added" if added else "exists"), f"{category or '-'} / {savepath or '-'}"
-    except Exception as exc:  # noqa: BLE001 - 规则不能因为一次失败就把轮询打断
-        repo.log_download(
-            item["infohash"], qbit_hash=None, savepath=savepath, category=category,
-            status="error", error=str(exc)[:300],
-        )
-        return "error", str(exc)[:300]
-    finally:
-        await client.close()
-
+    return "dry", f"仅记录命中（规则不自动发送）：{category or '-'} / {savepath or '-'}"
 
 def _magnet_for(item: dict[str, Any]) -> str:
     """取磁力；JavDB 的裸链补上公共 tracker。
@@ -351,7 +315,7 @@ async def _apply_javdb(
 
         ranked = selector.rank(candidates.get(key, []), stats)
         if not ranked:
-            detail = "没有 1–20GiB 且当前有做种的候选"
+            detail = "没有 1–10 GiB 且当前有做种的候选"
             rid = fallback_rule["id"] if fallback_rule else 0
             log_hit(rid, items[0]["infohash"], title, "dead", detail)
             results.append({"infohash": items[0]["infohash"], "rule": fallback_rule["name"] if fallback_rule else "",

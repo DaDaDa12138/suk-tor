@@ -28,9 +28,9 @@ export function downloadBadge(item: {
 }): DownloadBadge | null {
   if (item.deferred) {
     return {
-      badge: "⏳ 已登记",
-      button: "重试",
-      hint: "手动发送时 tracker 没有做种，已登记为待补种；后台会定期复检并自动补发，也可点「重试」立即检测",
+      badge: "⏳ 候补已登记",
+      button: "立即检查",
+      hint: "已登记到待发送 / 种子候补，保留原 infohash；后台复检达到做种阈值后才会送入 qB，点此可安排立即复检",
       disabled: false,
       pending: true,
     };
@@ -109,6 +109,27 @@ export function TorrentCard({
   const showZh = lang !== "src" && Boolean(item.title_zh);
   const pendingZh = lang !== "src" && !item.title_zh && item.title_zh_status === "pending";
   const dl = downloadBadge(item);
+  const trustedTime = item.torrent_posted_at || item.source_published_at || (item.time_kind === "source" ? item.published_at : 0);
+  const firstSeen = item.first_seen || item.global_first_seen_at || 0;
+  const workRelease = item.site_release_at || (item.source_kind === "javdb" ? item.release_date : 0);
+  const isProxy = item.time_is_proxy === true || !trustedTime;
+  const shownTime = trustedTime || firstSeen;
+  const dayPrecision = (item.time_precision || (trustedTime ? "second" : "unknown")) === "day";
+  const timeText = (ts: number, day: boolean) => (day ? dateOnly(ts) : compactDateTime(ts));
+  const timeTitle = [
+    trustedTime
+      ? "种子发布：" + dateTime(trustedTime) + "（" + (dayPrecision ? "日期精度" : "秒级") + "，" + (item.time_source || "源站") + "）"
+      : "种子发布时间未知",
+    firstSeen ? "首次发现：" + dateTime(firstSeen) : "",
+    workRelease ? "作品发售：" + dateOnly(workRelease) : "",
+  ].filter(Boolean).join(" · ");
+  const rec = item.recommended_version || null;
+  const versionCount = item.version_count ?? 0;
+  const recText = rec
+    ? "推荐 " + rec.quality_label + " · " + bytes(rec.size_bytes) + (versionCount > 1 ? " · " + versionCount + " 个版本" : "")
+    : item.code_key
+      ? "暂无符合 1–10 GiB 的版本"
+      : "";
   // 横版图（DVD 封底、截图站整页图）塞进 2:3 的卡片会被 object-fit: cover
   // 裁掉大半，只剩中间一条；这类图改成完整显示。
   const wide = Boolean(item.cover_w && item.cover_h && item.cover_w / item.cover_h > 1.2);
@@ -252,22 +273,30 @@ export function TorrentCard({
           <p className="title-src muted">{pendingZh ? "标题翻译中…" : ""}</p>
         )}
 
-        {(() => {
-          // 默认列表按「源站上架时间」排：nyaa 是 RSS 的发布时刻；番号站没有
-          // 精确发帖时间，用首次看到它的时刻（posted_at），不能拿番号发售日排。
-          const posted = item.posted_at || (item.source_kind === "nyaa" ? item.published_at : (item.first_seen || item.published_at));
-          if (!posted) return null;
-          const label = item.source_kind === "nyaa" ? "发布" : "收录";
-          return (
-            <div className="card-meta" title={`${dateTime(posted)} ${label}（上海时间）`}>
-              <span className="card-pub">{compactDateTime(posted)}</span>
-              <span className="card-meta-label">{label}</span>
-              {item.source_kind !== "nyaa" && item.site_release_at ? (
-                <span className="card-meta-release">· 发行 {dateOnly(item.site_release_at).slice(2)}</span>
-              ) : null}
-            </div>
-          );
-        })()}
+        {shownTime ? (
+          <div className="card-meta card-time-row" title={timeTitle}>
+            <span className={"card-time-kind" + (isProxy ? " proxy" : "")}>
+              {trustedTime ? "种子发布" : "首次发现"}
+            </span>
+            <span className="card-pub">{timeText(shownTime, trustedTime ? dayPrecision : false)}</span>
+            {!trustedTime ? <span className="card-time-note">发布时间未知</span> : null}
+            {workRelease ? (
+              <span className="card-meta-release">· 作品发售 {dateOnly(workRelease)}</span>
+            ) : null}
+          </div>
+        ) : workRelease ? (
+          <div className="card-meta card-time-row" title={timeTitle}>
+            <span className="card-time-kind proxy">时间未知</span>
+            <span className="card-meta-release">作品发售 {dateOnly(workRelease)}</span>
+          </div>
+        ) : null}
+
+        {recText ? (
+          <div className={"card-reco" + (rec ? "" : " empty")} title="推荐版本只依据已存储的自身清晰度标签与体积；是否可发送要在版本面板实时确认做种">
+            <span className="card-reco-label">推荐版本</span>
+            <span>{recText}</span>
+          </div>
+        ) : null}
 
         <div className="card-stats">
           <span className="chip chip-size" title="视频大小">
@@ -289,21 +318,14 @@ export function TorrentCard({
         </div>
 
         <div className="card-actions">
-          <span
-            className="card-time"
-            title={
-              siteView && item.site_rank_at
-                ? `站点第 ${(item.site_rank ?? 0) + 1} 位 · 更新 ${dateTime(item.site_rank_at)} · 收录 ${dateTime(item.first_seen ?? item.published_at)} · 发行 ${item.site_release_at ? dateOnly(item.site_release_at) : dateTime(item.published_at)}${item.site_release_at && Math.abs(item.site_release_at - item.published_at) > 86400 ? ` · 种子发布 ${dateTime(item.published_at)}` : ""}（上海时间）`
-                : item.source_kind && item.source_kind !== "nyaa"
-                  ? `收录 ${dateTime(item.first_seen ?? item.published_at)} · 发行 ${dateTime(item.published_at)}（上海时间）`
-                  : `${dateTime(item.published_at)}（上海时间）`
-            }
-          >
+          <span className="card-time" title={timeTitle}>
             {siteView && item.site_rank_at
-              ? `更新 ${relative(item.site_rank_at)}`
-              : item.source_kind && item.source_kind !== "nyaa"
-                ? `收录 ${relative(item.first_seen ?? item.published_at)}`
-                : relative(item.published_at)}
+              ? "站点第 " + ((item.site_rank ?? 0) + 1) + " 位 · 更新 " + relative(item.site_rank_at)
+              : trustedTime
+                ? "种子发布 " + relative(trustedTime)
+                : firstSeen
+                  ? "首次发现 " + relative(firstSeen)
+                  : "时间未知"}
           </span>
           <div className="card-btns">
             <button className="ghost-btn" onClick={() => onOpen(item)}>

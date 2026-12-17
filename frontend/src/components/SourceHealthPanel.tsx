@@ -39,6 +39,11 @@ function countText(value: number | null): string {
   return value === null || value === undefined ? "尚无记录" : `${value} 条`;
 }
 
+function statText(stats: Record<string, number> | null | undefined, key: string): string {
+  const value = stats?.[key];
+  return typeof value === "number" ? String(value) : "—";
+}
+
 export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
   const toast = useToast();
   const [data, setData] = useState<SourceHealthSnapshot | null>(null);
@@ -335,6 +340,32 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                       </div>
                     ) : null}
                   </dl>
+
+                  {item.last_stats ? (
+                    <details className="src-health-stats-detail">
+                      <summary>最近一轮版本与详情统计（上次运行）</summary>
+                      <div className="src-health-stats-grid">
+                        <span>列表扫描 <b>{statText(item.last_stats, "lists_scanned")}</b></span>
+                        <span>作品扫描 <b>{statText(item.last_stats, "works_scanned")}</b></span>
+                        <span>计划详情 <b>{statText(item.last_stats, "details_planned")}</b></span>
+                        <span>详情成功 <b>{statText(item.last_stats, "details_success")}</b></span>
+                        <span>详情失败 <b>{statText(item.last_stats, "details_failed")}</b></span>
+                        <span>详情无磁力/空 <b>{statText(item.last_stats, "details_empty")}</b></span>
+                        <span>解析磁力 <b>{statText(item.last_stats, "magnets_parsed")}</b></span>
+                        <span>新增版本 <b>{statText(item.last_stats, "versions_new")}</b></span>
+                        <span>更新版本 <b>{statText(item.last_stats, "versions_updated")}</b></span>
+                        <span>超出 1–10 GiB <b>{statText(item.last_stats, "out_of_range")}</b></span>
+                        <span>大小未知 <b>{statText(item.last_stats, "unknown_size")}</b></span>
+                        <span>时间未知 <b>{statText(item.last_stats, "unknown_time")}</b></span>
+                        <span>冷却跳过 <b>{statText(item.last_stats, "skipped_cooldown")}</b></span>
+                        <span>预算跳过 <b>{statText(item.last_stats, "skipped_budget")}</b></span>
+                        <span>已知番号复检 <b>{statText(item.last_stats, "known_rechecks")}</b></span>
+                        <span>复检成功 <b>{statText(item.last_stats, "known_recheck_success")}</b></span>
+                        <span>复检失败 <b>{statText(item.last_stats, "known_recheck_failed")}</b></span>
+                      </div>
+                      <p className="muted small">统计来自该源最近一轮抓取；缺少的计数显示「—」，不代表 0。</p>
+                    </details>
+                  ) : null}
 
                   {item.last_error ? (
                     <div className="src-health-error">

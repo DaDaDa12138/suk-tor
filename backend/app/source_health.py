@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
@@ -87,6 +88,15 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         last_ok = int(source["last_ok"]) if source.get("last_ok") else None
         last_new = int(source["last_new"]) if source.get("last_new") is not None else None
         last_count = int(source["last_count"]) if source.get("last_count") is not None else None
+        raw_stats = source.get("last_stats")
+        try:
+            parsed_stats = json.loads(raw_stats) if raw_stats else {}
+        except (TypeError, ValueError):
+            parsed_stats = {}
+        safe_stats = {
+            k: int(v) for k, v in (parsed_stats or {}).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
         raw_error = source.get("last_error")
         safe_error = redact.sanitize_error(raw_error) if raw_error else None
         running = running_id is not None and int(running_id) == sid
@@ -133,6 +143,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "retry_allowed": bool(block.get("allowed")),
                 "retry_reason": block.get("reason") or None,
                 "retry_after": int(block.get("retry_after") or 0),
+                "last_stats": safe_stats,
             }
         )
         counts[status] += 1

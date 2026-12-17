@@ -29,7 +29,7 @@ type Props = {
 
 const STATUS_LABELS: Record<string, string> = {
   waiting: "等待复检",
-  sent: "已送入 qB",
+  sent: "已确认在 qB",
   cancelled: "已取消",
   expired: "已过期",
 };
@@ -117,16 +117,18 @@ export function DeferredWorkbench({
   const pageEnd = Math.min(offset + items.length, total);
 
   return (
-    <section className="deferred-workbench" aria-label="候补队列">
+    <section className="deferred-workbench" aria-label="待发送 / 种子候补">
       <header className="deferred-head">
         <div>
-          <strong>候补队列</strong>
+          <strong>待发送 / 种子候补</strong>
           <span className="muted small">
-            只登记、不占 qB 队列；后台复检做种达标后自动补发。已送入 qB 不等于下载完成。
+            本地发送意向，不占 qB 队列；只有明确授权的候补才会在复检达标后自动提交到 qB。
+            「已确认存在于 qB」不等于下载完成，下载进度请看只读任务页或 qB。
           </span>
         </div>
         <div className="deferred-summary" aria-label="候补全局统计">
           <span>等待 <b>{stats?.waiting ?? "…"}</b></span>
+          <span>需复核 <b>{stats?.review ?? 0}</b></span>
           <span>已送入 <b>{stats?.sent ?? "…"}</b></span>
           <span>已取消 <b>{stats?.cancelled ?? "…"}</b></span>
           <span>已过期 <b>{stats?.expired ?? "…"}</b></span>
@@ -192,7 +194,7 @@ export function DeferredWorkbench({
         {([
           ["", "全部"],
           ["waiting", "等待复检"],
-          ["sent", "已送入 qB"],
+          ["sent", "已确认在 qB"],
           ["cancelled", "已取消"],
           ["expired", "已过期"],
         ] as const).map(([key, label]) => (
@@ -228,7 +230,7 @@ export function DeferredWorkbench({
             <>
               <p>没有{status ? `「${STATUS_LABELS[status] ?? status}」的` : "候补"}记录</p>
               <p className="muted small">
-                在种子库点「下载」时，如果 tracker 暂无做种会登记到候补队列；手动发送仍可直接尝试。
+                在种子库点「下载」时，如果做种未确认会登记到待发送 / 种子候补；只有明确授权的记录才会自动发送。
               </p>
             </>
           )}
@@ -261,6 +263,9 @@ export function DeferredWorkbench({
                         {item.title || item.code || item.infohash.slice(0, 12)}
                       </span>
                       <span className={`deferred-badge status-${item.status}`}>{statusLabel(item)}</span>
+                      {item.status === "waiting" && item.policy_state && item.policy_state !== "authorized" ? (
+                        <span className="deferred-badge policy-review">需复核</span>
+                      ) : null}
                     </div>
                     <div className="muted small deferred-sub">
                       {item.code ? `${item.code} · ` : ""}
@@ -310,7 +315,7 @@ export function DeferredWorkbench({
                   </div>
                   <div className="deferred-actions">
                     {item.status === "sent" ? (
-                      <span className="muted small">已送入 qB，不能重试或取消；请在实时任务里管理下载。</span>
+                      <span className="muted small">已确认存在于 qB（不等于下载完成），不能重试或取消；下载进度请在只读任务页或 qB 中查看。</span>
                     ) : (
                       <>
                         {item.status === "waiting" || item.status === "cancelled" || item.status === "expired" ? (
@@ -328,7 +333,7 @@ export function DeferredWorkbench({
                             className="ghost-btn danger"
                             onClick={() => onCancel(item)}
                             disabled={busy}
-                            title="取消后不会自动发送；若已送入 qB 则不可取消"
+                            title="取消后不会自动发送；若已确认存在于 qB 则不可取消"
                           >
                             取消候补
                           </button>

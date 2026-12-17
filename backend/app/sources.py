@@ -127,6 +127,7 @@ def mark_run(
     count: int = 0,
     error: str | None = None,
     new: int | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> None:
     """记录一次抓取结果。
 
@@ -137,18 +138,32 @@ def mark_run(
         return
     now = int(time.time())
     with db.session() as conn:
+        safe_stats = None
+        if stats:
+            # Only whitelisted numeric counters, never raw URLs/magnets/headers.
+            allowed = {
+                "lists_scanned", "works_scanned", "details_planned", "details_success",
+                "details_failed", "details_empty", "magnets_parsed", "out_of_range",
+                "unknown_size", "unknown_time", "skipped_cooldown", "skipped_budget",
+                "known_rechecks", "known_recheck_success", "known_recheck_failed",
+                "invalid_hash", "versions_new", "versions_updated", "items_returned",
+            }
+            safe_stats = json.dumps(
+                {k: int(v) for k, v in stats.items() if k in allowed and isinstance(v, (int, float))},
+                ensure_ascii=False, sort_keys=True,
+            )
         if error:
             from .redact import sanitize_error
 
             conn.execute(
-                "UPDATE sources SET last_run=?, last_count=?, last_error=? WHERE id=?",
-                (now, count, sanitize_error(error), source_id),
+                "UPDATE sources SET last_run=?, last_count=?, last_error=?, last_stats=? WHERE id=?",
+                (now, count, sanitize_error(error), safe_stats, source_id),
             )
             return
         conn.execute(
             """UPDATE sources SET last_run=?, last_count=?, last_error=NULL,
-                      last_ok=?, last_new=? WHERE id=?""",
-            (now, count, now, int(new or 0), source_id),
+                      last_ok=?, last_new=?, last_stats=? WHERE id=?""",
+            (now, count, now, int(new or 0), safe_stats, source_id),
         )
 
 

@@ -38,7 +38,7 @@ describe("downloadBadge", () => {
 
   it("死种候补显示已登记，但允许手动重试", () => {
     const badge = downloadBadge({ downloaded: false, deferred: true });
-    expect(badge?.button).toBe("重试");
+    expect(badge?.button).toBe("立即检查");
     expect(badge?.disabled).toBe(false);
     expect(badge?.badge).toContain("已登记");
   });

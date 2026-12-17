@@ -90,7 +90,7 @@ describe("FeedPage", () => {
           blur={false}
           pageSize={48}
           onOpen={() => undefined}
-          onDownload={() => undefined}
+          onDownload={async () => true}
           busy={new Set()}
           refreshToken={0}
           onStats={() => undefined}
@@ -110,7 +110,7 @@ describe("FeedPage", () => {
           blur={false}
           pageSize={48}
           onOpen={() => undefined}
-          onDownload={() => undefined}
+          onDownload={async () => true}
           busy={new Set()}
           refreshToken={0}
           onStats={() => undefined}
@@ -134,7 +134,7 @@ describe("FeedPage", () => {
           blur={false}
           pageSize={48}
           onOpen={() => undefined}
-          onDownload={() => undefined}
+          onDownload={async () => true}
           busy={new Set()}
           refreshToken={0}
           onStats={() => undefined}

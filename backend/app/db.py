@@ -181,6 +181,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE torrents ADD COLUMN site_rank_at INTEGER")
     if "source_posted_at" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN source_posted_at INTEGER")
+    for name, ddl in (
+        ("torrent_posted_at", "ALTER TABLE torrents ADD COLUMN torrent_posted_at INTEGER"),
+        ("source_published_at", "ALTER TABLE torrents ADD COLUMN source_published_at INTEGER"),
+        ("version_tags", "ALTER TABLE torrents ADD COLUMN version_tags TEXT"),
+        ("time_kind", "ALTER TABLE torrents ADD COLUMN time_kind TEXT"),
+        ("time_precision", "ALTER TABLE torrents ADD COLUMN time_precision TEXT"),
+        ("time_source", "ALTER TABLE torrents ADD COLUMN time_source TEXT"),
+    ):
+        if name not in cols:
+            conn.execute(ddl)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_torrent_posted ON torrents(torrent_posted_at DESC)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_torrents_posted ON torrents(source_posted_at DESC)"
     )
@@ -193,6 +204,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     si_cols = {r["name"] for r in conn.execute("PRAGMA table_info(source_items)")}
     if "posted_at" not in si_cols:
         conn.execute("ALTER TABLE source_items ADD COLUMN posted_at INTEGER")
+    for name, ddl in (
+        ("time_kind", "ALTER TABLE source_items ADD COLUMN time_kind TEXT"),
+        ("time_precision", "ALTER TABLE source_items ADD COLUMN time_precision TEXT"),
+        ("time_source", "ALTER TABLE source_items ADD COLUMN time_source TEXT"),
+    ):
+        if name not in si_cols:
+            conn.execute(ddl)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_si_posted ON source_items(posted_at DESC)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_si_source_posted ON source_items(source_id, posted_at DESC)"
     )
@@ -260,6 +279,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sources ADD COLUMN last_ok INTEGER")
     if "last_new" not in scols:
         conn.execute("ALTER TABLE sources ADD COLUMN last_new INTEGER")
+    if "last_stats" not in scols:
+        conn.execute("ALTER TABLE sources ADD COLUMN last_stats TEXT")
 
     # 死种候补工作台：最近复检时间、做种数是否已知、发送认领与手动复检优先级。
     # 老库补列后再建索引，避免 executescript(SCHEMA) 先引用还不存在的列。
@@ -280,10 +301,44 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE deferred_downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
         )
+    if "policy_state" not in dfcols:
+        conn.execute(
+            "ALTER TABLE deferred_downloads ADD COLUMN policy_state TEXT NOT NULL DEFAULT 'legacy_review'"
+        )
+    if "policy_reason" not in dfcols:
+        conn.execute("ALTER TABLE deferred_downloads ADD COLUMN policy_reason TEXT")
+    # Legacy waiting rows stay recorded but are not auto-sent until explicitly reviewed.
+    if "policy_state" not in dfcols:
+        conn.execute(
+            "UPDATE deferred_downloads SET policy_state='legacy_review', policy_reason='升级前候补，需按 1–10 GiB 与授权规则复核' WHERE status='waiting'"
+        )
     conn.execute(
         """CREATE INDEX IF NOT EXISTS idx_deferred_pick
-           ON deferred_downloads(status, priority DESC, next_at, first_at, infohash)"""
+           ON deferred_downloads(status, policy_state, priority DESC, next_at, first_at, infohash)"""
     )
+
+    # Non-destructive time semantics backfill. RSS/site real times stay; legacy JavDB
+    # source_posted_at was a first-seen proxy and must never be called a publish time.
+    if conn.execute("SELECT 1 FROM torrents WHERE time_kind IS NOT NULL LIMIT 1").fetchone() is None:
+        conn.execute(
+            """UPDATE torrents SET
+                   torrent_posted_at=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN NULL ELSE published_at END,
+                   source_published_at=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN NULL ELSE published_at END,
+                   time_kind=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'source' END,
+                   time_precision=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'second' ELSE 'second' END,
+                   time_source=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'legacy_source' END"""
+        )
+        conn.execute(
+            """UPDATE source_items SET
+                   time_kind=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'source' END,
+                   time_precision='second',
+                   time_source=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'legacy_source' END
+               WHERE time_kind IS NULL"""
+        )
+        conn.execute(
+            """UPDATE source_items SET posted_at=NULL
+               WHERE source_id IN (SELECT id FROM sources WHERE kind='javdb')"""
+        )
 
     # 老库回填：从 RSS 地址里把 c= / f= 解析出来，界面上就能显示「哪个分类、哪档过滤」
     from .categories import parse_rss_url
