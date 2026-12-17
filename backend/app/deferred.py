@@ -5,16 +5,23 @@
 
 这里刻意不碰自动规则：只有用户手动点过「下载」的种子才会进来，避免规则
 扫描把历史库里的死种重新灌进队列。
+
+并发边界：后台 tick、手动发送、取消、重新登记共用同一把「按事件循环」
+互斥锁。锁内只做数据库 CAS 与网络发送，不把 SQLite 事务跨 await 持有。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
-from typing import Any
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+from weakref import WeakKeyDictionary
 
-from . import db, feed, qbit, repo, selector, settings_store
+from . import db, feed, qbit, redact, repo, selector, settings_store
 
 logger = logging.getLogger(__name__)
 
@@ -22,10 +29,40 @@ INTERVAL = 60.0
 BATCH = 50
 MAX_SEND_PER_TICK = 2
 MAX_DELAY = 6 * 3600
+# 认领超过这个时间还没收尾，视为上次进程中断留下的残局。
+STALE_CLAIM_SEC = 180
+MAX_QUERY_LEN = 120
+
+VALID_STATUSES = {"", "waiting", "sent", "cancelled", "expired"}
+VALID_SORTS = {
+    "next_at": "next_at ASC, first_at ASC, infohash ASC",
+    "first_at": "first_at ASC, infohash ASC",
+    "last_at": "last_at DESC, infohash ASC",
+    "attempts": "attempts DESC, next_at ASC, infohash ASC",
+    "seeders": "seeders DESC, next_at ASC, infohash ASC",
+}
+STATUS_LABELS = {
+    "waiting": "等待复检",
+    "sent": "已送入 qB",
+    "cancelled": "已取消",
+    "expired": "已过期",
+}
+STATUS_HINTS = {
+    "waiting": "等待 tracker 复检；做种达到阈值后会补发到 qB",
+    "sent": "已确认存在于 qB，不等于下载完成",
+    "cancelled": "已取消，后续不会自动发送；可明确重新登记",
+    "expired": "已过期，不再自动复检；可明确重新登记",
+}
 
 LAST_RUN = 0
+LAST_TICK_AT = 0
 LAST_ERROR: str | None = None
 LAST_SENT: list[str] = []
+LOOP_ALIVE = False
+
+_INSTANCE_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+_loop_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+_loop_events: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = WeakKeyDictionary()
 
 
 def _now(value: int | float | None = None) -> int:
@@ -64,19 +101,101 @@ def _delay(attempts: int) -> int:
     return min(_interval() * (2 ** min(max(attempts, 0), 4)), MAX_DELAY)
 
 
-def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = None) -> None:
+def worker_alive() -> bool:
+    """后台复检循环是否真的在跑；没有 worker 时不假装可以自动发送。"""
+    return bool(LOOP_ALIVE)
+
+
+def _safe_error(value: Any, limit: int = 240) -> str:
+    return redact.sanitize_error(value, limit=limit)
+
+
+def _safe_text(value: Any, limit: int = 200) -> str:
+    return redact.sanitize_error(value, limit=limit) if value else ""
+
+
+def _lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _loop_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _loop_locks[loop] = lock
+    return lock
+
+
+@asynccontextmanager
+async def mutation_lock() -> AsyncIterator[None]:
+    """串行化候补状态变更；只在单个事件循环内有效。"""
+    async with _lock():
+        yield
+
+
+def _wake_event() -> asyncio.Event:
+    loop = asyncio.get_running_loop()
+    event = _loop_events.get(loop)
+    if event is None:
+        event = asyncio.Event()
+        _loop_events[loop] = event
+    return event
+
+
+def _wake() -> None:
+    try:
+        _wake_event().set()
+    except RuntimeError:
+        return
+
+
+async def _wait_for_wake(timeout: float) -> None:
+    event = _wake_event()
+    event.clear()
+    try:
+        await asyncio.wait_for(event.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return
+
+
+def _get_row(infohash: str) -> dict[str, Any] | None:
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT * FROM deferred_downloads WHERE infohash=?", (infohash,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _stale_claims(at: int) -> list[dict[str, Any]]:
+    with db.session() as conn:
+        rows = conn.execute(
+            """SELECT * FROM deferred_downloads
+               WHERE status='waiting' AND claim_at > 0"""
+        ).fetchall()
+    stale: list[dict[str, Any]] = []
+    for row in rows:
+        data = dict(row)
+        owner = str(data.get("claim_owner") or "")
+        claimed_at = int(data.get("claim_at") or 0)
+        if owner != _INSTANCE_ID or at - claimed_at > STALE_CLAIM_SEC:
+            stale.append(data)
+    return stale
+
+
+def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = None,
+            checked: bool = False, seeders_known: bool = False) -> None:
     """把一条手动发送失败的种子放进候补；重复登记会重置复检节奏。"""
     infohash = str(row.get("infohash") or "").lower()
     if not infohash:
         return
     at = _now(now)
+    last_check = at if checked else None
+    known = 1 if checked and seeders_known else 0
     with db.session() as conn:
         conn.execute(
             """INSERT INTO deferred_downloads(
                    infohash, code_key, code, title, size_bytes, source_id, payload_key,
                    seeders, leechers, completed, status, attempts,
-                   first_at, last_at, next_at, sent_at, error)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?)
+                   first_at, last_at, next_at, sent_at, error,
+                   last_check_at, seeders_known, claim_at, claim_owner, priority)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0)
                ON CONFLICT(infohash) DO UPDATE SET
                    code_key=excluded.code_key,
                    code=excluded.code,
@@ -93,12 +212,18 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    last_at=excluded.last_at,
                    next_at=excluded.next_at,
                    sent_at=NULL,
-                   error=excluded.error""",
+                   error=excluded.error,
+                   last_check_at=excluded.last_check_at,
+                   seeders_known=excluded.seeders_known,
+                   claim_at=0,
+                   claim_owner=NULL,
+                   priority=0
+                 WHERE deferred_downloads.status <> 'sent'""",
             (
                 infohash,
-                row.get("code_key"),
-                row.get("code"),
-                row.get("title") or "",
+                _safe_text(row.get("code_key"), 80) or None,
+                _safe_text(row.get("code"), 80) or None,
+                _safe_text(row.get("title"), 240),
                 int(row.get("size_bytes") or 0),
                 row.get("source_id"),
                 row.get("payload_key"),
@@ -108,7 +233,9 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                 at,
                 at,
                 at + _interval(),
-                error[:300],
+                _safe_error(error) if error else None,
+                last_check,
+                known,
             ),
         )
 
@@ -119,15 +246,33 @@ def due(limit: int = BATCH, *, now: int | float | None = None) -> list[dict[str,
         rows = conn.execute(
             """SELECT * FROM deferred_downloads
                WHERE status='waiting' AND next_at<=?
-               ORDER BY next_at, attempts, first_at
+               ORDER BY priority DESC, next_at, attempts, first_at, infohash
                LIMIT ?""",
             (at, max(1, min(limit, 200))),
         ).fetchall()
     return [dict(row) for row in rows]
 
 
+def _record_checks(rows: list[dict[str, Any]], stats: dict[str, Any], at: int) -> None:
+    """把这一轮 tracker 结果落到候补行；没探测到的与 0 做种分开标记。"""
+    with db.session() as conn:
+        for row in rows:
+            infohash = str(row.get("infohash") or "").lower()
+            stat = stats.get(infohash)
+            seeders = int((stat or {}).get("seeders") or 0)
+            leechers = int((stat or {}).get("leechers") or 0)
+            completed = int((stat or {}).get("completed") or 0)
+            conn.execute(
+                """UPDATE deferred_downloads
+                      SET last_check_at=?, seeders=?, leechers=?, completed=?, seeders_known=?
+                    WHERE infohash=? AND status='waiting' AND claim_at=0""",
+                (at, seeders, leechers, completed, 1 if stat is not None else 0, infohash),
+            )
+
+
 def reschedule(infohash: str, *, seeders: int, leechers: int, completed: int,
-               error: str = "", now: int | float | None = None) -> None:
+               error: str = "", now: int | float | None = None,
+               checked: bool = True, seeders_known: bool = True) -> None:
     at = _now(now)
     with db.session() as conn:
         row = conn.execute(
@@ -135,15 +280,20 @@ def reschedule(infohash: str, *, seeders: int, leechers: int, completed: int,
             (infohash,),
         ).fetchone()
         attempts = int(row["attempts"] if row else 0) + 1
+        sets = """attempts=?, seeders=?, leechers=?, completed=?,
+                  last_at=?, next_at=?, error=?, claim_at=0, claim_owner=NULL, priority=0"""
+        params: list[Any] = [
+            attempts, int(seeders), int(leechers), int(completed),
+            at, at + _delay(attempts), _safe_error(error) if error else None,
+        ]
+        if checked:
+            sets += ", last_check_at=?, seeders_known=?"
+            params.extend([at, 1 if seeders_known else 0])
+        params.append(infohash)
         conn.execute(
-            """UPDATE deferred_downloads
-                  SET attempts=?, seeders=?, leechers=?, completed=?,
-                      last_at=?, next_at=?, error=?
+            f"""UPDATE deferred_downloads SET {sets}
                 WHERE infohash=? AND status='waiting'""",
-            (
-                attempts, int(seeders), int(leechers), int(completed),
-                at, at + _delay(attempts), error[:300], infohash,
-            ),
+            params,
         )
 
 
@@ -155,36 +305,251 @@ def mark(infohash: str, status: str, *, error: str | None = None,
             """UPDATE deferred_downloads
                   SET status=?, last_at=?,
                       sent_at=CASE WHEN ?='sent' THEN ? ELSE sent_at END,
-                      error=?
+                      error=?, claim_at=0, claim_owner=NULL, priority=0
                 WHERE infohash=?""",
-            (status, at, status, at, (error or "")[:300] or None, infohash),
+            (status, at, status, at, _safe_error(error) if error else None, infohash),
         )
 
 
-def cancel(infohash: str) -> None:
-    mark(infohash, "cancelled", error="已手动取消")
-
-
-def retry(infohash: str) -> None:
+def _claim(infohash: str, at: int) -> bool:
     with db.session() as conn:
-        conn.execute(
+        cur = conn.execute(
             """UPDATE deferred_downloads
-                  SET status='waiting', attempts=0, first_at=?, next_at=?, error=NULL
-                WHERE infohash=? AND status <> 'sent'""",
-            (_now(), _now(), infohash),
+                  SET claim_at=?, claim_owner=?, priority=0
+                WHERE infohash=? AND status='waiting' AND claim_at=0""",
+            (at, _INSTANCE_ID, infohash),
         )
+        return cur.rowcount > 0
+
+
+async def cancel(infohash: str) -> dict[str, Any]:
+    """取消等待中的候补；已经送入 qB 的记录绝不被静默改回 cancelled。"""
+    infohash = infohash.lower()
+    at = _now()
+    async with mutation_lock():
+        row = _get_row(infohash)
+        if not row:
+            return {"ok": False, "http": 404, "code": "not_found",
+                    "error": "候补记录不存在"}
+        status = str(row.get("status") or "")
+        if status == "sent":
+            return {"ok": False, "http": 409, "code": "already_sent",
+                    "error": "已送入 qB，不能取消；qB 中的任务请在下载页处理",
+                    "item": public_item(row, now=at)}
+        if status == "expired":
+            return {"ok": False, "http": 409, "code": "terminal",
+                    "error": "记录已过期，无需取消；需要继续复检请重新登记",
+                    "item": public_item(row, now=at)}
+        if status == "cancelled":
+            return {"ok": True, "http": 200, "already": True, "item": public_item(row, now=at)}
+        mark(infohash, "cancelled", error="已手动取消", now=at)
+        return {"ok": True, "http": 200, "item": public_item(_get_row(infohash) or row, now=at)}
+
+
+async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
+    """安排立即复检（不重置节奏）或对已终止记录明确重新登记。"""
+    infohash = infohash.lower()
+    action = (action or "retry").strip().lower()
+    if action not in ("retry", "requeue"):
+        return {"ok": False, "http": 400, "code": "invalid_action",
+                "error": "action 只能是 retry 或 requeue"}
+    if not _enabled():
+        return {"ok": False, "http": 409, "code": "disabled",
+                "error": "死种候补已禁用，请先在设置中开启"}
+    if not worker_alive():
+        return {"ok": False, "http": 503, "code": "worker_stopped",
+                "error": "后台 worker 未运行，自动复检已暂停"}
+    at = _now()
+    async with mutation_lock():
+        row = _get_row(infohash)
+        if not row:
+            return {"ok": False, "http": 404, "code": "not_found",
+                    "error": "候补记录不存在"}
+        status = str(row.get("status") or "")
+        if status == "sent":
+            return {"ok": False, "http": 409, "code": "already_sent",
+                    "error": "已送入 qB，不能重新登记，避免重复提交",
+                    "item": public_item(row, now=at)}
+        if status == "waiting":
+            if action == "requeue":
+                return {"ok": False, "http": 409, "code": "not_terminal",
+                        "error": "记录仍在等待复检，不需要重新登记；可直接安排复检",
+                        "item": public_item(row, now=at)}
+            if _claim_is_live(row, at) and worker_alive():
+                return {"ok": False, "http": 409, "code": "checking",
+                        "error": "正在复检或发送，请等待本轮结果",
+                        "item": public_item(row, now=at)}
+            with db.session() as conn:
+                conn.execute(
+                    """UPDATE deferred_downloads
+                          SET next_at=?, priority=1, claim_at=0, claim_owner=NULL
+                        WHERE infohash=? AND status='waiting'""",
+                    (at, infohash),
+                )
+        else:
+            if action != "requeue":
+                return {"ok": False, "http": 409, "code": "requeue_required",
+                        "error": "该记录已终止，需要明确重新登记后才能继续复检",
+                        "item": public_item(row, now=at)}
+            with db.session() as conn:
+                conn.execute(
+                    """UPDATE deferred_downloads
+                          SET status='waiting', attempts=0, first_at=?, last_at=?,
+                              next_at=?, sent_at=NULL, error=NULL, last_check_at=NULL,
+                              seeders_known=0, claim_at=0, claim_owner=NULL, priority=1
+                        WHERE infohash=? AND status IN ('cancelled','expired')""",
+                    (at, at, at, infohash),
+                )
+        _wake()
+        fresh = _get_row(infohash) or row
+        return {"ok": True, "http": 202, "started": True,
+                "action": "requeue" if status in ("cancelled", "expired") else "retry",
+                "item": public_item(fresh, now=at)}
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def list_page(status: str = "waiting", limit: int = 100, offset: int = 0,
+              q: str = "", sort: str = "next_at") -> dict[str, Any]:
+    """分页/搜索/筛选候补记录；排序字段走白名单，永远带 infohash 唯一兜底。"""
+    status = str(status or "")
+    if status not in VALID_STATUSES:
+        raise ValueError("status 只能是 waiting/sent/cancelled/expired 或空串")
+    sort = str(sort or "next_at")
+    if sort not in VALID_SORTS:
+        raise ValueError("sort 只能是 next_at/first_at/last_at/attempts/seeders")
+    try:
+        limit = int(limit)
+        offset = int(offset)
+    except (TypeError, ValueError):
+        raise ValueError("limit 和 offset 必须是整数") from None
+    if limit < 1 or limit > 200:
+        raise ValueError("limit 必须在 1–200 之间")
+    if offset < 0:
+        raise ValueError("offset 不能为负数")
+    q = str(q or "").strip()
+    if len(q) > MAX_QUERY_LEN:
+        raise ValueError(f"搜索词不能超过 {MAX_QUERY_LEN} 个字符")
+
+    clauses = ["(?='' OR status=?)"]
+    params: list[Any] = [status, status]
+    if q:
+        like = f"%{_escape_like(q)}%"
+        clauses.append(
+            """(title LIKE ? ESCAPE '\\' OR code LIKE ? ESCAPE '\\'
+                 OR code_key LIKE ? ESCAPE '\\' OR infohash LIKE ? ESCAPE '\\')"""
+        )
+        params.extend([like, like, like, like])
+    where = " AND ".join(clauses)
+    order = VALID_SORTS[sort]
+    with db.session() as conn:
+        total = int(conn.execute(
+            f"SELECT COUNT(*) AS c FROM deferred_downloads WHERE {where}", params
+        ).fetchone()["c"])
+        rows = conn.execute(
+            f"""SELECT * FROM deferred_downloads
+                WHERE {where}
+                ORDER BY {order}
+                LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
+        ).fetchall()
+    return {
+        "items": [dict(row) for row in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "status": status,
+        "q": q,
+        "sort": sort,
+        "has_more": offset + len(rows) < total,
+    }
 
 
 def list_rows(status: str = "waiting", limit: int = 100) -> list[dict[str, Any]]:
-    with db.session() as conn:
-        rows = conn.execute(
-            """SELECT * FROM deferred_downloads
-               WHERE (?='' OR status=?)
-               ORDER BY next_at, first_at
-               LIMIT ?""",
-            (status, status, max(1, min(limit, 500))),
-        ).fetchall()
-    return [dict(row) for row in rows]
+    """兼容旧调用：只取第一页原始行。"""
+    return list_page(status=status, limit=min(max(1, int(limit)), 200), offset=0)["items"]
+
+
+def _claim_is_live(row: dict[str, Any], at: int) -> bool:
+    claim_at = int(row.get("claim_at") or 0)
+    if claim_at <= 0:
+        return False
+    return (str(row.get("claim_owner") or "") == _INSTANCE_ID
+            or at - claim_at <= STALE_CLAIM_SEC)
+
+
+def public_item(row: dict[str, Any], *, now: int | float | None = None,
+                enabled: bool | None = None, alive: bool | None = None) -> dict[str, Any]:
+    at = _now(now)
+    enabled = _enabled() if enabled is None else enabled
+    alive = worker_alive() if alive is None else alive
+    status = str(row.get("status") or "waiting")
+    error = _safe_error(row.get("error")) if row.get("error") else None
+    checking = bool(status == "waiting" and alive and _claim_is_live(row, at))
+    if status == "waiting":
+        if not enabled:
+            retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
+        elif not alive:
+            retry_allowed, retry_action, retry_reason = False, None, "后台 worker 未运行，自动复检已暂停"
+        elif checking:
+            retry_allowed, retry_action, retry_reason = False, None, "正在复检或发送，请等待本轮结果"
+        else:
+            retry_allowed, retry_action, retry_reason = True, "retry", None
+    elif status in ("cancelled", "expired"):
+        if not enabled:
+            retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
+        elif not alive:
+            retry_allowed, retry_action, retry_reason = False, None, "后台 worker 未运行，自动复检已暂停"
+        else:
+            retry_allowed, retry_action, retry_reason = True, "requeue", None
+    else:
+        retry_allowed, retry_action, retry_reason = False, None, "已送入 qB，不能重复登记，避免重复提交"
+    terminal_at = None
+    if status == "sent":
+        terminal_at = row.get("sent_at")
+    elif status in ("cancelled", "expired"):
+        terminal_at = row.get("last_at")
+    data = {
+        "infohash": row.get("infohash"),
+        "code_key": _safe_text(row.get("code_key"), 80),
+        "code": _safe_text(row.get("code"), 80),
+        "title": _safe_text(row.get("title"), 240),
+        "size_bytes": int(row.get("size_bytes") or 0),
+        "source_id": row.get("source_id"),
+        "payload_key": row.get("payload_key"),
+        "seeders": int(row.get("seeders") or 0),
+        "leechers": int(row.get("leechers") or 0),
+        "completed": int(row.get("completed") or 0),
+        "seeders_known": bool(row.get("seeders_known")),
+        "status": status,
+        "status_label": STATUS_LABELS.get(status, status),
+        "status_hint": STATUS_HINTS.get(status, ""),
+        "attempts": int(row.get("attempts") or 0),
+        "first_at": int(row.get("first_at") or 0),
+        "last_at": int(row.get("last_at") or 0),
+        "last_check_at": row.get("last_check_at"),
+        "next_at": int(row.get("next_at") or 0),
+        "next_in": max(0, int(row.get("next_at") or 0) - at) if status == "waiting" else 0,
+        "sent_at": row.get("sent_at"),
+        "terminal_at": terminal_at,
+        "error": error,
+        "last_advice": redact.advice_for_error(row.get("error")) if error and status == "waiting" else None,
+        "checking": checking,
+        "auto_execute": bool(status == "waiting" and enabled and alive),
+        "retry_allowed": retry_allowed,
+        "retry_action": retry_action,
+        "retry_reason": retry_reason,
+    }
+    return data
+
+
+def public_items(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    enabled = _enabled()
+    alive = worker_alive()
+    at = _now()
+    return [public_item(row, now=at, enabled=enabled, alive=alive) for row in rows]
 
 
 def stats() -> dict[str, Any]:
@@ -199,6 +564,7 @@ def stats() -> dict[str, Any]:
         ).fetchone()["c"])
     return {
         "enabled": _enabled(),
+        "worker_alive": worker_alive(),
         "waiting": counts.get("waiting", 0),
         "sent": counts.get("sent", 0),
         "cancelled": counts.get("cancelled", 0),
@@ -208,14 +574,56 @@ def stats() -> dict[str, Any]:
         "interval": _interval() // 60,
         "days": _days(),
         "last_run": LAST_RUN,
+        "last_tick_at": LAST_TICK_AT,
         "last_sent": LAST_SENT,
-        "error": LAST_ERROR,
+        "error": _safe_error(LAST_ERROR) if LAST_ERROR else None,
     }
 
 
 def status() -> dict[str, Any]:
     """health 快照用的别名；内容与 stats() 相同。"""
     return stats()
+
+
+async def _recover_stale_claims(client: qbit.QbitClient, at: int) -> int:
+    stale = _stale_claims(at)
+    if not stale:
+        return 0
+    try:
+        existing = {str(r.get("hash") or "").lower() for r in await client.info()}
+        info_error = None
+    except Exception as exc:  # noqa: BLE001 - 上一次发送中断，先确认再决定
+        existing = set()
+        info_error = _safe_error(f"上次发送中断，qB 查询失败：{exc}")
+    recovered = 0
+    for row in stale:
+        infohash = str(row.get("infohash") or "").lower()
+        async with mutation_lock():
+            current = _get_row(infohash)
+            if not current or current.get("status") != "waiting":
+                continue
+            if int(current.get("claim_at") or 0) == 0:
+                continue
+            if info_error:
+                reschedule(
+                    infohash,
+                    seeders=int(current.get("seeders") or 0),
+                    leechers=int(current.get("leechers") or 0),
+                    completed=int(current.get("completed") or 0),
+                    error=info_error, now=at, checked=False,
+                )
+            elif infohash in existing:
+                mark(infohash, "sent", error="qB 中已存在（上次发送中断后确认）", now=at)
+            else:
+                reschedule(
+                    infohash,
+                    seeders=int(current.get("seeders") or 0),
+                    leechers=int(current.get("leechers") or 0),
+                    completed=int(current.get("completed") or 0),
+                    error="上次发送中断，未确认送达 qB；已延后复检", now=at, checked=False,
+                )
+            recovered += 1
+    return recovered
 
 
 async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict[str, Any],
@@ -237,113 +645,188 @@ async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict
         status="added", only_video=only_video,
     )
     repo.record_code_for(infohash, status="added")
-    mark(infohash, "sent", error="" if added else "qB 中已存在", now=now)
-    return True
+    return bool(added)
 
 
 async def tick(client: qbit.QbitClient | None = None,
                *, now: int | float | None = None) -> dict[str, Any]:
     """复检一批到期的候补；返回本轮统计。"""
-    global LAST_RUN, LAST_ERROR, LAST_SENT
+    global LAST_RUN, LAST_TICK_AT, LAST_ERROR, LAST_SENT
     at = _now(now)
     LAST_RUN = at
+    LAST_TICK_AT = at
     if not _enabled():
         LAST_ERROR = None
         return {"ok": True, "enabled": False, "checked": 0, "sent": 0}
 
     rows = due(now=at)
-    if not rows:
-        LAST_ERROR = None
-        return {"ok": True, "enabled": True, "checked": 0, "sent": 0}
-
+    stale = _stale_claims(at)
     valid: list[dict[str, Any]] = []
     for row in rows:
-        size = int(row.get("size_bytes") or 0)
-        if size < selector.MIN_BYTES or size > selector.HARD_MAX_BYTES:
-            mark(str(row["infohash"]), "expired", error="体积不在 1–20 GiB 范围")
-            continue
-        if _days() and at - int(row.get("first_at") or at) > _days() * 86400:
-            mark(str(row["infohash"]), "expired", error=f"超过 {_days()} 天仍未活跃")
-            continue
-        valid.append(row)
-    if not valid:
+        infohash = str(row["infohash"]).lower()
+        # 到期判定也要和手动发送/取消串行：否则「刚送入 qB」可能被旧快照改成 expired。
+        async with mutation_lock():
+            current = _get_row(infohash)
+            if not current or str(current.get("status") or "") != "waiting":
+                continue
+            size = int(current.get("size_bytes") or 0)
+            if size < selector.MIN_BYTES or size > selector.HARD_MAX_BYTES:
+                mark(infohash, "expired", error="体积不在 1–20 GiB 范围", now=at)
+                continue
+            if _days() and at - int(current.get("first_at") or at) > _days() * 86400:
+                mark(infohash, "expired", error=f"超过 {_days()} 天仍未活跃", now=at)
+                continue
+            valid.append(current)
+    if not valid and not stale:
         LAST_ERROR = None
         return {"ok": True, "enabled": True, "checked": len(rows), "sent": 0}
 
-    stats = await selector.live_stats(valid)
     own = client is None
     if client is None:
         client = qbit.client_from_settings()
     sent = 0
-    error: str | None = None
+    qbit_error: str | None = None
     try:
-        existing: set[str] = set()
+        if stale:
+            await _recover_stale_claims(client, at)
+        if not valid:
+            LAST_ERROR = None
+            return {"ok": True, "enabled": True, "checked": len(rows), "sent": 0}
+
+        live = await selector.live_stats(valid)
+        _record_checks(valid, live, at)
         try:
             existing = {str(r.get("hash") or "").lower() for r in await client.info()}
         except Exception as exc:  # noqa: BLE001 - qB 暂时不可用，下一轮再来
-            error = f"qB 查询失败：{exc}"
-            for row in valid:
-                infohash = str(row["infohash"])
-                stat = stats.get(infohash) or {}
-                reschedule(
-                    infohash, seeders=int(stat.get("seeders") or 0),
-                    leechers=int(stat.get("leechers") or 0),
-                    completed=int(stat.get("completed") or 0),
-                    error=error, now=at,
-                )
-            LAST_ERROR = error
-            return {"ok": False, "enabled": True, "checked": len(valid), "sent": 0, "error": error}
+            qbit_error = _safe_error(f"qB 查询失败：{exc}")
+            async with mutation_lock():
+                for row in valid:
+                    infohash = str(row["infohash"]).lower()
+                    stat = live.get(infohash) or {}
+                    reschedule(
+                        infohash, seeders=int(stat.get("seeders") or 0),
+                        leechers=int(stat.get("leechers") or 0),
+                        completed=int(stat.get("completed") or 0),
+                        error=qbit_error, now=at, checked=True,
+                        seeders_known=infohash in live,
+                    )
+            LAST_ERROR = qbit_error
+            return {"ok": False, "enabled": True, "checked": len(valid),
+                    "sent": 0, "error": qbit_error}
 
         settings = settings_store.get_all()
         for row in valid:
             if sent >= MAX_SEND_PER_TICK:
                 break
             infohash = str(row["infohash"]).lower()
-            stat = stats.get(infohash)
+            stat = live.get(infohash)
             seeders = int((stat or {}).get("seeders") or 0)
             leechers = int((stat or {}).get("leechers") or 0)
             completed = int((stat or {}).get("completed") or 0)
             if not stat or seeders < _min_seeders():
+                message = (
+                    f"当前 {seeders} 个做种，低于阈值 {_min_seeders()}"
+                    if stat else "未探测到做种信息（tracker 无响应或未返回）"
+                )
+                async with mutation_lock():
+                    reschedule(
+                        infohash, seeders=seeders, leechers=leechers, completed=completed,
+                        error=message, now=at, checked=True, seeders_known=stat is not None,
+                    )
+                continue
+            if qbit_error:
                 reschedule(
                     infohash, seeders=seeders, leechers=leechers, completed=completed,
-                    error=f"当前 {seeders} 个做种，低于阈值 {_min_seeders()}", now=at,
+                    error=qbit_error, now=at, checked=True, seeders_known=True,
                 )
                 continue
-            if row.get("code_key") and repo.code_downloaded(str(row["code_key"])):
-                mark(infohash, "cancelled", error="同番号已下载")
-                continue
-            mates = repo.payload_siblings(row.get("payload_key"), infohash) if row.get("payload_key") else []
-            if infohash in existing or any(str(m.get("infohash") or "").lower() in existing for m in mates):
-                mark(infohash, "sent", error="qB 中已存在")
-                continue
-            try:
-                await _send_one(client, row, settings, now=at)
-            except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整轮
-                logger.warning("deferred send failed %s: %s", infohash[:8], exc)
-                reschedule(
-                    infohash, seeders=seeders, leechers=leechers, completed=completed,
-                    error=f"发送失败：{exc}", now=at,
-                )
-                continue
-            sent += 1
-            LAST_SENT = ([infohash] + LAST_SENT)[:10]
+
+            async with mutation_lock():
+                current = _get_row(infohash)
+                if not current or current.get("status") != "waiting":
+                    continue
+                if current.get("code_key") and repo.code_downloaded(str(current["code_key"])):
+                    mark(infohash, "cancelled", error="同番号已下载", now=at)
+                    continue
+                try:
+                    fresh = {str(r.get("hash") or "").lower() for r in await client.info()}
+                except Exception as exc:  # noqa: BLE001
+                    qbit_error = _safe_error(f"qB 查询失败：{exc}")
+                    reschedule(
+                        infohash, seeders=seeders, leechers=leechers, completed=completed,
+                        error=qbit_error, now=at, checked=True, seeders_known=True,
+                    )
+                    continue
+                mates = repo.payload_siblings(current.get("payload_key"), infohash) \
+                    if current.get("payload_key") else []
+                mate_hashes = {str(m.get("infohash") or "").lower() for m in mates}
+                if infohash in fresh or (mate_hashes & fresh):
+                    mark(infohash, "sent", error="qB 中已存在", now=at)
+                    continue
+                if not _claim(infohash, at):
+                    continue
+                try:
+                    added = await _send_one(client, current, settings, now=at)
+                except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整轮
+                    logger.warning("deferred send failed %s: %s", infohash[:8], _safe_error(str(exc)))
+                    safe = _safe_error(f"发送结果未确认：{exc}")
+                    exists = False
+                    try:
+                        after = {str(r.get("hash") or "").lower() for r in await client.info()}
+                        exists = infohash in after or bool(mate_hashes & after)
+                    except Exception:  # noqa: BLE001
+                        exists = False
+                    if exists:
+                        try:
+                            repo.log_download(
+                                infohash, qbit_hash=infohash,
+                                savepath=str(settings.get("qbit.savepath") or ""),
+                                category=str(settings.get("qbit.category") or ""),
+                                status="exists", error="发送异常后确认 qB 中已存在",
+                            )
+                            repo.record_code_for(infohash, status="exists")
+                        except Exception:  # noqa: BLE001
+                            logger.warning("deferred exists bookkeeping failed %s", infohash[:8])
+                        mark(infohash, "sent", error="发送异常后确认 qB 中已存在", now=at)
+                        sent += 1
+                        LAST_SENT = ([infohash] + LAST_SENT)[:10]
+                    else:
+                        reschedule(
+                            infohash, seeders=seeders, leechers=leechers,
+                            completed=completed, error=safe, now=at,
+                            checked=True, seeders_known=True,
+                        )
+                    continue
+                mark(infohash, "sent", error="" if added else "qB 中已存在", now=at)
+                sent += 1
+                LAST_SENT = ([infohash] + LAST_SENT)[:10]
     finally:
         if own:
             await client.close()
-    LAST_ERROR = error
-    return {"ok": True, "enabled": True, "checked": len(valid), "sent": sent}
+    LAST_ERROR = qbit_error
+    return {
+        "ok": not bool(qbit_error),
+        "enabled": True,
+        "checked": len(valid),
+        "sent": sent,
+        **({"error": qbit_error} if qbit_error else {}),
+    }
 
 
 async def loop() -> None:
-    global LAST_ERROR
-    while True:
-        try:
-            result = await tick()
-            if result.get("sent"):
-                logger.info("deferred: 自动补发 %s 条", result["sent"])
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 后台循环必须活下去
-            LAST_ERROR = str(exc)
-            logger.warning("deferred loop failed: %s", exc)
-        await asyncio.sleep(INTERVAL)
+    global LOOP_ALIVE, LAST_ERROR
+    LOOP_ALIVE = True
+    try:
+        while True:
+            try:
+                result = await tick()
+                if result.get("sent"):
+                    logger.info("deferred: 自动补发 %s 条", result["sent"])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 后台循环必须活下去
+                LAST_ERROR = _safe_error(str(exc))
+                logger.warning("deferred loop failed: %s", LAST_ERROR)
+            await _wait_for_wake(INTERVAL)
+    finally:
+        LOOP_ALIVE = False

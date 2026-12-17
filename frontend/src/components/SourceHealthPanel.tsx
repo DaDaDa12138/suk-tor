@@ -305,7 +305,7 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                       <dd>{countText(item.last_count)}</dd>
                     </div>
                     <div>
-                      <dt>上次新增</dt>
+                      <dt>最近成功新增</dt>
                       <dd>{countText(item.last_new)}</dd>
                     </div>
                     <div>

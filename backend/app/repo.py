@@ -972,6 +972,41 @@ def record_code(code_key: str, code: str, *, infohash: str | None = None,
         )
 
 
+def codes_for_hashes(hashes: Iterable[str]) -> dict[str, dict[str, str]]:
+    """批量取 infohash 对应的番号（下载任务搜索/展示用），查不到就不返回。"""
+    clean = _clean_hashes(hashes)
+    if not clean:
+        return {}
+    found: dict[str, dict[str, str]] = {}
+    with db.session() as conn:
+        for i in range(0, len(clean), 400):
+            part = clean[i:i + 400]
+            marks = ",".join("?" * len(part))
+            rows = conn.execute(
+                f"SELECT infohash, code, code_key FROM torrents WHERE infohash IN ({marks})",
+                part,
+            ).fetchall()
+            for row in rows:
+                found[str(row["infohash"]).lower()] = {
+                    "code": str(row["code"] or ""),
+                    "code_key": str(row["code_key"] or ""),
+                }
+            missing = [h for h in part if h not in found]
+            if missing:
+                marks2 = ",".join("?" * len(missing))
+                rows = conn.execute(
+                    f"""SELECT infohash, code, code_key FROM downloaded_codes
+                         WHERE infohash IN ({marks2})""",
+                    missing,
+                ).fetchall()
+                for row in rows:
+                    found[str(row["infohash"]).lower()] = {
+                        "code": str(row["code"] or ""),
+                        "code_key": str(row["code_key"] or ""),
+                    }
+    return found
+
+
 def record_code_for(infohash: str, *, status: str = "added",
                     finished_at: int | None = None) -> None:
     """按 infohash 查库里的番号再写台账（没有番号就跳过，交给 infohash 兜底）。"""

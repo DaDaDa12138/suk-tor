@@ -191,7 +191,12 @@ CREATE TABLE IF NOT EXISTS deferred_downloads (
     last_at    INTEGER NOT NULL,
     next_at    INTEGER NOT NULL,
     sent_at    INTEGER,
-    error      TEXT
+    error      TEXT,
+    last_check_at  INTEGER,
+    seeders_known  INTEGER NOT NULL DEFAULT 0,
+    claim_at       INTEGER NOT NULL DEFAULT 0,
+    claim_owner    TEXT,
+    priority       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
 

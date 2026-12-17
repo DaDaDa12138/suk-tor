@@ -1,0 +1,426 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ToastHost } from "../ui";
+import type { DeferredItem, DeferredResponse, DeferredStats, DownloadItem } from "../types";
+
+const downloads = vi.fn();
+const deferred = vi.fn();
+const bulkDownload = vi.fn();
+const retryDeferred = vi.fn();
+const cancelDeferred = vi.fn();
+const stop = vi.fn();
+const start = vi.fn();
+const remove = vi.fn();
+const setLimit = vi.fn();
+const filterTask = vi.fn();
+const filterAll = vi.fn();
+
+vi.mock("../api", () => ({
+  asset: (path: string) => path,
+  api: {
+    downloads: (...args: unknown[]) => downloads(...args),
+    deferred: (...args: unknown[]) => deferred(...args),
+    bulkDownload: (...args: unknown[]) => bulkDownload(...args),
+    retryDeferred: (...args: unknown[]) => retryDeferred(...args),
+    cancelDeferred: (...args: unknown[]) => cancelDeferred(...args),
+    stop: (...args: unknown[]) => stop(...args),
+    start: (...args: unknown[]) => start(...args),
+    remove: (...args: unknown[]) => remove(...args),
+    setLimit: (...args: unknown[]) => setLimit(...args),
+    filterTask: (...args: unknown[]) => filterTask(...args),
+    filterAll: (...args: unknown[]) => filterAll(...args),
+  },
+}));
+
+import { DownloadsPage } from "./DownloadsPage";
+
+const NOW = 1_800_000_000;
+const HASH_A = "a".repeat(40);
+const HASH_B = "b".repeat(40);
+const HASH_C = "c".repeat(40);
+const HASH_D = "d".repeat(40);
+
+function live(over: Partial<DownloadItem>): DownloadItem {
+  return {
+    infohash: HASH_A,
+    name: "Alpha 下载",
+    code: "ABC-001",
+    state: "downloading",
+    progress: 0.4,
+    size: 1024 ** 3,
+    downloaded: 400 * 1024 ** 2,
+    dlspeed: 1024 ** 2,
+    upspeed: 1024,
+    eta: 120,
+    num_seeds: 5,
+    num_leechs: 2,
+    added_on: NOW,
+    ...over,
+  };
+}
+
+function stats(over: Partial<DeferredStats> = {}): DeferredStats {
+  return {
+    enabled: true,
+    worker_alive: true,
+    waiting: 0,
+    sent: 0,
+    cancelled: 0,
+    expired: 0,
+    due: 0,
+    interval: 600,
+    days: 7,
+    last_run: NOW,
+    last_tick_at: NOW,
+    last_sent: [],
+    error: null,
+    ...over,
+  };
+}
+
+function deferredItem(over: Partial<DeferredItem> = {}): DeferredItem {
+  return {
+    infohash: HASH_D,
+    code: "DEF-004",
+    title: "Delta 候补",
+    size_bytes: 2 * 1024 ** 3,
+    seeders: 2,
+    seeders_known: true,
+    status: "waiting",
+    status_label: "等待复检",
+    status_hint: "等待 tracker 复检；做种达到阈值后会补发到 qB",
+    attempts: 1,
+    first_at: NOW - 3600,
+    last_at: NOW - 120,
+    last_check_at: NOW - 120,
+    next_at: NOW + 600,
+    next_in: 600,
+    terminal_at: null,
+    error: null,
+    last_advice: null,
+    checking: false,
+    auto_execute: true,
+    retry_allowed: true,
+    retry_action: "retry",
+    retry_reason: null,
+    ...over,
+  };
+}
+
+function deferredResponse(
+  items: DeferredItem[],
+  over: Partial<DeferredResponse> = {},
+): DeferredResponse {
+  return {
+    ok: true,
+    stats: stats({ waiting: items.filter((item) => item.status === "waiting").length }),
+    items,
+    total: items.length,
+    limit: 50,
+    offset: 0,
+    status: "waiting",
+    q: "",
+    sort: "next_at",
+    has_more: false,
+    ...over,
+  };
+}
+
+const LIVE_ITEMS = [
+  live({}),
+  live({
+    infohash: HASH_B,
+    name: "Beta 下载",
+    code: "BETA-002",
+    state: "pausedUP",
+    progress: 1,
+  }),
+  live({
+    infohash: HASH_C,
+    name: "Gamma 下载",
+    code: "GAMMA-003",
+    state: "error",
+    progress: 0.2,
+  }),
+  live({
+    infohash: HASH_D,
+    name: "Delta 等待",
+    code: "DELTA-004",
+    state: "stalledDL",
+    progress: 0.05,
+  }),
+  live({
+    infohash: "e".repeat(40),
+    name: "Echo 做种",
+    code: "ECHO-005",
+    state: "uploading",
+    progress: 1,
+  }),
+];
+
+function renderPage() {
+  return render(
+    <ToastHost>
+      <DownloadsPage active blur={false} />
+    </ToastHost>,
+  );
+}
+
+describe("DownloadsPage workbench", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    window.confirm = vi.fn(() => true);
+    downloads.mockResolvedValue({ ok: true, items: LIVE_ITEMS });
+    deferred.mockResolvedValue(deferredResponse([]));
+    bulkDownload.mockResolvedValue({ ok: true, action: "stop", total: 0, succeeded: [], failed: [] });
+    retryDeferred.mockResolvedValue({ ok: true, started: true, action: "retry" });
+    cancelDeferred.mockResolvedValue({ ok: true });
+    stop.mockResolvedValue({ ok: true });
+    start.mockResolvedValue({ ok: true });
+    remove.mockResolvedValue({ ok: true });
+    setLimit.mockResolvedValue({ ok: true });
+    filterTask.mockResolvedValue({ result: "ok" });
+    filterAll.mockResolvedValue({ ok: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("shows live tasks, search/filter/sort and keeps completed-paused out of errors", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByText("Alpha 下载")).toBeInTheDocument();
+    expect(screen.getByText("qBittorrent：正常")).toBeInTheDocument();
+    expect(screen.getByText(/任务数据更新于：\d{4}-/)).toBeInTheDocument();
+    expect(screen.getByText(/候补数据更新于：\d{4}-/)).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /候补队列/ })).toBeInTheDocument();
+
+    const search = screen.getByLabelText("搜索下载任务");
+    await user.type(search, "BETA");
+    expect(await screen.findByText("Beta 下载")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha 下载")).toBeNull();
+    expect(screen.getByText(/当前搜索\/筛选 1 个 \/ 共 5 个任务/)).toBeInTheDocument();
+
+    await user.clear(search);
+    await user.click(screen.getByRole("button", { name: /^已完成/ }));
+    expect(screen.getByText("Beta 下载")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha 下载")).toBeNull();
+    const row = screen.getByText("Beta 下载").closest(".download");
+    expect(row).not.toBeNull();
+    expect(row?.className).toContain("is-paused");
+    expect(row?.className).not.toContain("is-error");
+    expect(within(row as HTMLElement).getByText("已暂停")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^错误/ }));
+    expect(screen.getByText("Gamma 下载")).toBeInTheDocument();
+    expect(screen.queryByText("Beta 下载")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: /^做种/ }));
+    expect(screen.getByText("Echo 做种")).toBeInTheDocument();
+    expect(screen.queryByText("Beta 下载")).toBeNull();
+  });
+
+  it("bulk actions are scoped to the current search/filter and report partial failure", async () => {
+    const user = userEvent.setup();
+    bulkDownload.mockResolvedValue({
+      ok: false,
+      action: "stop",
+      total: 1,
+      succeeded: [],
+      failed: [{ infohash: HASH_A, error: "qB 拒绝" }],
+    });
+    renderPage();
+    await screen.findByText("Alpha 下载");
+
+    await user.type(screen.getByLabelText("搜索下载任务"), "Alpha");
+    const pauseButton = await screen.findByRole("button", { name: "暂停筛选内 (1)" });
+    await user.click(pauseButton);
+
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("当前搜索和筛选结果中的 1 个任务"));
+    expect(bulkDownload).toHaveBeenCalledWith("stop", [HASH_A]);
+    expect(stop).not.toHaveBeenCalled();
+    expect(await screen.findByText(/已暂停 0 个，失败 1 个：qB 拒绝/)).toBeInTheDocument();
+  });
+
+  it("shows deferred waiting/sent/cancelled history and sends the right retry action", async () => {
+    const user = userEvent.setup();
+    const sent = deferredItem({
+      infohash: "e".repeat(40),
+      title: "Echo 已送入",
+      status: "sent",
+      status_label: "已送入 qB",
+      status_hint: "已确认存在于 qB，不等于下载完成",
+      attempts: 2,
+      retry_allowed: false,
+      retry_action: null,
+      retry_reason: "已送入 qB，不能重试",
+      terminal_at: NOW - 60,
+    });
+    const cancelled = deferredItem({
+      infohash: "f".repeat(40),
+      title: "Foxtrot 已取消",
+      status: "cancelled",
+      status_label: "已取消",
+      status_hint: "已取消，后续不会自动发送；可明确重新登记",
+      retry_action: "requeue",
+      terminal_at: NOW - 30,
+    });
+    deferred.mockImplementation((params: { status?: string }) => {
+      if (params?.status === "sent") {
+        return Promise.resolve(deferredResponse([sent], {
+          stats: stats({ waiting: 1, sent: 1 }),
+          status: "sent",
+        }));
+      }
+      if (params?.status === "cancelled") {
+        return Promise.resolve(deferredResponse([cancelled], {
+          stats: stats({ waiting: 1, cancelled: 1 }),
+          status: "cancelled",
+        }));
+      }
+      return Promise.resolve(deferredResponse([deferredItem()], {
+        stats: stats({ waiting: 1 }),
+        status: "waiting",
+      }));
+    });
+
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /候补队列/ }));
+
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+    expect(screen.getByText(/2 做种/)).toBeInTheDocument();
+    expect(screen.getByText(/10 分 0 秒/)).toBeInTheDocument();
+    expect(screen.getByText(/已复检 1 次/)).toBeInTheDocument();
+    expect(deferred).toHaveBeenCalledWith({
+      status: "waiting",
+      limit: 50,
+      offset: 0,
+      q: "",
+      sort: "next_at",
+    });
+
+    await user.click(screen.getByRole("button", { name: "安排复检" }));
+    expect(retryDeferred).toHaveBeenCalledWith(HASH_D, "retry");
+    expect(await screen.findByText("已安排立即复检")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^已送入 qB/ }));
+    expect(await screen.findByText("Echo 已送入")).toBeInTheDocument();
+    expect(screen.getByText("已确认存在于 qB，不等于下载完成")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "安排复检" })).toBeNull();
+    expect(screen.getByText("已送入 qB，不能重试或取消；请在实时任务里管理下载。")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^已取消/ }));
+    expect(await screen.findByText("Foxtrot 已取消")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重新登记" }));
+    expect(retryDeferred).toHaveBeenCalledWith("f".repeat(40), "requeue");
+    expect(await screen.findByText("已重新登记，将立即复检")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^全部/ }));
+    await waitFor(() => expect(deferred).toHaveBeenLastCalledWith({
+      status: "",
+      limit: 50,
+      offset: 0,
+      q: "",
+      sort: "next_at",
+    }));
+  });
+
+  it("keeps last live data and disables qB actions when the live refresh fails", async () => {
+    const user = userEvent.setup();
+    downloads
+      .mockResolvedValueOnce({ ok: true, items: [live({})] })
+      .mockResolvedValue({ ok: false, error: "connection refused" });
+    deferred.mockResolvedValue(deferredResponse([deferredItem()], {
+      stats: stats({ waiting: 1 }),
+    }));
+    renderPage();
+
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByTitle("立即刷新下载任务"));
+    expect(await screen.findByText(/qBittorrent 连接异常：connection refused/)).toBeInTheDocument();
+    expect(screen.getByText("Alpha 下载")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "暂停筛选内 (1)" })).toBeDisabled();
+    const row = screen.getByText("Alpha 下载").closest(".download") as HTMLElement;
+    expect(within(row).getByRole("button", { name: "暂停" })).toBeDisabled();
+
+    await user.click(screen.getByRole("tab", { name: /候补队列/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+  });
+
+  it("preserves deferred data and timestamp when a deferred refresh fails", async () => {
+    const user = userEvent.setup();
+    deferred
+      .mockResolvedValueOnce(deferredResponse([deferredItem()], { stats: stats({ waiting: 1 }) }))
+      .mockRejectedValueOnce(new Error("网络中断"));
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /候补队列/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "刷新候补" }));
+    expect(await screen.findByText(/网络中断（下方保留上次成功获取的候补数据）/)).toBeInTheDocument();
+    expect(screen.getByText("Delta 候补")).toBeInTheDocument();
+    expect(screen.getByText("当前显示上次成功数据")).toBeInTheDocument();
+  });
+
+  it("keeps the newest deferred search response when an older request finishes later", async () => {
+    const resolvers = new Map<string, (value: DeferredResponse) => void>();
+    deferred.mockImplementation((params: { q?: string }) => {
+      if (!params.q) {
+        return Promise.resolve(deferredResponse([deferredItem()], { stats: stats({ waiting: 1 }) }));
+      }
+      return new Promise<DeferredResponse>((resolve) => {
+        resolvers.set(params.q ?? "", resolve);
+      });
+    });
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    fireEvent.click(screen.getByRole("tab", { name: /候补队列/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+
+    const search = screen.getByLabelText("搜索候补记录");
+    fireEvent.change(search, { target: { value: "old" } });
+    await waitFor(() => expect(resolvers.has("old")).toBe(true), { timeout: 1500 });
+    fireEvent.change(search, { target: { value: "new" } });
+    await waitFor(() => expect(resolvers.has("new")).toBe(true), { timeout: 1500 });
+
+    await act(async () => {
+      resolvers.get("new")?.(deferredResponse([
+        deferredItem({ infohash: "1".repeat(40), title: "新搜索结果" }),
+      ], { q: "new", status: "waiting", stats: stats({ waiting: 1 }) }));
+    });
+    expect(await screen.findByText("新搜索结果")).toBeInTheDocument();
+
+    await act(async () => {
+      resolvers.get("old")?.(deferredResponse([
+        deferredItem({ infohash: "2".repeat(40), title: "旧搜索结果" }),
+      ], { q: "old", status: "waiting", stats: stats({ waiting: 1 }) }));
+    });
+    expect(screen.getByText("新搜索结果")).toBeInTheDocument();
+    expect(screen.queryByText("旧搜索结果")).toBeNull();
+  });
+
+  it("explains disabled auto-send and disabled retry reasons", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([
+      deferredItem({
+        retry_allowed: false,
+        retry_reason: "自动补发已关闭，当前不会自动复检",
+        auto_execute: false,
+      }),
+    ], {
+      stats: stats({ enabled: false, worker_alive: false, waiting: 1 }),
+    }));
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /候补队列/ }));
+    expect(await screen.findByText(/自动补发已关闭：候补只记录，不会自动复检或发送/)).toBeInTheDocument();
+    expect(screen.getByText("自动补发已关闭，当前不会自动复检")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "安排复检" })).toBeDisabled();
+  });
+});

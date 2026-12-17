@@ -260,6 +260,31 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sources ADD COLUMN last_ok INTEGER")
     if "last_new" not in scols:
         conn.execute("ALTER TABLE sources ADD COLUMN last_new INTEGER")
+
+    # 死种候补工作台：最近复检时间、做种数是否已知、发送认领与手动复检优先级。
+    # 老库补列后再建索引，避免 executescript(SCHEMA) 先引用还不存在的列。
+    dfcols = {row["name"] for row in conn.execute("PRAGMA table_info(deferred_downloads)")}
+    if "last_check_at" not in dfcols:
+        conn.execute("ALTER TABLE deferred_downloads ADD COLUMN last_check_at INTEGER")
+    if "seeders_known" not in dfcols:
+        conn.execute(
+            "ALTER TABLE deferred_downloads ADD COLUMN seeders_known INTEGER NOT NULL DEFAULT 0"
+        )
+    if "claim_at" not in dfcols:
+        conn.execute(
+            "ALTER TABLE deferred_downloads ADD COLUMN claim_at INTEGER NOT NULL DEFAULT 0"
+        )
+    if "claim_owner" not in dfcols:
+        conn.execute("ALTER TABLE deferred_downloads ADD COLUMN claim_owner TEXT")
+    if "priority" not in dfcols:
+        conn.execute(
+            "ALTER TABLE deferred_downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_deferred_pick
+           ON deferred_downloads(status, priority DESC, next_at, first_at, infohash)"""
+    )
+
     # 老库回填：从 RSS 地址里把 c= / f= 解析出来，界面上就能显示「哪个分类、哪档过滤」
     from .categories import parse_rss_url
 

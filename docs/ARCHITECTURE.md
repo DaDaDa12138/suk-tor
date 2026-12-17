@@ -39,7 +39,7 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 
 - `App.tsx`：顶栏、四个 tab（种子库 / 下载 / 规则 / 设置）、`ErrorBoundary`。
 - `FeedPage.tsx`：只负责编排；筛选在 `hooks/useFeedFilters.ts`，分页/静默合并在 `hooks/useFeedPagination.ts`，工具栏在 `FeedToolbar.tsx`。
-- `DetailModal.tsx`、`TorrentCard.tsx`、`DownloadsPage.tsx`、`RulesPage.tsx`、`SettingsPage.tsx`。
+- `DetailModal.tsx`、`TorrentCard.tsx`、`DownloadsPage.tsx`、`DeferredWorkbench.tsx`、`RulesPage.tsx`、`SettingsPage.tsx`。
 - 状态三层：URL（可分享）→ localStorage（`suk.feed.filters.v3`）→ 组件状态；`readFeedState` 以 URL 优先。
 
 ### 数据流的关键点
@@ -53,6 +53,7 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 7. **手动选版本可实测。** `GET /api/codes/{code_key}/live` 按需 scrape 同番号 1–20 GiB 候选，返回实时 seeders/leechers/completed；前端版本弹窗点「检测活跃度」后按实测做种排序并标推荐，缓存 5 分钟。
 8. **qB 写入边界。** 自动停止已移除；保留两类自动写入：`videofilter` 自动 skip 非视频/广告文件，`deferred` 在候补种子重新出现足够做种后自动补发。规则路径仍然只匹配记录、不自动加种，启动时也不推送 qB 偏好。前端下载页只读轮询 qB 状态并显示进度。
 9. **采集源健康读快照，重试走同一把锁。** `sources` 增加 `last_ok` / `last_new`（旧库 NULL 表示尚无记录，不伪造成功）；`GET /api/sources/health` 一次聚合所有源，不返回 URL/params，错误经 `redact.sanitize_error` 去掉 URL、凭据、Header 与堆栈。`POST /api/sources/{id}/retry` 只启动后台单源任务，和 `feed.loop` 共用 `_refresh_lock`，受全局退避、JavDB 刷新间隔、限流冷却与手动冷却约束；重复提交返回 busy，不并发抓取。
+10. **候补队列是带认领的持久状态机。** `deferred_downloads` 增加 `last_check_at` / `seeders_known` / `claim_at` / `claim_owner` / `priority`，`GET /api/deferred` 用绑定参数分页（默认 50，最大 200）、按 infohash 唯一 tie-breaker 稳定排序，搜索转义 LIKE 通配符，`status=""` 表示全部历史；响应同时给匹配总数与全局 stats。发送、取消、重新登记共用 `deferred.mutation_lock`，每条任务通过 `claim_at` CAS 认领；qB 超时后先按 infohash 回查，已存在才标 `sent`，未确认则保留 `waiting` 并延后复检，不会盲目重发。`sent` 表示已确认存在于 qB，不等于下载完成，不能复活；`cancelled` / `expired` 必须显式 `action=requeue` 才重置 `attempts` / `first_at`。所有错误经 `redact.sanitize_error` 脱敏；终态备注不附带失败建议。
 
 ## 2. 运行循环
 
@@ -67,7 +68,7 @@ qBittorrent（下载、过滤、进度）+ mihomo（HTTP 代理池）+ 通知通
 | backup | 30 分钟检查，按小时数执行 | sqlite backup API + tar，保留份数/字节上限 |
 | video-filter | 30 秒 | 自动 skip 非视频/小体积广告文件；404 视为任务已被 qB 删除 |
 | translate | 30 秒 | 429 暂停/冷却，单条失败标 failed |
-| deferred | 60 秒 | 复检死种候补，做种数达到阈值后自动补发；2 倍退避，最长 6 小时 |
+| deferred | 60 秒 | 复检死种候补，做种数达到阈值后自动补发；每轮最多发送 2 条，认领 + 互斥串行，失败 2 倍退避最长 6 小时；超时先回查 qB |
 
 ## 3. 本次审查发现并修复的问题
 

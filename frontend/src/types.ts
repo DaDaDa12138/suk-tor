@@ -224,6 +224,9 @@ export type DownloadItem = {
   tracked?: boolean;
   infohash: string;
   name?: string;
+  code?: string | null;
+  code_key?: string | null;
+  added_on?: number;
   state?: string;
   progress?: number;
   size?: number;
@@ -244,6 +247,8 @@ export type DownloadsResponse = {
   items: DownloadItem[];
 };
 
+export type DeferredStatus = "waiting" | "sent" | "cancelled" | "expired";
+
 export type DeferredItem = {
   infohash: string;
   code?: string | null;
@@ -253,17 +258,31 @@ export type DeferredItem = {
   seeders?: number;
   leechers?: number;
   completed?: number;
+  seeders_known?: boolean;
   status: string;
+  status_label?: string;
+  status_hint?: string;
   attempts?: number;
   first_at?: number;
   last_at?: number;
   next_at?: number;
+  next_in?: number;
+  sent_at?: number | null;
+  terminal_at?: number | null;
+  last_check_at?: number | null;
   error?: string | null;
+  last_advice?: string | null;
+  checking?: boolean;
+  auto_execute?: boolean;
+  retry_allowed?: boolean;
+  retry_action?: "retry" | "requeue" | null;
+  retry_reason?: string | null;
 };
 
 export type DeferredStats = {
   enabled: boolean;
   mode?: "manual";
+  worker_alive?: boolean;
   waiting: number;
   sent: number;
   cancelled: number;
@@ -272,6 +291,7 @@ export type DeferredStats = {
   interval: number;
   days: number;
   last_run?: number;
+  last_tick_at?: number;
   last_sent?: string[];
   error?: string | null;
 };
@@ -280,6 +300,21 @@ export type DeferredResponse = {
   ok: boolean;
   stats: DeferredStats;
   items: DeferredItem[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  status?: string;
+  q?: string;
+  sort?: string;
+  has_more?: boolean;
+};
+
+export type BulkDownloadResponse = {
+  ok: boolean;
+  action: string;
+  total: number;
+  succeeded: string[];
+  failed: { infohash: string; error: string }[];
 };
 
 export type Health = {

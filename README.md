@@ -11,7 +11,8 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 - **一键下载**：服务端代理 qBittorrent Web API，支持分类、保存路径、标签、限速、只下视频；台账记录已下载番号，qB 清任务后仍保留状态。
 - **封面**：竖版优先选图、广告图跨番号去重、WebP 压缩、加载失败占位、横图铺满。
 - **自动下载规则**：关键词 / 番号 / 标签 / 片商 / 评分 / 体积 / 做种条件，命中后通知并记录；规则不自动加种，下载由用户点击触发。
-- **版本选择与死种候补**：JavDB 同番号多版本按 1–20 GiB 过滤并实时探测做种，优先发送当前最成熟的活种；手动下载遇死种会登记「待补种」，后台定期复检、活跃后自动补发，也可在下载页立即「重试发送」或取消。
+- **版本选择与死种候补**：JavDB 同番号多版本按 1–20 GiB 过滤并实时探测做种，优先发送当前最成熟的活种；手动下载遇死种会登记「待补种」，后台定期复检、活跃后自动补发，也可在下载页立即「安排复检」或取消。
+- **下载工作台**：下载页固定区分「实时任务」与「候补队列」；实时任务支持按名称/番号/infohash 搜索、按 qB 真实状态筛选与排序，批量暂停/继续只作用于当前筛选结果。候补队列可查看等待、已送入 qB、已取消、已过期历史，支持分页、搜索、排序、逐条状态与时间、做种数未知/0 区分、安全复检与重新登记；实时任务与候补队列独立加载、独立报错并保留上次成功数据与时间，页面不可见时停止轮询。
 - **自动过滤**：只下视频、过滤小体积广告视频，支持在下载页一键重新排队过滤全部任务。
 - **源站上架时间**：卡片与详情显示源站发布或首次收录时间，默认按源站上架排序。
 - **通知**：Webhook、Telegram、Bark。
@@ -77,16 +78,16 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-17a**（新增采集源状态面板与安全单源重试；修复采集循环成功后未清零连续失败计数的问题）。
+当前正式版本：**v2026-12-17b**（下载页升级为实时任务 / 候补队列工作台，补齐分页搜索、真实状态、安全复检与重新登记、串行发送与取消边界；修复候补空状态筛选与终态提示语义）。
 
 ```bash
-TAG=2026-12-17a PUSH=1 scripts/release.sh 2026-12-17a   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-17a     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-17b PUSH=1 scripts/release.sh 2026-12-17b   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-17b     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-17a               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-17b               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17a` / `v2026-12-17a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17b` / `v2026-12-17b`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 
@@ -104,5 +105,6 @@ data/                 运行数据（不入库）
 - [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-17b 发布说明](docs/RELEASE-NOTES-v2026-12-17b.md)：下载任务 / 候补工作台、状态语义、并发边界与迁移说明。
 - [v2026-12-17a 发布说明](docs/RELEASE-NOTES-v2026-12-17a.md)：采集源状态面板、安全单源重试与迁移说明。
 - API 文档：启动后访问 `/api/docs`。

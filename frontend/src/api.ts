@@ -3,6 +3,8 @@ import type {
   SourcePresets,
   DownloadItem,
   DownloadsResponse,
+  BulkDownloadResponse,
+  DeferredItem,
   DeferredResponse,
   CodeVersions,
   CodeLive,
@@ -354,11 +356,30 @@ export const api = {
       method: "POST",
     });
   },
-  deferred() {
-    return req<DeferredResponse>("/api/deferred");
+  deferred(params: {
+    status?: string;
+    limit?: number;
+    offset?: number;
+    q?: string;
+    sort?: string;
+  } = {}) {
+    const query = new URLSearchParams();
+    if (params.status !== undefined) query.set("status", params.status);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    if (params.offset) query.set("offset", String(params.offset));
+    if (params.q) query.set("q", params.q);
+    if (params.sort) query.set("sort", params.sort);
+    const suffix = query.toString();
+    return req<DeferredResponse>(`/api/deferred${suffix ? `?${suffix}` : ""}`);
   },
   cancelDeferred(infohash: string) {
-    return req<{ ok: boolean }>(`/api/deferred/${infohash}`, { method: "DELETE" });
+    return req<{ ok: boolean; already?: boolean }>(`/api/deferred/${infohash}`, { method: "DELETE" });
+  },
+  retryDeferred(infohash: string, action: "retry" | "requeue" = "retry") {
+    return req<{ ok: boolean; started?: boolean; action?: string; item?: DeferredItem }>(
+      `/api/deferred/${infohash}/retry`,
+      { method: "POST", body: JSON.stringify({ action }) },
+    );
   },
   download(infohash: string) {
     return req<{
@@ -375,6 +396,12 @@ export const api = {
   },
   downloads() {
     return req<DownloadsResponse>("/api/downloads");
+  },
+  bulkDownload(action: "stop" | "start", hashes: string[]) {
+    return req<BulkDownloadResponse>("/api/downloads/bulk", {
+      method: "POST",
+      body: JSON.stringify({ action, hashes }),
+    });
   },
   stop(infohash: string) {
     return req<{ ok: boolean }>(`/api/downloads/${infohash}/stop`, { method: "POST" });
