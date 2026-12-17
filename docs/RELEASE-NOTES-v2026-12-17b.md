@@ -39,8 +39,8 @@
 
 - 后端：`../.venv/bin/python -m pytest -q` → 455 passed。
 - 前端：`npx vitest run` → 64 passed；`npx tsc --noEmit` 通过；`pnpm run build` 通过。
-- CI：待发布后更新。
-- 发布：待发布后更新。
-- 镜像：`nick404/suk:2026-12-17b` 与 `nick404/suk:latest`。
-- Digest：待发布后更新。
-- 生产：待部署后更新。
+- CI：[49943915196](https://github.com/DaDaDa12138/suk-tor/actions/runs/49943915196) — 成功（backend pytest、frontend test/tsc/build）。
+- 发布：[Release image 49944157433](https://github.com/DaDaDa12138/suk-tor/actions/runs/49944157433) — 成功；发布页 [v2026-12-17b](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17b)。
+- 镜像：`nick404/suk:2026-12-17b` 与 `nick404/suk:latest`；运行镜像 ID `sha256:5290d197833f2022da3a7a862faa383efaf191b4db5523e9b3229c33545f7323`。
+- Digest：`sha256:1059482f0b78143a123575a7e466d77a64a96f48c05b573188d901e7f2ac5cb1`（RepoDigest `nick404/suk@sha256:1059482f0b78143a123575a7e466d77a64a96f48c05b573188d901e7f2ac5cb1`）。
+- 生产：已升级到 `2026-12-17b`（`.suk-previous=2026-12-17a`），容器健康检查通过；`/api/health` 返回 `ok=true`、`workers=true`，现有 33844 条种子数据保留；候补统计 waiting=89、sent=61、cancelled=0、expired=10、due=0，`worker_alive=true`。新增列与 `idx_deferred_pick` 已自动迁移生效；未登录访问 `/api/deferred` 与 `/api/sources/health` 返回 401。
