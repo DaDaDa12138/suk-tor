@@ -386,10 +386,21 @@ export const api = {
   cancelDeferred(infohash: string) {
     return req<{ ok: boolean; already?: boolean }>(`/api/deferred/${infohash}`, { method: "DELETE" });
   },
-  retryDeferred(infohash: string, action: "retry" | "requeue" = "retry") {
+  retryDeferred(
+    infohash: string,
+    action: "retry" | "requeue" = "retry",
+    opts: { source_id?: number; evidence_rev?: string } = {},
+  ) {
     return req<{ ok: boolean; started?: boolean; action?: string; item?: DeferredItem }>(
       `/api/deferred/${infohash}/retry`,
-      { method: "POST", body: JSON.stringify({ action }) },
+      {
+        method: "POST",
+        body: JSON.stringify({
+          action,
+          source_id: opts.source_id,
+          evidence_rev: opts.evidence_rev,
+        }),
+      },
     );
   },
   waitDeferred(infohash: string, opts: { source_id?: number; evidence_rev?: string } = {}) {

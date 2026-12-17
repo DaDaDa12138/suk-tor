@@ -24,7 +24,7 @@ const clockFmt = new Intl.DateTimeFormat("zh-CN", {
 
 export function bytes(value: number | undefined | null): string {
   if (!value || value <= 0) return "—";
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let size = value;
   let unit = 0;
   while (size >= 1024 && unit < units.length - 1) {
@@ -71,7 +71,8 @@ export function dateOnly(timestamp: number): string {
 }
 
 /** 完整时间：2026-11-07 19:24:07（上海） */
-export function dateTime(timestamp: number): string {
+export function dateTime(timestamp: number | null | undefined): string {
+  if (!timestamp) return "—";
   return dateTimeFmt.format(new Date(timestamp * 1000)).replace(/\//g, "-");
 }
 

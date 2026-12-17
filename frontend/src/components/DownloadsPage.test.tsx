@@ -8,6 +8,7 @@ const downloads = vi.fn();
 const deferred = vi.fn();
 const bulkDownload = vi.fn();
 const retryDeferred = vi.fn();
+const torrent = vi.fn();
 const cancelDeferred = vi.fn();
 const stop = vi.fn();
 const start = vi.fn();
@@ -23,6 +24,7 @@ vi.mock("../api", () => ({
     deferred: (...args: unknown[]) => deferred(...args),
     bulkDownload: (...args: unknown[]) => bulkDownload(...args),
     retryDeferred: (...args: unknown[]) => retryDeferred(...args),
+    torrent: (...args: unknown[]) => torrent(...args),
     cancelDeferred: (...args: unknown[]) => cancelDeferred(...args),
     stop: (...args: unknown[]) => stop(...args),
     start: (...args: unknown[]) => start(...args),
@@ -197,7 +199,7 @@ describe("DownloadsPage workbench", () => {
     expect(screen.getByText("qBittorrent：正常")).toBeInTheDocument();
     expect(screen.getByText(/任务数据更新于：\d{4}-/)).toBeInTheDocument();
     expect(screen.getByText(/候补数据更新于：\d{4}-/)).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /种子候补/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Suk 待发送/ })).toBeInTheDocument();
 
     const search = screen.getByLabelText("搜索下载任务");
     await user.type(search, "BETA");
@@ -227,7 +229,7 @@ describe("DownloadsPage workbench", () => {
   it("removes qB write controls and shows a readonly hint", async () => {
     renderPage();
     await screen.findByText("Alpha 下载");
-    expect(screen.getByRole("tab", { name: /qB 实时状态（只读）/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /qB 实时任务（只读）/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /暂停筛选内|继续筛选内|重新套用过滤/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^(暂停|继续|移除|删除文件)$/ })).toBeNull();
     expect(screen.queryByLabelText(/限速/)).toBeNull();
@@ -278,7 +280,7 @@ describe("DownloadsPage workbench", () => {
 
     renderPage();
     await screen.findByText("Alpha 下载");
-    await user.click(screen.getByRole("tab", { name: /种子候补/ }));
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
 
     expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
     expect(screen.getByText(/2 做种/)).toBeInTheDocument();
@@ -304,9 +306,29 @@ describe("DownloadsPage workbench", () => {
 
     await user.click(screen.getByRole("button", { name: /^已取消/ }));
     expect(await screen.findByText("Foxtrot 已取消")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "重新登记" }));
-    expect(retryDeferred).toHaveBeenCalledWith("f".repeat(40), "requeue");
-    expect(await screen.findByText("已重新登记，将立即复检")).toBeInTheDocument();
+    torrent.mockResolvedValue({
+      infohash: "f".repeat(40),
+      source_options: [
+        {
+          source_id: 1,
+          name: "Source A",
+          kind: "nyaa",
+          enabled: true,
+          via: "relation",
+          evidence_source: "source",
+          evidence_rev: "rev-f",
+          size_bytes: 5 * 1024 ** 3,
+        },
+      ],
+    });
+    await user.click(screen.getByRole("button", { name: "重新选择来源" }));
+    expect(await screen.findByRole("dialog", { name: "重新登记来源版本" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "确认重新登记" }));
+    expect(retryDeferred).toHaveBeenCalledWith("f".repeat(40), "requeue", {
+      source_id: 1,
+      evidence_rev: "rev-f",
+    });
+    expect(await screen.findByText("已按来源「Source A」重新登记，将立即复检")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /^全部/ }));
     await waitFor(() => expect(deferred).toHaveBeenLastCalledWith({
@@ -336,7 +358,7 @@ describe("DownloadsPage workbench", () => {
     const row = screen.getByText("Alpha 下载").closest(".download") as HTMLElement;
     expect(within(row).getByText(/本页仅展示只读状态/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: /种子候补/ }));
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
     expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
   });
 
@@ -347,7 +369,7 @@ describe("DownloadsPage workbench", () => {
       .mockRejectedValueOnce(new Error("网络中断"));
     renderPage();
     await screen.findByText("Alpha 下载");
-    await user.click(screen.getByRole("tab", { name: /种子候补/ }));
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
     expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "刷新候补" }));
@@ -368,7 +390,7 @@ describe("DownloadsPage workbench", () => {
     });
     renderPage();
     await screen.findByText("Alpha 下载");
-    fireEvent.click(screen.getByRole("tab", { name: /种子候补/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
     expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
 
     const search = screen.getByLabelText("搜索候补记录");
@@ -406,7 +428,7 @@ describe("DownloadsPage workbench", () => {
     }));
     renderPage();
     await screen.findByText("Alpha 下载");
-    await user.click(screen.getByRole("tab", { name: /种子候补/ }));
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
     expect(await screen.findByText(/自动补发已关闭：候补只记录，不会自动复检或发送/)).toBeInTheDocument();
     expect(screen.getByText("自动补发已关闭，当前不会自动复检")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "安排复检" })).toBeDisabled();

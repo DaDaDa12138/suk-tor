@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { feedQueryFrom, feedStateToInputs } from "./feedQuery";
+import { feedQueryFrom, feedQuerySignature, feedStateToInputs } from "./feedQuery";
 import { FEED_DEFAULTS, type FeedState } from "./urlState";
 
 const base: FeedState = { ...FEED_DEFAULTS };
@@ -46,5 +46,27 @@ describe("feedStateToInputs", () => {
   it("catFilter 空值时给 0，避免受控组件变成 uncontrolled", () => {
     expect(feedStateToInputs({ ...base, flt: "" }).catFilter).toBe("0");
     expect(feedStateToInputs({ ...base, flt: "7" }).catFilter).toBe("7");
+  });
+});
+describe("feedQuerySignature", () => {
+  it("包含影响结果的筛选与 limit，忽略分页/游标", () => {
+    const a = feedQuerySignature({ ...base, q: "SSIS", minRating: 4, pref: "preferred" }, { limit: 48 });
+    const b = feedQuerySignature({ ...base, q: "SSIS", minRating: 4, pref: "preferred" }, { limit: 48 });
+    expect(a).toBe(b);
+    const otherLimit = feedQuerySignature({ ...base, q: "SSIS", minRating: 4, pref: "preferred" }, { limit: 24 });
+    expect(otherLimit).not.toBe(a);
+    const otherRating = feedQuerySignature({ ...base, q: "SSIS", minRating: 3, pref: "preferred" }, { limit: 48 });
+    expect(otherRating).not.toBe(a);
+    const otherPref = feedQuerySignature({ ...base, q: "SSIS", minRating: 4, pref: "all" }, { limit: 48 });
+    expect(otherPref).not.toBe(a);
+    const unrated = feedQuerySignature({ ...base, q: "SSIS", minRating: -1, pref: "preferred" }, { limit: 48 });
+    expect(unrated).not.toBe(a);
+    expect(feedQueryFrom({ ...base, minRating: -1 }, { page: 1, limit: 48 }).unrated).toBe(true);
+  });
+
+  it("异步分类模式变化会改变签名", () => {
+    const asSource = feedQuerySignature({ ...base, cat: "2_2" }, { limit: 48, scopeIsCat: false });
+    const asCat = feedQuerySignature({ ...base, cat: "2_2" }, { limit: 48, scopeIsCat: true });
+    expect(asSource).not.toBe(asCat);
   });
 });

@@ -40,8 +40,8 @@ export function downloadBadge(item: {
   if (item.download_status === "stalled") {
     return {
       badge: "⚠ 已停滞",
-      button: "重新下载",
-      hint: "长时间无进度、无 peer，已停止让位；点一下可以重新发送",
+      button: "再次发送",
+      hint: "qBittorrent 报告该任务长时间无进度（只读状态，不会自动暂停或删除）；点一下可把此版本再次发送",
     };
   }
   if (!item.downloaded) {
@@ -91,7 +91,7 @@ export function TorrentCard({
   blur: boolean;
   busy: boolean;
   onOpen: (item: Torrent) => void;
-  onDownload: (item: Torrent) => void;
+  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => void;
   onCode?: (item: Torrent) => void;
   flash?: boolean;
   lang?: "zh" | "src";
@@ -114,9 +114,10 @@ export function TorrentCard({
   const pendingZh = lang !== "src" && !item.title_zh && item.title_zh_status === "pending";
   const dl = downloadBadge(item);
   const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
-  const firstSeen = item.first_seen || item.global_first_seen_at || 0;
+  // 首次发现只用当前视图的时间：来源视图用该来源的 first_at，绝不回退到全局值。
+  const firstSeen = item.first_seen || 0;
   const workRelease = item.site_release_at || item.release_date || 0;
-  const groupTime = item.group_time_at || 0;
+  const groupTime = item.group_time_at && item.group_time_at > 0 ? item.group_time_at : 0;
   const groupKind = item.group_time_kind || "";
   const groupPrecision = item.group_time_precision || "unknown";
   const shownTime = groupTime || trustedTime || firstSeen;
@@ -142,8 +143,8 @@ export function TorrentCard({
     workRelease ? "作品发售：" + dateOnly(workRelease) : "",
   ].filter(Boolean).join(" · ");
   const recOtherHash = Boolean(rec && rec.infohash !== item.infohash);
-  const displayTitle = recOtherHash && item.work_title
-    ? item.work_title
+  const displayTitle = recOtherHash
+    ? (rec?.work_title || item.work_title || rec?.title || item.title)
     : showZh ? (item.title_zh || item.title) : item.title;
   const displaySize = allVersions ? item.size_bytes : rec?.size_bytes || item.size_bytes;
   const displaySeeders = !allVersions && rec && typeof rec.seeders === "number" ? rec.seeders : item.seeders;
@@ -166,9 +167,9 @@ export function TorrentCard({
   const recText = allVersions
     ? ""
     : rec
-      ? "推荐 " + rec.quality_label + " · " + bytes(rec.size_bytes) + (versionCount > 1 ? " · " + versionCount + " 个版本" : "")
+      ? bytes(rec.size_bytes) + (versionCount > 1 ? " · " + versionCount + " 个版本" : "")
       : item.code_key
-        ? "当前筛选下暂无推荐版本"
+        ? "当前筛选下暂无库内优选版本"
         : "";
   // 横版图（DVD 封底、截图站整页图）塞进 2:3 的卡片会被 object-fit: cover
   // 裁掉大半，只剩中间一条；这类图改成完整显示。
@@ -304,6 +305,11 @@ export function TorrentCard({
       </div>
 
       <div className="card-body">
+        <div className="card-code-row">
+          <span className="chip card-code">{item.code || "无番号"}</span>
+          {versionCount > 1 ? <span className="chip">{versionCount} 个版本</span> : null}
+          {item.code_key ? null : <span className="muted small">不可发送</span>}
+        </div>
         <h3 title={displayTitle} onClick={() => onOpen(item)}>
           {displayTitle}
         </h3>
@@ -329,19 +335,25 @@ export function TorrentCard({
             <span className="card-time-kind proxy">时间未知</span>
             <span className="card-meta-release">作品发售 {dateOnly(workRelease)}</span>
           </div>
-        ) : null}
+        ) : (
+          <div className="card-meta card-time-row" title={timeTitle}>
+            <span className="card-time-kind proxy">时间未知</span>
+          </div>
+        )}
 
         {recText ? (
-          <div className={"card-reco" + (rec ? "" : " empty")} title="推荐版本只依据已存储的自身清晰度标签与体积；是否可发送要在版本面板实时确认做种">
-            <span className="card-reco-label">推荐版本</span>
+          <div className={"card-reco" + (rec ? "" : " empty")} title="库内优选只依据已存储的自身清晰度标签与 1–10 GiB 体积，不代表实时做种可发送；是否可发送要在版本面板实时确认">
+            <span className="card-reco-label">库内优选</span>
             <span>{recText}</span>
           </div>
         ) : null}
 
         <div className="card-stats">
-          <span className="chip chip-size" title={rec ? "推荐版本大小" : "视频大小"}>
-            {bytes(displaySize)}
-          </span>
+          {rec ? null : (
+            <span className="chip chip-size" title="本条种子的视频大小">
+              {bytes(displaySize)}
+            </span>
+          )}
           <span
             className={`chip chip-seed${displaySeeders === 0 ? " dead" : ""}`}
             title={seedTitle}

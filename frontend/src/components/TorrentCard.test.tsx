@@ -86,7 +86,11 @@ describe("TorrentCard 时间与推荐", () => {
         version_count: 3,
       }),
     );
-    expect(screen.getByText(/推荐 1080p · 6\.0 GB · 3 个版本/)).toBeTruthy();
+    const reco = document.querySelector(".card-reco");
+    expect(reco?.textContent).toContain("库内优选");
+    expect(reco?.textContent).toContain("6.0 GiB · 3 个版本");
+    // 推荐体积只出现一次，避免推荐行与 chip 重复；质量只在封面角标出现。
+    expect(document.querySelectorAll(".chip-size").length).toBe(0);
   });
 
   it("有番号的卡片主按钮进入版本选择，不直接发送代表行 infohash", () => {
@@ -149,7 +153,7 @@ describe("TorrentCard 时间与推荐", () => {
       />,
     );
     expect(screen.queryByText(/推荐 4K/)).toBeNull();
-    expect(screen.getByText("5.0 GB")).toBeTruthy();
+    expect(screen.getByText("5.0 GiB")).toBeTruthy();
     expect(screen.getByRole("button", { name: "查看该番号全部版本" })).toBeTruthy();
   });
 

@@ -24,7 +24,7 @@ const SORT_LABELS: Record<string, string> = {
 };
 
 function gb(value: number): string {
-  return `${Math.round(value / 1024 ** 3)} GB`;
+  return `${Math.round(value / 1024 ** 3)} GiB`;
 }
 
 export function activeFilters(

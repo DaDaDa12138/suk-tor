@@ -662,6 +662,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["evidence_source"] = "missing"
             row["evidence_rev"] = ""
             row["source_kind"] = kind or None
+            row["source_first_seen"] = None
             row["title"] = ""
             row["work_title"] = ""
             row["version_tags"] = ""
@@ -697,8 +698,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["time_kind"] = item.get("time_kind") or "unknown"
             row["time_precision"] = item.get("time_precision") or "unknown"
             row["time_source"] = item.get("time_source") or "unknown"
-        if item.get("first_at"):
-            row["source_first_seen"] = int(item["first_at"])
+        row["source_first_seen"] = int(item["first_at"]) if item.get("first_at") else None
         row["evidence_rev"] = evidence_rev(row, int(source_id))
     return rows
 

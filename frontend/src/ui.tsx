@@ -34,7 +34,7 @@ export function ToastHost({ children }: { children: ReactNode }) {
   return (
     <ToastCtx.Provider value={push}>
       {children}
-      <div className="toasts">
+      <div className="toasts" role="status" aria-live="polite" aria-atomic="false">
         {toasts.map((toast) => (
           <div key={toast.id} className={`toast toast-${toast.kind}`}>
             {toast.text}
@@ -44,6 +44,8 @@ export function ToastHost({ children }: { children: ReactNode }) {
     </ToastCtx.Provider>
   );
 }
+
+let scrollLocks = 0;
 
 export function Modal({
   title,
@@ -63,6 +65,10 @@ export function Modal({
 }) {
   const box = useRef<HTMLDivElement>(null);
   const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -80,7 +86,7 @@ export function Modal({
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -100,13 +106,16 @@ export function Modal({
       }
     };
     document.addEventListener("keydown", onKey);
+    const previousOverflow = document.body.style.overflow;
+    scrollLocks += 1;
     document.body.style.overflow = "hidden";
     return () => {
       document.removeEventListener("keydown", onKey);
-      document.body.style.overflow = "";
+      scrollLocks = Math.max(0, scrollLocks - 1);
+      document.body.style.overflow = scrollLocks === 0 ? previousOverflow : "hidden";
       previous?.focus();
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div className="overlay" onMouseDown={onClose}>

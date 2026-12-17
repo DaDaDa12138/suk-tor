@@ -27,14 +27,14 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         term = row.get("code") or row.get("code_key") or (str(row.get("title") or "").split() or [""])[0]
         if term:
             view_url = f"https://javdb.com/search?q={quote(term)}&f=all"
-    source_view = row.get("site_first_at") is not None
+    source_view = row.get("site_first_at") is not None or "source_first_seen" in row
     if source_view:
-        t_posted = row.get("site_posted_at")
-        s_published = row.get("site_posted_at")
-        time_kind = row.get("site_time_kind") or ("source_published" if t_posted else "first_seen")
-        time_precision = row.get("site_time_precision") or ("second" if t_posted else "unknown")
-        time_source = row.get("site_time_source") or ""
-        first_seen = int(row.get("site_first_at") or 0)
+        t_posted = row.get("site_posted_at") if row.get("site_first_at") is not None else row.get("torrent_posted_at")
+        s_published = row.get("site_posted_at") if row.get("site_first_at") is not None else row.get("source_published_at")
+        time_kind = (row.get("site_time_kind") if row.get("site_first_at") is not None else row.get("time_kind")) or ("source_published" if t_posted else "first_seen")
+        time_precision = (row.get("site_time_precision") if row.get("site_first_at") is not None else row.get("time_precision")) or ("second" if t_posted else "unknown")
+        time_source = (row.get("site_time_source") if row.get("site_first_at") is not None else row.get("time_source")) or ""
+        first_seen = int(row.get("site_first_at") if row.get("site_first_at") is not None else (row.get("source_first_seen") or 0))
     else:
         t_posted = row.get("torrent_posted_at")
         s_published = row.get("source_published_at")
@@ -79,12 +79,13 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "time_is_proxy": time_is_proxy,
         "source_view": source_view,
         "global_first_seen_at": row.get("first_seen") or 0,
-        "source_first_seen_at": row.get("site_first_at"),
+        "source_first_seen_at": row.get("site_first_at") if row.get("site_first_at") is not None else row.get("source_first_seen"),
         # Legacy compatibility: trusted publish time, else clearly-proxy first_seen.
         "posted_at": t_posted or s_published or first_seen or 0,
         # First sighting (global, or this source when a source filter/view is active).
         "first_seen": first_seen,
         "source_kind": site_kind or row.get("source_kind"),
+        "source_options": row.get("source_options") or [],
         # 手动发送撞到死种后，后台已登记候补；卡片按钮显示「已登记」并禁用。
         "deferred": bool(row.get("deferred_waiting")),
         # 番号站列表页的位次与抓取时间：首页按它还原站点顺序，卡片用它算「更新多久前」
@@ -239,11 +240,13 @@ async def get_feed(
 
         if source_id:
             rows = repo.apply_source_evidence(rows, source_id)
+        opts_by_hash = selector.source_options(rows)
         code_keys = [r["code_key"] for r in rows if r.get("code_key")]
         versions_by_code = repo.versions_for_codes(code_keys, source_id=source_id or None) if code_keys else {}
         items = []
         pref_view = preferred if preferred in ("preferred", "excluded") else ""
         for r in rows:
+            r["source_options"] = opts_by_hash.get(str(r.get("infohash") or "").lower(), [])
             data = serialize(r)
             versions = versions_by_code.get(r.get("code_key")) if r.get("code_key") else None
             data["version_count"] = len(versions) if versions else 1
@@ -313,8 +316,10 @@ async def get_code(code_key: str, source_id: int = 0) -> dict[str, Any]:
         # Static metadata + last cached peers only; no network probe here. The version
         # modal calls /live explicitly and shows unprobed/expired states in the meantime.
         rec = selector.recommend(rows, {}, now=int(time.time()))
+        opts_by_hash = selector.source_options(rec["items"])
         items = []
         for row in rec["items"]:
+            row["source_options"] = opts_by_hash.get(str(row.get("infohash") or "").lower(), [])
             data = serialize(row)
             for field in (
                 "quality_label", "quality_tier", "quality_evidence", "quality_confidence",
@@ -341,7 +346,9 @@ async def get_torrent(infohash: str, refresh: bool = False) -> dict[str, Any]:
     row = await detail.fetch_detail(infohash.lower(), force=refresh)
     if not row:
         raise HTTPException(status_code=404, detail="torrent not found")
+    from .. import selector
     data = serialize(row)
+    data["source_options"] = selector.source_options([row]).get(str(row.get("infohash") or "").lower(), [])
     data.update(
         {
             "desc_text": row.get("desc_text") or "",

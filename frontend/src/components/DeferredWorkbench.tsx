@@ -120,7 +120,7 @@ export function DeferredWorkbench({
     <section className="deferred-workbench" aria-label="待发送 / 种子候补">
       <header className="deferred-head">
         <div>
-          <strong>待发送 / 种子候补</strong>
+          <strong>Suk 待发送（本地候补）</strong>
           <span className="muted small">
             本地发送意向，不占 qB 队列；只有明确授权的候补才会在复检达标后自动提交到 qB。
             「已确认存在于 qB」不等于下载完成，下载进度请看只读任务页或 qB。
@@ -252,7 +252,7 @@ export function DeferredWorkbench({
               const retryLabel = item.checking
                 ? "检查中…"
                 : item.retry_action === "requeue"
-                  ? "重新登记"
+                  ? "重新选择来源"
                   : "安排复检";
               const showCancel = item.status === "waiting";
               return (

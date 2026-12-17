@@ -71,3 +71,15 @@ export function feedStateToInputs(state: FeedState) {
     pref: state.pref,
   };
 }
+
+
+/** 影响服务端结果的全部参数签名：派生自同一份查询，避免手写遗漏。
+ * 不包含 page/cursor/hide_before（翻页）和纯展示项（语言、列数）。 */
+export function feedQuerySignature(
+  state: FeedState,
+  opts: { limit: number; scopeIsCat?: boolean },
+): string {
+  const query = feedQueryFrom(state, { page: 1, limit: opts.limit, scopeIsCat: opts.scopeIsCat });
+  const { page: _page, cursor: _cursor, hide_before: _hideBefore, ...rest } = query;
+  return JSON.stringify(rest);
+}

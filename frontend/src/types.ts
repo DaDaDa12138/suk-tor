@@ -34,7 +34,7 @@ export type SourceHealthItem = {
   status_label: string;
   last_attempt_at: number | null;
   last_ok_at: number | null;
-  last_result: "ok" | "failed" | null;
+  last_result: "ok" | "failed" | "partial" | null;
   last_count: number | null;
   last_new: number | null;
   last_error: string | null;
@@ -51,17 +51,22 @@ export type SourceHealthItem = {
 };
 
 export type SourceCoverage = {
-  scanned: number;
-  attempted: number;
-  persisted: number;
-  deferred: number;
+  applicable?: boolean;
+  scanned: number | null;
+  attempted: number | null;
+  persisted: number | null;
+  deferred: number | null;
   coverage_pct: number | null;
+  round_pending?: number | null;
+  round_pending_oldest_at?: number | null;
   pending_oldest_at: number | null;
-  out_of_range: number;
-  unknown_size: number;
-  unknown_time: number;
-  versions_new: number;
-  versions_updated: number;
+  pending_attempted?: number | null;
+  out_of_range: number | null;
+  unknown_size: number | null;
+  unknown_time: number | null;
+  versions_new: number | null;
+  versions_updated: number | null;
+  known?: { scanned: boolean; attempted: boolean; persisted: boolean };
 };
 
 export type SourceRound = {
@@ -71,12 +76,29 @@ export type SourceRound = {
 };
 
 export type SourceCoverageSummary = {
-  scanned: number;
-  attempted: number;
-  persisted: number;
-  deferred: number;
+  scanned: number | null;
+  attempted: number | null;
+  persisted: number | null;
+  deferred: number | null;
   pending_oldest_at: number | null;
   coverage_pct: number | null;
+  recent?: {
+    scanned: number | null;
+    attempted: number | null;
+    persisted: number | null;
+    round_pending: number | null;
+    participants: { scanned: number; attempted: number; persisted: number; round_pending: number };
+    ratio_pct: number | null;
+    note: string;
+  };
+  current?: {
+    pending: number | null;
+    pending_sources: number | null;
+    pending_attempted: number | null;
+    pending_oldest_at: number | null;
+    note: string;
+  };
+  pending_known?: boolean;
 };
 
 export type SourceHealthSnapshot = {
@@ -87,6 +109,8 @@ export type SourceHealthSnapshot = {
     enabled: number;
     healthy: number;
     attention: number;
+    stat_participants?: number;
+    pending_known?: boolean;
     counts: Record<string, number>;
   };
   coverage?: SourceCoverageSummary;
@@ -118,8 +142,40 @@ export type SourceRetryResponse = {
 
 export type DownloadStatus = "added" | "exists" | "completed" | "removed" | "stalled";
 
+export type SourceOption = {
+  source_id: number;
+  name: string;
+  kind: string;
+  enabled: boolean;
+  via?: string;
+  evidence_source: string;
+  evidence_rev: string;
+  title?: string;
+  work_title?: string;
+  version_tags?: string;
+  size_bytes: number;
+  size_conflict?: number | boolean;
+  first_seen?: number | null;
+  time_kind?: string | null;
+  time_precision?: string | null;
+  torrent_posted_at?: number | null;
+  source_published_at?: number | null;
+  quality_label?: string | null;
+  quality_tier?: number;
+  quality_evidence?: string[];
+  quality_confidence?: string;
+  eligible?: boolean;
+  sendable?: boolean;
+  availability?: string;
+  checked_at?: number | null;
+  reasons?: string[];
+  reason_text?: string;
+};
+
 export type RecommendedVersion = {
   infohash: string;
+  title?: string;
+  work_title?: string;
   size_bytes: number;
   quality_label: string;
   quality_tier: number;
@@ -153,6 +209,8 @@ export type Torrent = {
   group_time_precision?: string | null;
   /** 卡片静态推荐版本（只依据存储的元数据，不做实时探测） */
   recommended_version?: RecommendedVersion | null;
+  /** 每条独立 infohash 的启用来源关系与各自证据；发送/等待必须显式选择一个 */
+  source_options?: SourceOption[];
   /** 同番号版本总数 */
   version_count?: number;
   /** 当前筛选范围内参与推荐的版本数 */
@@ -299,6 +357,7 @@ export type CodeVersions = {
 
 export type LiveVersion = {
   infohash: string;
+  source_options?: SourceOption[];
   title?: string;
   size_bytes: number;
   seeders: number;

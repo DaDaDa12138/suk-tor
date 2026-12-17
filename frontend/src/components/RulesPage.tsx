@@ -375,11 +375,11 @@ function RuleEditor({
           <input value={draft.exclude} onChange={(e) => set("exclude", e.target.value)} placeholder="例如：720p 或者 合集" />
         </label>
         <label>
-          最小体积（GB）
+          最小体积（GiB）
           <input value={draft.minGb} onChange={(e) => set("minGb", e.target.value)} placeholder="0" inputMode="decimal" />
         </label>
         <label>
-          最大体积（GB）
+          最大体积（GiB）
           <input value={draft.maxGb} onChange={(e) => set("maxGb", e.target.value)} placeholder="不限" inputMode="decimal" />
         </label>
         <label>

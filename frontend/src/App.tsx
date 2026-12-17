@@ -157,7 +157,10 @@ function Shell() {
   const [patch, setPatch] = useState<DownloadPatch | null>(null);
 
   const download = useCallback(
-    async (item: Torrent): Promise<boolean> => {
+    async (
+      item: Torrent,
+      opts?: { source_id?: number; evidence_rev?: string },
+    ): Promise<boolean> => {
       setBusy((prev) => new Set(prev).add(item.infohash));
       try {
         if (item.deferred) {
@@ -167,9 +170,20 @@ function Shell() {
           toast("ok", "已安排立即复检；达到做种阈值后才会送入 qB");
           return true;
         }
+        // 发送必须带用户在版本面板选中的来源与证据版本；只有一条启用来源时
+        // 旧调用方（卡片/详情）才允许回退到该唯一来源。多来源未选择时传空，
+        // 由后端返回 source_required，绝不替用户猜。
+        const enabledOpts = (item.source_options ?? []).filter((o) => o.enabled);
+        const unique = enabledOpts.length === 1 ? enabledOpts[0] : undefined;
+        const sourceId =
+          opts?.source_id ??
+          unique?.source_id ??
+          (item.evidence_source === "source" ? item.source_id ?? undefined : undefined);
+        const evidenceRev =
+          opts?.evidence_rev ?? unique?.evidence_rev ?? (item.evidence_rev || undefined);
         const result = await api.download(item.infohash, {
-          source_id: item.evidence_source === "source" ? (item.source_id ?? undefined) : undefined,
-          evidence_rev: item.evidence_rev || undefined,
+          source_id: sourceId,
+          evidence_rev: evidenceRev,
         });
         const label = result.name?.slice(0, 40) ?? item.title.slice(0, 40);
         toast(

@@ -23,7 +23,7 @@ const HASH_B = "b".repeat(40);
 const HASH_C = "c".repeat(40);
 
 function version(infohash: string, over: Partial<Torrent> = {}): Torrent {
-  return {
+  const base = {
     infohash,
     title: `【1080p】测试版本 ${infohash.slice(0, 4)}`,
     size_bytes: 6 * 1024 ** 3,
@@ -45,6 +45,38 @@ function version(infohash: string, over: Partial<Torrent> = {}): Torrent {
     reason_text: "",
     ...over,
   } as Torrent;
+  const options = over.source_options ?? [
+    {
+      source_id: over.source_id ?? 1,
+      name: "JavDB 主源",
+      kind: base.source_kind ?? "javdb",
+      enabled: true,
+      via: "relation",
+      evidence_source: "source",
+      evidence_rev: `rev-${infohash.slice(0, 4)}`,
+      title: base.title,
+      work_title: base.work_title ?? "",
+      version_tags: base.version_tags ?? "",
+      size_bytes: base.size_bytes,
+      size_conflict: Boolean(base.size_conflict),
+      first_seen: base.first_seen,
+      time_kind: base.time_kind ?? "first_seen",
+      time_precision: base.time_precision ?? "unknown",
+      torrent_posted_at: base.torrent_posted_at ?? null,
+      source_published_at: base.source_published_at ?? null,
+      quality_label: base.quality_label,
+      quality_tier: base.quality_tier,
+      quality_evidence: base.quality_evidence,
+      quality_confidence: base.quality_confidence,
+      eligible: base.eligible,
+      sendable: base.sendable,
+      availability: base.availability,
+      checked_at: base.checked_at ?? 0,
+      reasons: base.reasons ?? [],
+      reason_text: base.reason_text ?? "",
+    },
+  ];
+  return { ...base, source_options: options } as Torrent;
 }
 
 function payload(items: Torrent[]): CodeVersions {
@@ -71,7 +103,7 @@ describe("VersionsModal", () => {
     expect(screen.getByText("当前查看")).toBeTruthy();
   });
 
-  it("按推荐与可发送排序，未入选折叠并给出原因", async () => {
+  it("保留后端顺序，库内优选与未入选分组折叠并给出原因", async () => {
     codeVersions.mockResolvedValue(
       payload([
         version(HASH_C, {
@@ -87,20 +119,23 @@ describe("VersionsModal", () => {
       ]),
     );
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_B} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
-    await waitFor(() => expect(screen.getByText("推荐")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("库内优选")).toBeTruthy());
     const rows = document.querySelectorAll(".versions .version");
-    expect(rows[0].textContent).toContain(HASH_A.slice(0, 4));
-    expect(rows[1].textContent).toContain(HASH_B.slice(0, 4));
+    expect(rows[0].textContent).toContain(HASH_B.slice(0, 4));
+    expect(rows[1].textContent).toContain(HASH_A.slice(0, 4));
     const excluded = document.querySelector("details.version-excluded");
     expect(excluded?.textContent).toContain("未入选（1）");
     expect(excluded?.textContent).toContain("大小不在 1 GiB ≤ 大小 < 10 GiB 范围");
-    expect(within(excluded as HTMLElement).queryByRole("button")).toBeNull();
-    expect(screen.getByText("不可发送")).toBeTruthy();
+    expect(within(excluded as HTMLElement).queryByRole("button", { name: /发送此版本至 qB/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_C.slice(0, 8)}` }));
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    expect(within(bar).getByRole("button", { name: "不可发送" })).toBeDisabled();
   });
 
-  it("只有实测可发送的行显示发送按钮；等待按钮登记原 infohash", async () => {
+  it("先选择版本再操作：可发送走确认发送，未达标走等待登记", async () => {
     waitDeferred.mockResolvedValue({ ok: true });
     const onDownload = vi.fn(async () => true);
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
     codeVersions.mockResolvedValue(
       payload([
         version(HASH_A, { sendable: true, availability: "available", seeders: 4 }),
@@ -108,33 +143,54 @@ describe("VersionsModal", () => {
       ]),
     );
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={onDownload} busy={new Set()} /></ToastHost>);
-    await waitFor(() => expect(screen.getByRole("button", { name: "发送至 qB" })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "等待此种可用" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` })).toBeTruthy());
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    expect(within(bar).queryByRole("button", { name: "发送此版本至 qB" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_B.slice(0, 8)}` }));
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
     await waitFor(() => expect(waitDeferred).toHaveBeenCalledWith(HASH_B, {
-      source_id: undefined,
-      evidence_rev: undefined,
+      source_id: 1,
+      evidence_rev: "rev-bbbb",
     }));
     expect(onDownload).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.getByText(/已登记等待该版本/)).toBeTruthy());
-    expect(screen.getByRole("button", { name: "已登记等待" })).toBeTruthy();
+    expect(await screen.findByText(/已登记等待此版本/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    fireEvent.click(within(bar).getByRole("button", { name: "发送此版本至 qB" }));
+    await waitFor(() => expect(onDownload).toHaveBeenCalledWith(
+      expect.objectContaining({ infohash: HASH_A }),
+      { source_id: 1, evidence_rev: "rev-aaaa" },
+    ));
+    expect(confirmSpy).toHaveBeenCalled();
+    confirmSpy.mockRestore();
   });
 
   it("探测后合并实测状态，未达标版本不会变成可发送", async () => {
     codeVersions.mockResolvedValue(payload([version(HASH_A)]));
+    const liveItem = version(HASH_A, {
+      seeders: 0,
+      sendable: false,
+      availability: "insufficient",
+      checked_at: 1_800_000_100,
+    });
     codeLive.mockResolvedValue({
       code: "ABC-001",
       code_key: "ABC001",
       threshold: 2,
       checked_at: 1_800_000_100,
       cached: false,
-      items: [{ ...version(HASH_A), infohash: HASH_A, seeders: 0, leechers: 0, completed: 0, sendable: false, availability: "insufficient", checked_at: 1_800_000_100 }],
+      items: [{ ...liveItem, infohash: HASH_A, seeders: 0, leechers: 0, completed: 0 }],
     });
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
     await waitFor(() => expect(screen.getByRole("button", { name: "检测活跃度" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "检测活跃度" }));
     await waitFor(() => expect(codeLive).toHaveBeenCalledWith("ABC001", false, undefined));
     await waitFor(() => expect(screen.getByText(/实测做种不足/)).toBeTruthy());
-    expect(screen.queryByRole("button", { name: "发送至 qB" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    expect(within(bar).queryByRole("button", { name: "发送此版本至 qB" })).toBeNull();
+    expect(within(bar).getByRole("button", { name: "等待此版本可用并发送" })).toBeTruthy();
   });
 
   it("版本列表与实测都限定当前来源，并复用后端缓存（refresh=false）", async () => {

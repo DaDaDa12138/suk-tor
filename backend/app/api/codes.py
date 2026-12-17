@@ -57,6 +57,9 @@ async def _fetch_live(code: str, key: str, source_id: int = 0) -> dict[str, Any]
         stats = await selector.live_stats(in_range) if in_range else {}
         now = int(time.time())
         rec = selector.recommend(rows, stats, now=now)
+        opts_by_hash = selector.source_options(rec["items"], stats, now=now)
+        for row in rec["items"]:
+            row["source_options"] = opts_by_hash.get(str(row.get("infohash") or "").lower(), [])
         items = rec["items"]
         # Best sendable first, then remaining versions; hash ascending stable tie-break.
         items.sort(key=lambda r: str(r.get("infohash") or ""))

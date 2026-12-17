@@ -21,7 +21,7 @@ export function DetailModal({
   blur: boolean;
   busy: boolean;
   onClose: () => void;
-  onDownload: (item: Torrent) => void | Promise<unknown>;
+  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => void | Promise<unknown>;
   onPrev?: () => void;
   onNext?: () => void;
   index?: number;
@@ -41,6 +41,7 @@ export function DetailModal({
   const [zoom, setZoom] = useState<number | null>(null);
   // 弹窗里的按钮点完要立刻变「已添加」，不必等列表重新拉一遍
   const [sent, setSent] = useState(false);
+  const [sourceChoice, setSourceChoice] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
   // 评分：列表里可能还没抓到，这里允许现取一次，取到后本地立刻显示
   const [rating, setRating] = useState<number | null>(item.rating ?? null);
@@ -75,6 +76,22 @@ export function DetailModal({
 
   const titleZh = detail?.title_zh ?? item.title_zh ?? null;
   const titleSrc = detail?.title ?? item.title;
+  const detailItem = detail ?? item;
+  const sourceOpts = detailItem.source_options ?? [];
+  const enabledSourceOpts = sourceOpts.filter((o) => o.enabled);
+  // 多个启用来源时必须由用户明确选择；只有唯一启用来源时才自动选中。
+  const selectedSource =
+    enabledSourceOpts.find((o) => o.source_id === sourceChoice) ??
+    (enabledSourceOpts.length === 1 ? enabledSourceOpts[0] : undefined);
+
+  useEffect(() => {
+    setSourceChoice((prev) => {
+      if (prev && enabledSourceOpts.some((o) => o.source_id === prev)) return prev;
+      return enabledSourceOpts.length === 1 ? enabledSourceOpts[0].source_id : null;
+    });
+    // 只在切换条目/详情来源列表变化时重选；探测结果不重置用户选择。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail?.infohash, item.infohash, sourceOpts.length, enabledSourceOpts.length]);
 
   const translateTitle = async () => {
     setTranslating(true);
@@ -172,7 +189,8 @@ export function DetailModal({
   // 灯箱打开时拦掉 Esc，避免连弹窗一起关掉
   // 翻上/下一条后把内容滚回顶部：导航条位置不变，用户不用去找
   useEffect(() => {
-    document.querySelector(".modal-fixed .modal-body")?.scrollTo({ top: 0 });
+    const body = document.querySelector<HTMLElement>(".modal-fixed .modal-body");
+    if (body) body.scrollTop = 0;
   }, [item.infohash]);
 
   // 手机上左右滑动翻上一条/下一条（灯箱打开时交给灯箱处理）
@@ -277,11 +295,45 @@ export function DetailModal({
           ) : null}
 
           <div className="detail-actions">
+            {sourceOpts.length ? (
+              <div className="detail-source">
+                <label className="muted small">
+                  发送来源{" "}
+                  <select
+                    value={selectedSource?.source_id ?? ""}
+                    onChange={(e) => setSourceChoice(Number(e.target.value))}
+                    disabled={enabledSourceOpts.length <= 1}
+                    aria-label="发送来源"
+                  >
+                    {!selectedSource ? <option value="">请选择来源（{enabledSourceOpts.length} 个可用）</option> : null}
+                    {sourceOpts.map((opt) => (
+                      <option key={opt.source_id} value={opt.source_id} disabled={!opt.enabled}>
+                        {opt.name}（#{opt.source_id}）{opt.enabled ? "" : " · 已禁用"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {selectedSource ? (
+                  <span className="muted small">证据版本 {selectedSource.evidence_rev || "—"}</span>
+                ) : (
+                  <span className="deferred-reason">此 hash 有多个启用来源，请先选择一个来源再发送。</span>
+                )}
+              </div>
+            ) : (
+              <div className="deferred-reason">没有可用来源关系，不能发送到 qB；可继续查看详情。</div>
+            )}
             <button
               className={`primary-btn wide${item.downloaded ? " is-done" : ""}`}
-              disabled={busy}
+              disabled={busy || !selectedSource || !selectedSource.enabled}
+              title={!selectedSource ? "请先选择启用来源" : undefined}
               onClick={() => {
-                void Promise.resolve(onDownload(detail ?? item)).then((out) => {
+                if (!selectedSource) return;
+                void Promise.resolve(
+                  onDownload(detail ?? item, {
+                    source_id: selectedSource.source_id,
+                    evidence_rev: selectedSource.evidence_rev,
+                  }),
+                ).then((out) => {
                   if (out !== false) setSent(true);
                 });
               }}

@@ -48,7 +48,7 @@ describe("activeFilters", () => {
     expect(chips.map((chip) => chip.label)).toEqual([
       "排序：做种最多",
       "≥ 10 做种",
-      "≥ 3 GB",
+      "≥ 3 GiB",
       "最近 7 天",
       "2024 年后",
       "评分 ≥ 4.5",

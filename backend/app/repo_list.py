@@ -274,9 +274,12 @@ def list_torrents(
     group_time_cols = ""
     if sort == "added":
         if code_source_id:
+            # Only this source's confirmed site_codes snapshot can define source
+            # order. Missing rank falls back to this source's first-seen batch
+            # time, never to the owner/global torrents.site_rank row.
             keys = [
-                ("COALESCE(sc.site_rank_at, t.site_rank_at, t.first_seen, t.published_at)", "desc"),
-                ("COALESCE(sc.site_rank, t.site_rank, 1000000)", "asc"),
+                ("COALESCE(sc.site_rank_at, si.first_at, 0)", "desc"),
+                ("COALESCE(sc.site_rank, 1000000)", "asc"),
                 ("t.rowid", "asc"),
             ]
         else:
@@ -302,8 +305,8 @@ def list_torrents(
     elif sort == "source_order":
         # Site rank is only comparable inside the owning JavDB source view. A mixed
         # or non-JavDB view has no comparable rank: put everything at the neutral end.
-        rank = "COALESCE(sc.site_rank, t.site_rank, 1000000)" if code_source_id else "1000000"
-        rank_at = "COALESCE(sc.site_rank_at, t.site_rank_at, t.first_seen)" if code_source_id else "COALESCE(t.first_seen, 0)"
+        rank = "COALESCE(sc.site_rank, 1000000)" if code_source_id else "1000000"
+        rank_at = "COALESCE(sc.site_rank_at, si.first_at, 0)" if code_source_id else "COALESCE(si.first_at, t.first_seen, 0)"
         keys = [(rank, "asc"), (rank_at, "desc"), ("t.rowid", "desc")]
     else:
         # Default "date": trusted torrent publish time with a clearly-labeled first_seen
@@ -564,8 +567,8 @@ def list_torrents(
                 "category_id": r["site_category_id"] or r["category_id"],
                 "category_name": r["site_category_name"] or r["category_name"],
                 "source_scope": r["source_scope"],
-                "site_rank": r["_sc_rank"] if r["_sc_rank"] is not None else r["site_rank"],
-                "site_rank_at": r["_sc_rank_at"] if r["_sc_rank_at"] is not None else r["site_rank_at"],
+                "site_rank": r["_sc_rank"],
+                "site_rank_at": r["_sc_rank_at"],
                 "site_first_at": r["site_first_at"],
                 "site_time_kind": r["site_time_kind"],
                 "site_time_precision": r["site_time_precision"],

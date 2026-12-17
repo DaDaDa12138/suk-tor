@@ -3,9 +3,9 @@ import { bytes, compactDateTime, eta, percent, quality, speed, stateLabel } from
 
 describe("bytes", () => {
   it("按 1024 进位，小单位保留一位小数", () => {
-    expect(bytes(1024)).toBe("1.0 KB");
-    expect(bytes(1536)).toBe("1.5 KB");
-    expect(bytes(3 * 1024 ** 3)).toBe("3.0 GB");
+    expect(bytes(1024)).toBe("1.0 KiB");
+    expect(bytes(1536)).toBe("1.5 KiB");
+    expect(bytes(3 * 1024 ** 3)).toBe("3.0 GiB");
   });
 
   it("字节数取整，不做 1.0 这种没意义的精度", () => {
@@ -22,7 +22,7 @@ describe("bytes", () => {
 describe("speed", () => {
   it("没速度时给破折号，有速度时带 /s", () => {
     expect(speed(0)).toBe("—");
-    expect(speed(1024 * 1024)).toBe("1.0 MB/s");
+    expect(speed(1024 * 1024)).toBe("1.0 MiB/s");
   });
 });
 

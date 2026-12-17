@@ -3,8 +3,8 @@ import { api, asset } from "../api";
 import { PageHeader } from "./PageHeader";
 import { DeferredWorkbench, type DeferredStatusFilter } from "./DeferredWorkbench";
 import { bytes, dateTime, eta, percent, speed, stateLabel } from "../format";
-import type { DeferredItem, DeferredStats, DownloadItem } from "../types";
-import { useToast } from "../ui";
+import type { DeferredItem, DeferredStats, DownloadItem, SourceOption } from "../types";
+import { Modal, Spinner, useToast } from "../ui";
 
 type LiveFilter = "all" | "active" | "done" | "paused" | "error" | "waiting" | "seeding";
 type LiveSort = "added_on" | "name" | "progress" | "dlspeed";
@@ -75,6 +75,14 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
   const deferredSeq = useRef(0);
   const [fastPoll, setFastPoll] = useState(false);
   const fastTimer = useRef<number | null>(null);
+  const [requeue, setRequeue] = useState<{
+    item: DeferredItem;
+    options: SourceOption[];
+    loading: boolean;
+    error: string;
+    choice: number | null;
+    submitting: boolean;
+  } | null>(null);
 
   const loadLive = useCallback(async () => {
     const seq = ++liveSeq.current;
@@ -245,10 +253,40 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
       return;
     }
     const action = item.retry_action;
+    if (action === "requeue") {
+      // 重新登记必须重新选择来源版本并取得新的授权证据，不能一键复活旧授权。
+      setRequeue({ item, options: [], loading: true, error: "", choice: null, submitting: false });
+      try {
+        const detail = await api.torrent(infohash);
+        const options = (detail.source_options ?? []).filter((opt) => opt.enabled);
+        setRequeue({
+          item,
+          options,
+          loading: false,
+          error: options.length ? "" : "当前没有可用来源版本，无法重新登记；请先在设置页启用来源或等待下次抓取。",
+          choice: options.length === 1 ? options[0].source_id : null,
+          submitting: false,
+        });
+      } catch (err) {
+        const raw = (err as Error).message || "";
+        const error = /not found/i.test(raw)
+          ? "该候补对应的种子记录不存在，无法重新登记；可在种子库搜索番号或 infohash 重新选择版本。"
+          : raw || "读取可用来源失败";
+        setRequeue({
+          item,
+          options: [],
+          loading: false,
+          error,
+          choice: null,
+          submitting: false,
+        });
+      }
+      return;
+    }
     setDeferredBusy(infohash, true);
     try {
       await api.retryDeferred(infohash, action);
-      toast("ok", action === "requeue" ? "已重新登记，将立即复检" : "已安排立即复检");
+      toast("ok", "已安排立即复检");
       kickFastPoll();
       void loadDeferred();
     } catch (err) {
@@ -256,6 +294,26 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
       void loadDeferred();
     } finally {
       setDeferredBusy(infohash, false);
+    }
+  };
+
+  const submitRequeue = async () => {
+    if (!requeue || requeue.choice === null || requeue.submitting) return;
+    const option = requeue.options.find((opt) => opt.source_id === requeue.choice);
+    if (!option) return;
+    setRequeue({ ...requeue, submitting: true, error: "" });
+    try {
+      await api.retryDeferred(requeue.item.infohash, "requeue", {
+        source_id: option.source_id,
+        evidence_rev: option.evidence_rev,
+      });
+      toast("ok", `已按来源「${option.name}」重新登记，将立即复检`);
+      setRequeue(null);
+      kickFastPoll();
+      void loadDeferred();
+    } catch (err) {
+      setRequeue({ ...requeue, submitting: false, error: (err as Error).message });
+      void loadDeferred();
     }
   };
 
@@ -289,7 +347,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
         : "worker 未运行";
   const liveSubtitle = tab === "live"
     ? `只读同步 · 每 5 秒刷新 · 共 ${items.length} 个 · 进行中 ${counts.active}`
-    : `本地待发送队列 · 每 20 秒刷新（检查中会加快） · 候补等待 ${deferredStats?.waiting ?? "…"} 条`;
+    : `本地待发送队列 · 每 20 秒刷新（检查中会加快） · 等待 ${deferredStats?.waiting ?? "…"} 条（需复核 ${deferredStats?.review ?? "…"}）`;
 
   return (
     <div className="page downloads">
@@ -325,7 +383,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
           className={`dl-tab${tab === "live" ? " active" : ""}`}
           onClick={() => setTab("live")}
         >
-          qB 实时状态（只读）
+          qB 实时任务（只读）
           <span className="cat-count">{items.length}</span>
         </button>
         <button
@@ -334,7 +392,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
           className={`dl-tab${tab === "deferred" ? " active" : ""}`}
           onClick={() => setTab("deferred")}
         >
-          待发送 / 种子候补
+          Suk 待发送
           <span className="cat-count">{deferredStats?.waiting ?? "…"}</span>
         </button>
       </div>
@@ -418,7 +476,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
           {liveError && items.length === 0 ? (
             <div className="empty-state">
               <p>qBittorrent 当前不可用</p>
-              <p className="muted small">可切到「待发送 / 种子候补」查看本地登记与历史记录；恢复连接后只读任务列表会自动更新。</p>
+              <p className="muted small">可切到「Suk 待发送」查看本地登记与历史记录；恢复连接后只读任务列表会自动更新。</p>
             </div>
           ) : null}
           {items.length > 0 && visible.length === 0 ? (
@@ -464,7 +522,7 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
                         {item.name ?? item.infohash}
                       </span>
                       {item.code ? <span className="download-code small">{item.code}</span> : null}
-                      <span className={`badge ${done ? "badge-done" : "badge-state"}`}>
+                      <span className={`badge ${done && !paused ? "badge-done" : "badge-state"}`}>
                         {stateLabel(item.state)}
                       </span>
                     </div>
@@ -528,6 +586,66 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
           onCancel={(item) => void cancelDeferred(item)}
         />
       )}
+      {requeue ? (
+        <Modal
+          title="重新登记来源版本"
+          subtitle="重新登记会生成新的单次提交授权；旧授权不会复活，也不会立即写入 qB"
+          onClose={() => (requeue.submitting ? undefined : setRequeue(null))}
+        >
+          <div className="requeue-dialog">
+            <p className="small">
+              候补：{requeue.item.code || requeue.item.title || requeue.item.infohash.slice(0, 12)}
+            </p>
+            {requeue.loading ? <Spinner label="正在读取可用来源…" /> : null}
+            {requeue.error ? (
+              <div className="deferred-banner" role="alert">
+                {requeue.error}
+              </div>
+            ) : null}
+            {!requeue.loading && requeue.options.length > 0 ? (
+              <>
+                <label className="small" htmlFor="requeue-source">
+                  选择来源（每个来源有独立证据与大小）
+                </label>
+                <select
+                  id="requeue-source"
+                  value={requeue.choice ?? ""}
+                  onChange={(event) =>
+                    setRequeue({ ...requeue, choice: Number(event.target.value) || null })
+                  }
+                  disabled={requeue.submitting}
+                >
+                  <option value="">请选择来源版本</option>
+                  {requeue.options.map((opt) => (
+                    <option key={opt.source_id} value={opt.source_id}>
+                      {opt.name}（#{opt.source_id}）· {bytes(opt.size_bytes ?? 0)}
+                    </option>
+                  ))}
+                </select>
+                <p className="muted small">
+                  达到做种阈值后只自动提交一次；未确认送达 qB 前仍显示为候补，不创建 qB 任务。
+                </p>
+              </>
+            ) : null}
+            <div className="deferred-actions">
+              <button
+                className="ghost-btn"
+                onClick={() => setRequeue(null)}
+                disabled={requeue.submitting}
+              >
+                取消
+              </button>
+              <button
+                className="primary-btn"
+                onClick={() => void submitRequeue()}
+                disabled={requeue.loading || requeue.choice === null || requeue.submitting}
+              >
+                {requeue.submitting ? "提交中…" : "确认重新登记"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      ) : null}
     </div>
   );
 }

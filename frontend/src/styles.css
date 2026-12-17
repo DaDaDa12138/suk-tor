@@ -4399,3 +4399,190 @@ section.panel {
     align-self: flex-end;
   }
 }
+
+/* ===== v17h: source selection, view switch, evidence, action bar ===== */
+.view-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+.view-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.view-seg-btn.active {
+  background: var(--accent, #e05a7a);
+  color: #fff;
+  font-weight: 600;
+}
+.view-seg-btn:focus-visible,
+.requeue-dialog select:focus-visible,
+.detail-source select:focus-visible,
+.version-sources select:focus-visible,
+.version-pick:focus-visible {
+  outline: 2px solid var(--accent, #e05a7a);
+  outline-offset: 2px;
+}
+.filter-conflict {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--warn, #d9a441);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  font-size: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.card-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.card-code-row .badge {
+  font-size: 12px;
+}
+.version-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 13px;
+}
+.version-sources select,
+.detail-source select,
+.requeue-dialog select {
+  max-width: 100%;
+  min-height: 34px;
+  background: var(--panel-2);
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 4px 8px;
+}
+.version-sources-disabled {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.version-pick {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.version-pick[aria-pressed="true"] {
+  border-color: var(--accent, #e05a7a);
+  color: var(--accent, #e05a7a);
+  font-weight: 600;
+}
+.version-action-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 6;
+  margin: 14px -4px -4px;
+  padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.28);
+}
+.version-action-info {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+.version-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.version-action-buttons > button {
+  min-height: 40px;
+}
+.detail-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.requeue-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.requeue-dialog select {
+  width: 100%;
+  min-height: 40px;
+}
+.src-health-badge-partial,
+.src-health-badge-auth {
+  color: var(--warn, #d9a441);
+  border-color: var(--warn, #d9a441);
+}
+.src-health-coverage {
+  flex-direction: column;
+  align-items: stretch;
+}
+.src-health-coverage-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  padding: 4px 0;
+}
+@media (max-width: 760px) {
+  .version {
+    flex-wrap: wrap;
+  }
+  .version-pick {
+    order: -1;
+  }
+  .version-action-bar {
+    margin: 12px -2px -2px;
+    padding: 10px;
+  }
+  .version-action-buttons > button {
+    flex: 1 1 100%;
+  }
+  .view-seg {
+    flex: 1 1 100%;
+  }
+  .view-seg-btn {
+    flex: 1 1 0;
+    min-height: 40px;
+  }
+  .src-health-coverage-item {
+    font-size: 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .view-seg-btn,
+  .version-pick,
+  .version-action-bar {
+    transition: none;
+  }
+}

@@ -6,7 +6,7 @@ import { FeedToolbar } from "./FeedToolbar";
 import { VersionsModal } from "./VersionsModal";
 import { SourceHealthPanel } from "./SourceHealthPanel";
 import { useToast } from "../ui";
-import { feedQueryFrom } from "../feedQuery";
+import { feedQueryFrom, feedQuerySignature } from "../feedQuery";
 import { torrentGroupKey } from "../feedList";
 import { activeFilters } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
@@ -93,7 +93,7 @@ export function FeedPage({
   onOpen: (item: Torrent, list?: Torrent[]) => void;
   /** 把「当前列表 / 还能不能再拉」交给上层，详情弹窗翻到末尾时能自动续页 */
   onFeedApi?: (api: { list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean }) => void;
-  onDownload: (item: Torrent) => Promise<boolean>;
+  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean>;
   busy: Set<string>;
   justAdded?: string | null;
   /** 下载成功后就地更新那一张卡（不重拉列表，避免滚动位置被重置） */
@@ -108,9 +108,8 @@ export function FeedPage({
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
   const feedApi = useFeedFilters(undefined, tagJump);
   const {
-    query, setQuery, debounced, sort, minSeeders, minSize, coverOnly,
-    showDownloaded, allVersions, minYear, hideViewed, cols, days, sourceId, setSourceId,
-    catFilter, setCatFilter, cat, setCat, tag, setTag, lang, feedFilters, applyFilterPatch, pref,
+    query, setQuery, debounced, allVersions, cols, sourceId, setSourceId,
+    catFilter, setCatFilter, cat, setCat, setTag, lang, feedFilters, applyFilterPatch,
   } = feedApi;
 
   const [sources, setSources] = useState<Source[]>([]);
@@ -190,7 +189,16 @@ export function FeedPage({
     [pageSize, debounced, feedFilters, isJavdb],
   );
 
-  const filterSig = `${debounced}|${sort}|${minSeeders}|${minSize}|${days}|${coverOnly}|${showDownloaded}|${hideViewed}|${sourceId}|${cat}|${catFilter}|${tag}|${allVersions}|${minYear}|${pref}`;
+  // 结果签名直接派生自发给服务端的完整查询（含 limit、分类口径、来源、评分、语言等），
+  // 不再手写字段列表；bootstrap 后 isJavdb 从 false 变成 true 也会触发新查询。
+  const filterSig = useMemo(
+    () =>
+      feedQuerySignature(
+        { ...feedFilters, q: debounced },
+        { limit: pageSize, scopeIsCat: isJavdb },
+      ),
+    [feedFilters, debounced, pageSize, isJavdb],
+  );
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
     loading, loadingMore, moreError,

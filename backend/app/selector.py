@@ -12,7 +12,7 @@ import re
 import time
 from typing import Any, Iterable
 
-from . import db, peers, repo
+from . import db, peers, redact, repo
 from .numbering import normalize_query
 
 logger = logging.getLogger(__name__)
@@ -491,6 +491,8 @@ def static_best(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
     return {
         "infohash": best.get("infohash"),
         "size_bytes": int(best.get("size_bytes") or 0),
+        "title": best.get("title") or "",
+        "work_title": best.get("work_title") or "",
         "quality_label": best.get("quality_label"),
         "quality_tier": best.get("quality_tier"),
         "quality_confidence": best.get("quality_confidence"),
@@ -619,6 +621,110 @@ def source_relations(infohash: str) -> list[dict[str, Any]]:
         out.setdefault(sid, {"source_id": sid, "enabled": int(row["enabled"] or 0),
                              "kind": row["kind"] or "", "via": row["via"]})
     return list(out.values())
+
+
+def source_options(
+    rows: list[dict[str, Any]],
+    stats: dict[str, dict[str, int]] | None = None,
+    *,
+    now: int | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Bounded per-hash source relation options for explicit user selection.
+
+    Each option carries the exact evidence revision the backend compares at
+    send/wait time, plus its own source-scoped size/time metadata. Names are
+    sanitized because legacy sources may store a full URL as their label.
+    """
+    hashes = [
+        str(r.get("infohash") or "").lower()
+        for r in rows
+        if valid_hash(str(r.get("infohash") or "").lower())
+    ]
+    hashes = list(dict.fromkeys(hashes))
+    if not hashes:
+        return {}
+    base_rows: dict[str, dict[str, Any]] = {}
+    with db.session() as conn:
+        for start in range(0, len(hashes), 400):
+            chunk = hashes[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT * FROM torrents WHERE infohash IN ({marks})", tuple(chunk)
+            ).fetchall():
+                base_rows[str(row["infohash"]).lower()] = dict(row)
+    relations: dict[str, list[dict[str, Any]]] = {}
+    with db.session() as conn:
+        for start in range(0, len(hashes), 400):
+            chunk = hashes[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            params = tuple(chunk) + tuple(chunk)
+            for row in conn.execute(
+                f"""SELECT si.infohash AS infohash, s.id AS source_id, s.name AS name,
+                           s.kind AS kind, s.enabled AS enabled, 'relation' AS via
+                      FROM source_items si JOIN sources s ON s.id=si.source_id
+                     WHERE si.infohash IN ({marks})
+                    UNION ALL
+                    SELECT t.infohash, s.id, s.name, s.kind, s.enabled, 'owner'
+                      FROM torrents t JOIN sources s ON s.id=t.source_id
+                     WHERE t.infohash IN ({marks})
+                       AND NOT EXISTS (SELECT 1 FROM source_items sx
+                                        WHERE sx.infohash=t.infohash AND sx.source_id=s.id)""",
+                params,
+            ).fetchall():
+                h = str(row["infohash"]).lower()
+                relations.setdefault(h, []).append(dict(row))
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for h, rels in relations.items():
+        base = base_rows.get(h)
+        if not base:
+            continue
+        items: list[dict[str, Any]] = []
+        for rel in sorted(rels, key=lambda item: int(item.get("source_id") or 0)):
+            sid = int(rel["source_id"])
+            if rel.get("via") == "relation":
+                row = dict(base)
+                repo.apply_source_evidence([row], sid)
+                if row.get("evidence_source") == "missing":
+                    continue
+            else:
+                row = dict(base)
+                row["source_id"] = sid
+                row["source_kind"] = rel.get("kind") or base.get("source_kind")
+                row["evidence_source"] = "global"
+                row["evidence_rev"] = repo.evidence_rev(row, None)
+            evaluated = evaluate([row], stats or {}, now=now)[0]
+            items.append({
+                "source_id": sid,
+                "name": redact.sanitize_error(rel.get("name") or f"来源 #{sid}", limit=80),
+                "kind": rel.get("kind") or row.get("source_kind") or "",
+                "enabled": bool(int(rel.get("enabled") or 0)),
+                "via": rel.get("via") or "",
+                "evidence_source": row.get("evidence_source") or "global",
+                "evidence_rev": row.get("evidence_rev") or "",
+                "title": row.get("title") or "",
+                "work_title": row.get("work_title") or "",
+                "version_tags": row.get("version_tags") or "",
+                "size_bytes": int(row.get("size_bytes") or 0),
+                "size_conflict": int(row.get("size_conflict") or 0),
+                "first_seen": int(row.get("source_first_seen") or row.get("first_seen") or 0) or None,
+                "time_kind": row.get("time_kind") or "unknown",
+                "time_precision": row.get("time_precision") or "unknown",
+                "torrent_posted_at": row.get("torrent_posted_at"),
+                "source_published_at": row.get("source_published_at"),
+                "quality_label": evaluated.get("quality_label"),
+                "quality_tier": evaluated.get("quality_tier"),
+                "quality_evidence": evaluated.get("quality_evidence"),
+                "quality_confidence": evaluated.get("quality_confidence"),
+                "eligible": bool(evaluated.get("eligible")),
+                "sendable": bool(evaluated.get("sendable")),
+                "availability": evaluated.get("availability"),
+                "checked_at": evaluated.get("checked_at"),
+                "reasons": evaluated.get("reasons") or [],
+                "reason_text": evaluated.get("reason_text") or _reason_text(evaluated),
+            })
+        if items:
+            grouped[h] = items
+    return grouped
 
 
 def resolve_candidate(

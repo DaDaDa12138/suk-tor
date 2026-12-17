@@ -1,62 +1,76 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { CodeLive, CodeVersions, LiveVersion, Torrent } from "../types";
+import type { CodeLive, CodeVersions, LiveVersion, SourceOption, Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, relative } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 
 /**
- * 同一番号的多个版本（不同压制/清晰度/体积）。
- * 每一条独立 infohash 独立展示；体积相近但 hash 不同只标「可能重复」，不做强去重。
- * 默认只显示符合 1–10 GiB 与来源/番号规则的版本；未入选版本折叠保留。
+ * 同一番号的多版本选择器。
+ *
+ * 每条独立 infohash 是一行；同一 hash 有多个来源时只算一个版本，
+ * 由用户显式选择来源，发送/等待都带同一组 {infohash, source_id, evidence_rev}。
+ * 多来源未选择时不给发送入口；禁用/缺失/冲突只显示原因。
  */
-type VersionRow = Torrent & Partial<LiveVersion>;
+type VersionRow = Torrent & Partial<LiveVersion> & {
+  selectedOption?: SourceOption | null;
+  availableOptions?: SourceOption[];
+  staticBest?: boolean;
+  liveRecommended?: boolean;
+  liveFresh?: boolean;
+};
 
-function confidenceRank(value: string | undefined): number {
-  switch (value) {
-    case "high":
-      return 3;
-    case "medium":
-      return 2;
-    case "low":
-      return 1;
+const REASON_LABELS: Record<string, string> = {
+  invalid_hash: "哈希无效",
+  evidence_missing: "来源证据缺失",
+  size_conflict: "来源体积证据冲突",
+  size_unknown: "体积未知",
+  size_out_of_range: "大小不在 1–10 GiB 范围",
+  source_or_code_mismatch: "来源或番号不匹配",
+  sample_or_trailer: "样片或预告",
+  unrelated_collection: "合集或无关内容",
+  seeders_below_threshold: "实测做种低于阈值",
+  not_probed: "尚未实测（不视为死种）",
+  probe_expired: "探测已过期，需重新检测",
+  quality_conflict: "清晰度证据冲突",
+  quality_unknown: "清晰度未知",
+};
+function reasonLabel(code: string): string {
+  return REASON_LABELS[code] || code;
+}
+
+const LIVE_TTL_SEC = 300;
+
+function usableOptions(item: Torrent, sourceId?: number): SourceOption[] {
+  const opts = item.source_options ?? [];
+  return sourceId ? opts.filter((o) => o.source_id === sourceId) : opts;
+}
+
+function optionLabel(opt: SourceOption): string {
+  return `${opt.name}（#${opt.source_id}）${opt.enabled ? "" : " · 已禁用"}`;
+}
+
+function availabilityText(row: VersionRow, threshold: number): string {
+  switch (row.availability) {
+    case "available":
+      return `已实测可发送（做种 ${row.seeders ?? 0}，阈值 ${threshold}）`;
+    case "insufficient":
+      return `实测做种不足（做种 ${row.seeders ?? 0}，阈值 ${threshold}）`;
+    case "expired":
+      return "上次探测已过期（不视为死种，可重新检测）";
+    case "unprobed":
     default:
-      return 0;
+      return "尚未实测（不视为死种）";
   }
 }
 
-function applyLive(items: Torrent[], live: Record<string, LiveVersion>, stale = false): VersionRow[] {
-  return items.map((item) => {
-    const stat = live[item.infohash];
-    if (!stat) return item;
-    return {
-      ...item,
-      seeders: stat.seeders ?? item.seeders,
-      leechers: stat.leechers ?? item.leechers,
-      completed: stat.completed ?? item.completed,
-      quality_label: stat.quality_label ?? item.quality_label,
-      quality_tier: stat.quality_tier ?? item.quality_tier,
-      quality_evidence: stat.quality_evidence ?? item.quality_evidence,
-      quality_confidence: stat.quality_confidence ?? item.quality_confidence,
-      eligible: stat.eligible ?? item.eligible,
-      sendable: stale ? false : (stat.sendable ?? item.sendable),
-      availability: stale ? "expired" : (stat.availability ?? item.availability),
-      checked_at: stat.checked_at ?? item.checked_at,
-      reasons: stat.reasons ?? item.reasons,
-      reason_text: stale ? "上次探测已过期，请重新检测活跃度" : (stat.reason_text ?? item.reason_text),
-      recommended: stale ? false : (stat.recommended ?? item.recommended),
-      wait_candidate: stat.wait_candidate ?? item.wait_candidate,
-    };
-  });
-}
-
-function seedTime(item: VersionRow): { label: string; note: string; trusted: boolean } {
-  const trusted = item.torrent_posted_at || item.source_published_at;
+function timeOf(row: VersionRow): { label: string; note: string; trusted: boolean } {
+  const trusted = row.torrent_posted_at || row.source_published_at;
   if (trusted) {
-    const label = item.time_precision === "day" ? dateOnly(trusted) : compactDateTime(trusted);
-    const precision = item.time_precision === "day" ? "日期" : "时间";
+    const label = row.time_precision === "day" ? dateOnly(trusted) : compactDateTime(trusted);
+    const precision = row.time_precision === "day" ? "日期" : "时间";
     return { label, note: `种子发布 ${label}（${precision}）`, trusted: true };
   }
-  const first = item.first_seen || item.global_first_seen_at;
+  const first = row.first_seen;
   return {
     label: first ? compactDateTime(first) : "未知",
     note: first ? `发布时间未知 · 首次发现 ${compactDateTime(first)}` : "发布时间未知",
@@ -64,19 +78,88 @@ function seedTime(item: VersionRow): { label: string; note: string; trusted: boo
   };
 }
 
-function availabilityText(item: VersionRow, threshold: number): string {
-  switch (item.availability) {
-    case "available":
-      return `已实测可发送（做种 ${item.seeders}，阈值 ${threshold}）`;
-    case "insufficient":
-      return `实测做种不足（做种 ${item.seeders}，阈值 ${threshold}）`;
-    case "expired":
-      return "上次探测已过期（不视为死种，可重新检测）";
-    case "unprobed":
-      return "尚未实测（不视为死种）";
-    default:
-      return "尚未实测（不视为死种）";
+function buildRow(
+  item: Torrent,
+  choice: Record<string, number>,
+  live: CodeLive | null,
+  liveExpired: boolean,
+  sourceId?: number,
+): VersionRow {
+  const options = usableOptions(item, sourceId);
+  const enabled = options.filter((o) => o.enabled);
+  const selectedOption =
+    options.find((o) => o.source_id === choice[item.infohash]) ?? (enabled.length === 1 ? enabled[0] : undefined);
+  const row: VersionRow = {
+    ...item,
+    availableOptions: options,
+    selectedOption: selectedOption ?? null,
+    staticBest: Boolean(item.recommended),
+    liveRecommended: false,
+    liveFresh: false,
+  };
+  if (selectedOption) {
+    row.source_id = selectedOption.source_id;
+    row.source_kind = selectedOption.kind || item.source_kind;
+    row.evidence_rev = selectedOption.evidence_rev;
+    row.evidence_source = selectedOption.evidence_source;
+    row.title = selectedOption.title || item.title;
+    row.work_title = selectedOption.work_title || item.work_title;
+    row.version_tags = selectedOption.version_tags || "";
+    row.size_bytes = selectedOption.size_bytes;
+    row.size_conflict = Boolean(selectedOption.size_conflict);
+    row.time_kind = selectedOption.time_kind;
+    row.time_precision = selectedOption.time_precision;
+    row.torrent_posted_at = selectedOption.torrent_posted_at;
+    row.source_published_at = selectedOption.source_published_at;
+    row.first_seen = selectedOption.first_seen ?? undefined;
+    row.quality_label = selectedOption.quality_label;
+    row.quality_tier = selectedOption.quality_tier;
+    row.quality_evidence = selectedOption.quality_evidence;
+    row.quality_confidence = selectedOption.quality_confidence;
+    row.eligible = selectedOption.eligible;
+    row.sendable = selectedOption.sendable;
+    row.availability = selectedOption.availability;
+    row.checked_at = selectedOption.checked_at;
+    row.reasons = selectedOption.reasons;
+    row.reason_text = selectedOption.reason_text;
   }
+  const liveItem = live?.items.find((l) => l.infohash === item.infohash);
+  if (liveItem && !liveExpired) {
+    row.seeders = liveItem.seeders;
+    row.leechers = liveItem.leechers;
+    row.completed = liveItem.completed;
+    row.liveFresh = true;
+    if (selectedOption) {
+      // 只接受同一来源且同一证据版本的实测结果；旧响应/别的来源不覆盖当前证据。
+      const liveOpt = (liveItem.source_options ?? []).find(
+        (o) => o.source_id === selectedOption.source_id && o.evidence_rev === selectedOption.evidence_rev,
+      );
+      if (liveOpt) {
+        row.quality_label = liveOpt.quality_label;
+        row.quality_tier = liveOpt.quality_tier;
+        row.quality_evidence = liveOpt.quality_evidence;
+        row.quality_confidence = liveOpt.quality_confidence;
+        row.eligible = liveOpt.eligible;
+        row.sendable = liveOpt.sendable;
+        row.availability = liveOpt.availability;
+        row.checked_at = liveOpt.checked_at;
+        row.reasons = liveOpt.reasons;
+        row.reason_text = liveOpt.reason_text;
+        row.liveRecommended = Boolean(sourceId && liveItem.recommended);
+      }
+    } else if (!selectedOption) {
+      row.eligible = liveItem.eligible ?? item.eligible;
+      row.reason_text = liveItem.reason_text ?? item.reason_text;
+      row.reasons = liveItem.reasons ?? item.reasons;
+    }
+  }
+  if (liveExpired && selectedOption) {
+    row.sendable = false;
+    row.availability = "expired";
+    row.reason_text = "上次探测已过期，请重新检测活跃度";
+    row.liveRecommended = false;
+  }
+  return row;
 }
 
 export function VersionsModal({
@@ -90,7 +173,7 @@ export function VersionsModal({
   codeKey: string;
   current: string;
   onClose: () => void;
-  onDownload: (item: Torrent) => Promise<boolean>;
+  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean>;
   busy: Set<string>;
   /** 当前来源视图：只参与该来源见过的版本与推荐 */
   sourceId?: number;
@@ -99,14 +182,16 @@ export function VersionsModal({
   const liveSeq = useRef(0);
   const [data, setData] = useState<CodeVersions | null>(null);
   const [error, setError] = useState("");
-  const [live, setLive] = useState<Record<string, LiveVersion> | null>(null);
+  const [live, setLive] = useState<CodeLive | null>(null);
   const [threshold, setThreshold] = useState<number | undefined>(undefined);
   const [checking, setChecking] = useState(false);
   const [checkedAt, setCheckedAt] = useState(0);
   const [waiting, setWaiting] = useState<Set<string>>(new Set());
   const [waitingBusy, setWaitingBusy] = useState<Set<string>>(new Set());
+  const [choice, setChoice] = useState<Record<string, number>>({});
+  const [selected, setSelected] = useState<string | null>(null);
+  const [sentKey, setSentKey] = useState<string>("");
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const LIVE_TTL_SEC = 300;
 
   useEffect(() => {
     let alive = true;
@@ -115,6 +200,9 @@ export function VersionsModal({
     setCheckedAt(0);
     setData(null);
     setError("");
+    setSelected(null);
+    setSentKey("");
+    setWaiting(new Set());
     api
       .codeVersions(codeKey, sourceId)
       .then((result) => {
@@ -133,6 +221,20 @@ export function VersionsModal({
   }, [codeKey, sourceId]);
 
   useEffect(() => {
+    if (!data) return;
+    setChoice((prev) => {
+      const next: Record<string, number> = {};
+      for (const item of data.items) {
+        const opts = usableOptions(item, sourceId).filter((o) => o.enabled);
+        const kept = prev[item.infohash];
+        if (kept && opts.some((o) => o.source_id === kept)) next[item.infohash] = kept;
+        else if (opts.length === 1) next[item.infohash] = opts[0].source_id;
+      }
+      return next;
+    });
+  }, [data, sourceId]);
+
+  useEffect(() => {
     if (!checkedAt) return;
     setNowSec(Math.floor(Date.now() / 1000));
     const timer = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30000);
@@ -149,7 +251,7 @@ export function VersionsModal({
       // 5 分钟内复用后端缓存，频繁点击不会放大公共 tracker 探测。
       const out: CodeLive = await api.codeLive(codeKey, false, sourceId);
       if (requestId !== liveSeq.current) return;
-      setLive(Object.fromEntries(out.items.map((item) => [item.infohash, item])));
+      setLive(out);
       setCheckedAt(out.checked_at);
       setThreshold(out.threshold);
       const available = out.items.filter((item) => item.sendable).length;
@@ -166,23 +268,13 @@ export function VersionsModal({
 
   const rows = useMemo<VersionRow[]>(() => {
     if (!data) return [];
-    const merged = applyLive(data.items, live ?? {}, liveExpired);
-    return [...merged].sort((a, b) => {
-      return (
-        Number(Boolean(b.recommended)) - Number(Boolean(a.recommended)) ||
-        Number(Boolean(b.sendable)) - Number(Boolean(a.sendable)) ||
-        (b.quality_tier ?? 0) - (a.quality_tier ?? 0) ||
-        confidenceRank(b.quality_confidence) - confidenceRank(a.quality_confidence) ||
-        (b.seeders ?? 0) - (a.seeders ?? 0) ||
-        (b.completed ?? 0) - (a.completed ?? 0) ||
-        b.size_bytes - a.size_bytes ||
-        a.infohash.localeCompare(b.infohash)
-      );
-    });
-  }, [data, live, liveExpired]);
+    return data.items.map((item) => buildRow(item, choice, live, liveExpired, sourceId));
+  }, [data, choice, live, liveExpired, sourceId]);
 
   const eligible = rows.filter((item) => item.eligible);
   const excluded = rows.filter((item) => !item.eligible);
+  const selectedRow = rows.find((r) => r.infohash === selected) ?? null;
+  const selectedOption = selectedRow?.selectedOption ?? null;
 
   const approximate = useMemo(() => {
     const marked = new Set<string>();
@@ -202,73 +294,134 @@ export function VersionsModal({
     return marked;
   }, [rows]);
 
-  const waitFor = async (item: VersionRow) => {
-    if (waitingBusy.has(item.infohash) || waiting.has(item.infohash)) return;
-    setWaitingBusy((prev) => new Set(prev).add(item.infohash));
+  const waitFor = async () => {
+    if (!selectedRow || !selectedOption) return;
+    const hash = selectedRow.infohash;
+    if (waitingBusy.has(hash) || waiting.has(hash)) return;
+    setWaitingBusy((prev) => new Set(prev).add(hash));
     try {
-      await api.waitDeferred(item.infohash, {
-        source_id: item.source_id ?? sourceId,
-        evidence_rev: item.evidence_rev,
+      await api.waitDeferred(hash, {
+        source_id: selectedOption.source_id,
+        evidence_rev: selectedOption.evidence_rev,
       });
-      setWaiting((prev) => new Set(prev).add(item.infohash));
-      toast("ok", "已登记等待该版本；达到做种阈值后才会送入 qB（保留原始 infohash）");
+      setWaiting((prev) => new Set(prev).add(hash));
+      toast("ok", "已登记等待此版本：达到做种阈值后只会自动提交一次，不会先创建 qB 任务");
     } catch (err) {
       toast("err", (err as Error).message);
     } finally {
       setWaitingBusy((prev) => {
         const next = new Set(prev);
-        next.delete(item.infohash);
+        next.delete(hash);
         return next;
       });
     }
   };
 
-  const send = async (item: VersionRow) => {
-    if (busy.has(item.infohash)) return;
-    await onDownload(item);
+  const send = async () => {
+    if (!selectedRow || !selectedOption || !selectedRow.sendable) return;
+    const hash = selectedRow.infohash;
+    if (busy.has(hash)) return;
+    const ok = window.confirm(
+      `确认把此版本发送到 qBittorrent？\n${selectedRow.quality_label ?? "清晰度未知"} · ${bytes(selectedRow.size_bytes)} · 来源 ${selectedOption.name}（#${selectedOption.source_id}）`,
+    );
+    if (!ok) return;
+    const done = await onDownload(selectedRow, {
+      source_id: selectedOption.source_id,
+      evidence_rev: selectedOption.evidence_rev,
+    });
+    if (done) setSentKey(`${hash}:${selectedOption.evidence_rev}`);
   };
 
   const row = (item: VersionRow, excludedRow = false) => {
     const isCurrent = item.infohash === current;
-    const time = seedTime(item);
+    const time = timeOf(item);
     const release = item.site_release_at || item.release_date;
-    const stat = live?.[item.infohash];
-    const isWaiting = waiting.has(item.infohash);
-    const waitBusy = waitingBusy.has(item.infohash);
+    const opts = item.availableOptions ?? [];
+    const enabledCount = opts.filter((o) => o.enabled).length;
     const evidence = item.quality_evidence?.length ? item.quality_evidence.join("、") : "无";
-    const why = item.reason_text || (item.reasons?.length ? item.reasons.join("；") : "");
+    const why = item.reason_text || (item.reasons?.length ? item.reasons.map(reasonLabel).join("；") : "");
+    const isSelected = selected === item.infohash;
     return (
       <div
         key={item.infohash}
-        className={`version${isCurrent ? " current" : ""}${excludedRow ? " excluded" : ""}`}
+        className={`version${isCurrent ? " current" : ""}${excludedRow ? " excluded" : ""}${isSelected ? " selected" : ""}`}
       >
+        <div className="version-pick">
+          <button
+            type="button"
+            className={isSelected ? "primary-btn" : "ghost-btn"}
+            onClick={() => setSelected(item.infohash)}
+            aria-pressed={isSelected}
+            aria-label={`选择版本 ${item.infohash.slice(0, 8)}`}
+          >
+            {isSelected ? "已选" : "选择"}
+          </button>
+        </div>
         <div className="version-main">
           <div className="version-title" title={item.title}>
-            {item.quality_label ? (
-              <span className="chip chip-res">{item.quality_label}</span>
-            ) : null}
-            {item.recommended ? <span className="chip chip-live">推荐</span> : null}
-            {item.sendable ? <span className="chip chip-live">可发送</span> : null}
+            {item.quality_label ? <span className="chip chip-res">{item.quality_label}</span> : null}
+            {item.staticBest ? <span className="chip chip-live">库内优选</span> : null}
+            {item.liveRecommended ? <span className="chip chip-live">实测推荐</span> : null}
+            {item.sendable ? <span className="chip chip-live">实测可发送</span> : null}
             {isCurrent ? <span className="chip">当前查看</span> : null}
             {item.title}
           </div>
           <div className="version-meta muted small">
-            {bytes(item.size_bytes)} · 来源 {item.source_kind || "未知"} · {time.note}
+            {bytes(item.size_bytes)} · {item.source_kind || "来源未知"} · {time.note}
             {release ? ` · 作品发售 ${dateOnly(release)}` : ""}
           </div>
           <div className="version-meta muted small">
             质量依据：{evidence}
             {item.quality_confidence ? ` · 置信 ${item.quality_confidence}` : ""}
+            {item.quality_label === "未知" ? " · 清晰度未确认，未标为高画质" : ""}
           </div>
           <div className="version-meta muted small">
             活跃度：{availabilityText(item, threshold ?? 0)}
             {item.checked_at || checkedAt
-              ? ` · 检测于 ${compactDateTime(item.checked_at || checkedAt)}（${relative(
-                  item.checked_at || checkedAt,
-                )}）`
+              ? ` · 检测于 ${compactDateTime(item.checked_at || checkedAt)}（${relative(item.checked_at || checkedAt)}）`
               : ""}
-            {stat ? ` · 实测 ▲ ${stat.seeders} · ▼ ${stat.leechers} · ✓ ${stat.completed}` : ""}
+            {item.liveFresh ? ` · 实测 ▲ ${item.seeders ?? 0} · ▼ ${item.leechers ?? 0} · ✓ ${item.completed ?? 0}` : ""}
           </div>
+          <div className="version-sources">
+            <label className="muted small">
+              来源{" "}
+              <select
+                value={item.selectedOption?.source_id ?? ""}
+                onChange={(e) => {
+                  const value = Number(e.target.value);
+                  setChoice((prev) => ({ ...prev, [item.infohash]: value }));
+                }}
+                disabled={enabledCount <= 1}
+                aria-label={`版本 ${item.infohash.slice(0, 8)} 的来源`}
+              >
+                {!item.selectedOption ? <option value="">请选择来源（{enabledCount} 个可用）</option> : null}
+                {opts.map((opt) => (
+                  <option key={opt.source_id} value={opt.source_id} disabled={!opt.enabled}>
+                    {optionLabel(opt)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {item.selectedOption ? (
+              <span className="muted small">
+                证据版本 {item.selectedOption.evidence_rev || "—"} · 来源 #{item.selectedOption.source_id}
+              </span>
+            ) : enabledCount > 1 ? (
+              <span className="deferred-reason">多个来源都有此 hash，请先选择一个来源；发送与等待使用同一来源证据。</span>
+            ) : (
+              <span className="deferred-reason">没有启用来源可授权此版本（仅可查看详情）。</span>
+            )}
+          </div>
+          {opts.some((o) => !o.enabled) ? (
+            <details className="version-sources-disabled">
+              <summary className="muted small">已禁用的来源（{opts.filter((o) => !o.enabled).length}）</summary>
+              <ul className="muted small">
+                {opts.filter((o) => !o.enabled).map((o) => (
+                  <li key={o.source_id}>{optionLabel(o)} · 不参与发送或等待</li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
           {item.downloaded || item.code_downloaded ? (
             <div className="version-meta muted small">同番号已下载过（仅提示，不影响选择）</div>
           ) : null}
@@ -278,45 +431,31 @@ export function VersionsModal({
             </div>
           ) : null}
           {excludedRow || !item.eligible ? (
-            <div className="version-meta muted small">未入选：{why || "不满足 1–10 GiB 或来源/番号规则"}</div>
+            <div className="version-meta muted small">
+              未入选：{why || "不满足 1–10 GiB、来源关系或番号规则"}
+            </div>
           ) : null}
         </div>
-        {item.eligible ? (
-          item.sendable ? (
-            <button
-              className="primary-btn"
-              disabled={busy.has(item.infohash)}
-              onClick={() => send(item)}
-            >
-              {busy.has(item.infohash)
-                ? "发送中…"
-                : item.download_status === "completed" || item.downloaded
-                  ? "再次发送至 qB"
-                  : "发送至 qB"}
-            </button>
-          ) : (
-            <button
-              className="ghost-btn"
-              disabled={isWaiting || waitBusy}
-              onClick={() => waitFor(item)}
-              title="未实测或做种不足；只登记等待这个 infohash，不立即发送"
-            >
-              {isWaiting ? "已登记等待" : waitBusy ? "登记中…" : "等待此种可用"}
-            </button>
-          )
-        ) : (
-          <span className="muted small">不可发送</span>
-        )}
       </div>
     );
   };
 
+  const sent = selectedRow && selectedOption
+    ? sentKey === `${selectedRow.infohash}:${selectedOption.evidence_rev}`
+    : false;
+  const isWaiting = selectedRow ? waiting.has(selectedRow.infohash) : false;
+  const waitBusy = selectedRow ? waitingBusy.has(selectedRow.infohash) : false;
+  const canSend = Boolean(selectedRow && selectedOption && selectedRow.sendable && selectedOption.enabled);
+  const canWait = Boolean(selectedRow && selectedOption && selectedOption.enabled && selectedRow.eligible);
+  const selReason = selectedRow?.reason_text || (selectedRow?.reasons?.length ? selectedRow.reasons.map(reasonLabel).join("；") : "") || "";
+
   return (
     <Modal
       title={data?.code ?? codeKey}
-      subtitle={`${eligible.length} 个符合 1–10 GiB 的版本 · 独立 infohash 展示 · 做种阈值 ${threshold ?? "—"}${sourceId ? " · 仅当前来源" : ""}`}
+      subtitle={`${eligible.length} 个符合 1–10 GiB · 共 ${rows.length} 个独立 infohash${sourceId ? " · 仅当前来源" : " · 多来源需先选择"} · 做种阈值 ${threshold ?? "—"}`}
       onClose={onClose}
       wide
+      fixed
     >
       {error ? <p className="error">{error}</p> : null}
       {!data && !error ? <Spinner label="加载版本列表…" /> : null}
@@ -350,11 +489,60 @@ export function VersionsModal({
           </div>
           {excluded.length ? (
             <details className="version-excluded">
-              <summary>未入选（{excluded.length}）· 超出 1–10 GiB、大小未知或来源不符</summary>
+              <summary>未入选（{excluded.length}）· 超出 1–10 GiB、大小未知、来源不符或证据冲突</summary>
               <div className="versions">{excluded.map((item) => row(item, true))}</div>
             </details>
           ) : null}
         </>
+      ) : null}
+
+      {data ? (
+        <div className="version-action-bar" role="region" aria-label="已选版本操作">
+          {!selectedRow ? (
+            <span className="muted small">先选择一个版本；发送与等待都不会默认使用推荐版本。</span>
+          ) : (
+            <>
+            <div className="version-action-info">
+              <strong>
+                {selectedRow.quality_label ?? "清晰度未知"} · {bytes(selectedRow.size_bytes)}
+              </strong>
+              <span className="muted small">
+                {selectedOption
+                  ? `来源 ${selectedOption.name}（#${selectedOption.source_id}） · 证据 ${selectedOption.evidence_rev}`
+                  : "尚未选择来源"}
+                {selectedRow.availability === "available" ? " · 实测可发送" : selectedRow.eligible ? " · 可登记等待" : " · 未入选"}
+              </span>
+              {!selectedOption && (selectedRow.availableOptions?.filter((o) => o.enabled).length ?? 0) > 1 ? (
+                <span className="deferred-reason">此 hash 有多个启用来源，请在上方选择来源后再操作。</span>
+              ) : null}
+              {selectedOption && !selectedRow.eligible ? (
+                <span className="deferred-reason">不可发送：{selReason || "不满足发送政策"}</span>
+              ) : null}
+              {selectedOption && selectedRow.eligible && !selectedRow.sendable && selReason && selectedRow.availability !== "unprobed" ? (
+                <span className="deferred-reason">{selReason}</span>
+              ) : null}
+              <span className="muted small">
+                等待只登记此版本的未来单次提交授权，不会创建 qB 任务；立即发送被拒绝也不会自动登记。
+              </span>
+            </div>
+            <div className="version-action-buttons">
+              {canSend ? (
+                <button className="primary-btn" onClick={send} disabled={busy.has(selectedRow.infohash) || sent}>
+                  {sent ? "已发送至 qB" : busy.has(selectedRow.infohash) ? "发送中…" : "发送此版本至 qB"}
+                </button>
+              ) : canWait ? (
+                <button className="ghost-btn" onClick={waitFor} disabled={isWaiting || waitBusy}>
+                  {isWaiting ? "已登记等待" : waitBusy ? "登记中…" : "等待此版本可用并发送"}
+                </button>
+              ) : (
+                <button className="primary-btn" disabled>
+                  不可发送
+                </button>
+              )}
+            </div>
+            </>
+          )}
+        </div>
       ) : null}
     </Modal>
   );

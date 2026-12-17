@@ -97,6 +97,11 @@ def is_rate_limit_error(value: object) -> bool:
     return bool(_RATE_LIMIT_RE.search(str(value or "")))
 
 
+def is_auth_error(value: object) -> bool:
+    text = str(value or "")
+    return bool(_AUTH_RE.search(text)) and not _RATE_LIMIT_RE.search(text)
+
+
 def advice_for_error(value: object) -> str:
     """根据错误类型给一句用户能执行的下一步，不承诺具体站点一定恢复。"""
     text = str(value or "")

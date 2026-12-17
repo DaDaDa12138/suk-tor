@@ -17,6 +17,8 @@ STATUS_LABELS = {
     "running": "正在抓取",
     "rate_limited": "被限流或退避",
     "failed": "失败",
+    "partial": "部分失败",
+    "auth": "登录或认证异常",
     "never": "尚未运行",
     "unknown": "尚无记录",
     "ok_empty": "正常但无新结果",
@@ -24,7 +26,9 @@ STATUS_LABELS = {
 }
 
 
-def _last_result(last_error: str | None, last_ok: int | None) -> str | None:
+def _last_result(last_error: str | None, last_ok: int | None, partial_error: bool = False) -> str | None:
+    if last_error and partial_error:
+        return "partial"
     if last_error:
         return "failed"
     if last_ok:
@@ -51,6 +55,7 @@ def _status_for(
     last_ok: int | None,
     last_new: int | None,
     rate_limit_wait: int,
+    partial_error: bool = False,
 ) -> str:
     if not enabled:
         return "disabled"
@@ -60,6 +65,10 @@ def _status_for(
     # 间隔只体现在 rate_limit_remaining 与 retry_reason 上。
     if backoff_remaining > 0 or rate_limit_wait > 0:
         return "rate_limited"
+    if last_error and partial_error:
+        return "partial"
+    if last_error and redact.is_auth_error(last_error):
+        return "auth"
     if last_error:
         return "failed"
     if last_run is None:
@@ -85,25 +94,67 @@ def _safe_stats(raw: Any) -> dict[str, int]:
     }
 
 
-def _coverage(stats: dict[str, int]) -> dict[str, Any]:
-    scanned = int(stats.get("works_scanned") or stats.get("works_unique") or 0)
-    attempted = int(stats.get("details_attempted") or stats.get("detail_requests") or 0)
-    persisted = int(stats.get("details_committed") or stats.get("detail_state_committed") or 0)
-    deferred = int(stats.get("pending_total") or 0)
-    pct = round(min(100.0, persisted * 100.0 / scanned), 1) if scanned > 0 else None
+def _stat(stats: dict[str, int], *keys: str) -> int | None:
+    """First present counter, preserving a real zero and missing-as-None."""
+    for key in keys:
+        if key in stats:
+            return int(stats[key])
+    return None
+
+
+def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
+    """Recent-round counters for one source (not a same-round global percentage).
+
+    works_scanned is a per-round list-scan count while details_committed is the
+    number committed in that round. They are shown as "recent round completed /
+    scanned" and are never clamped to 100%. Missing counters stay None; a real 0
+    stays 0. Realtime pending backlog is added separately from detail_pending.
+    """
+    scanned = _stat(stats, "works_scanned", "works_unique")
+    attempted = _stat(stats, "details_attempted", "detail_requests")
+    persisted = _stat(stats, "details_committed", "detail_state_committed")
+    round_pending = _stat(stats, "pending_total")
+    ratio = round(persisted * 100.0 / scanned, 1) if scanned and persisted is not None else None
     return {
+        "applicable": kind == "javdb",
         "scanned": scanned,
         "attempted": attempted,
         "persisted": persisted,
-        "deferred": deferred,
-        "coverage_pct": pct,
-        "pending_oldest_at": stats.get("pending_oldest_at") or None,
-        "out_of_range": int(stats.get("out_of_range") or 0),
-        "unknown_size": int(stats.get("unknown_size") or 0),
-        "unknown_time": int(stats.get("unknown_time") or 0),
-        "versions_new": int(stats.get("versions_new") or 0),
-        "versions_updated": int(stats.get("versions_updated") or 0),
+        "coverage_pct": ratio,
+        "round_pending": round_pending,
+        "round_pending_oldest_at": _stat(stats, "pending_oldest_at") or None,
+        "out_of_range": _stat(stats, "out_of_range"),
+        "unknown_size": _stat(stats, "unknown_size"),
+        "unknown_time": _stat(stats, "unknown_time"),
+        "versions_new": _stat(stats, "versions_new"),
+        "versions_updated": _stat(stats, "versions_updated"),
+        "known": {
+            "scanned": scanned is not None,
+            "attempted": attempted is not None,
+            "persisted": persisted is not None,
+        },
     }
+
+
+def _pending_by_source() -> tuple[dict[int, dict[str, Any]], bool]:
+    """One bounded aggregate query for the realtime pending recheck backlog."""
+    try:
+        with db.session() as conn:
+            rows = conn.execute(
+                """SELECT source_id, COUNT(*) AS c, MIN(first_seen_at) AS oldest_at,
+                          SUM(CASE WHEN last_attempt_at IS NOT NULL THEN 1 ELSE 0 END) AS attempted
+                     FROM detail_pending GROUP BY source_id"""
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - old DB or read-only failure: unknown, not fake zero
+        return {}, False
+    return {
+        int(row["source_id"]): {
+            "pending": int(row["c"] or 0),
+            "oldest_at": int(row["oldest_at"]) if row["oldest_at"] else None,
+            "attempted": int(row["attempted"] or 0),
+        }
+        for row in rows
+    }, True
 
 
 def _recent_rounds(source_id: int, limit: int = 5) -> list[dict[str, Any]]:
@@ -129,6 +180,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     javdb_interval = feed._javdb_interval()
     items: list[dict[str, Any]] = []
     counts = {key: 0 for key in STATUS_LABELS}
+    pending_by_source, pending_known = _pending_by_source()
 
     for source in sources.list_sources():
         sid = int(source["id"])
@@ -139,7 +191,11 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         last_new = int(source["last_new"]) if source.get("last_new") is not None else None
         last_count = int(source["last_count"]) if source.get("last_count") is not None else None
         safe_stats = _safe_stats(source.get("last_stats"))
-        coverage = _coverage(safe_stats)
+        coverage = _coverage(safe_stats, kind)
+        pending_row = pending_by_source.get(sid) or {"pending": 0, "oldest_at": None, "attempted": 0}
+        coverage["deferred"] = int(pending_row["pending"]) if pending_known else None
+        coverage["pending_oldest_at"] = pending_row["oldest_at"] if pending_known else None
+        coverage["pending_attempted"] = int(pending_row["attempted"]) if pending_known else None
         raw_error = source.get("last_error")
         safe_error = redact.sanitize_error(raw_error) if raw_error else None
         running = running_id is not None and int(running_id) == sid
@@ -154,6 +210,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             last_ok=last_ok,
             last_new=last_new,
             rate_limit_wait=rate_limit_wait,
+            partial_error=bool(safe_stats.get("partial_error")),
         )
         block = feed.retry_block_reason(source, now)
         next_run_at = None
@@ -175,7 +232,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "status_label": STATUS_LABELS[status],
                 "last_attempt_at": last_run,
                 "last_ok_at": last_ok,
-                "last_result": _last_result(raw_error, last_ok),
+                "last_result": _last_result(raw_error, last_ok, bool(safe_stats.get("partial_error"))),
                 "last_count": last_count,
                 "last_new": last_new,
                 "last_error": safe_error,
@@ -194,25 +251,62 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         counts[status] += 1
 
     cov_items = [item["coverage"] for item in items]
-    pending_total = sum(int(c.get("deferred") or 0) for c in cov_items)
+
+    def _sum_known(field: str) -> tuple[int | None, int]:
+        values = [int(c[field]) for c in cov_items if c.get(field) is not None]
+        return (sum(values) if values else None, len(values))
+
+    scanned_sum, scanned_n = _sum_known("scanned")
+    attempted_sum, attempted_n = _sum_known("attempted")
+    persisted_sum, persisted_n = _sum_known("persisted")
+    round_pending_sum, round_pending_n = _sum_known("round_pending")
+    pending_total = sum(int(c.get("deferred") or 0) for c in cov_items) if pending_known else None
+    pending_sources = sum(1 for c in cov_items if int(c.get("deferred") or 0) > 0) if pending_known else None
     oldest = [int(c["pending_oldest_at"]) for c in cov_items if c.get("pending_oldest_at")]
-    coverage_summary = {
-        "scanned": sum(int(c.get("scanned") or 0) for c in cov_items),
-        "attempted": sum(int(c.get("attempted") or 0) for c in cov_items),
-        "persisted": sum(int(c.get("persisted") or 0) for c in cov_items),
-        "deferred": pending_total,
-        "pending_oldest_at": min(oldest) if oldest else None,
-        "coverage_pct": (
-            round(min(100.0, sum(int(c.get("persisted") or 0) for c in cov_items) * 100.0
-                      / max(1, sum(int(c.get("scanned") or 0) for c in cov_items))), 1)
-            if sum(int(c.get("scanned") or 0) for c in cov_items) else None
+    recent = {
+        "scanned": scanned_sum,
+        "attempted": attempted_sum,
+        "persisted": persisted_sum,
+        "round_pending": round_pending_sum,
+        "participants": {
+            "scanned": scanned_n, "attempted": attempted_n,
+            "persisted": persisted_n, "round_pending": round_pending_n,
+        },
+        "ratio_pct": (
+            round(persisted_sum * 100.0 / scanned_sum, 1)
+            if scanned_sum and persisted_sum is not None else None
         ),
+        "note": "最近各源轮次汇总（非同一轮，非全站覆盖率）",
+    }
+    current = {
+        "pending": pending_total,
+        "pending_sources": pending_sources,
+        "pending_attempted": (sum(int(c.get("pending_attempted") or 0) for c in cov_items)
+                              if pending_known else None),
+        "pending_oldest_at": min(oldest) if oldest else None,
+        "note": "当前待复检计划（detail_pending 实时分组）",
+    }
+    coverage_summary = {
+        # Backwards-compatible flat fields now reflect the recent-round sums and
+        # realtime pending count, with explicit None for unknown.
+        "scanned": scanned_sum,
+        "attempted": attempted_sum,
+        "persisted": persisted_sum,
+        "deferred": pending_total,
+        "pending_oldest_at": current["pending_oldest_at"],
+        "coverage_pct": recent["ratio_pct"],
+        "recent": recent,
+        "current": current,
+        "pending_known": pending_known,
     }
     summary = {
         "total": len(items),
         "enabled": sum(1 for item in items if item["enabled"]),
         "healthy": counts["ok"] + counts["ok_empty"],
-        "attention": counts["failed"] + counts["rate_limited"] + counts["unknown"],
+        "attention": (counts["failed"] + counts["partial"] + counts["auth"]
+                      + counts["rate_limited"] + counts["unknown"]),
+        "stat_participants": scanned_n,
+        "pending_known": pending_known,
         "counts": counts,
     }
     return {

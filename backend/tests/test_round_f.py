@@ -163,14 +163,24 @@ def test_health_coverage_and_recent_rounds():
     sources.mark_run(sid, count=3, stats=stats)
     sources.record_round(sid, True, stats)
     sources.record_round(sid, False, {"works_scanned": 5, "details_attempted": 1})
+    with db.session() as conn:
+        for i in range(7):
+            conn.execute(
+                "INSERT INTO detail_pending(source_id,detail_key,code_key,code,title,view_url,date_text,site_rank,signal_key,first_seen_at,last_seen_at,last_attempt_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, f"P{i}", f"PPP{i:03d}", f"PPP-{i:03d}", f"PPP-{i:03d}", "https://example.test/v", "", i, "sig", 1000 + i, 2000, 1500 if i == 0 else None),
+            )
     snap = source_health.snapshot()
     item = [i for i in snap["items"] if i["id"] == sid][0]
     cov = item["coverage"]
     assert cov["scanned"] == 10 and cov["attempted"] == 4 and cov["persisted"] == 3
-    assert cov["deferred"] == 7 and cov["coverage_pct"] == 30.0
-    assert cov["pending_oldest_at"] == 1000 and cov["out_of_range"] == 2
+    assert cov["round_pending"] == 7 and cov["coverage_pct"] == 30.0
+    # Realtime backlog comes from detail_pending, not historical last_stats.
+    assert cov["deferred"] == 7 and cov["pending_oldest_at"] == 1000
+    assert cov["pending_attempted"] == 1 and cov["out_of_range"] == 2
     assert len(item["rounds"]) == 2 and item["rounds"][0]["ok"] is False
-    assert snap["coverage"]["pending_oldest_at"] == 1000
+    assert snap["coverage"]["current"]["pending"] == 7
+    assert snap["coverage"]["recent"]["round_pending"] == 7
+    assert snap["coverage"]["recent"]["ratio_pct"] == 30.0
     # mark_run keeps the whitelisted coverage counters
     assert item["last_stats"]["pending_total"] == 7
 
@@ -206,10 +216,17 @@ def test_deferred_due_requires_explicit_auth_source_and_evidence(monkeypatch):
 
 def test_javdb_pending_plan_table_and_coverage():
     # Ensure detail_pending table exists and pending counters are part of health coverage.
+    sid = _source("jd")
     with db.session() as conn:
         conn.execute("INSERT INTO detail_pending(source_id,detail_key,code_key,code,title,view_url,date_text,site_rank,signal_key,first_seen_at,last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                     (1, "/v/P1", "PPP001", "PPP-001", "PPP-001", "https://example.test/v/P1", "", 1, "sig1", 100, 100))
-    assert source_health._coverage({"pending_total": 1, "pending_oldest_at": 100})["deferred"] == 1
+                     (sid, "/v/P1", "PPP001", "PPP-001", "PPP-001", "https://example.test/v/P1", "", 1, "sig1", 100, 100))
+    cov = source_health._coverage({"pending_total": 1, "pending_oldest_at": 100})
+    assert cov["round_pending"] == 1 and cov["round_pending_oldest_at"] == 100
+    # Realtime pending is aggregated separately from the historical round counter.
+    snap = source_health.snapshot()
+    assert snap["coverage"]["current"]["pending"] == 1
+    assert snap["coverage"]["current"]["pending_oldest_at"] == 100
+    assert snap["coverage"]["pending_known"] is True
 
 
 def test_scope_versions_respects_current_filters_and_preferred():
@@ -407,4 +424,3 @@ def test_javdb_detail_cache_is_scoped_by_auth_context(monkeypatch):
     assert n2 == 0 and s2["detail_cache_hits"] == 2 and s2["details_attempted"] == 0
     n3, s3 = run("session-two")
     assert n3 == 2 and s3.get("detail_cache_hits", 0) == 0 and s3["details_attempted"] == 2
-

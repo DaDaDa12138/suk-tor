@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { bytes } from "../format";
 import { feedShareUrl } from "../urlState";
 import { useToast } from "../ui";
@@ -19,17 +19,17 @@ const JD_SCOPES = new Set(["censored", "uncensored", "western", "fc2", "anime", 
 
 const SIZES = [
   { value: 0, label: "全部体积" },
-  { value: 1024 ** 3, label: "≥ 1 GB" },
-  { value: 3 * 1024 ** 3, label: "≥ 3 GB" },
-  { value: 5 * 1024 ** 3, label: "≥ 5 GB" },
-  { value: 10 * 1024 ** 3, label: "≥ 10 GB" },
+  { value: 1024 ** 3, label: "≥ 1 GiB" },
+  { value: 3 * 1024 ** 3, label: "≥ 3 GiB" },
+  { value: 5 * 1024 ** 3, label: "≥ 5 GiB" },
+  { value: 10 * 1024 ** 3, label: "≥ 10 GiB" },
 ];
 
 const SORTS = [
   { value: "date", label: "最新种子 / 最近发现" },
   { value: "published", label: "源站发布时间（仅已知）" },
   { value: "first_seen", label: "首次发现" },
-  { value: "source_order", label: "源站顺序（当前来源）" },
+  { value: "source_order", label: "源站顺序（仅当前来源已确认位次）" },
   { value: "added", label: "最近收录" },
   { value: "rating", label: "评分最高" },
   { value: "seeders", label: "做种最多" },
@@ -77,16 +77,46 @@ export function FeedToolbar(props: FeedToolbarProps) {
     filterOptions, fetching, onPickSource, onAddJdPreset, onChooseCat,
     onPickFilter, onFetchCategory, onRefreshFeed, onOpenSourceHealth,
   } = props;
+  const sheetRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!filtersOpen) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusables = () =>
+      Array.from(
+        sheetRef.current?.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      ).filter((el) => el.offsetParent !== null);
+    const first = focusables()[0];
+    if (first) first.focus();
+    else sheetRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
         setFiltersOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const list = focusables();
+      if (!list.length) {
+        event.preventDefault();
+        return;
+      }
+      const head = list[0];
+      const tail = list[list.length - 1];
+      if (event.shiftKey && document.activeElement === head) {
+        event.preventDefault();
+        tail.focus();
+      } else if (!event.shiftKey && document.activeElement === tail) {
+        event.preventDefault();
+        head.focus();
       }
     };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      previous?.focus();
+    };
   }, [filtersOpen, setFiltersOpen]);
 
   const {
@@ -126,53 +156,34 @@ export function FeedToolbar(props: FeedToolbarProps) {
           ) : null}
         </div>
 
+        <div className="view-seg" role="group" aria-label="主视图">
+          {([
+            ["preferred", "优选"],
+            ["all", "全部"],
+            ["excluded", "未入选"],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              className={`view-seg-btn${pref === value ? " active" : ""}`}
+              aria-pressed={pref === value}
+              onClick={() => setPref(value)}
+              title={
+                value === "preferred"
+                  ? "库内优选：1–10 GiB、有番号且来源证据无冲突；静态条件，不代表实时做种可发送"
+                  : value === "all"
+                    ? "全部种子（包含未入选）"
+                    : "只看未入选库内优选的种子"
+              }
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <div className="toolbar-primary">
           <select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="排序">
             {visibleSorts.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.value === "added" && isJavdb ? "站点最新（源站顺序）" : item.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={minSeeders}
-            onChange={(event) => setMinSeeders(Number(event.target.value))}
-            aria-label="做种数"
-          >
-            <option value={0}>全部做种</option>
-            <option value={1}>≥ 1 做种</option>
-            <option value={5}>≥ 5 做种</option>
-            <option value={10}>≥ 10 做种</option>
-            <option value={20}>≥ 20 做种</option>
-          </select>
-
-          <select
-            value={pref}
-            onChange={(event) => setPref(event.target.value as "preferred" | "all" | "excluded")}
-            aria-label="优选视图"
-            title="优选：体积 1–10 GiB、有番号且来源证据无冲突；不包含实时做种/探测判断"
-          >
-            <option value="preferred">优选 1–10 GiB</option>
-            <option value="all">全部种子</option>
-            <option value="excluded">未入选</option>
-          </select>
-
-          <select value={minSize} onChange={(event) => setMinSize(Number(event.target.value))} aria-label="体积">
-            {SIZES.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={days}
-            onChange={(event) => setDays(Number(event.target.value))}
-            title="时间范围：按当前排序的时间维度筛选；未知发布时间不计入最近 N 天"
-            aria-label="时间范围"
-          >
-            {DAYS.map((item) => (
               <option key={item.value} value={item.value}>
                 {item.label}
               </option>
@@ -205,6 +216,15 @@ export function FeedToolbar(props: FeedToolbarProps) {
         ) : null}
       </div>
 
+      {pref === "preferred" && minSize >= 10 * 1024 ** 3 ? (
+        <div className="filter-conflict" role="status">
+          当前「优选」只包含 1–10 GiB（10 GiB 不含），与「≥ 10 GiB」体积筛选冲突，结果为空。
+          <button className="ghost-btn small" onClick={() => setMinSize(0)}>
+            清除体积筛选
+          </button>
+        </div>
+      ) : null}
+
       {filtersOpen ? (
         <>
           <button
@@ -213,7 +233,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
             aria-label="关闭筛选"
             onClick={() => setFiltersOpen(false)}
           />
-          <div className="filter-sheet" id="filter-sheet" role="dialog" aria-label="更多筛选">
+          <div className="filter-sheet" id="filter-sheet" role="dialog" aria-modal="true" aria-label="更多筛选" ref={sheetRef} tabIndex={-1}>
             <header className="filter-sheet-head">
               <strong>更多筛选</strong>
               <button className="icon-btn" aria-label="关闭" onClick={() => setFiltersOpen(false)}>
@@ -223,11 +243,24 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
             <div className="filter-grid">
               <label>
+                <span>视图</span>
+                <select
+                  value={pref}
+                  onChange={(event) => setPref(event.target.value as "preferred" | "all" | "excluded")}
+                  title="优选只依据静态体积/番号/来源证据；不代表实时做种可发送"
+                >
+                  <option value="preferred">优选 1–10 GiB</option>
+                  <option value="all">全部种子</option>
+                  <option value="excluded">未入选</option>
+                </select>
+              </label>
+
+              <label>
                 <span>排序</span>
                 <select value={sort} onChange={(event) => setSort(event.target.value)}>
                   {visibleSorts.map((item) => (
                     <option key={item.value} value={item.value}>
-                      {item.value === "added" && isJavdb ? "站点最新（源站顺序）" : item.label}
+                      {item.label}
                     </option>
                   ))}
                 </select>
@@ -410,6 +443,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
                 allVer: false,
                 showDl: true,
                 viewed: false,
+                pref: "preferred",
               })
             }
           >

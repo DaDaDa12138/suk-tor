@@ -23,6 +23,7 @@ function remaining(seconds: number | null | undefined): string {
 
 function lastResultText(item: SourceHealthItem): string {
   if (item.last_result === "failed") return "失败";
+  if (item.last_result === "partial") return "部分失败（已保留成功条目）";
   if (item.last_result === "ok") return "成功";
   return "尚无记录";
 }
@@ -42,6 +43,11 @@ function countText(value: number | null): string {
 function statText(stats: Record<string, number> | null | undefined, key: string): string {
   const value = stats?.[key];
   return typeof value === "number" ? String(value) : "—";
+}
+
+/** 未知（缺计数）与真实的 0 分开显示；不把缺失写成 0。 */
+function numText(value: number | null | undefined, suffix = ""): string {
+  return typeof value === "number" ? `${value}${suffix}` : "未知";
 }
 
 export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
@@ -167,6 +173,9 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
   const counts = data?.summary.counts ?? {};
   const healthy = data?.summary.healthy ?? 0;
   const attention = data?.summary.attention ?? 0;
+  const cov = data?.coverage;
+  const recent = cov?.recent;
+  const currentPending = cov?.current;
 
   return (
     <Modal
@@ -179,12 +188,16 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
       <div className="src-health">
         <div className="src-health-head">
           <div className="src-health-stats" aria-label="采集源状态汇总">
-            <span className="chip">共 {data?.summary.total ?? 0} 个源</span>
+            <span className="chip">
+              已启用 {data?.summary.enabled ?? 0} / 共 {data?.summary.total ?? 0} 个源
+            </span>
             <span className="chip src-chip-ok">正常 {healthy}</span>
             <span className="chip src-chip-warn">需关注 {attention}</span>
             <span className="chip">正在抓取 {counts.running ?? 0}</span>
-            <span className="chip">尚未运行 {counts.never ?? 0}</span>
+            {counts.partial ? <span className="chip">部分失败 {counts.partial}</span> : null}
+            {counts.auth ? <span className="chip">认证异常 {counts.auth}</span> : null}
             <span className="chip">已禁用 {counts.disabled ?? 0}</span>
+            <span className="chip">尚未运行 {counts.never ?? 0}</span>
           </div>
           <button
             className="ghost-btn"
@@ -222,19 +235,33 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
           </div>
         ) : null}
 
-        {data?.coverage ? (
+        {cov && recent && currentPending ? (
           <div className="src-health-coverage" aria-label="抓取覆盖概览">
-            <span className="chip">最近一轮覆盖</span>
-            <span>扫描 <b>{data.coverage.scanned}</b></span>
-            <span>已尝试 <b>{data.coverage.attempted}</b></span>
-            <span>已持久化 <b>{data.coverage.persisted}</b></span>
-            <span>待复检 <b>{data.coverage.deferred}</b></span>
-            <span>
-              覆盖率 <b>{data.coverage.coverage_pct === null ? "—" : `${data.coverage.coverage_pct}%`}</b>
-            </span>
-            {data.coverage.pending_oldest_at ? (
-              <span className="muted">最早等待 {dateTime(data.coverage.pending_oldest_at)}</span>
-            ) : null}
+            <div className="src-health-coverage-item">
+              <span className="chip">最近各源轮次汇总（非同一轮）</span>
+              <span>扫描 <b>{numText(recent.scanned)}</b></span>
+              <span>详情已尝试 <b>{numText(recent.attempted)}</b></span>
+              <span>详情已持久化 <b>{numText(recent.persisted)}</b></span>
+              <span>轮次内待复检 <b>{numText(recent.round_pending)}</b></span>
+              <span>
+                完成/扫描 <b>{recent.ratio_pct === null ? "未知" : `${recent.ratio_pct}%`}</b>
+              </span>
+              <span className="muted">
+                参与源：扫描 {recent.participants.scanned} · 尝试 {recent.participants.attempted} · 持久化{" "}
+                {recent.participants.persisted}
+              </span>
+              <span className="muted">{recent.note}</span>
+            </div>
+            <div className="src-health-coverage-item">
+              <span className="chip">当前待复检计划（实时）</span>
+              <span>待复检 <b>{numText(currentPending.pending)}</b></span>
+              <span>涉及来源 <b>{numText(currentPending.pending_sources)}</b></span>
+              <span>已尝试过 <b>{numText(currentPending.pending_attempted)}</b></span>
+              {currentPending.pending_oldest_at ? (
+                <span className="muted">最早等待 {dateTime(currentPending.pending_oldest_at)}</span>
+              ) : null}
+              <span className="muted">{currentPending.note}</span>
+            </div>
           </div>
         ) : null}
 
@@ -359,12 +386,25 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
 
                   {item.coverage ? (
                     <div className="src-health-coverage-item">
-                      <span>扫描 <b>{item.coverage.scanned}</b></span>
-                      <span>已尝试 <b>{item.coverage.attempted}</b></span>
-                      <span>已持久化 <b>{item.coverage.persisted}</b></span>
-                      <span>待复检 <b>{item.coverage.deferred}</b></span>
+                      {item.coverage.applicable ? (
+                        <>
+                          <span>本轮扫描 <b>{numText(item.coverage.scanned)}</b></span>
+                          <span>本轮详情尝试 <b>{numText(item.coverage.attempted)}</b></span>
+                          <span>本轮详情持久化 <b>{numText(item.coverage.persisted)}</b></span>
+                          <span>
+                            本轮完成/扫描{" "}
+                            <b>
+                              {item.coverage.coverage_pct === null
+                                ? "未知"
+                                : `${item.coverage.coverage_pct}%`}
+                            </b>
+                          </span>
+                        </>
+                      ) : (
+                        <span className="muted">该来源不适用详情复检统计</span>
+                      )}
                       <span>
-                        覆盖率 <b>{item.coverage.coverage_pct === null ? "—" : `${item.coverage.coverage_pct}%`}</b>
+                        当前待复检 <b>{numText(item.coverage.deferred)}</b>
                       </span>
                       {item.coverage.pending_oldest_at ? (
                         <span className="muted">最早等待 {dateTime(item.coverage.pending_oldest_at)}</span>

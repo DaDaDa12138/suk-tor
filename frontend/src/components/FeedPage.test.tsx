@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastHost } from "../ui";
@@ -146,5 +146,55 @@ describe("FeedPage", () => {
     expect(screen.getByRole("dialog", { name: "采集源状态" })).toBeInTheDocument();
     await waitFor(() => expect(sourceHealth).toHaveBeenCalledTimes(1));
     expect(await screen.findByText("还没有配置订阅源。")).toBeInTheDocument();
+  });
+
+  it("默认请求优选视图，切换主视图会重新请求", async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalled());
+    expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ preferred: "preferred", limit: 48 });
+    const group = screen.getByRole("group", { name: "主视图" });
+    await user.click(within(group).getByRole("button", { name: "全部" }));
+    await waitFor(() =>
+      expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ preferred: "" }),
+    );
+  });
+
+  it("优选视图与 ≥10 GiB 冲突时给出提示，不悄悄改用户设置", async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: /^筛选/ }));
+    const sheet = screen.getByRole("dialog", { name: "更多筛选" });
+    await user.selectOptions(within(sheet).getByLabelText("体积"), String(10 * 1024 ** 3));
+    expect(screen.getByText(/当前「优选」只包含 1–10 GiB/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ preferred: "preferred", min_size: 10 * 1024 ** 3 }),
+    );
   });
 });
