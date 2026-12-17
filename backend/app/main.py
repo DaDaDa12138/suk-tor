@@ -36,6 +36,7 @@ from .api import notify as notify_api
 from .api import ratings as ratings_api
 from .api import rules as rules_api
 from .api import settings as settings_api
+from .api import smart as smart_api
 from .api import sources as sources_api
 from .api import translate as translate_api
 
@@ -193,6 +194,7 @@ app.include_router(codes_api.router)
 app.include_router(duplicates_api.router)
 app.include_router(feed_api.router)
 app.include_router(downloads_api.router)
+app.include_router(smart_api.router)
 app.include_router(settings_api.router)
 app.include_router(rules_api.router)
 app.include_router(sources_api.router)

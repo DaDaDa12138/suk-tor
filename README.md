@@ -79,16 +79,16 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-17h**（在 v2026-12-17g 基础上重做版本与来源弹窗、优选卡片与采集源状态面板，补全安全单源检查与候补重新登记来源）。
+当前正式版本：**v2026-12-17i**（在 v2026-12-17h 基础上新增种子库「智能下载」：服务端按当前筛选范围与来源证据选择版本，带范围令牌、幂等与并发边界，并在卡片内展示选择结果）。
 
 ```bash
-TAG=2026-12-17h PUSH=1 scripts/release.sh 2026-12-17h   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-17h     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-17i PUSH=1 scripts/release.sh 2026-12-17i   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-17i     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-17h               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-17i               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17h` / `v2026-12-17h`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17i` / `v2026-12-17i`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 
@@ -106,6 +106,7 @@ data/                 运行数据（不入库）
 - [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-17i 发布说明](docs/RELEASE-NOTES-v2026-12-17i.md)：种子库智能下载、范围令牌、幂等并发边界与移动端卡片重排。
 - [v2026-12-17h 发布说明](docs/RELEASE-NOTES-v2026-12-17h.md)：版本与来源弹窗重做、优选卡片、采集源状态面板与安全单源检查。
 - [v2026-12-17g 发布说明](docs/RELEASE-NOTES-v2026-12-17g.md)：旧授权候补降级与复核统计修正。
 - [v2026-12-17f 发布说明](docs/RELEASE-NOTES-v2026-12-17f.md)：优选种子库、来源证据隔离、有界详情复检计划与统一候补授权契约。

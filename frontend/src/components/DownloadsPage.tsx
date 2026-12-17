@@ -44,7 +44,16 @@ function matchesLive(item: DownloadItem, query: string): boolean {
     .some((value) => String(value).toLowerCase().includes(needle));
 }
 
-export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean }) {
+export function DownloadsPage({
+  active,
+  blur,
+  focus,
+}: {
+  active: boolean;
+  blur: boolean;
+  /** 智能下载结果跳转：按所选版本 infohash 定位 qB 任务 */
+  focus?: { hash: string; n: number } | null;
+}) {
   const toast = useToast();
   const [tab, setTab] = useState<Tab>("live");
 
@@ -83,6 +92,15 @@ export function DownloadsPage({ active, blur }: { active: boolean; blur: boolean
     choice: number | null;
     submitting: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    if (!active || !focus) return;
+    setTab("live");
+    if (focus.hash) {
+      setFilter("all");
+      setLiveQuery(focus.hash);
+    }
+  }, [active, focus?.n, focus?.hash]);
 
   const loadLive = useCallback(async () => {
     const seq = ++liveSeq.current;

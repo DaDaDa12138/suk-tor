@@ -219,6 +219,22 @@ CREATE TABLE IF NOT EXISTS deferred_downloads (
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
 
+-- 智能下载的幂等记录：request_id 绑定用户、目标与筛选范围指纹；重放返回同一结果，
+-- 进程重启或请求超时也不会让同一个 request_id 二次提交。
+CREATE TABLE IF NOT EXISTS smart_operations (
+    request_id   TEXT PRIMARY KEY,
+    user         TEXT NOT NULL,
+    fingerprint  TEXT NOT NULL,
+    mode         TEXT NOT NULL,
+    code_key     TEXT,
+    infohash     TEXT,
+    status       TEXT NOT NULL,
+    result_json  TEXT NOT NULL DEFAULT '{}',
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_smart_operations_code ON smart_operations(user, mode, code_key, updated_at);
+
 -- 番号站在列表页看到的「番号 → 位次」。同一个番号可能先被 nyaa 收录（torrents.source_id
 -- 是 nyaa 的源），但它在 JavDB 首页仍然是最新那批；这张表把「站点视图」和「入库来源」分开。
 CREATE TABLE IF NOT EXISTS site_codes (

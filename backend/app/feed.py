@@ -504,6 +504,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             stats["items_returned"] = len(items)
             if kind == "javdb":
                 stats["detail_state_committed"] = sites.javdb_commit_success(source.get("id"), success_entries)
+        if kind == "javdb":
+            # The standard counter is only published after the transaction committed;
+            # detail_state_committed stays for compatibility with old source_rounds.
+            stats["details_committed"] = int(stats.get("detail_state_committed") or 0)
         if kind == "javdb" and not stats.get("stopped_early"):
             # Metadata backfill is a separate network pass and is counted in http_requests;
             # never hold a SQLite write transaction open across await.

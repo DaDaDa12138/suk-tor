@@ -1866,8 +1866,43 @@ button {
 }
 
 @media (max-width: 640px) {
+  /* 手机上横向紧凑卡：左封面 112px，右侧标题/核心数据/CTA 同一屏可见 */
+  .grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .card {
+    flex-direction: row;
+    height: auto;
+  }
+  .cover {
+    flex: 0 0 112px;
+    width: 112px;
+    aspect-ratio: auto;
+    min-height: 170px;
+  }
   .card-body {
+    flex: 1 1 auto;
+    min-width: 0;
     padding: 10px 10px 8px;
+  }
+  .card-body h3 {
+    min-height: 0;
+  }
+  .card-actions {
+    padding-top: 6px;
+  }
+  .src-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .src-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .src-bar > * {
+    flex: 0 0 auto;
   }
   .card-body h3 {
     font-size: 13px;
@@ -4584,5 +4619,175 @@ section.panel {
   .version-pick,
   .version-action-bar {
     transition: none;
+  }
+}
+
+/* ---------- 智能下载卡片状态 ---------- */
+.smart-status:empty {
+  display: none;
+}
+.smart-status {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.smart-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+.smart-line.ok {
+  color: var(--text);
+}
+.smart-line.err {
+  color: #ffb4a8;
+}
+.smart-line.warn {
+  color: #f0d08a;
+}
+.smart-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.smart-badge.busy {
+  color: #9ecbff;
+  border-color: rgba(120, 170, 255, 0.35);
+  background: rgba(90, 140, 255, 0.1);
+}
+.smart-badge.ok {
+  color: #9fe0b4;
+  border-color: rgba(110, 220, 150, 0.35);
+  background: rgba(60, 180, 110, 0.12);
+}
+.smart-badge.err {
+  color: #ffb4a8;
+  border-color: rgba(255, 130, 110, 0.35);
+  background: rgba(255, 100, 80, 0.1);
+}
+.smart-badge.warn {
+  color: #f0d08a;
+  border-color: rgba(230, 190, 100, 0.35);
+  background: rgba(210, 160, 60, 0.12);
+}
+.smart-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.smart-summary {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.smart-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.link-btn {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  min-height: 28px;
+  color: #9ecbff;
+  font-size: 11.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link-btn:hover:not(:disabled) {
+  color: #cfe4ff;
+}
+.link-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.card-btns .smart-cta {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.smart-decision {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.smart-decision summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+}
+.smart-decision p {
+  margin: 6px 0 0;
+}
+.smart-policy {
+  color: var(--muted);
+}
+.smart-decision-ok {
+  color: #9fe0b4;
+}
+.smart-decision-err {
+  color: #ffb4a8;
+}
+.smart-modal-note {
+  margin: 10px 0 0;
+}
+
+@media (max-width: 640px) {
+  .card-btns {
+    flex-wrap: nowrap;
+  }
+  .card-btns .ghost-btn {
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding: 0 10px;
+  }
+  .card-btns .primary-btn.smart-cta {
+    flex: 1 1 auto;
+    min-height: 44px;
+    max-width: none;
+    padding: 0 12px;
+  }
+  .link-btn {
+    min-height: 36px;
+    padding: 6px 0;
+    font-size: 12px;
+  }
+  .smart-line {
+    font-size: 12px;
+  }
+}
+@media (max-width: 360px) {
+  .card-btns .ghost-btn {
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .card-btns .primary-btn.smart-cta {
+    font-size: 12.5px;
   }
 }

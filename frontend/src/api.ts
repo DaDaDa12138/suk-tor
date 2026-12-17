@@ -35,6 +35,8 @@ import type {
   NetNodeList,
   NetSweep,
   NetSlot,
+  SmartResult,
+  FeedScopeResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -153,6 +155,39 @@ export type FeedQuery = {
   preferred?: string;
 };
 
+function feedParams(query: FeedQuery): URLSearchParams {
+
+    const params = new URLSearchParams();
+    params.set("page", String(query.page));
+    params.set("limit", String(query.limit));
+    if (query.q) params.set("q", query.q);
+    if (query.sort) params.set("sort", query.sort);
+    if (query.min_seeders) params.set("min_seeders", String(query.min_seeders));
+    if (query.min_size) params.set("min_size", String(query.min_size));
+    if (query.max_size) params.set("max_size", String(query.max_size));
+    if (query.code) params.set("code", query.code);
+    if (query.maker) params.set("maker", query.maker);
+    if (query.max_rating) params.set("max_rating", String(query.max_rating));
+    if (query.days) params.set("days", String(query.days));
+    if (query.tag) params.set("tag", query.tag);
+    if (query.include_downloaded) params.set("include_downloaded", "1");
+    if (query.all_versions) params.set("all_versions", "1");
+    if (query.min_year) params.set("min_year", String(query.min_year));
+    if (query.min_rating) params.set("min_rating", String(query.min_rating));
+    if (query.unrated) params.set("unrated", "1");
+    if (query.cursor) params.set("cursor", query.cursor);
+    if (query.hide_before) params.set("hide_before", String(query.hide_before));
+    if (query.hide_viewed) params.set("hide_viewed", "1");
+    if (query.preferred) params.set("preferred", query.preferred);
+    if (query.cover && query.cover !== "any") params.set("cover", query.cover);
+    if (query.source_id) params.set("source_id", String(query.source_id));
+    if (query.category) params.set("category", query.category);
+    if (query.scope) params.set("scope", query.scope);
+    if (query.filter && query.filter !== "0") params.set("filter", query.filter);
+
+    return params;
+}
+
 export const api = {
   translateStatus: () => req<TranslateInfo>("/api/translate"),
   translateRun: () =>
@@ -182,34 +217,27 @@ export const api = {
     }),
   javdbClear: () => req<{ ok: boolean }>("/api/javdb", { method: "DELETE" }),
   feed(query: FeedQuery) {
-    const params = new URLSearchParams();
-    params.set("page", String(query.page));
-    params.set("limit", String(query.limit));
-    if (query.q) params.set("q", query.q);
-    if (query.sort) params.set("sort", query.sort);
-    if (query.min_seeders) params.set("min_seeders", String(query.min_seeders));
-    if (query.min_size) params.set("min_size", String(query.min_size));
-    if (query.max_size) params.set("max_size", String(query.max_size));
-    if (query.code) params.set("code", query.code);
-    if (query.maker) params.set("maker", query.maker);
-    if (query.max_rating) params.set("max_rating", String(query.max_rating));
-    if (query.days) params.set("days", String(query.days));
-    if (query.tag) params.set("tag", query.tag);
-    if (query.include_downloaded) params.set("include_downloaded", "1");
-    if (query.all_versions) params.set("all_versions", "1");
-    if (query.min_year) params.set("min_year", String(query.min_year));
-    if (query.min_rating) params.set("min_rating", String(query.min_rating));
-    if (query.unrated) params.set("unrated", "1");
-    if (query.cursor) params.set("cursor", query.cursor);
-    if (query.hide_before) params.set("hide_before", String(query.hide_before));
-    if (query.hide_viewed) params.set("hide_viewed", "1");
-    if (query.preferred) params.set("preferred", query.preferred);
-    if (query.cover && query.cover !== "any") params.set("cover", query.cover);
-    if (query.source_id) params.set("source_id", String(query.source_id));
-    if (query.category) params.set("category", query.category);
-    if (query.scope) params.set("scope", query.scope);
-    if (query.filter && query.filter !== "0") params.set("filter", query.filter);
-    return req<FeedResponse>(`/api/feed?${params.toString()}`);
+    return req<FeedResponse>(`/api/feed?${feedParams(query).toString()}`);
+  },
+  feedScope(query: FeedQuery, opts: { mode: "work" | "exact"; code_key?: string; infohash?: string }) {
+    const params = feedParams(query);
+    params.set("mode", opts.mode);
+    if (opts.code_key) params.set("code_key", opts.code_key);
+    if (opts.infohash) params.set("infohash", opts.infohash);
+    return req<FeedScopeResponse>(`/api/feed/scope?${params.toString()}`);
+  },
+  smartDownload(body: {
+    request_id: string;
+    mode: "work" | "exact";
+    code_key?: string;
+    infohash?: string;
+    source_id?: number;
+    scope_token: string;
+  }) {
+    return req<SmartResult>("/api/downloads/smart", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   },
   categories() {
     return req<CategoryList>("/api/categories");

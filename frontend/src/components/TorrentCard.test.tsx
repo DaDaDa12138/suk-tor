@@ -93,9 +93,10 @@ describe("TorrentCard 时间与推荐", () => {
     expect(document.querySelectorAll(".chip-size").length).toBe(0);
   });
 
-  it("有番号的卡片主按钮进入版本选择，不直接发送代表行 infohash", () => {
+  it("有番号的卡片主按钮发起智能下载，版本按钮单独进入版本选择", () => {
     const onDownload = vi.fn();
     const onCode = vi.fn();
+    const onSmart = vi.fn();
     render(
       <TorrentCard
         item={torrent({ code_key: "ABC001", code: "ABC-001" })}
@@ -104,11 +105,15 @@ describe("TorrentCard 时间与推荐", () => {
         onOpen={() => {}}
         onCode={onCode}
         onDownload={onDownload}
+        onSmart={onSmart}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "选择版本" }));
-    expect(onCode).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "智能下载：ABC-001" }));
+    expect(onSmart).toHaveBeenCalledTimes(1);
+    expect(onSmart.mock.calls[0][1]).toBe("work");
     expect(onDownload).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "查看 ABC-001 的版本（1 个）" }));
+    expect(onCode).toHaveBeenCalledTimes(1);
   });
 
   it("卡片使用分组排序时间并标明最新种子或最近发现", () => {
@@ -154,12 +159,12 @@ describe("TorrentCard 时间与推荐", () => {
     );
     expect(screen.queryByText(/推荐 4K/)).toBeNull();
     expect(screen.getByText("5.0 GiB")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "查看该番号全部版本" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "下载此版本：ABC-001" })).toBeTruthy();
   });
 
   it("无番号且不能发送时禁用发送按钮并说明原因", () => {
     renderCard(torrent({ code_key: "" }));
-    const btn = screen.getByRole("button", { name: "不可发送" }) as HTMLButtonElement;
+    const btn = screen.getByRole("button", { name: "不可发送：ABC-001 测试标题" }) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     expect(btn.title).toContain("无番号");
   });
@@ -176,7 +181,7 @@ describe("TorrentCard 时间与推荐", () => {
       />,
     );
     expect(screen.getByText("⏳ 候补已登记")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "立即检查" }));
+    fireEvent.click(screen.getByRole("button", { name: "立即检查：ABC-001 测试标题" }));
     expect(onDownload).toHaveBeenCalledTimes(1);
   });
 });

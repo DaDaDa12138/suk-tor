@@ -965,3 +965,70 @@ export type NetRotated = {
   items: { slot: string; node: string }[];
   slots: NetSlot[];
 };
+export type SmartStatus =
+  | "sent"
+  | "already_present"
+  | "no_eligible"
+  | "no_live"
+  | "unknown"
+  | "evidence_changed"
+  | "duplicate_review"
+  | "scope_changed"
+  | "busy"
+  | "uncertain"
+  | "failed";
+
+export type SmartSelected = {
+  code: string;
+  code_key: string;
+  infohash: string;
+  source_id: number | null;
+  evidence_rev: string;
+  source_name: string;
+  quality_label: string;
+  quality_evidence?: string;
+  quality_confidence?: string;
+  size_bytes: number;
+  seeders: number;
+  checked_at: number;
+};
+
+export type SmartCandidateSummary = {
+  included: number;
+  excluded: number;
+  probed: number;
+  available: number;
+  unknown: number;
+  truncated: boolean;
+  reason?: string;
+};
+
+export type SmartResult = {
+  ok: boolean;
+  request_id: string;
+  status: SmartStatus;
+  error?: string;
+  detail?: string;
+  replayed?: boolean;
+  selected?: SmartSelected | null;
+  candidate_summary?: SmartCandidateSummary;
+  qbit_result?: {
+    ok?: boolean;
+    accepted?: boolean;
+    already?: boolean;
+    checked?: boolean;
+    error?: string;
+    same_code_present?: boolean;
+    local_history?: boolean;
+    uncertain?: boolean;
+    verified_after_error?: boolean;
+  };
+};
+
+export type FeedScopeResponse = {
+  ok: boolean;
+  scope_token: string;
+  expires_at: number;
+  mode: "work" | "exact";
+  target: string;
+};

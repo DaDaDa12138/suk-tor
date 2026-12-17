@@ -243,9 +243,6 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
               <span>详情已尝试 <b>{numText(recent.attempted)}</b></span>
               <span>详情已持久化 <b>{numText(recent.persisted)}</b></span>
               <span>轮次内待复检 <b>{numText(recent.round_pending)}</b></span>
-              <span>
-                完成/扫描 <b>{recent.ratio_pct === null ? "未知" : `${recent.ratio_pct}%`}</b>
-              </span>
               <span className="muted">
                 参与源：扫描 {recent.participants.scanned} · 尝试 {recent.participants.attempted} · 持久化{" "}
                 {recent.participants.persisted}
@@ -391,14 +388,6 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                           <span>本轮扫描 <b>{numText(item.coverage.scanned)}</b></span>
                           <span>本轮详情尝试 <b>{numText(item.coverage.attempted)}</b></span>
                           <span>本轮详情持久化 <b>{numText(item.coverage.persisted)}</b></span>
-                          <span>
-                            本轮完成/扫描{" "}
-                            <b>
-                              {item.coverage.coverage_pct === null
-                                ? "未知"
-                                : `${item.coverage.coverage_pct}%`}
-                            </b>
-                          </span>
                         </>
                       ) : (
                         <span className="muted">该来源不适用详情复检统计</span>

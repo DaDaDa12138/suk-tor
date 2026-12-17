@@ -8,19 +8,25 @@ const feed = vi.fn();
 const bootstrapMeta = vi.fn();
 const javdbFacets = vi.fn();
 const sourceHealth = vi.fn();
+const feedScope = vi.fn();
+const smartDownload = vi.fn();
 
 vi.mock("../api", () => ({
+  ApiError: class ApiError extends Error {},
   api: {
     feed: (...args: unknown[]) => feed(...args),
     bootstrapMeta: (...args: unknown[]) => bootstrapMeta(...args),
     javdbFacets: (...args: unknown[]) => javdbFacets(...args),
     sourceHealth: (...args: unknown[]) => sourceHealth(...args),
+    feedScope: (...args: unknown[]) => feedScope(...args),
+    smartDownload: (...args: unknown[]) => smartDownload(...args),
     retrySource: vi.fn(),
     refresh: vi.fn(),
   },
 }));
 
 import { FeedPage } from "./FeedPage";
+import { resetSmartStore } from "../smart";
 
 const row = {
   infohash: "a".repeat(40),
@@ -50,6 +56,9 @@ describe("FeedPage", () => {
     (globalThis as unknown as { ResizeObserver: typeof RO }).ResizeObserver = RO;
     window.localStorage.clear();
     window.history.replaceState(null, "", "/");
+    resetSmartStore();
+    feedScope.mockReset();
+    smartDownload.mockReset();
     feed.mockReset().mockResolvedValue({
       items: [row],
       total: 1,
@@ -196,5 +205,89 @@ describe("FeedPage", () => {
     await waitFor(() =>
       expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ preferred: "preferred", min_size: 10 * 1024 ** 3 }),
     );
+  });
+
+  it("智能下载一次点击：先取范围凭证，再提交精确请求，成功只补丁选中 hash", async () => {
+    const user = userEvent.setup();
+    const onSmartDone = vi.fn();
+    const onDownload = vi.fn(async () => true);
+    const onGoDownloads = vi.fn();
+    feedScope.mockResolvedValue({
+      ok: true, scope_token: "scope-token", expires_at: 1_800_000_600, mode: "work", target: "SSIS-001",
+    });
+    const selected = {
+      code: "SSIS-001", code_key: "SSIS-001", infohash: "b".repeat(40), source_id: 1,
+      evidence_rev: "rev-b", source_name: "JavDB 主源", quality_label: "4K",
+      size_bytes: 6 * 1024 ** 3, seeders: 7, checked_at: 1_800_000_000,
+    };
+    smartDownload.mockResolvedValue({
+      ok: true, request_id: "req-1", status: "sent", selected,
+      candidate_summary: { included: 3, excluded: 0, probed: 3, available: 1, unknown: 0, truncated: false },
+      qbit_result: { ok: true, accepted: true },
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={onDownload}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+          onSmartDone={onSmartDone}
+          onGoDownloads={onGoDownloads}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await waitFor(() => expect(feedScope).toHaveBeenCalledTimes(1));
+    expect(feedScope.mock.calls[0][1]).toMatchObject({ mode: "work", code_key: "SSIS-001" });
+    expect(feedScope.mock.calls[0][0]).toMatchObject({ preferred: "preferred", limit: 48 });
+    await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(1));
+    const body = smartDownload.mock.calls[0][0];
+    expect(body).toMatchObject({ mode: "work", code_key: "SSIS-001", scope_token: "scope-token" });
+    expect(body.request_id).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(body.infohash).toBeUndefined();
+    await waitFor(() => expect(onSmartDone).toHaveBeenCalledWith(selected, "sent"));
+    expect(onDownload).not.toHaveBeenCalled();
+    const done = screen.getByRole("button", { name: "查看任务：SSIS-001" });
+    expect(done).toBeEnabled();
+    expect(await screen.findAllByText(/已送入 qB · 4K · 6.0 GiB/)).toBeTruthy();
+    expect(screen.getByText(/已核验 3 \/ 候选 3/)).toBeInTheDocument();
+    await user.click(done);
+    expect(onGoDownloads).toHaveBeenCalledWith(selected.infohash);
+  });
+
+  it("智能下载未命中时不打已发送补丁，也不调用手动发送", async () => {
+    const user = userEvent.setup();
+    const onSmartDone = vi.fn();
+    const onDownload = vi.fn(async () => true);
+    feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1, mode: "work", target: "SSIS-001" });
+    smartDownload.mockResolvedValue({
+      ok: false, request_id: "req-2", status: "no_live", error: "实测做种均低于阈值",
+      candidate_summary: { included: 2, excluded: 1, probed: 2, available: 0, unknown: 0, truncated: false },
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={onDownload}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+          onSmartDone={onSmartDone}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await waitFor(() => expect(onDownload).not.toHaveBeenCalled());
+    await waitFor(() => expect(screen.getAllByText(/实测做种均低于阈值/).length).toBeGreaterThan(0));
+    expect(onSmartDone).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "重试检查：SSIS-001" })).toBeEnabled();
   });
 });

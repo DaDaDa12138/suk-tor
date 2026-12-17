@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import type { AuthStatus } from "./types";
+import type { AuthStatus, SmartSelected } from "./types";
 import { clock } from "./format";
 import type { Health, SettingsMap, Torrent } from "./types";
 import { DownloadsPage } from "./components/DownloadsPage";
@@ -55,6 +55,8 @@ function Shell() {
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [refreshToken, setRefreshToken] = useState(0);
   const [justAdded, setJustAdded] = useState<string | null>(null);
+  // 智能下载结果跳下载页：带 hash 定位 qB 任务；n 自增让同一点击也能重新生效
+  const [downloadFocus, setDownloadFocus] = useState<{ hash: string; n: number } | null>(null);
   // 详情弹窗里点标签：关掉弹窗，把 tag 交给 FeedPage（n 每次自增，重复点同一个也生效）
   const [tagJump, setTagJump] = useState<{ tag: string; n: number } | null>(null);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
@@ -74,6 +76,19 @@ function Shell() {
     },
     [tab, settingsDirty],
   );
+
+  const openDownloads = useCallback(
+    (infohash?: string) => {
+      setDownloadFocus((prev) => ({ hash: infohash || "", n: (prev?.n ?? 0) + 1 }));
+      go("downloads");
+    },
+    [go],
+  );
+
+  const goDownloads = useCallback(() => {
+    setDownloadFocus(null);
+    go("downloads");
+  }, [go]);
 
   // 当前 tab 也写进 URL，刷新后不会跳回种子库
   useEffect(() => {
@@ -225,6 +240,18 @@ function Shell() {
     [toast],
   );
 
+  const smartDone = useCallback((selected: SmartSelected) => {
+    // 只按服务端实际选中的精确 hash 打补丁；分组代表版本不因此标成已发送。
+    setPatch({
+      infohash: selected.infohash,
+      status: "added",
+      code_key: selected.code_key || null,
+      at: Date.now(),
+    });
+    setJustAdded(selected.infohash);
+    window.setTimeout(() => setJustAdded(null), 2400);
+  }, []);
+
   const applySettings = (values: SettingsMap) => {
     setSettings(values);
     if (typeof values["ui.blur"] === "boolean") setBlur(values["ui.blur"]);
@@ -340,7 +367,7 @@ function Shell() {
             种子库
             <span className="count">{total || health?.db.total || 0}</span>
           </button>
-          <button className={tab === "downloads" ? "active" : ""} onClick={() => go("downloads")}>
+          <button className={tab === "downloads" ? "active" : ""} onClick={goDownloads}>
             下载任务
           </button>
           <button className={tab === "rules" ? "active" : ""} onClick={() => go("rules")}>
@@ -415,6 +442,8 @@ function Shell() {
               setSelected(item);
             }}
             onDownload={download}
+            onSmartDone={smartDone}
+            onGoDownloads={openDownloads}
             busy={busy}
             refreshToken={refreshToken}
             onStats={setTotal}
@@ -423,7 +452,7 @@ function Shell() {
           />
         </div>
 
-        {tab === "downloads" ? <DownloadsPage active={tab === "downloads"} blur={blur} /> : null}
+        {tab === "downloads" ? <DownloadsPage active={tab === "downloads"} blur={blur} focus={downloadFocus} /> : null}
 
         {tab === "rules" ? (
           <Suspense fallback={<div className="page"><p className="muted">加载订阅规则…</p></div>}>
@@ -444,7 +473,7 @@ function Shell() {
           <span className="bn-icon">▦</span>
           种子库
         </button>
-        <button className={tab === "downloads" ? "active" : ""} onClick={() => go("downloads")}>
+        <button className={tab === "downloads" ? "active" : ""} onClick={goDownloads}>
           <span className="bn-icon">↓</span>
           下载
         </button>

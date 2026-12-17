@@ -17,6 +17,7 @@ vi.mock("../api", () => ({
 }));
 
 import { VersionsModal } from "./VersionsModal";
+import { resetSmartStore, setSmart } from "../smart";
 
 const HASH_A = "a".repeat(40);
 const HASH_B = "b".repeat(40);
@@ -87,6 +88,7 @@ beforeEach(() => {
   codeVersions.mockReset();
   codeLive.mockReset();
   waitDeferred.mockReset();
+  resetSmartStore();
 });
 
 describe("VersionsModal", () => {
@@ -230,5 +232,33 @@ describe("VersionsModal", () => {
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
     await waitFor(() => expect(screen.getByText(/发布时间未知 · 首次发现/)).toBeTruthy());
     expect(screen.getByText(/种子发布 .*（日期）/)).toBeTruthy();
+  });
+
+  it("展示智能下载的版本决定并预选命中版本，但不自动发送", async () => {
+    const onDownload = vi.fn(async () => true);
+    codeVersions.mockResolvedValue(payload([
+      version(HASH_A, { sendable: true, availability: "available", seeders: 3 }),
+      version(HASH_B, { sendable: true, availability: "available", seeders: 9, size_bytes: 8 * 1024 ** 3, quality_label: "4K", quality_tier: 4, quality_evidence: ["2160p"] }),
+    ]));
+    setSmart("c:ABC001", {
+      key: "c:ABC001", requestId: "req-smart-1", status: "sent", startedAt: 1_800_000_000,
+      result: {
+        ok: true, request_id: "req-smart-1", status: "sent",
+        selected: {
+          code: "ABC-001", code_key: "ABC001", infohash: HASH_B, source_id: 1,
+          evidence_rev: "rev-bbbb", source_name: "JavDB 主源", quality_label: "4K",
+          size_bytes: 8 * 1024 ** 3, seeders: 9, checked_at: 1_800_000_000,
+        },
+        candidate_summary: { included: 3, excluded: 1, probed: 2, available: 2, unknown: 0, truncated: false, reason: "有限比较：已核验 2 / 候选 3" },
+        qbit_result: { ok: true, accepted: true },
+      },
+    });
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={onDownload} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText(/展开版本决定 · 已核验 2 \/ 候选 3/)).toBeTruthy());
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    await waitFor(() => expect(within(bar).getByRole("button", { name: "发送此版本至 qB" })).toBeTruthy());
+    expect(screen.getByText(/本次服务端选择：ABC-001 · 4K/)).toBeTruthy();
+    expect(screen.getAllByText(/有限比较：已核验 2 \/ 候选 3/).length).toBeGreaterThan(0);
+    expect(onDownload).not.toHaveBeenCalled();
   });
 });

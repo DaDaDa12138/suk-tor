@@ -103,18 +103,22 @@ def _stat(stats: dict[str, int], *keys: str) -> int | None:
 
 
 def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
-    """Recent-round counters for one source (not a same-round global percentage).
+    """Recent-round counters for one source (never a success rate).
 
-    works_scanned is a per-round list-scan count while details_committed is the
-    number committed in that round. They are shown as "recent round completed /
-    scanned" and are never clamped to 100%. Missing counters stay None; a real 0
-    stays 0. Realtime pending backlog is added separately from detail_pending.
+    works_scanned is a list-scan count while details_committed counts detail
+    states committed in that round; different units have no same-basis
+    denominator, so the ratio is deliberately not computed. Missing counters
+    stay None; a real 0 stays 0. Realtime pending backlog is added separately
+    from detail_pending.
     """
     scanned = _stat(stats, "works_scanned", "works_unique")
     attempted = _stat(stats, "details_attempted", "detail_requests")
-    persisted = _stat(stats, "details_committed", "detail_state_committed")
+    # Older rounds initialized details_committed=0 before writing the real
+    # detail_state_committed; prefer the truthful legacy key when both exist.
+    persisted = _stat(stats, "detail_state_committed", "details_committed")
     round_pending = _stat(stats, "pending_total")
-    ratio = round(persisted * 100.0 / scanned, 1) if scanned and persisted is not None else None
+    # Keep the legacy field for old clients, but no same-basis ratio exists.
+    ratio = None
     return {
         "applicable": kind == "javdb",
         "scanned": scanned,
@@ -272,11 +276,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             "scanned": scanned_n, "attempted": attempted_n,
             "persisted": persisted_n, "round_pending": round_pending_n,
         },
-        "ratio_pct": (
-            round(persisted_sum * 100.0 / scanned_sum, 1)
-            if scanned_sum and persisted_sum is not None else None
-        ),
-        "note": "最近各源轮次汇总（非同一轮，非全站覆盖率）",
+        "ratio_pct": None,
+        "note": "最近各源轮次汇总（非同一轮，非全站覆盖率；计数口径不同，不计算百分比）",
     }
     current = {
         "pending": pending_total,

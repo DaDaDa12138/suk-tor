@@ -309,7 +309,6 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("anchors_submitted", 0)
     stats.setdefault("stopped_early", 0)
     stats.setdefault("details_attempted", 0)
-    stats.setdefault("details_committed", 0)
     stats.setdefault("works_new", 0)
     stats.setdefault("works_signal_changed", 0)
     stats.setdefault("works_due", 0)

@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import time
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .. import auth, numbering, repo, smart
+
+router = APIRouter()
+
+
+class SmartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    mode: Literal["work", "exact"]
+    code_key: str | None = None
+    infohash: str | None = None
+    source_id: int | None = None
+    scope_token: str
+
+
+def _user(request: Request) -> str:
+    return auth.current_user(request) or "anonymous"
+
+
+def _norm_code(value: str) -> str:
+    raw = str(value or "").strip()
+    return (numbering.normalize_query(raw) or raw).upper()
+
+
+@router.get("/api/feed/scope")
+async def mint_feed_scope(
+    request: Request,
+    mode: Literal["work", "exact"] = "work",
+    code_key: str = "",
+    infohash: str = "",
+) -> Any:
+    """Mint a signed, expiring scope token for the current feed filters.
+
+    No database writes and no probing happen here. The token binds the caller,
+    the mode, the target and the normalized filter semantics; the smart endpoint
+    re-evaluates membership before any write.
+    """
+    params = {key: request.query_params.get(key) for key in smart.SCOPE_KEYS}
+    scope = smart.normalize_scope(params)
+    h = str(infohash or "").strip().lower()
+    if mode == "work":
+        if h:
+            if not smart.selector.valid_hash(h):
+                raise HTTPException(status_code=400, detail="infohash 无效")
+            row = repo.get(h)
+            if not row:
+                raise HTTPException(status_code=404, detail="未找到该种子")
+            derived = str(row.get("code_key") or "").upper()
+            if code_key and _norm_code(code_key) != derived:
+                raise HTTPException(status_code=400, detail="目标与番号不匹配")
+            code_key = derived
+        key = _norm_code(code_key)
+        if not key:
+            raise HTTPException(status_code=400, detail="缺少番号")
+        target = key
+    else:
+        if not smart.selector.valid_hash(h):
+            raise HTTPException(status_code=400, detail="infohash 无效")
+        row = repo.get(h)
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到该种子")
+        if code_key and _norm_code(code_key) != str(row.get("code_key") or "").upper():
+            raise HTTPException(status_code=400, detail="目标与番号不匹配")
+        target = h
+    token, expires = smart.mint_scope_token(_user(request), mode, target, scope)
+    return {"ok": True, "scope_token": token, "expires_at": expires, "mode": mode, "target": target}
+
+
+@router.post("/api/downloads/smart")
+async def smart_download(body: SmartRequest, request: Request) -> Any:
+    """One-click smart download; all outcomes are structured in the response."""
+    from . import downloads as downloads_api
+
+    code_key = _norm_code(body.code_key or "")
+    infohash = str(body.infohash or "").strip().lower()
+    if not code_key and not infohash:
+        return JSONResponse(status_code=400, content={
+            "request_id": body.request_id, "status": "failed", "error": "至少提供番号或 infohash"})
+    if infohash:
+        if not smart.selector.valid_hash(infohash):
+            return JSONResponse(status_code=400, content={
+                "request_id": body.request_id, "status": "failed", "error": "infohash 无效"})
+        row = repo.get(infohash)
+        if row:
+            derived = str(row.get("code_key") or "").upper()
+            if code_key and derived and code_key != derived:
+                return JSONResponse(status_code=400, content={
+                    "request_id": body.request_id, "status": "failed", "error": "目标与番号不匹配"})
+            code_key = code_key or derived
+    if body.mode == "exact" and not infohash:
+        return JSONResponse(status_code=400, content={
+            "request_id": body.request_id, "status": "failed", "error": "按版本下载必须提供 infohash"})
+    if body.mode == "work" and not code_key:
+        return JSONResponse(status_code=400, content={
+            "request_id": body.request_id, "status": "failed", "error": "智能下载需要番号"})
+    try:
+        client = downloads_api.shared_client()
+    except Exception as exc:  # noqa: BLE001
+        return {"request_id": body.request_id, "status": "unknown",
+                "error": f"qBittorrent 配置不可用：{smart.redact.sanitize_error(exc, 160)}"}
+    body.code_key = code_key
+    body.infohash = infohash
+    return await smart.handle_smart(body, _user(request), client)

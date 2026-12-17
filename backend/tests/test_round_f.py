@@ -173,14 +173,14 @@ def test_health_coverage_and_recent_rounds():
     item = [i for i in snap["items"] if i["id"] == sid][0]
     cov = item["coverage"]
     assert cov["scanned"] == 10 and cov["attempted"] == 4 and cov["persisted"] == 3
-    assert cov["round_pending"] == 7 and cov["coverage_pct"] == 30.0
+    assert cov["round_pending"] == 7 and cov["coverage_pct"] is None
     # Realtime backlog comes from detail_pending, not historical last_stats.
     assert cov["deferred"] == 7 and cov["pending_oldest_at"] == 1000
     assert cov["pending_attempted"] == 1 and cov["out_of_range"] == 2
     assert len(item["rounds"]) == 2 and item["rounds"][0]["ok"] is False
     assert snap["coverage"]["current"]["pending"] == 7
     assert snap["coverage"]["recent"]["round_pending"] == 7
-    assert snap["coverage"]["recent"]["ratio_pct"] == 30.0
+    assert snap["coverage"]["recent"]["ratio_pct"] is None
     # mark_run keeps the whitelisted coverage counters
     assert item["last_stats"]["pending_total"] == 7
 

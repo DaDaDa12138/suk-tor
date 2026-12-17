@@ -3,6 +3,14 @@ import { asset } from "../api";
 import type { Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
 import { codeLabel } from "./VersionsModal";
+import {
+  isSmartBusy,
+  smartError,
+  smartResultLine,
+  smartSuccess,
+  smartTarget,
+  useSmart,
+} from "../smart";
 
 export type DownloadBadge = { badge: string; button: string; hint: string; soft?: boolean; disabled?: boolean; pending?: boolean };
 
@@ -86,6 +94,9 @@ export function TorrentCard({
   siteView = false,
   priority = false,
   allVersions = false,
+  onSmart,
+  onGoDownloads,
+  onRefresh,
 }: {
   item: Torrent;
   blur: boolean;
@@ -100,6 +111,12 @@ export function TorrentCard({
   priority?: boolean;
   /** 全版本视图：只展示本条 hash 自身属性，不混入同番号推荐 */
   allVersions?: boolean;
+  /** 一键智能下载：由服务端核验候选、实测做种并只提交一个精确 hash */
+  onSmart?: (item: Torrent, mode: "work" | "exact") => void;
+  /** 跳到下载页并按 hash 定位 qB 任务 */
+  onGoDownloads?: (infohash?: string) => void;
+  /** 筛选范围失效时让列表按当前条件重新加载 */
+  onRefresh?: () => void;
 }) {
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -113,6 +130,26 @@ export function TorrentCard({
   const showZh = lang !== "src" && Boolean(item.title_zh);
   const pendingZh = lang !== "src" && !item.title_zh && item.title_zh_status === "pending";
   const dl = downloadBadge(item);
+  const target = smartTarget(item, allVersions);
+  const smart = useSmart(target.key);
+  const smartBusy = isSmartBusy(smart);
+  const smartResult = smart?.result;
+  const smartOk = smartSuccess(smartResult);
+  const smartFail = Boolean(smartResult && !smartOk);
+  const deferredPending = Boolean(item.deferred);
+  const exactBlocked =
+    target.mode === "exact"
+      ? !item.code_key
+        ? "无番号，无法下载此版本"
+        : item.evidence_source === "missing"
+          ? "当前来源已不包含这个种子"
+          : item.size_conflict
+            ? "同一种子在不同来源的大小记录冲突"
+            : item.eligible === false
+              ? item.reason_text || "当前版本不符合发送条件"
+              : ""
+      : "";
+  const manualAgain = Boolean(item.downloaded) && !deferredPending;
   const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
   // 首次发现只用当前视图的时间：来源视图用该来源的 first_at，绝不回退到全局值。
   const firstSeen = item.first_seen || 0;
@@ -150,19 +187,10 @@ export function TorrentCard({
   const displaySeeders = !allVersions && rec && typeof rec.seeders === "number" ? rec.seeders : item.seeders;
   const displayLeechers = !allVersions && rec && typeof rec.leechers === "number" ? rec.leechers : item.leechers;
   const seedTitle = rec
-    ? "推荐版本做种 / 下载中（来自公开 tracker 的 scrape）"
+    ? "库内优选版本的存储做种数（历史记录，非本次实测）"
     : item.seeders === 0
       ? "tracker 没报做种数（番号站入库时也没有），不代表一定下不动"
-      : "做种 / 下载中（来自公开 tracker 的 scrape）";
-  const unsendable = item.deferred
-    ? ""
-    : !item.code_key
-      ? "无番号，不能发送到 qB；请在详情补全番号"
-      : item.evidence_source === "missing"
-      ? "当前来源已不包含这个种子，不能发送"
-      : item.size_conflict
-        ? "同一种子在不同来源的大小记录冲突，不能发送"
-        : "";
+      : "存储的做种 / 下载中（历史记录，非本次实测）";
   const versionCount = item.version_count ?? 0;
   const recText = allVersions
     ? ""
@@ -374,30 +402,172 @@ export function TorrentCard({
                 : "时间未知"}
           </span>
           <div className="card-btns">
-            <button className="ghost-btn" onClick={() => onOpen(item)}>
-              详情
-            </button>
+            {item.code_key ? (
+              <button
+                className="ghost-btn"
+                aria-label={`查看 ${item.code || "该番号"} 的版本（${versionCount || 1} 个）`}
+                onClick={() => (onCode ? onCode(item) : onOpen(item))}
+              >
+                版本{versionCount > 0 ? ` ${versionCount}` : ""}
+              </button>
+            ) : null}
             {(() => {
-              const chooseVersion = Boolean(item.code_key) && !dl?.pending && !item.deferred;
-              const actionLabel = chooseVersion
-                ? allVersions ? "查看该番号全部版本" : rec ? "查看推荐版本" : "选择版本"
-                : dl ? dl.button : "下载";
+              const smartStatus = smartResult?.status;
+              const smartUncertain = smartStatus === "uncertain";
+              const smartReview = smartStatus === "duplicate_review";
+              const smartStale = smartStatus === "scope_changed";
+              const smartRetryable = Boolean(
+                smartFail && !smartUncertain && !smartReview && !smartStale &&
+                ["failed", "no_live", "no_eligible", "unknown", "evidence_changed"].includes(String(smartStatus)),
+              );
+              const smartLabel = deferredPending
+                ? dl?.button || "立即检查"
+                : manualAgain
+                  ? "再次下载"
+                  : smartBusy
+                    ? smart?.status === "checking" ? "检查中…" : "核验版本…"
+                    : smartOk
+                      ? "查看任务"
+                      : smartUncertain
+                        ? "查看 qB 状态"
+                        : smartReview
+                          ? "查看版本"
+                          : smartStale
+                            ? "刷新列表"
+                            : smartRetryable
+                              ? "重试检查"
+                              : exactBlocked
+                                ? "不可发送"
+                                : target.mode === "work"
+                                  ? "智能下载"
+                                  : "下载此版本";
+              const label = smartLabel;
+              const disabled =
+                busy ||
+                smartBusy ||
+                (smartOk && !onGoDownloads) ||
+                (!deferredPending && !manualAgain && !smartOk && !smartUncertain && !smartReview && !smartStale && Boolean(exactBlocked)) ||
+                (!deferredPending && !manualAgain && !onSmart && !smartOk && !smartUncertain && !smartReview && !smartStale);
+              const title = deferredPending
+                ? dl?.hint
+                : manualAgain
+                  ? "打开版本列表，手动确认来源后再次发送具体版本"
+                  : smartBusy
+                    ? "正在核验候选并提交，请稍候"
+                    : smartOk
+                      ? "已送入 qB；打开下载任务查看该 hash"
+                      : smartUncertain
+                        ? "上次发送结果未确认；先查看 qB 任务，确认后再决定是否重试"
+                        : smartReview
+                          ? "同番号已有任务或历史记录；打开版本列表人工确认"
+                          : smartStale
+                        ? "筛选范围或证据已变化；刷新列表后重新核验"
+                        : smartRetryable
+                          ? "重新生成请求编号并再次核验；不会自动重试"
+                          : exactBlocked
+                            ? exactBlocked
+                            : target.mode === "work"
+                              ? "一键核验候选：按清晰度优先、同清晰度实测做种优先选出一个版本，只发送该精确 hash"
+                              : "只下载当前这个版本；服务端仍会核验来源与实测做种";
+              const onClick = () => {
+                if (deferredPending || manualAgain) {
+                  if (manualAgain && onCode) onCode(item);
+                  else onDownload(item);
+                  return;
+                }
+                if (smartOk || smartUncertain) {
+                  onGoDownloads?.(smartResult?.selected?.infohash || item.infohash);
+                  return;
+                }
+                if (smartReview) {
+                  if (onCode) onCode(item);
+                  else onOpen(item);
+                  return;
+                }
+                if (smartStale) {
+                  onRefresh?.();
+                  return;
+                }
+                onSmart?.(item, target.mode);
+              };
               return (
                 <button
-                  className={`primary-btn${dl?.disabled || dl?.pending || unsendable ? " is-pending" : dl ? " is-done" : ""}`}
-                  disabled={busy || Boolean(dl?.disabled) || Boolean(unsendable && !chooseVersion)}
-                  title={chooseVersion
-                    ? allVersions
-                      ? "打开该番号全部版本（脱离当前筛选，仍按发送政策）"
-                      : "打开版本列表，按实测做种选择具体 infohash；不会直接发送代表版本"
-                    : unsendable || dl?.hint}
-                  onClick={() => (chooseVersion ? (onCode ? onCode(item) : onOpen(item)) : onDownload(item))}
+                  className={`primary-btn smart-cta${smartOk ? " is-done" : ""}${smartFail ? " is-error" : ""}`}
+                  disabled={disabled}
+                  aria-label={`${label}：${item.code || item.title}`}
+                  title={title}
+                  onClick={onClick}
                 >
-                  {busy ? "处理中…" : unsendable && !chooseVersion ? "不可发送" : actionLabel}
+                  {busy ? "处理中…" : label}
                 </button>
               );
             })()}
           </div>
+        </div>
+
+        <div className="smart-status" aria-live="polite">
+          {smartBusy ? (
+            <div className="smart-line">
+              <span className="smart-badge busy">{smart?.status === "checking" ? "检查中…" : "核验并提交…"}</span>
+              <span className="smart-text">
+                {smart?.status === "checking" ? "正在生成当前筛选范围凭证" : "正在核验候选并实测做种，尚未提交"}
+              </span>
+            </div>
+          ) : smartResult ? (
+            <>
+              <div className={`smart-line${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed") ? " warn" : " err"}`}>
+                <span className={`smart-badge${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed") ? " warn" : " err"}`}>
+                  {smartOk ? "✓" : "!"} {smartOk ? (smartResult.status === "sent" ? "已发送" : "已在 qB")
+                    : smartResult.status === "uncertain" ? "未确认"
+                      : smartResult.status === "duplicate_review" ? "需确认"
+                        : smartResult.status === "scope_changed" ? "需刷新"
+                          : "未提交"}
+                </span>
+                <span className="smart-text">
+                  {smartOk ? smartResultLine(smartResult) : smartError(smartResult)}
+                </span>
+              </div>
+              {smartResult.candidate_summary ? (
+                <div className="smart-summary">
+                  已核验 {smartResult.candidate_summary.probed} / 候选 {smartResult.candidate_summary.included}
+                  {smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated
+                    ? `（未知 ${smartResult.candidate_summary.unknown}，有限比较）`
+                    : ""}
+                  {smartResult.candidate_summary.reason ? ` · ${smartResult.candidate_summary.reason}` : ""}
+                </div>
+              ) : null}
+              <div className="smart-actions">
+                {smartOk || smartResult.status === "uncertain" || smartResult.status === "duplicate_review" || smartResult.status === "failed" ? (
+                  <button
+                    className="link-btn"
+                    onClick={() => onGoDownloads?.(smartResult.selected?.infohash || item.infohash)}
+                  >
+                    查看 qB 状态
+                  </button>
+                ) : null}
+                {onCode && item.code_key ? (
+                  <button className="link-btn" onClick={() => onCode(item)}>
+                    查看所选版本
+                  </button>
+                ) : null}
+                {smartFail && !smartOk ? (
+                  smartResult.status === "scope_changed" && onRefresh ? (
+                    <button className="link-btn" onClick={onRefresh}>刷新列表</button>
+                  ) : smartResult.status === "duplicate_review" ? (
+                    onCode ? <button className="link-btn" onClick={() => onCode(item)}>查看版本</button> : null
+                  ) : ["failed", "no_live", "no_eligible", "unknown", "evidence_changed"].includes(String(smartResult.status)) ? (
+                    <button
+                      className="link-btn"
+                      disabled={smartBusy}
+                      onClick={() => onSmart?.(item, target.mode)}
+                    >
+                      重试检查
+                    </button>
+                  ) : null
+                ) : null}
+              </div>
+            </>
+          ) : null}
         </div>
       </div>
     </article>

@@ -3,6 +3,7 @@ import { api } from "../api";
 import type { CodeLive, CodeVersions, LiveVersion, SourceOption, Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, relative } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
+import { useSmart, smartResultLine, smartSuccess } from "../smart";
 
 /**
  * 同一番号的多版本选择器。
@@ -240,6 +241,25 @@ export function VersionsModal({
     const timer = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30000);
     return () => window.clearInterval(timer);
   }, [checkedAt]);
+
+  const workSmart = useSmart(`c:${String(codeKey).toUpperCase()}`);
+  const exactSmart = useSmart(`h:${current}`);
+  const smart =
+    workSmart && exactSmart
+      ? (exactSmart.startedAt || 0) > (workSmart.startedAt || 0) ? exactSmart : workSmart
+      : workSmart || exactSmart;
+  const smartResult = smart?.result;
+  const smartSel = smartResult?.selected;
+  const smartOk = smartSuccess(smartResult);
+
+  useEffect(() => {
+    if (!data || !smartSel?.infohash) return;
+    if (!data.items.some((item) => item.infohash === smartSel.infohash)) return;
+    setSelected(smartSel.infohash);
+    if (smartSel.source_id) {
+      setChoice((prev) => ({ ...prev, [smartSel.infohash]: smartSel.source_id as number }));
+    }
+  }, [data, smartSel?.infohash, smartSel?.source_id, smart?.requestId]);
 
   const liveExpired = Boolean(checkedAt) && nowSec - checkedAt >= LIVE_TTL_SEC;
 
@@ -494,6 +514,45 @@ export function VersionsModal({
             </details>
           ) : null}
         </>
+      ) : null}
+
+      {smartResult ? (
+        <details className="smart-decision" open={!smartOk}>
+          <summary>
+            展开版本决定 · 已核验 {smartResult.candidate_summary?.probed ?? 0} / 候选{" "}
+            {smartResult.candidate_summary?.included ?? 0}
+            {smartResult.candidate_summary && (smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated)
+              ? `（未知 ${smartResult.candidate_summary.unknown}，有限比较）`
+              : ""}
+          </summary>
+          <p className="smart-policy">
+            智能下载先按可信清晰度分档（4K/2160p 高于 1080p，高于 720p），同档按实测做种排序，再做置信度、完成数与体积等决胜；清晰度未知或冲突、体积不在 1–10 GiB、来源不符、实测低于阈值的候选不会被自动发送。
+          </p>
+          <p className={smartOk ? "smart-decision-ok" : "smart-decision-err"}>
+            {smartOk ? smartResultLine(smartResult) : smartResult.error || smartResultLine(smartResult)}
+          </p>
+          {smartSel ? (
+            <p className="muted small">
+              本次服务端选择：{smartSel.code} · {smartSel.quality_label || "清晰度未知"} · {bytes(smartSel.size_bytes)} · 实测{" "}
+              {smartSel.seeders} 做种 · 来源 {smartSel.source_name}（#{smartSel.source_id ?? "?"}） · 证据 {smartSel.evidence_rev}
+            </p>
+          ) : null}
+          {smartResult.candidate_summary?.reason ? (
+            <p className="muted small">候选说明：{smartResult.candidate_summary.reason}</p>
+          ) : null}
+          {smartResult.candidate_summary?.truncated ? (
+            <p className="muted small">候选数量较多，本次只做有限比较，不声称找到全局最优；可缩小筛选范围后重试。</p>
+          ) : null}
+          {smartOk ? (
+            <p className="muted small">以上是最近一次智能下载的核验与提交结果；下方仍可手动选择来源与版本（手动发送会再次确认）。</p>
+          ) : null}
+        </details>
+      ) : null}
+
+      {data ? (
+        <p className="muted small smart-modal-note">
+          手动模式：下方逐版本选择来源后发送或登记等待；智能下载的自动选择不会在这里替你直接发送。
+        </p>
       ) : null}
 
       {data ? (

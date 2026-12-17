@@ -226,6 +226,18 @@ describe("DownloadsPage workbench", () => {
     expect(screen.queryByText("Beta 下载")).toBeNull();
   });
 
+  it("smart download focus switches to the live tab and locates the exact hash", async () => {
+    render(
+      <ToastHost>
+        <DownloadsPage active blur={false} focus={{ hash: HASH_B, n: 1 }} />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("Beta 下载")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha 下载")).toBeNull();
+    expect((screen.getByLabelText("搜索下载任务") as HTMLInputElement).value).toBe(HASH_B);
+    expect(screen.getByRole("tab", { name: /qB 实时任务（只读）/ })).toHaveAttribute("aria-selected", "true");
+  });
+
   it("removes qB write controls and shows a readonly hint", async () => {
     renderPage();
     await screen.findByText("Alpha 下载");

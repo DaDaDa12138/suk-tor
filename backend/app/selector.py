@@ -586,14 +586,20 @@ def scope_versions(
                 continue
         if days > 0:
             first = int(r.get("source_first_seen") or 0) if source_id else int(r.get("first_seen") or 0)
-            pub = int(r.get("torrent_posted_at") or r.get("source_published_at") or 0) \
-                if r.get("time_kind") == "source_published" else 0
+            if source_id:
+                # Source view: only this source's own confirmed publish time; an
+                # unknown publish time stays NULL, never epoch, never another source.
+                pub = int(r.get("torrent_posted_at") or r.get("source_published_at") or 0) \
+                    if r.get("time_kind") == "source_published" else 0
+            else:
+                pub = int(r.get("torrent_posted_at") or r.get("source_published_at") or 0)
             if sort == "first_seen":
                 stamp = first
             elif sort == "published":
                 stamp = pub
             else:
-                stamp = max(pub, first)
+                # Same mixed default semantics as repo_list: COALESCE(pub, first).
+                stamp = pub or first
             if stamp < cutoff:
                 continue
         out.append(r)
@@ -674,25 +680,32 @@ def source_options(
                 h = str(row["infohash"]).lower()
                 relations.setdefault(h, []).append(dict(row))
     grouped: dict[str, list[dict[str, Any]]] = {}
+    # Batch source evidence per source: one DB session per source, not per relation.
+    pending: dict[int, list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
     for h, rels in relations.items():
         base = base_rows.get(h)
         if not base:
             continue
-        items: list[dict[str, Any]] = []
         for rel in sorted(rels, key=lambda item: int(item.get("source_id") or 0)):
             sid = int(rel["source_id"])
+            row = dict(base)
             if rel.get("via") == "relation":
-                row = dict(base)
-                repo.apply_source_evidence([row], sid)
-                if row.get("evidence_source") == "missing":
-                    continue
+                pending.setdefault(sid, []).append((h, rel, row))
             else:
-                row = dict(base)
                 row["source_id"] = sid
                 row["source_kind"] = rel.get("kind") or base.get("source_kind")
                 row["evidence_source"] = "global"
                 row["evidence_rev"] = repo.evidence_rev(row, None)
+                pending.setdefault(sid, []).append((h, rel, row))
+    for sid, entries in pending.items():
+        relation_entries = [row for _, rel, row in entries if rel.get("via") == "relation"]
+        if relation_entries:
+            repo.apply_source_evidence(relation_entries, sid)
+        for h, rel, row in entries:
+            if rel.get("via") == "relation" and row.get("evidence_source") == "missing":
+                continue
             evaluated = evaluate([row], stats or {}, now=now)[0]
+            items = grouped.setdefault(h, [])
             items.append({
                 "source_id": sid,
                 "name": redact.sanitize_error(rel.get("name") or f"来源 #{sid}", limit=80),
@@ -722,9 +735,7 @@ def source_options(
                 "reasons": evaluated.get("reasons") or [],
                 "reason_text": evaluated.get("reason_text") or _reason_text(evaluated),
             })
-        if items:
-            grouped[h] = items
-    return grouped
+    return {h: items for h, items in grouped.items() if items}
 
 
 def resolve_candidate(

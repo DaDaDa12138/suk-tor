@@ -163,6 +163,11 @@ class QbitClient:
                     "密钥可能已在 WebUI 里轮换，或该版本不支持 API key（需 >= 5.2.0）"
                 )
             self._logged_in = False
+            if method.upper() != "GET":
+                # Never replay a write (torrents/add) after an auth failure: the
+                # caller re-checks qB read-only and treats an unconfirmed write as
+                # uncertain instead of risking a second POST.
+                raise QbitAuthError("qBittorrent 会话已失效（401/403）；写请求不会自动重试")
             await self.login()
             resp = await client.request(method, path.lstrip("/"), **kwargs)
         if resp.status_code >= 400:

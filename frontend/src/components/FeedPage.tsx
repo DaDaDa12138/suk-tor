@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api } from "../api";
-import type { Category, FilterOption, JavdbFacets, Source, SourcePreset, Torrent } from "../types";
+import { api, ApiError } from "../api";
+import type { Category, FilterOption, JavdbFacets, Source, SourcePreset, SmartResult, SmartSelected, Torrent } from "../types";
 import { TorrentCard } from "./TorrentCard";
 import { FeedToolbar } from "./FeedToolbar";
 import { VersionsModal } from "./VersionsModal";
@@ -11,6 +11,7 @@ import { torrentGroupKey } from "../feedList";
 import { activeFilters } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
 import { useFeedPagination } from "../hooks/useFeedPagination";
+import { getSmart, isSmartBusy, newRequestId, setSmart, smartResultLine, smartTarget } from "../smart";
 
 const AUTO_REFRESH_MS = 60_000;
 
@@ -87,6 +88,8 @@ export function FeedPage({
   onStats,
   tagJump,
   active = true,
+  onSmartDone,
+  onGoDownloads,
 }: {
   blur: boolean;
   pageSize: number;
@@ -103,6 +106,10 @@ export function FeedPage({
   /** 详情弹窗里点了标签：上层把弹窗关掉并把 tag 带回来（n 变一次就应用一次） */
   tagJump?: { tag: string; n: number } | null;
   active?: boolean;
+  /** 智能下载成功：只按选中的精确 hash 打补丁，不把分组代表版本标成已发送 */
+  onSmartDone?: (selected: SmartSelected, status: SmartResult["status"]) => void;
+  /** 跳到下载页并按 hash 定位 qB 任务 */
+  onGoDownloads?: (infohash?: string) => void;
 }) {
   const toast = useToast();
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
@@ -202,7 +209,7 @@ export function FeedPage({
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
     loading, loadingMore, moreError,
-    loadMore, mergeTop, applyPending,
+    loadFirst, loadMore, mergeTop, applyPending,
   } = useFeedPagination({
     fetchPage,
     onStats,
@@ -283,6 +290,64 @@ export function FeedPage({
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
+
+  const handleSmart = useCallback(
+    async (item: Torrent, mode: "work" | "exact") => {
+      const target = smartTarget(item, allVersions);
+      const current = getSmart(target.key);
+      if (isSmartBusy(current)) return;
+      const requestId = newRequestId();
+      const startedAt = Date.now();
+      setSmart(target.key, { key: target.key, requestId, status: "checking", startedAt });
+      const query = feedQueryFrom(
+        { ...feedFilters, q: debounced },
+        { page: 1, limit: pageSize, scopeIsCat: isJavdb },
+      );
+      try {
+        const scope = await api.feedScope(query, {
+          mode,
+          code_key: item.code_key || undefined,
+          infohash: item.infohash,
+        });
+        if (getSmart(target.key)?.requestId !== requestId) return;
+        setSmart(target.key, { key: target.key, requestId, status: "verifying", startedAt });
+        const result = await api.smartDownload({
+          request_id: requestId,
+          mode,
+          ...(item.code_key ? { code_key: item.code_key } : {}),
+          ...(mode === "exact" ? { infohash: item.infohash } : {}),
+          scope_token: scope.scope_token,
+        });
+        if (getSmart(target.key)?.requestId !== requestId) return;
+        setSmart(target.key, {
+          key: target.key,
+          requestId,
+          status: result.status,
+          result,
+          startedAt,
+        });
+        if (result.status === "sent" || result.status === "already_present") {
+          if (result.selected) onSmartDone?.(result.selected, result.status);
+          toast("ok", smartResultLine(result));
+        } else {
+          toast("err", result.error || smartResultLine(result));
+        }
+      } catch (err) {
+        const message = err instanceof ApiError ? err.message : (err as Error).message || "提交失败";
+        // 4xx 是明确的拒绝，可确定未提交；网络中断或 5xx 可能已在服务端送出，
+        // 标成 uncertain，让用户先看 qB 状态而不是再次点击。
+        const knownUnsubmitted = err instanceof ApiError && err.status >= 400 && err.status < 500;
+        const status: SmartResult["status"] = knownUnsubmitted ? "failed" : "uncertain";
+        const shown = knownUnsubmitted ? message : "提交结果未确认，请刷新列表或查看 qB 状态";
+        const result: SmartResult = { ok: false, request_id: requestId, status, error: shown };
+        if (getSmart(target.key)?.requestId === requestId) {
+          setSmart(target.key, { key: target.key, requestId, status, result, startedAt, error: shown });
+        }
+        toast("err", knownUnsubmitted ? `未提交：${shown}` : shown);
+      }
+    },
+    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast],
+  );
 
   const refreshFeed = async () => {
     try {
@@ -492,6 +557,9 @@ export function FeedPage({
                   onOpen={(picked) => onOpen(picked, items)}
                   onDownload={onDownload}
                   onCode={setVersions}
+                  onSmart={handleSmart}
+                  onGoDownloads={onGoDownloads}
+                  onRefresh={() => void loadFirst(true)}
                   lang={lang}
                   siteView={isJavdb}
                   priority={index === 0 && i < 8}
