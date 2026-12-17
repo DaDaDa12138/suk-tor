@@ -35,7 +35,7 @@
 
 - 后端：`../.venv/bin/python -m pytest -q` → 493 passed。
 - 前端：`npx vitest run` → 17 files / 97 passed；`npx tsc --noEmit` 通过；`pnpm build` 通过。
-- CI：待补充。
-- 发布：待补充。
-- 镜像：`nick404/suk:2026-12-17h` 与 `nick404/suk:latest`；镜像索引 Digest 待补充。
-- 生产：待部署验证。
+- CI：[50008754043](https://github.com/DaDaDa12138/suk-tor/actions/runs/50008754043) 成功（backend + frontend 测试、类型检查与构建）。
+- 发布：[50009025732](https://github.com/DaDaDa12138/suk-tor/actions/runs/50009025732) 成功；GitHub Release [v2026-12-17h](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17h) 于 2026-12-17T08:21:00Z 创建，标签指向功能提交 `cf6182f`。
+- 镜像：`nick404/suk:2026-12-17h` 与 `nick404/suk:latest`；镜像索引 Digest `sha256:9fceac3b832a07c82fad8f570625fa0cedcb4171deaf210d23213adbe85cc03e`。
+- 生产：已升级到 `2026-12-17h`（`.suk-previous=2026-12-17g`）；容器镜像 ID `sha256:130587964d593b32477e1a4bcfd800f361910986a56f2cb69024eef7a560c3bb`，健康检查 `healthy`；`/api/health` 返回 `ok=true`，未登录访问 `/api/feed`、`/api/sources/health`、`/api/deferred`、`/api/downloads` 均为 401；采集源 11 个、启用 11、正常 11；候补等待 94、需复核 94、已送入 62、已过期 10；升级前恢复点 `/opt/suk/restore-points/suk-pre-2026-12-17h.db`。
