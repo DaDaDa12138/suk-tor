@@ -25,7 +25,7 @@
 - 智能下载候选探测有界：最多 24 个不同 hash、单次探测超时 8 秒，探测缓存只接受 300 秒内的新结果；缓存过期或缺失按未知处理，不伪装为新鲜数据。
 - `smart_operations` 记录请求指纹、状态与结果，重启后可识别未完成请求并返回 `uncertain`，不会重复提交。
 - 后端新增 16 个智能下载/并发/超时/范围令牌回归测试，完整测试 509 passed；前端 18 files / 105 passed，`tsc --noEmit` 与生产构建通过。
-- 生产只读核对：`detail_pending` 当前 779 条，全部 `last_attempt_at IS NULL`；最近轮次显示详情预算只用于新作品/信号变化/到期条目，旧积压未再被选中。该现象按现有预算策略记录，未在本轮擅自提高抓取频率或预算。
+- 生产只读核对：部署前后 `detail_pending` 779 → 800 条，全部 `last_attempt_at IS NULL`；最近轮次显示详情预算只用于新作品/信号变化/到期条目，旧积压未再被选中。该现象按现有预算策略记录，未在本轮擅自提高抓取频率或预算。
 
 ## 配置或迁移
 
@@ -38,7 +38,7 @@
 
 - 后端：`../.venv/bin/python -m pytest -q` → 509 passed。
 - 前端：`npx vitest run` → 18 files / 105 passed；`npx tsc --noEmit` 通过；`pnpm build` 通过。
-- CI：待补充。
-- 发布：待补充。
-- 镜像：待补充。
-- 生产：待部署验证。
+- CI：[50025262275](https://github.com/DaDaDa12138/suk-tor/actions/runs/50025262275) 成功（backend + frontend 测试、类型检查与构建）。
+- 发布：[50025573046](https://github.com/DaDaDa12138/suk-tor/actions/runs/50025573046) 成功；GitHub Release [v2026-12-17i](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17i) 于 2026-12-17T09:55:47Z 创建，标签指向功能提交 `705ef8d`。
+- 镜像：`nick404/suk:2026-12-17i` 与 `nick404/suk:latest`；镜像索引 Digest `sha256:3d01bd526ee968deaeac2cb1161a132c482b54f4bb470c5e29f79a4ae64f0281`。
+- 生产：已升级到 `2026-12-17i`（`.suk-previous=2026-12-17h`）；容器镜像 ID `sha256:e0e53a83340737bec0a77aa909ac9e62da320b43222897dcc4b6420057cc0974`，健康检查 `healthy`；`/api/health` 返回 `ok=true`，未登录访问 `/api/feed`、`/api/sources/health`、`/api/deferred`、`/api/downloads`、`/api/feed/scope` 均为 401；采集源 11 个、启用 11、正常 11；`smart_operations` 表已创建；候补等待 94、需复核 94、已送入 62、已过期 10；只读 qB 任务 45 条；升级前恢复点 `/opt/suk/restore-points/suk-pre-2026-12-17i.db`。
