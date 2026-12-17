@@ -51,4 +51,4 @@
 - Release workflow：[50061051398](https://github.com/DaDaDa12138/suk-tor/actions/runs/50061051398)（成功，tag 指向 `774e9fe`）
 - GitHub Release：[v2026-12-17j](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17j)（2026-12-17T13:13:45Z 发布）
 - 镜像 digest：`sha256:179bf1035a17424e9a6f9be1bdf10f246a79a3e68bf02a8ef57f7966bac1dafa`（linux/amd64 manifest `sha256:a2f6bb9d4d80d4b51bdb1557106d1748135a5fadc8f847ddec469c4606fd352b`）
-- 生产部署与只读验证：待补充
+- 生产部署结果：**失败**。旧库启动时在 `backend/app/schema.py` 提前执行引用 `selected_infohash` 的索引语句，报 `sqlite3.OperationalError: no such column: selected_infohash`，升级未通过健康检查；已回滚到 `v2026-12-17i`，由热修复版 `v2026-12-17k` 替代并部署成功。
