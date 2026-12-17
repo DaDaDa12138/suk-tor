@@ -25,4 +25,9 @@ def _auth_off():
         conn.execute("DELETE FROM ingest_skips")
     settings_store.set_many({"auth.enabled": False})
     auth.reset_limits()
+    try:
+        from app import sites_javdb
+        sites_javdb._DETAIL_CACHE.clear()
+    except Exception:
+        pass
     yield

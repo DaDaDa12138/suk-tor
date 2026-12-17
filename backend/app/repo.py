@@ -122,7 +122,8 @@ def _posted_at(item: dict[str, Any], now: int, kind: str) -> int:
 
 
 def upsert_items(
-    items: Iterable[dict[str, Any]], source_id: int | None = None
+    items: Iterable[dict[str, Any]], source_id: int | None = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> list[str]:
     """Insert new torrents, refresh volatile fields. Returns newly added hashes.
 
@@ -134,6 +135,7 @@ def upsert_items(
     items = list(items)
     now = int(time.time())
     new_hashes: list[str] = []
+    updated_count = 0
     with db.session() as conn:
         kind = ""
         if source_id:
@@ -148,8 +150,10 @@ def upsert_items(
                 code_key = code_key or parsed_key
             thash = title_hash(item["title"])
             exists = conn.execute(
-                """SELECT title, time_kind, time_precision, time_source,
-                          torrent_posted_at, source_published_at, version_tags
+                """SELECT title, source_id, time_kind, time_precision, time_source,
+                          torrent_posted_at, source_published_at, version_tags,
+                          size_bytes, magnet, seeders, leechers, completed, work_title,
+                          code_key
                      FROM torrents WHERE infohash=?""",
                 (item["infohash"],),
             ).fetchone()
@@ -188,16 +192,16 @@ def upsert_items(
                 new_hashes.append(item["infohash"])
                 conn.execute(
                     """INSERT INTO torrents (
-                        infohash, title, view_url, torrent_url, magnet, category_id, category_name,
+                        infohash, title, work_title, view_url, torrent_url, magnet, category_id, category_name,
                         code, code_key, size_bytes, seeders, leechers, completed, published_at,
                         source_posted_at, torrent_posted_at, source_published_at, version_tags,
                         time_kind, time_precision, time_source,
                         trusted, remake, first_seen, last_seen, source_id,
                         desc_text, tags, maker, samples, title_src_hash, title_zh_status,
                         site_rank, site_rank_at, payload_key, primary_key, sort_added, source_scope)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        item["infohash"], item["title"], item["view_url"], item.get("torrent_url"),
+                        item["infohash"], item["title"], item.get("work_title"), item["view_url"], item.get("torrent_url"),
                         item.get("magnet"), item.get("category_id"), item.get("category_name"),
                         code, code_key,
                         item.get("size_bytes", 0), item.get("seeders", 0), item.get("leechers", 0),
@@ -241,8 +245,36 @@ def upsert_items(
                     new_s_pub = exists["source_published_at"]
 
                 same_title = (exists["title"] or "") == (item["title"] or "")
+                # JavDB detail pages have no per-torrent peer counts; their 0 is
+                # "unknown" and must never erase a tracker scrape. RSS/site sources
+                # report real counts (including a confirmed 0).
+                # Size is only filled when unknown; conflicting evidence is never
+                # auto-adopted (larger/newer is not automatically more correct).
+                in_size = int(item.get("size_bytes") or 0)
+                if kind == "javdb":
+                    peer_sql = (
+                        "seeders=CASE WHEN ? > 0 THEN ? ELSE seeders END, "
+                        "leechers=CASE WHEN ? > 0 THEN ? ELSE leechers END, "
+                        "completed=CASE WHEN ? > 0 THEN ? ELSE completed END, "
+                    )
+                    peer_args: tuple[Any, ...] = (
+                        int(item.get("seeders") or 0), int(item.get("seeders") or 0),
+                        int(item.get("leechers") or 0), int(item.get("leechers") or 0),
+                        int(item.get("completed") or 0), int(item.get("completed") or 0),
+                    )
+                else:
+                    peer_sql = "seeders=?, leechers=?, completed=?, "
+                    peer_args = (
+                        int(item.get("seeders") or 0), int(item.get("leechers") or 0),
+                        int(item.get("completed") or 0),
+                    )
                 conn.execute(
-                    """UPDATE torrents SET seeders=?, leechers=?, completed=?, last_seen=?,
+                    f"""UPDATE torrents SET
+                           {peer_sql}
+                           size_bytes=CASE WHEN COALESCE(size_bytes,0)=0 AND ? > 0 THEN ? ELSE size_bytes END,
+                           magnet=COALESCE(?, magnet),
+                           work_title=COALESCE(?, work_title),
+                           last_seen=?,
                            code=COALESCE(?, code), code_key=COALESCE(?, code_key),
                            desc_text=COALESCE(desc_text, ?),
                            tags=COALESCE(?, tags), maker=COALESCE(?, maker),
@@ -268,8 +300,10 @@ def upsert_items(
                            sort_added=COALESCE(?, sort_added)
                        WHERE infohash=?""",
                     (
-                        item.get("seeders", 0), item.get("leechers", 0),
-                        item.get("completed", 0), now, code, code_key,
+                        *peer_args,
+                        in_size, in_size,
+                        item.get("magnet"), item.get("work_title"),
+                        now, code, code_key,
                         item.get("desc_text"), _tag_blob(item.get("tags")), item.get("maker"),
                         _samples_blob(item.get("samples")), version_tags,
                         item.get("published_at") or 0, legacy_posted,
@@ -282,19 +316,45 @@ def upsert_items(
                         if (item.get("category_id") or "") in ("ranking", "censored", "uncensored",
                                                               "western", "fc2", "anime")
                         else None,
-                        make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
+                        make_payload_key(code_key, item["infohash"], in_size),
                         code_key or f"h:{item['infohash']}",
                         _sort_added(item, now),
                         item["infohash"],
                     ),
                 )
-                if not same_title:
+                # A source may only rewrite the shared title it owns (or a legacy row with
+                # no recorded owner). Another source's title/version tags never leak across.
+                owns_title = exists["source_id"] is None or source_id == exists["source_id"]
+                changed = False
+                if not same_title and owns_title:
+                    changed = True
                     conn.execute(
                         """UPDATE torrents SET title=?, title_src_hash=?,
                                title_zh=NULL, title_zh_status='pending', title_zh_attempts=0
                            WHERE infohash=?""",
                         (item["title"], thash, item["infohash"]),
                     )
+                if in_size > 0 and int(exists["size_bytes"] or 0) == 0:
+                    changed = True
+                if item.get("magnet") and item["magnet"] != (exists["magnet"] or ""):
+                    changed = True
+                if version_tags and version_tags != (exists["version_tags"] or ""):
+                    changed = True
+                if item.get("work_title") and item["work_title"] != (exists["work_title"] or ""):
+                    changed = True
+                if adopt_time:
+                    changed = True
+                if kind != "javdb":
+                    if (int(item.get("seeders") or 0) != int(exists["seeders"] or 0)
+                            or int(item.get("leechers") or 0) != int(exists["leechers"] or 0)
+                            or int(item.get("completed") or 0) != int(exists["completed"] or 0)):
+                        changed = True
+                elif int(item.get("seeders") or 0) > 0:
+                    changed = True
+                if code_key and code_key != (exists["code_key"] or ""):
+                    changed = True
+                if changed:
+                    updated_count += 1
         _refresh_primary(
             conn,
             [
@@ -327,14 +387,22 @@ def upsert_items(
                     source_id, item["infohash"], now, posted,
                     item.get("title"), item.get("view_url"),
                     si_kind, si_prec, si_src,
+                    int(item.get("size_bytes") or 0), item.get("magnet"),
+                    _tag_blob(item.get("version_tags") or []), item.get("work_title"),
                 ))
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
-                                            time_kind, time_precision, time_source)
-                   VALUES (?,?,?,?,?,?,?,?,?)
+                                            time_kind, time_precision, time_source,
+                                            size_bytes, magnet, version_tags, work_title)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url),
+                     size_bytes = CASE WHEN COALESCE(source_items.size_bytes,0)=0 AND excluded.size_bytes > 0
+                                       THEN excluded.size_bytes ELSE source_items.size_bytes END,
+                     magnet = COALESCE(excluded.magnet, source_items.magnet),
+                     version_tags = COALESCE(excluded.version_tags, source_items.version_tags),
+                     work_title = COALESCE(excluded.work_title, source_items.work_title),
                      posted_at = CASE WHEN COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
                                            AND excluded.time_kind = 'source_published'
                                       THEN excluded.posted_at ELSE source_items.posted_at END,
@@ -349,6 +417,9 @@ def upsert_items(
                                         THEN excluded.time_source ELSE source_items.time_source END
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
                       OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')
+                      OR COALESCE(source_items.size_bytes, 0) <> COALESCE(excluded.size_bytes, source_items.size_bytes, 0)
+                      OR COALESCE(source_items.version_tags, '') <> COALESCE(excluded.version_tags, source_items.version_tags, '')
+                      OR COALESCE(source_items.work_title, '') <> COALESCE(excluded.work_title, source_items.work_title, '')
                       OR (COALESCE(source_items.time_kind,'') IN ('','first_seen','unknown')
                           AND excluded.time_kind = 'source_published')""",
                 rows,
@@ -374,6 +445,9 @@ def upsert_items(
                            release_at=COALESCE(excluded.release_at, site_codes.release_at)""",
                     [(key, source_id, rank, at, at, rel) for key, rank, at, rel in ranked],
                 )
+    if stats_out is not None:
+        stats_out["versions_updated"] = updated_count
+        stats_out["versions_unchanged"] = max(0, len(items) - len(new_hashes) - updated_count)
     return new_hashes
 
 def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
@@ -497,32 +571,106 @@ def category_counts() -> dict[str, int]:
     return {r["category_id"]: int(r["c"]) for r in rows}
 
 
-def versions_for_codes(code_keys: list[str]) -> dict[str, list[dict[str, Any]]]:
-    """Batch version rows for card recommendations (avoids one query per code)."""
+def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> list[dict[str, Any]]:
+    """Overlay per-source version evidence on torrent rows (never global writes).
+
+    Same infohash can be observed by several sources with different size/title/tags/time.
+    A source-filtered recommendation must judge the evidence THAT source recorded.
+    """
+    if not source_id or not rows:
+        return rows
+    hashes = [str(r.get("infohash") or "") for r in rows if r.get("infohash")]
+    if not hashes:
+        return rows
+    with db.session() as conn:
+        kind_row = conn.execute("SELECT kind FROM sources WHERE id=?", (int(source_id),)).fetchone()
+        kind = str(kind_row["kind"] or "") if kind_row else ""
+        ev: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(hashes), 400):
+            chunk = hashes[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"""SELECT infohash, first_at, posted_at, title, url, time_kind, time_precision,
+                           time_source, size_bytes, magnet, version_tags, work_title
+                    FROM source_items WHERE source_id=? AND infohash IN ({marks})""",
+                tuple([int(source_id)] + chunk),
+            ).fetchall():
+                ev[str(row["infohash"])] = dict(row)
+    for row in rows:
+        item = ev.get(str(row.get("infohash") or ""))
+        if not item:
+            continue
+        row["source_kind"] = kind or row.get("source_kind")
+        if int(item.get("size_bytes") or 0) > 0:
+            row["size_bytes"] = int(item["size_bytes"])
+        for field in ("title", "magnet", "version_tags", "work_title"):
+            if item.get(field):
+                row[field] = item[field]
+        if item.get("url"):
+            row["view_url"] = item["url"]
+        # The source's own relation time wins; untrusted/unknown stays unknown.
+        if item.get("time_kind") == "source_published" and int(item.get("posted_at") or 0) > 0:
+            row["torrent_posted_at"] = int(item["posted_at"])
+            row["source_published_at"] = int(item["posted_at"])
+            row["time_kind"] = "source_published"
+            row["time_precision"] = item.get("time_precision") or "unknown"
+            row["time_source"] = item.get("time_source") or "unknown"
+        else:
+            row["torrent_posted_at"] = None
+            row["source_published_at"] = None
+            row["time_kind"] = item.get("time_kind") or "unknown"
+            row["time_precision"] = item.get("time_precision") or "unknown"
+            row["time_source"] = item.get("time_source") or "unknown"
+        if item.get("first_at"):
+            row["source_first_seen"] = int(item["first_at"])
+    return rows
+
+
+def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Batch version rows for card recommendations (avoids one query per code).
+
+    With source_id, only versions observed by that source participate, and that
+    source's own size/title/tags/time evidence is overlaid on the shared row.
+    """
     keys = [str(k) for k in dict.fromkeys(code_keys) if k]
     if not keys:
         return {}
-    out: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
+    collected: list[dict[str, Any]] = []
     with db.session() as conn:
         for start in range(0, len(keys), 200):
             chunk = keys[start:start + 200]
             marks = ",".join("?" for _ in chunk)
+            params: list[Any] = []
+            kind_sql = ""
+            if source_id:
+                kind_sql = " AND si.source_id=?"
+                params.append(int(source_id))
+            params.extend(chunk)
+            src_filter = ""
+            if source_id:
+                src_filter = " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)"
+                params.append(int(source_id))
             rows = conn.execute(
                 f"""SELECT t.*, (
                            SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
-                           WHERE si.infohash=t.infohash AND s.kind='javdb' LIMIT 1
+                           WHERE si.infohash=t.infohash{kind_sql} LIMIT 1
                        ) AS source_kind
-                    FROM torrents t WHERE t.code_key IN ({marks})
+                    FROM torrents t WHERE t.code_key IN ({marks}){src_filter}
                     ORDER BY t.code_key, t.size_bytes DESC""",
-                chunk,
+                tuple(params),
             ).fetchall()
-            for row in rows:
-                out.setdefault(row["code_key"], []).append(dict(row))
+            collected.extend(dict(row) for row in rows)
+    apply_source_evidence(collected, source_id)
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
+    for row in collected:
+        out.setdefault(row["code_key"], []).append(row)
     return out
 
 
-def versions(code_key: str) -> list[dict[str, Any]]:
-    """同一番号的所有版本，按体积从大到小。"""
+def versions(code_key: str, source_id: int | None = None) -> list[dict[str, Any]]:
+    """同一番号的所有版本，按体积从大到小。带 source_id 时只取该订阅源见过的版本。"""
+    src_sql = " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)" if source_id else ""
+    params: tuple[Any, ...] = (code_key, int(source_id)) if source_id else (code_key,)
     with db.session() as conn:
         rows = conn.execute(
             f"""SELECT t.*, (
@@ -541,10 +689,10 @@ def versions(code_key: str) -> list[dict[str, Any]]:
                                 ON d.infohash = v.infohash
                                WHERE v.code_key IS NOT NULL AND v.code_key = t.code_key
                                  AND d.status IN {_STATUS_SQL}) AS code_downloaded
-                FROM torrents t WHERE t.code_key = ? ORDER BY t.size_bytes DESC""",
-            (code_key,),
+                FROM torrents t WHERE t.code_key = ?{src_sql} ORDER BY t.size_bytes DESC""",
+            params,
         ).fetchall()
-    items = [dict(row) for row in rows]
+    items = apply_source_evidence([dict(row) for row in rows], source_id)
     # 同一个 payload_key 的行其实是同一份文件（不同站/不同人重发），
     # 前端据此把「同尺寸 ×N」收成一组，别让人以为有 N 个不同版本。
     groups: dict[str, list[str]] = {}

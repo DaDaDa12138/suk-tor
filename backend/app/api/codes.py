@@ -49,9 +49,10 @@ def _live_semaphore() -> asyncio.Semaphore:
     return sem
 
 
-async def _fetch_live(code: str, key: str) -> dict[str, Any]:
+async def _fetch_live(code: str, key: str, source_id: int = 0) -> dict[str, Any]:
+    cache_key = f"{key}|s{source_id or 0}"
     async with _live_semaphore():
-        rows = selector.version_rows(key)
+        rows = selector.version_rows(key, source_id=source_id or None)
         in_range = [r for r in rows if selector.size_eligible(r.get("size_bytes"))]
         stats = await selector.live_stats(in_range) if in_range else {}
         now = int(time.time())
@@ -63,26 +64,28 @@ async def _fetch_live(code: str, key: str) -> dict[str, Any]:
         payload = {
             "code": code,
             "code_key": key,
+            "source_id": source_id or None,
             "items": items,
             "recommended_hash": rec.get("recommended_hash"),
             "threshold": rec.get("threshold"),
             "checked_at": now,
         }
-        _LIVE_CACHE[key] = (float(now), payload)
-        _LIVE_CACHE.move_to_end(key)
+        _LIVE_CACHE[cache_key] = (float(now), payload)
+        _LIVE_CACHE.move_to_end(cache_key)
         _prune_live_cache(float(now))
         return payload
 
-def _start_live(code: str, key: str) -> asyncio.Task:
-    """同一番号只跑一个探测任务；后来者等待同一个 Future 的结果。"""
-    task = _LIVE_INFLIGHT.get(key)
+def _start_live(code: str, key: str, source_id: int = 0) -> asyncio.Task:
+    """同一番号 + 同一来源只跑一个探测任务；后来者等待同一个 Future 的结果。"""
+    cache_key = f"{key}|s{source_id or 0}"
+    task = _LIVE_INFLIGHT.get(cache_key)
     if task is None or task.done():
-        task = asyncio.create_task(_fetch_live(code, key))
-        _LIVE_INFLIGHT[key] = task
+        task = asyncio.create_task(_fetch_live(code, key, source_id))
+        _LIVE_INFLIGHT[cache_key] = task
 
-        def _cleanup(done: asyncio.Task, key: str = key) -> None:
-            if _LIVE_INFLIGHT.get(key) is done:
-                _LIVE_INFLIGHT.pop(key, None)
+        def _cleanup(done: asyncio.Task, cache_key: str = cache_key) -> None:
+            if _LIVE_INFLIGHT.get(cache_key) is done:
+                _LIVE_INFLIGHT.pop(cache_key, None)
             if not done.cancelled():
                 # 取走异常，避免没人等待时出现 "Task exception was never retrieved"
                 done.exception()
@@ -111,7 +114,7 @@ def _key_of(text: str) -> tuple[str, str] | None:
 
 
 @router.get("/api/codes/{code_key}/live")
-async def code_live(code_key: str, refresh: int = 0) -> dict[str, Any]:
+async def code_live(code_key: str, refresh: int = 0, source_id: int = 0) -> dict[str, Any]:
     """按需探测同番号版本的实时做种数，返回 1–10 GiB 规则下的排序、排除原因与推荐（手动选版本用）。"""
     parsed = _key_of(code_key)
     if not parsed:
@@ -119,12 +122,13 @@ async def code_live(code_key: str, refresh: int = 0) -> dict[str, Any]:
     code, key = parsed
     now = time.time()
     _prune_live_cache(now)
-    cached = _LIVE_CACHE.get(key)
+    cache_key = f"{key}|s{source_id or 0}"
+    cached = _LIVE_CACHE.get(cache_key)
     if not refresh and cached and now - cached[0] < _LIVE_TTL:
-        _LIVE_CACHE.move_to_end(key)
+        _LIVE_CACHE.move_to_end(cache_key)
         return {**cached[1], "cached": True}
 
-    task = _start_live(code, key)
+    task = _start_live(code, key, source_id)
     payload = await asyncio.shield(task)
     return {**payload, "cached": False}
 

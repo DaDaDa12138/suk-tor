@@ -406,12 +406,12 @@ def test_javdb_known_codes_are_rechecked_with_bounded_budget(monkeypatch):
     db.init_db()
     with db.session() as conn:
         conn.execute("DELETE FROM detail_state WHERE source_id=777")
-        for key in ("SSIS858", "ABW249"):
+        for detail_key, code_key in (("AAA111", "SSIS858"), ("BBB222", "ABW249")):
             conn.execute(
                 "INSERT INTO detail_state(source_id, detail_key, code_key, last_attempt_at,"
                 " last_success_at, next_recheck_at, last_result, fail_count, cooldown_until)"
                 " VALUES(?,?,?,?,?,?,?,?,?)",
-                (777, key, key, 1000, 1000, 0, "stored", 0, 0),
+                (777, detail_key, code_key, 1000, 1000, 0, "stored", 0, 0),
             )
     items = asyncio.run(
         sites.fetch(

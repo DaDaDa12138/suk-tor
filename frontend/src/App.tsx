@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, api } from "./api";
+import { api } from "./api";
 import type { AuthStatus } from "./types";
 import { clock } from "./format";
 import type { Health, SettingsMap, Torrent } from "./types";
@@ -8,7 +8,7 @@ import { FeedPage } from "./components/FeedPage";
 import { LoginPage } from "./components/LoginPage";
 import { FirstRunSetupPage } from "./components/FirstRunSetupPage";
 
-// 详情弹窗、自动下载、设置页只在用到时才下载对应 chunk：
+// 详情弹窗、订阅规则、设置页只在用到时才下载对应 chunk：
 // 首屏只留种子库需要的代码，弱网下能早一点看到列表。
 const DetailModal = lazy(() =>
   import("./components/DetailModal").then((mod) => ({ default: mod.DetailModal })),
@@ -20,6 +20,7 @@ const SettingsPage = lazy(() =>
   import("./components/SettingsPage").then((mod) => ({ default: mod.SettingsPage })),
 );
 import { ErrorBoundary, Menu, ToastHost, useToast } from "./ui";
+import { downloadErrorNotice } from "./downloadErrors";
 
 type Tab = "feed" | "downloads" | "rules" | "settings";
 
@@ -79,7 +80,7 @@ function Shell() {
     const names: Record<Tab, string> = {
       feed: "种子库",
       downloads: "下载任务",
-      rules: "自动下载",
+      rules: "订阅规则",
       settings: "设置",
     };
     document.title = `${names[tab]} · Suk`;
@@ -187,17 +188,12 @@ function Shell() {
         window.setTimeout(() => setJustAdded(null), 2400);
         return true;
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409 && err.message.includes("登记候补")) {
-          // 做种未确认：已按原始 infohash 登记到待发送 / 种子候补，卡片立刻标记。
-          setPatch({
-            infohash: item.infohash,
-            status: "deferred",
-            code_key: item.code_key ?? null,
-            deferred: true,
-            at: Date.now(),
-          });
-          toast("ok", "已登记到待发送 / 种子候补（保留原 infohash）；可在下载页查看状态");
-          return true;
+        // 立即发送失败绝不自动登记候补：只有用户在版本面板明确点「等待此种可用」
+        // 才会写入授权记录。这里只按后端机器码显示下一步，不改卡片状态。
+        const notice = downloadErrorNotice(err);
+        if (notice) {
+          toast("err", notice);
+          return false;
         }
         toast("err", (err as Error).message);
         return false;
@@ -331,7 +327,7 @@ function Shell() {
             下载任务
           </button>
           <button className={tab === "rules" ? "active" : ""} onClick={() => go("rules")}>
-            自动下载
+            订阅规则
           </button>
           <button className={tab === "settings" ? "active" : ""} onClick={() => go("settings")}>
             设置
@@ -413,7 +409,7 @@ function Shell() {
         {tab === "downloads" ? <DownloadsPage active={tab === "downloads"} blur={blur} /> : null}
 
         {tab === "rules" ? (
-          <Suspense fallback={<div className="page"><p className="muted">加载自动下载…</p></div>}>
+          <Suspense fallback={<div className="page"><p className="muted">加载订阅规则…</p></div>}>
             <RulesPage />
           </Suspense>
         ) : null}
@@ -437,7 +433,7 @@ function Shell() {
         </button>
         <button className={tab === "rules" ? "active" : ""} onClick={() => go("rules")}>
           <span className="bn-icon">⚡</span>
-          自动下载
+          规则
         </button>
         <button className={tab === "settings" ? "active" : ""} onClick={() => go("settings")}>
           <span className="bn-icon">⚙</span>

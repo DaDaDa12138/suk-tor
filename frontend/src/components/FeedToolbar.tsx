@@ -26,10 +26,10 @@ const SIZES = [
 ];
 
 const SORTS = [
-  { value: "date", label: "最新种子（发布优先）" },
-  { value: "published", label: "种子发布（仅已知）" },
+  { value: "date", label: "最新种子 / 最近发现" },
+  { value: "published", label: "源站发布时间（仅已知）" },
   { value: "first_seen", label: "首次发现" },
-  { value: "source_order", label: "源站顺序" },
+  { value: "source_order", label: "源站顺序（当前来源）" },
   { value: "added", label: "最近收录" },
   { value: "rating", label: "评分最高" },
   { value: "seeders", label: "做种最多" },
@@ -97,6 +97,13 @@ export function FeedToolbar(props: FeedToolbarProps) {
     lang, setLang, feedFilters, applyFilterPatch,
   } = f;
 
+  // source_order 只表示「当前来源列表的位次」；混合视图里没有这个语义，
+  // 不能借用全局 rank，所以这里直接隐藏并回到默认时间排序。
+  const visibleSorts = SORTS.filter((item) => item.value !== "source_order" || isJavdb);
+  useEffect(() => {
+    if (!isJavdb && sort === "source_order") setSort("date");
+  }, [isJavdb, sort, setSort]);
+
   return (
     <>
       <div className="toolbar">
@@ -121,13 +128,9 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
         <div className="toolbar-primary">
           <select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="排序">
-            {SORTS.map((item) => (
+            {visibleSorts.map((item) => (
               <option key={item.value} value={item.value}>
-                {item.value === "added" && isJavdb
-                  ? "站点最新（源站顺序）"
-                  : item.value === "date" && isJavdb
-                    ? "最新种子（发布优先，未知用首次发现）"
-                    : item.label}
+                {item.value === "added" && isJavdb ? "站点最新（源站顺序）" : item.label}
               </option>
             ))}
           </select>
@@ -211,13 +214,9 @@ export function FeedToolbar(props: FeedToolbarProps) {
               <label>
                 <span>排序</span>
                 <select value={sort} onChange={(event) => setSort(event.target.value)}>
-                  {SORTS.map((item) => (
+                  {visibleSorts.map((item) => (
                     <option key={item.value} value={item.value}>
-                      {item.value === "added" && isJavdb
-                  ? "站点最新（源站顺序）"
-                  : item.value === "date" && isJavdb
-                    ? "最新种子（发布优先，未知用首次发现）"
-                    : item.label}
+                      {item.value === "added" && isJavdb ? "站点最新（源站顺序）" : item.label}
                     </option>
                   ))}
                 </select>

@@ -10,6 +10,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS torrents (
     infohash       TEXT PRIMARY KEY,
     title          TEXT NOT NULL,
+    work_title     TEXT,
     view_url       TEXT NOT NULL,
     torrent_url    TEXT,
     magnet         TEXT,
@@ -205,7 +206,13 @@ CREATE TABLE IF NOT EXISTS deferred_downloads (
     claim_owner    TEXT,
     priority       INTEGER NOT NULL DEFAULT 0,
     policy_state   TEXT NOT NULL DEFAULT 'legacy_review',
-    policy_reason  TEXT
+    policy_reason  TEXT,
+    auth_kind      TEXT,
+    auth_at        INTEGER,
+    auth_hash      TEXT,
+    auth_policy_version TEXT,
+    auth_savepath  TEXT,
+    auth_category  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
 
@@ -241,6 +248,10 @@ CREATE TABLE IF NOT EXISTS source_items (
     -- 站点视图要用本源自己的标题与链接，不能把 nyaa 的地址带过去。
     title     TEXT,
     url       TEXT,
+    size_bytes INTEGER,
+    magnet     TEXT,
+    version_tags TEXT,
+    work_title TEXT,
     time_kind TEXT,
     time_precision TEXT,
     time_source TEXT,
@@ -259,6 +270,8 @@ CREATE TABLE IF NOT EXISTS detail_state (
     last_result TEXT,
     fail_count INTEGER NOT NULL DEFAULT 0,
     cooldown_until INTEGER NOT NULL DEFAULT 0,
+    signal_key TEXT,
+    signal_at INTEGER,
     PRIMARY KEY (source_id, detail_key)
 );
 CREATE INDEX IF NOT EXISTS idx_detail_recheck ON detail_state(source_id, next_recheck_at);

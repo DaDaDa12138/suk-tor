@@ -31,6 +31,7 @@ MAX_SEND_PER_TICK = 2
 MAX_DELAY = 6 * 3600
 # 认领超过这个时间还没收尾，视为上次进程中断留下的残局。
 STALE_CLAIM_SEC = 180
+AUTH_POLICY_VERSION = "v2026-12-17d-1"
 MAX_QUERY_LEN = 120
 
 VALID_STATUSES = {"", "waiting", "sent", "cancelled", "expired"}
@@ -180,8 +181,16 @@ def _stale_claims(at: int) -> list[dict[str, Any]]:
 
 
 def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = None,
-            checked: bool = False, seeders_known: bool = False) -> None:
-    """把一条手动发送失败的种子放进候补；重复登记会重置复检节奏。"""
+            checked: bool = False, seeders_known: bool = False,
+            auth_kind: str = "direct_enqueue", auth_savepath: str | None = None,
+            auth_category: str | None = None) -> None:
+    """Insert/refresh a waiting record with explicit authorization evidence.
+
+    Only register_wait() and explicit retry requeue call this with auth_kind
+    'explicit_wait'/'explicit_requeue'; the immediate-send API never calls it.
+    Direct test fixtures use the default evidence label so a later restart does
+    not demote them as legacy rows.
+    """
     infohash = str(row.get("infohash") or "").lower()
     if not infohash:
         return
@@ -195,8 +204,10 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    seeders, leechers, completed, status, attempts,
                    first_at, last_at, next_at, sent_at, error,
                    last_check_at, seeders_known, claim_at, claim_owner, priority,
-                   policy_state, policy_reason)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0,'authorized',NULL)
+                   policy_state, policy_reason,
+                   auth_kind, auth_at, auth_hash, auth_policy_version, auth_savepath, auth_category)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0,'authorized',NULL,
+                      ?,?,?,?,?,?)
                ON CONFLICT(infohash) DO UPDATE SET
                    code_key=excluded.code_key,
                    code=excluded.code,
@@ -220,7 +231,13 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    claim_owner=NULL,
                    priority=0,
                    policy_state='authorized',
-                   policy_reason=NULL
+                   policy_reason=NULL,
+                   auth_kind=excluded.auth_kind,
+                   auth_at=excluded.auth_at,
+                   auth_hash=excluded.auth_hash,
+                   auth_policy_version=excluded.auth_policy_version,
+                   auth_savepath=excluded.auth_savepath,
+                   auth_category=excluded.auth_category
                  WHERE deferred_downloads.status <> 'sent'""",
             (
                 infohash,
@@ -239,6 +256,12 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                 _safe_error(error) if error else None,
                 last_check,
                 known,
+                auth_kind,
+                at,
+                infohash,
+                AUTH_POLICY_VERSION,
+                auth_savepath,
+                auth_category,
             ),
         )
 
@@ -343,6 +366,10 @@ async def register_wait(row: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "http": 409, "code": "already_sent",
                     "error": "已送入 qB，不能重复登记，避免重复提交",
                     "item": public_item(current, now=at)}
+        fresh_row = repo.get(infohash)
+        settings_now = settings_store.get_all()
+        dest_savepath = str(settings_now.get("qbit.savepath") or "")
+        dest_category = str(settings_now.get("qbit.category") or "")
         ok, reason = _policy_authorize(row)
         if not ok:
             if current and str(current.get("status") or "") == "waiting":
@@ -361,17 +388,20 @@ async def register_wait(row: dict[str, Any]) -> dict[str, Any]:
                 conn.execute(
                     """UPDATE deferred_downloads
                           SET policy_state='authorized', policy_reason=NULL,
-                              next_at=?, priority=1, claim_at=0, claim_owner=NULL
+                              next_at=?, priority=1, claim_at=0, claim_owner=NULL,
+                              auth_kind='explicit_wait', auth_at=?, auth_hash=?,
+                              auth_policy_version=?, auth_savepath=?, auth_category=?
                         WHERE infohash=? AND status='waiting'""",
-                    (at, infohash),
+                    (at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category, infohash),
                 )
             _wake()
             fresh = _get_row(infohash) or current
             return {"ok": True, "http": 202, "started": True, "action": "wait",
                     "item": public_item(fresh, now=at)}
         # New or terminal (cancelled/expired): explicit registration is a fresh start.
-        enqueue(row, error="用户明确选择等待此版本", now=at, checked=False,
-                seeders_known=False)
+        enqueue(fresh_row or row, error="用户明确选择等待此版本", now=at, checked=False,
+                seeders_known=False, auth_kind="explicit_wait",
+                auth_savepath=dest_savepath, auth_category=dest_category)
         _wake()
         fresh = _get_row(infohash) or row
         return {"ok": True, "http": 202, "started": True, "action": "wait",
@@ -403,17 +433,24 @@ async def cancel(infohash: str) -> dict[str, Any]:
 
 
 def _policy_authorize(row: dict[str, Any]) -> tuple[bool, str]:
-    """Explicit re-registration must satisfy the current 1–10 GiB policy."""
+    """Revalidate against the CURRENT torrent row and policy.
+
+    The deferred snapshot is never authoritative: size corrections, source
+    removal, sample/irrelevant classification or policy changes must all block
+    a send until the user explicitly registers again.
+    """
     infohash = str(row.get("infohash") or "").lower()
-    size = int(row.get("size_bytes") or 0)
     if len(infohash) != 40 or any(c not in "0123456789abcdef" for c in infohash):
         return False, "不符合新策略：infohash 无效，保留记录但不发送"
-    if size <= 0:
-        return False, "不符合新策略：体积未知，保留记录但不发送"
-    if not selector.size_eligible(size):
-        return False, "不符合新策略：体积不在 1 GiB ≤ 大小 < 10 GiB，保留记录但不发送"
-    if not selector.source_eligible(row):
-        return False, "不符合新策略：来源或标题疑似样片/无关包，保留记录但不发送"
+    try:
+        fresh = repo.get(infohash)
+    except Exception:  # noqa: BLE001 - fail closed
+        return False, "暂时无法读取最新种子信息，保留记录但不发送"
+    if not fresh:
+        return False, "不符合新策略：当前来源记录已不存在，保留记录但不发送"
+    evaluated = selector.evaluate([fresh], {})[0]
+    if not evaluated.get("eligible"):
+        return False, "不符合新策略：" + selector.reason_text(evaluated) + "，保留记录但不发送"
     return True, ""
 
 
@@ -436,6 +473,9 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
         if not row:
             return {"ok": False, "http": 404, "code": "not_found",
                     "error": "候补记录不存在"}
+        settings_now = settings_store.get_all()
+        dest_savepath = str(settings_now.get("qbit.savepath") or "")
+        dest_category = str(settings_now.get("qbit.category") or "")
         status = str(row.get("status") or "")
         if status == "sent":
             return {"ok": False, "http": 409, "code": "already_sent",
@@ -453,9 +493,12 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                     conn.execute(
                         """UPDATE deferred_downloads
                               SET policy_state=?, policy_reason=?, next_at=?, priority=1,
-                                  claim_at=0, claim_owner=NULL
+                                  claim_at=0, claim_owner=NULL,
+                                  auth_kind='explicit_requeue', auth_at=?, auth_hash=?,
+                                  auth_policy_version=?, auth_savepath=?, auth_category=?
                             WHERE infohash=? AND status='waiting'""",
-                        ("authorized" if ok else "blocked", None if ok else reason, at, infohash),
+                        ("authorized" if ok else "blocked", None if ok else reason, at,
+                         at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category, infohash),
                     )
                 if not ok:
                     return {"ok": False, "http": 409, "code": "policy_blocked",
@@ -463,6 +506,10 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                 _wake()
                 return {"ok": True, "http": 202, "started": True, "action": "requeue",
                         "item": public_item(_get_row(infohash) or row, now=at)}
+            if policy_state != "authorized":
+                return {"ok": False, "http": 409, "code": "requeue_required",
+                        "error": "旧候补尚未明确授权，请选择重新登记并确认当前策略",
+                        "item": public_item(row, now=at)}
             if _claim_is_live(row, at) and worker_alive():
                 return {"ok": False, "http": 409, "code": "checking",
                         "error": "正在复检或发送，请等待本轮结果",
@@ -494,9 +541,11 @@ async def retry(infohash: str, action: str = "retry") -> dict[str, Any]:
                           SET status='waiting', attempts=0, first_at=?, last_at=?,
                               next_at=?, sent_at=NULL, error=NULL, last_check_at=NULL,
                               seeders_known=0, claim_at=0, claim_owner=NULL, priority=1,
-                              policy_state='authorized', policy_reason=NULL
+                              policy_state='authorized', policy_reason=NULL,
+                              auth_kind='explicit_requeue', auth_at=?, auth_hash=?,
+                              auth_policy_version=?, auth_savepath=?, auth_category=?
                         WHERE infohash=? AND status IN ('cancelled','expired')""",
-                    (at, at, at, infohash),
+                    (at, at, at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category, infohash),
                 )
         _wake()
         fresh = _get_row(infohash) or row
@@ -648,6 +697,9 @@ def public_item(row: dict[str, Any], *, now: int | float | None = None,
         "checking": checking,
         "policy_state": policy_state,
         "policy_reason": policy_reason,
+        "auth_kind": row.get("auth_kind"),
+        "auth_at": row.get("auth_at"),
+        "auth_policy_version": row.get("auth_policy_version"),
         "auto_execute": bool(status == "waiting" and policy_state == "authorized" and enabled and alive),
         "retry_allowed": retry_allowed and (status != "waiting" or policy_state == "authorized" or retry_action == "requeue"),
         "retry_action": retry_action,
@@ -745,8 +797,12 @@ async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict
                     *, now: int) -> bool:
     infohash = str(row["infohash"]).lower()
     magnet = feed.build_magnet(infohash, str(row.get("title") or infohash))
-    savepath = str(settings.get("qbit.savepath") or "")
-    category = str(settings.get("qbit.category") or "")
+    # Use the destination captured at explicit registration; later setting changes
+    # must not silently redirect an already authorized send.
+    savepath = str(row.get("auth_savepath") if row.get("auth_savepath") is not None
+                   else (settings.get("qbit.savepath") or ""))
+    category = str(row.get("auth_category") if row.get("auth_category") is not None
+                   else (settings.get("qbit.category") or ""))
     added = await client.add(magnet, savepath=savepath, category=category)
     repo.log_download(
         infohash, qbit_hash=infohash, savepath=savepath, category=category,
@@ -777,23 +833,29 @@ async def tick(client: qbit.QbitClient | None = None,
             current = _get_row(infohash)
             if not current or str(current.get("status") or "") != "waiting":
                 continue
-            size = int(current.get("size_bytes") or 0)
-            if not selector.size_eligible(size) or not selector.source_eligible(current):
-                reason = ("体积不在 1 GiB ≤ 大小 < 10 GiB 范围" if not selector.size_eligible(size)
-                          else "来源或标题疑似样片/无关包")
+            if str(current.get("policy_state") or "") != "authorized":
+                continue
+            try:
+                fresh = repo.get(infohash)
+            except Exception:  # noqa: BLE001 - fail closed
+                fresh = None
+            evaluated = selector.evaluate([fresh], {})[0] if fresh else None
+            if not fresh or not evaluated or not evaluated.get("eligible"):
+                reason = (selector.reason_text(evaluated) if evaluated
+                          else "当前来源记录已不存在")
                 with db.session() as conn:
                     conn.execute(
                         """UPDATE deferred_downloads
                               SET policy_state='blocked', policy_reason=?, claim_at=0,
                                   claim_owner=NULL, priority=0
                             WHERE infohash=? AND status='waiting'""",
-                        (f"不符合新策略：{reason}，保留记录但不发送", infohash),
+                        (f"不符合当前策略：{reason}，保留记录但不发送", infohash),
                     )
                 continue
             if _days() and at - int(current.get("first_at") or at) > _days() * 86400:
                 mark(infohash, "expired", error=f"超过 {_days()} 天仍未活跃", now=at)
                 continue
-            valid.append(current)
+            valid.append(fresh)
     if not valid and not stale:
         LAST_ERROR = None
         return {"ok": True, "enabled": True, "checked": len(rows), "sent": 0}
@@ -862,25 +924,67 @@ async def tick(client: qbit.QbitClient | None = None,
                 current = _get_row(infohash)
                 if not current or current.get("status") != "waiting":
                     continue
-                if current.get("code_key") and repo.code_downloaded(str(current["code_key"])):
-                    mark(infohash, "cancelled", error="同番号已下载", now=at)
+                if str(current.get("policy_state") or "") != "authorized":
+                    continue
+                # Final unified revalidation at the exact send moment: fresh
+                # torrent row (corrected size/source/title) + current policy +
+                # fresh tracker evidence. A stale deferred snapshot never sends.
+                try:
+                    fresh_row = repo.get(infohash)
+                except Exception:  # noqa: BLE001
+                    fresh_row = None
+                if not fresh_row:
+                    with db.session() as conn:
+                        conn.execute(
+                            """UPDATE deferred_downloads
+                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
+                                      claim_owner=NULL, priority=0
+                                WHERE infohash=? AND status='waiting'""",
+                            ("不符合当前策略：当前来源记录已不存在，保留记录但不发送", infohash),
+                        )
+                    continue
+                live_stats = {infohash: stat} if stat else {}
+                evaluated = selector.evaluate(
+                    [fresh_row], live_stats, threshold=_min_seeders(), now=at
+                )[0]
+                if not evaluated.get("eligible"):
+                    with db.session() as conn:
+                        conn.execute(
+                            """UPDATE deferred_downloads
+                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
+                                      claim_owner=NULL, priority=0
+                                WHERE infohash=? AND status='waiting'""",
+                            (f"不符合当前策略：{selector.reason_text(evaluated)}，保留记录但不发送", infohash),
+                        )
+                    continue
+                if not stat or not evaluated.get("sendable"):
+                    reschedule(
+                        infohash, seeders=seeders, leechers=leechers, completed=completed,
+                        error="发送前复检未确认足够做种", now=at, checked=True,
+                        seeders_known=stat is not None,
+                    )
                     continue
                 try:
-                    fresh = {str(r.get("hash") or "").lower() for r in await client.info()}
-                except Exception as exc:  # noqa: BLE001
+                    qb_hashes = {str(r.get("hash") or "").lower() for r in await client.info()}
+                except Exception as exc:  # noqa: BLE001 - unknown must never fall through to add
                     qbit_error = _safe_error(f"qB 查询失败：{exc}")
                     reschedule(
                         infohash, seeders=seeders, leechers=leechers, completed=completed,
                         error=qbit_error, now=at, checked=True, seeders_known=True,
                     )
                     continue
-                if infohash in fresh:
+                if infohash in qb_hashes:
                     mark(infohash, "sent", error="qB 中已存在", now=at)
                     continue
                 if not _claim(infohash, at):
                     continue
+                send_row = {
+                    **fresh_row,
+                    "auth_savepath": current.get("auth_savepath"),
+                    "auth_category": current.get("auth_category"),
+                }
                 try:
-                    added = await _send_one(client, current, settings, now=at)
+                    added = await _send_one(client, send_row, settings, now=at)
                 except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整轮
                     logger.warning("deferred send failed %s: %s", infohash[:8], _safe_error(str(exc)))
                     safe = _safe_error(f"发送结果未确认：{exc}")
@@ -894,8 +998,12 @@ async def tick(client: qbit.QbitClient | None = None,
                         try:
                             repo.log_download(
                                 infohash, qbit_hash=infohash,
-                                savepath=str(settings.get("qbit.savepath") or ""),
-                                category=str(settings.get("qbit.category") or ""),
+                                savepath=str(current.get("auth_savepath")
+                                             if current.get("auth_savepath") is not None
+                                             else (settings.get("qbit.savepath") or "")),
+                                category=str(current.get("auth_category")
+                                             if current.get("auth_category") is not None
+                                             else (settings.get("qbit.category") or "")),
                                 status="exists", error="发送异常后确认 qB 中已存在",
                             )
                             repo.record_code_for(infohash, status="exists")

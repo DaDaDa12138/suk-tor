@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Iterator
 
 from . import config
@@ -24,8 +25,41 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+_ATOMIC_CONN: ContextVar[sqlite3.Connection | None] = ContextVar("suk_atomic_conn", default=None)
+
+
+@contextmanager
+def atomic() -> Iterator[sqlite3.Connection]:
+    """One real SQLite transaction across helper calls that each use session().
+
+    Nested session() calls join this connection and do not commit early. Used so a
+    batch of torrents + source relations + detail success lands atomically; a failure
+    leaves the previous state and detail_state retryable.
+    """
+    outer = _ATOMIC_CONN.get()
+    if outer is not None:
+        yield outer
+        return
+    conn = connect()
+    token = _ATOMIC_CONN.set(conn)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _ATOMIC_CONN.reset(token)
+        conn.close()
+
+
 @contextmanager
 def session() -> Iterator[sqlite3.Connection]:
+    outer = _ATOMIC_CONN.get()
+    if outer is not None:
+        # Join the outer atomic transaction; commit/rollback belongs to atomic().
+        yield outer
+        return
     conn = connect()
     try:
         yield conn
@@ -188,6 +222,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("time_kind", "ALTER TABLE torrents ADD COLUMN time_kind TEXT"),
         ("time_precision", "ALTER TABLE torrents ADD COLUMN time_precision TEXT"),
         ("time_source", "ALTER TABLE torrents ADD COLUMN time_source TEXT"),
+        ("work_title", "ALTER TABLE torrents ADD COLUMN work_title TEXT"),
     ):
         if name not in cols:
             conn.execute(ddl)
@@ -208,6 +243,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("time_kind", "ALTER TABLE source_items ADD COLUMN time_kind TEXT"),
         ("time_precision", "ALTER TABLE source_items ADD COLUMN time_precision TEXT"),
         ("time_source", "ALTER TABLE source_items ADD COLUMN time_source TEXT"),
+        ("size_bytes", "ALTER TABLE source_items ADD COLUMN size_bytes INTEGER"),
+        ("magnet", "ALTER TABLE source_items ADD COLUMN magnet TEXT"),
+        ("version_tags", "ALTER TABLE source_items ADD COLUMN version_tags TEXT"),
+        ("work_title", "ALTER TABLE source_items ADD COLUMN work_title TEXT"),
     ):
         if name not in si_cols:
             conn.execute(ddl)
@@ -307,38 +346,77 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )
     if "policy_reason" not in dfcols:
         conn.execute("ALTER TABLE deferred_downloads ADD COLUMN policy_reason TEXT")
+    # Explicit authorization evidence (type, time, hash, policy version, destination).
+    # Only an explicit wait/requeue writes these; the immediate send path never does.
+    for name, ddl in (
+        ("auth_kind", "ALTER TABLE deferred_downloads ADD COLUMN auth_kind TEXT"),
+        ("auth_at", "ALTER TABLE deferred_downloads ADD COLUMN auth_at INTEGER"),
+        ("auth_hash", "ALTER TABLE deferred_downloads ADD COLUMN auth_hash TEXT"),
+        ("auth_policy_version", "ALTER TABLE deferred_downloads ADD COLUMN auth_policy_version TEXT"),
+        ("auth_savepath", "ALTER TABLE deferred_downloads ADD COLUMN auth_savepath TEXT"),
+        ("auth_category", "ALTER TABLE deferred_downloads ADD COLUMN auth_category TEXT"),
+    ):
+        if name not in dfcols:
+            conn.execute(ddl)
     # Legacy waiting rows stay recorded but are not auto-sent until explicitly reviewed.
     if "policy_state" not in dfcols:
         conn.execute(
             "UPDATE deferred_downloads SET policy_state='legacy_review', policy_reason='升级前候补，需按 1–10 GiB 与授权规则复核' WHERE status='waiting'"
         )
+    # v17c auto-authorized rows carry no explicit authorization evidence. Demote
+    # them once, preserving the record, so they can never be silently sent.
+    conn.execute(
+        """UPDATE deferred_downloads
+              SET policy_state='legacy_review',
+                  policy_reason=COALESCE(policy_reason, '旧授权缺少明确登记证据，需复核后重新登记')
+            WHERE status='waiting' AND policy_state='authorized'
+              AND (auth_kind IS NULL OR auth_kind='')"""
+    )
     conn.execute(
         """CREATE INDEX IF NOT EXISTS idx_deferred_pick
            ON deferred_downloads(status, policy_state, priority DESC, next_at, first_at, infohash)"""
     )
+    dscols = {row["name"] for row in conn.execute("PRAGMA table_info(detail_state)")}
+    if "signal_key" not in dscols:
+        conn.execute("ALTER TABLE detail_state ADD COLUMN signal_key TEXT")
+    if "signal_at" not in dscols:
+        conn.execute("ALTER TABLE detail_state ADD COLUMN signal_at INTEGER")
 
     # Non-destructive time semantics backfill. RSS/site real times stay; legacy JavDB
     # source_posted_at was a first-seen proxy and must never be called a publish time.
     if conn.execute("SELECT 1 FROM torrents WHERE time_kind IS NOT NULL LIMIT 1").fetchone() is None:
         conn.execute(
             """UPDATE torrents SET
-                   torrent_posted_at=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN NULL ELSE published_at END,
-                   source_published_at=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN NULL ELSE published_at END,
-                   time_kind=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'source' END,
-                   time_precision=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'second' ELSE 'second' END,
-                   time_source=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'legacy_source' END"""
+                   torrent_posted_at=NULL,
+                   source_published_at=NULL,
+                   time_kind=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'unknown' END,
+                   time_precision=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'second' ELSE 'unknown' END,
+                   time_source=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'legacy_unverified' END"""
         )
         conn.execute(
             """UPDATE source_items SET
-                   time_kind=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'source' END,
-                   time_precision='second',
-                   time_source=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'legacy_source' END
+                   time_kind=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'unknown' END,
+                   time_precision=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'second' ELSE 'unknown' END,
+                   time_source=CASE WHEN source_id IN (SELECT id FROM sources WHERE kind='javdb') THEN 'first_seen' ELSE 'legacy_unverified' END
                WHERE time_kind IS NULL"""
         )
         conn.execute(
             """UPDATE source_items SET posted_at=NULL
                WHERE source_id IN (SELECT id FROM sources WHERE kind='javdb')"""
         )
+
+    # v2026-12-17c 之前把非 JavDB 的 published_at 当成了「源站发布时间」；
+    # 这些旧值没有源站证据，必须降级为未知/历史，只保留 first_seen 代理，
+    # 等下一轮正常采集拿到真实证据后再升级为 source_published。
+    conn.execute(
+        """UPDATE torrents SET torrent_posted_at=NULL, source_published_at=NULL,
+               time_kind='unknown', time_precision='unknown', time_source='legacy_unverified'
+           WHERE time_kind='source' AND time_source='legacy_source'"""
+    )
+    conn.execute(
+        """UPDATE source_items SET time_kind='unknown', time_precision='unknown', time_source='legacy_unverified'
+           WHERE time_kind='source' AND time_source='legacy_source'"""
+    )
 
     # 老库回填：从 RSS 地址里把 c= / f= 解析出来，界面上就能显示「哪个分类、哪档过滤」
     from .categories import parse_rss_url

@@ -167,8 +167,8 @@ export function RulesPage() {
   return (
     <div className="page narrow">
       <PageHeader
-        title="自动下载规则"
-        subtitle="新种子进库后按顺序匹配，命中即发送到 qBittorrent。只作用于新出现的种子，不会把历史条目一次性拉下来。"
+        title="订阅规则"
+        subtitle="新种子进库后按顺序匹配并记录/通知命中结果；规则不会自动向 qBittorrent 提交任务，发送始终需要你在版本面板明确选择。"
         actions={
           <>
             <button className="ghost-btn" onClick={() => void scan()}>

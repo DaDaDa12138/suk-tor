@@ -18,11 +18,12 @@ export function torrentGroupKey(item: Torrent): string {
 export function mergeTopItems(
   prev: Torrent[],
   incoming: Torrent[],
-): { items: Torrent[]; added: number; updated: number; changed: number } {
+): { items: Torrent[]; added: number; updated: number; changed: number; changedKeys: string[] } {
   const prevByGroup = new Map(prev.map((item) => [torrentGroupKey(item), item]));
   const firstExistingIdx = incoming.findIndex((item) => prevByGroup.has(torrentGroupKey(item)));
   const topNew: Torrent[] = [];
   const updates = new Map<string, Torrent>();
+  const changedKeys = new Set<string>();
   let updated = 0;
   incoming.forEach((item, idx) => {
     const key = torrentGroupKey(item);
@@ -30,16 +31,18 @@ export function mergeTopItems(
     if (old) {
       if (JSON.stringify(old) !== JSON.stringify(item)) {
         updates.set(key, item);
+        changedKeys.add(key);
         updated += 1;
       }
     } else if (firstExistingIdx === -1 || idx < firstExistingIdx) {
       topNew.push(item);
+      changedKeys.add(key);
     }
   });
   const added = topNew.length;
-  if (!added && !updated) return { items: prev, added: 0, updated: 0, changed: 0 };
+  if (!added && !updated) return { items: prev, added: 0, updated: 0, changed: 0, changedKeys: [] };
   const next = prev.map((item) => updates.get(torrentGroupKey(item)) ?? item);
-  return { items: [...topNew, ...next], added, updated, changed: added + updated };
+  return { items: [...topNew, ...next], added, updated, changed: added + updated, changedKeys: [...changedKeys] };
 }
 
 /** 标记已浏览：只改字段，不删条目、不改总数（删条目会让滚动位置和游标错位）。 */

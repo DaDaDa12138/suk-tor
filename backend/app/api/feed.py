@@ -8,9 +8,10 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import covers, detail, feed, gallery, repo, settings_store
+from .. import covers, detail, feed, gallery, repo, repo_list, settings_store
 
 router = APIRouter()
 
@@ -49,6 +50,13 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         # representative hash change inside a code group must not duplicate or
         # jump the card.
         "group_key": group_key,
+        # Folded time-sorted groups expose the exact group time used for ordering,
+        # which version supplied it, and its semantic type. -1 is the SQL NULL sort
+        # sentinel for "published time unknown" and must not be displayed as a time.
+        "group_time_at": (int(row.get("_g_time")) if row.get("_g_time") not in (None, -1) else None),
+        "group_time_hash": row.get("_g_hash"),
+        "group_time_kind": row.get("_g_kind"),
+        "group_time_precision": row.get("_g_prec"),
         "title": row.get("site_title") or row["title"],
         "title_zh": row.get("title_zh"),
         "title_zh_status": row.get("title_zh_status") or "pending",
@@ -66,7 +74,8 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "time_kind": time_kind,
         "time_precision": time_precision,
         "time_source": time_source,
-        "release_date": row.get("site_release_at") or row.get("published_at") or 0,
+        # Work release date only; never fall back to torrent upload/first-seen time.
+        "release_date": row.get("site_release_at") or row.get("work_release_at") or 0,
         "time_is_proxy": time_is_proxy,
         "source_view": source_view,
         "global_first_seen_at": row.get("first_seen") or 0,
@@ -189,37 +198,40 @@ async def get_feed(
             src = sources_mod.get_source(source_id)
             if src and (src.get("kind") or "nyaa") == "javdb":
                 code_source_id = source_id
-        rows, total = repo.list_torrents(
-            page=page, limit=limit, query=q.strip(), sort=sort,
-            code_source_id=code_source_id,
-            category=category, scope=scope, min_seeders=min_seeders, cover=cover,
-            min_size=min_size, max_size=max_size, code=code.strip(), source_id=source_id,
-            hide_downloaded=hide_downloaded,
-            hide_viewed=hide_viewed,
-            include_downloaded=include_downloaded,
-            all_versions=all_versions,
-            min_year=min_year,
-            cursor=cursor,
-            hide_before=hide_before,
-            filter_id=filter if filter in ("0", "1", "2") else "",
-            days=days,
-            tag=tag.strip()[:40],
-            maker=maker.strip()[:80],
-            min_rating=min_rating,
-            max_rating=max_rating,
-            unrated=unrated,
-            lang=lang if lang in ("zh", "src") else "",
-        )
+        try:
+            rows, total = repo.list_torrents(
+                page=page, limit=limit, query=q.strip(), sort=sort,
+                    code_source_id=code_source_id,
+                category=category, scope=scope, min_seeders=min_seeders, cover=cover,
+                min_size=min_size, max_size=max_size, code=code.strip(), source_id=source_id,
+                hide_downloaded=hide_downloaded,
+                hide_viewed=hide_viewed,
+                include_downloaded=include_downloaded,
+                all_versions=all_versions,
+                min_year=min_year,
+                cursor=cursor,
+                hide_before=hide_before,
+                filter_id=filter if filter in ("0", "1", "2") else "",
+                days=days,
+                tag=tag.strip()[:40],
+                maker=maker.strip()[:80],
+                min_rating=min_rating,
+                max_rating=max_rating,
+                unrated=unrated,
+                lang=lang if lang in ("zh", "src") else "",
+            )
+        except repo_list.CursorInvalid as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
         # 游标：拿最后一条的排序键做下一页的起点。无限滚动用游标，不再用 page/offset，
         # 抓取插入新条目时也不会让后面的页重复或漏条。
         next_cursor = ""
         if rows and len(rows) >= limit:
             last = rows[-1]
-            next_cursor = json.dumps([last.get("_k1"), last.get("_k2"), last.get("_rid")])
+            next_cursor = last.get("_cursor") or ""
         from .. import selector
 
         code_keys = [r["code_key"] for r in rows if r.get("code_key")]
-        versions_by_code = repo.versions_for_codes(code_keys) if code_keys else {}
+        versions_by_code = repo.versions_for_codes(code_keys, source_id=source_id or None) if code_keys else {}
         items = []
         for r in rows:
             data = serialize(r)
@@ -254,7 +266,7 @@ async def get_feed(
 
 
 @router.get("/api/codes/{code_key}")
-async def get_code(code_key: str) -> dict[str, Any]:
+async def get_code(code_key: str, source_id: int = 0) -> dict[str, Any]:
     """同一番号的所有版本（按体积从大到小）。"""
     def _work() -> dict[str, Any]:
         from ..numbering import normalize_query
@@ -262,7 +274,7 @@ async def get_code(code_key: str) -> dict[str, Any]:
         key = normalize_query(code_key) or code_key.strip().upper()
         from .. import selector
 
-        rows = repo.versions(key)
+        rows = repo.versions(key, source_id=source_id or None)
         if not rows:
             raise HTTPException(status_code=404, detail="code not found")
         # Static metadata + last cached peers only; no network probe here. The version
@@ -281,6 +293,7 @@ async def get_code(code_key: str) -> dict[str, Any]:
         return {
             "code": rows[0].get("code") or key,
             "code_key": key,
+            "source_id": source_id or None,
             "items": items,
             "recommended_hash": rec.get("recommended_hash"),
             "threshold": rec.get("threshold"),

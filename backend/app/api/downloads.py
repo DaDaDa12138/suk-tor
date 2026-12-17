@@ -64,16 +64,39 @@ def _safe_detail(value: Any) -> str:
     return redact.sanitize_error(value, limit=240)
 
 
-async def _find_duplicate(client: qbit.QbitClient, row: dict[str, Any]) -> bool | None:
-    """Only the same infohash is a strong duplicate. Approximate-size siblings are
-    reported as possible duplicates but never block an explicit send."""
+async def _find_duplicate(client: qbit.QbitClient, row: dict[str, Any]) -> str:
+    """Tri-state duplicate check: present / absent / unknown.
+
+    Only the exact same infohash is a strong duplicate. Approximate-size siblings
+    are hints, never a block. A failed read must never fall through to submit.
+    """
     try:
         rows = await client.info()
     except Exception:  # noqa: BLE001
-        return None
-    return (row.get("infohash") or "").lower() in {
+        return "unknown"
+    target = (row.get("infohash") or "").lower()
+    return "present" if target in {
         str(item.get("hash") or "").lower() for item in rows
-    }
+    } else "absent"
+
+
+def _err(status: int, code: str, error: str, **extra: Any) -> JSONResponse:
+    content: dict[str, Any] = {"ok": False, "code": code, "error": error, "detail": error}
+    content.update(extra)
+    return JSONResponse(status_code=status, content=content)
+
+
+def _policy_error(item: dict[str, Any]) -> JSONResponse:
+    reason = item.get("reason_text") or "该版本不符合发送策略"
+    code = "policy_rejected"
+    reasons = item.get("reasons") or []
+    if "size_unknown" in reasons:
+        code = "size_unknown"
+    elif "size_out_of_range" in reasons:
+        code = "size_out_of_range"
+    elif "source_or_code_mismatch" in reasons:
+        code = "source_mismatch"
+    return _err(400, code, reason)
 
 
 def _possible_duplicates(row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -84,24 +107,29 @@ def _possible_duplicates(row: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @router.post("/api/downloads")
-async def add_download(body: DownloadRequest) -> dict[str, Any]:
+async def add_download(body: DownloadRequest) -> Any:
+    """Explicit one-shot submit of an exact infohash.
+
+    A failed immediate send NEVER creates or updates an authorized deferred
+    record. Waiting for a version is a separate, explicit user choice via
+    POST /api/deferred/wait. Machine-readable codes let the UI branch without
+    matching localized prose.
+    """
     infohash = str(body.infohash or "").strip().lower()
     if not _HASH_RE.fullmatch(infohash):
-        raise HTTPException(status_code=400, detail="infohash 无效")
+        return _err(400, "invalid_infohash", "infohash 无效")
     row = repo.get(infohash)
     if not row:
-        raise HTTPException(status_code=404, detail="torrent not found")
+        return _err(404, "not_found", "torrent not found")
 
     settings = settings_store.get_all()
     savepath = body.savepath if body.savepath is not None else str(settings.get("qbit.savepath") or "")
     category = body.category if body.category is not None else str(settings.get("qbit.category") or "")
 
-    # Hard policy validation before any network call: hash, size (1 GiB <= size < 10 GiB),
-    # source relevance and matching code. No 15/20 GiB legacy rules remain.
     prescreen = selector.recommend([row], {}, threshold=selector.min_seeders())
     item = prescreen["items"][0]
     if not item.get("eligible"):
-        raise HTTPException(status_code=400, detail=item.get("reason_text") or "该版本不符合发送策略")
+        return _policy_error(item)
 
     magnet = row.get("magnet") or ""
     if not magnet or "tr=" not in magnet:
@@ -109,8 +137,16 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
     client = shared_client()
 
     async with deferred.mutation_lock():
+        # Re-read inside the shared mutation boundary: a source may have been
+        # removed or metadata corrected between the request and this point.
+        row = repo.get(infohash)
+        if not row:
+            return _err(404, "not_found", "torrent not found")
         duplicate = await _find_duplicate(client, row)
-        if duplicate:
+        if duplicate == "unknown":
+            return _err(503, "duplicate_check_unavailable",
+                        "暂时无法读取 qBittorrent 任务列表，未提交种子；请稍后重试")
+        if duplicate == "present":
             reason = "已在 qBittorrent 任务列表里"
             repo.log_download(
                 infohash, qbit_hash=infohash, savepath=savepath, category=category,
@@ -121,27 +157,22 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
             return {"ok": True, "infohash": infohash, "name": row.get("title"),
                     "already": True, "reason": reason}
 
-        # Fresh bounded live probe; cached seeders are never treated as confirmed.
-        stats = await selector.live_stats([row])
+        try:
+            stats = await selector.live_stats([row])
+        except Exception:  # noqa: BLE001 - probe failure is unknown, not "0 seeders"
+            stats = {}
+        stat = stats.get(infohash)
+        if stat is None:
+            return _err(409, "probe_unknown",
+                        "未确认到该版本的 tracker 做种信息，未提交种子；可明确选择等待此版本并发送")
         decision = selector.recommend([row], stats, threshold=selector.min_seeders())
         decided = decision["items"][0]
+        if not decided.get("eligible"):
+            return _policy_error(decided)
         if not decided.get("sendable"):
-            queued = dict(row)
-            stat = stats.get(infohash) or {}
-            queued.update(
-                seeders=int(stat.get("seeders") or 0),
-                leechers=int(stat.get("leechers") or 0),
-                completed=int(stat.get("completed") or 0),
-            )
-            deferred.enqueue(
-                queued, error="手动发送时未确认足够做种", checked=True,
-                seeders_known=bool(stat),
-            )
             reason = decided.get("reason_text") or "当前未确认足够做种"
-            raise HTTPException(
-                status_code=409,
-                detail=f"{reason}；已按这个原始 infohash 登记候补，后台复检达到阈值后才会发送",
-            )
+            return _err(409, "availability_insufficient",
+                        f"{reason}；未提交种子，也未自动登记候补。可明确选择等待此版本并发送")
 
         try:
             if category:
@@ -149,14 +180,17 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
             added = await client.add(magnet, savepath=savepath, category=category)
         except Exception as exc:  # noqa: BLE001 - timeout may already have delivered; verify read-only
             safe = _safe_detail(str(exc))
-            exists = False
             try:
                 current = await client.info()
                 present = {str(x.get("hash") or "").lower() for x in current}
-                exists = infohash in present
-            except Exception:  # noqa: BLE001
-                exists = False
-            if exists:
+            except Exception:  # noqa: BLE001 - cannot tell whether the submit landed
+                repo.log_download(
+                    infohash, qbit_hash=None, savepath=savepath, category=category,
+                    status="uncertain", error=safe,
+                )
+                return _err(504, "submit_uncertain",
+                            f"发送结果未确认，且无法读取 qB 任务列表复核：{safe}。请先在 qB 中检查，勿盲目重复提交")
+            if infohash in present:
                 reason = "发送异常后确认 qB 中已存在"
                 repo.log_download(
                     infohash, qbit_hash=infohash, savepath=savepath, category=category,
@@ -172,7 +206,7 @@ async def add_download(body: DownloadRequest) -> dict[str, Any]:
                 infohash, qbit_hash=None, savepath=savepath, category=category,
                 status="failed", error=safe,
             )
-            raise HTTPException(status_code=502, detail=safe) from exc
+            return _err(502, "add_failed", f"qBittorrent 未接受该种子：{safe}")
 
         repo.log_download(
             infohash, qbit_hash=infohash, savepath=savepath,

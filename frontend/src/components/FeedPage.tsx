@@ -548,6 +548,7 @@ export function FeedPage({
           onClose={() => setVersions(null)}
           onDownload={onDownload}
           busy={busy}
+          sourceId={sourceId || undefined}
         />
       ) : null}
 

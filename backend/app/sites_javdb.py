@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, net, repo
+from . import config, db, net, repo
 from .sites_util import hex_from_btih as _hex_from_btih, to_int as _int
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,13 @@ _JD_BASE = "https://javdb.com"
 _JD_LIST_DELAY = 2.0
 _JD_DETAIL_DELAY = 2.5
 _JD_MAX_DETAILS = 60
+_JD_MAX_ANCHORS = 200
+_JD_MAX_SUBMIT = 40
+# Cross-source parsed-detail cache for one collection cycle (bounded, short TTL).
+# A detail page is shared; each source still commits its own relations/rank/time.
+_DETAIL_CACHE: dict[str, tuple[float, list[dict[str, Any]], str, dict[str, Any]]] = {}
+_DETAIL_CACHE_TTL = 600
+_DETAIL_CACHE_MAX = 64
 #: JavDB 会按 UA 切中英文界面（中文的日期是 `2026-10-06`，英文是 `10/06/2026`，
 #: 「含磁鏈」也会变成「DL」）。这里固定用浏览器 UA，拿中文界面省掉一堆格式分支。
 _JD_HEADERS = {
@@ -43,6 +50,17 @@ _JD_HEADERS = {
     ),
     "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8",
 }
+
+
+_DETAIL_ID_RE = re.compile(r"/v/([^/?#]+)")
+
+
+def _detail_identity(view_url: str, code_key: str) -> str:
+    """Stable per-source detail identity: the /v/<id> token, never just the work code."""
+    m = _DETAIL_ID_RE.search(str(view_url or ""))
+    if m:
+        return m.group(1).strip()
+    return f"code:{code_key}" if code_key else ""
 
 
 def _parse_rating(detail: Any) -> tuple[float | None, int]:
@@ -145,8 +163,16 @@ def _pick(url: str) -> tuple[str | None, str | None]:
     return proxy, slot
 
 
-async def backfill_meta(limit: int = 40) -> int:
-    """给已经入库、但还没有标签的 JavDB 条目补一次详情页元数据。"""
+async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None) -> int:
+    """给已经入库、但还没有标签的 JavDB 条目补一次详情页元数据。
+
+    Requests made here are counted in the caller's scrape budget and stop on
+    rate-limit/auth failures instead of hammering the site.
+    """
+    stats = stats_out if stats_out is not None else {}
+    stats.setdefault("backfill_requests", 0)
+    stats.setdefault("http_requests", 0)
+    stats.setdefault("backfill_stopped", 0)
     # 先把「分類」对齐：老条目入库时 category_id 还是 'javdb'，按来源的 scope 补成 有碼/無碼
     for source in _javdb_sources():
         scope = str((source.get("params") or {}).get("scope") or "censored")
@@ -161,12 +187,17 @@ async def backfill_meta(limit: int = 40) -> int:
         proxy, slot = _pick(row["view_url"])
         for headers in (dict(_JD_HEADERS), {}):
             try:
+                stats["backfill_requests"] += 1
+                stats["http_requests"] += 1
                 raw, _c, _f = await net.get(
                     row["view_url"], delay=_JD_DETAIL_DELAY,
                     headers=headers or None, timeout=config.HTTP_TIMEOUT,
                     proxy=proxy, slot=slot,
                 )
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                low = str(exc).lower()
+                if "429" in low or "401" in low or "403" in low:
+                    return -1
                 continue
             detail = HTMLParser(raw.decode("utf-8", errors="replace"))
             meta = _parse_meta(detail)
@@ -186,7 +217,11 @@ async def backfill_meta(limit: int = 40) -> int:
     # 逐条抓，别并发：补数据不值得把账号搭进去
     total = 0
     for row in rows:
-        total += await one(row)
+        got = await one(row)
+        if got < 0:
+            stats["backfill_stopped"] = 1
+            break
+        total += got
     return total
 
 
@@ -264,6 +299,14 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("known_recheck_success", 0)
     stats.setdefault("known_recheck_failed", 0)
     stats.setdefault("invalid_hash", 0)
+    stats.setdefault("detail_requests", 0)
+    stats.setdefault("http_requests", 0)
+    stats.setdefault("anchors_total", 0)
+    stats.setdefault("anchors_invalid", 0)
+    stats.setdefault("anchors_duplicate", 0)
+    stats.setdefault("anchors_truncated", 0)
+    stats.setdefault("anchors_submitted", 0)
+    stats.setdefault("stopped_early", 0)
 
     async def collect(use_headers: dict[str, str]) -> tuple[list[dict[str, Any]], int, list[tuple[str, int, int | None]]]:
         found: list[dict[str, Any]] = []
@@ -281,6 +324,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 proxy=list_proxy, slot=list_slot,
             )
             stats["lists_scanned"] += 1
+            stats["http_requests"] += 1
             tree = HTMLParser(raw.decode("utf-8", errors="replace"))
             nodes = tree.css(_JD_BOX)
             boxes += len(nodes)
@@ -316,6 +360,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 title = html.unescape(title_node.text(strip=True)) if title_node else code
                 found.append({
                     "view_url": _JD_BASE + href,
+                    "detail_key": _detail_identity(href, code_key),
                     "code": code,
                     "code_key": code_key,
                     "title": title,
@@ -323,6 +368,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     "date_text": date_text,
                     "site_rank": rank,
                     "site_rank_at": rank_at,
+                    "signal": f"{date_text}|{'|'.join(sorted(tags))}",
                 })
         return found, boxes, ranks
 
@@ -342,8 +388,9 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     # Dedupe detail identity across pages/categories within this run.
     unique: dict[str, dict[str, Any]] = {}
     for cand in candidates:
-        unique.setdefault(cand["code_key"], cand)
+        unique.setdefault(cand["detail_key"], cand)
     stats["works_scanned"] = len(candidates)
+    stats["works_unique"] = len(unique)
 
     try:
         ttl = max(3600, min(7 * 86400, int(settings_store.get("feed.javdb_recheck_ttl_sec") or 86400)))
@@ -363,10 +410,18 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
 
     new_cands: list[dict[str, Any]] = []
     due_known: list[dict[str, Any]] = []
+    signal_changed: list[dict[str, Any]] = []
     for key, cand in unique.items():
         state = states.get(key)
         if not state or not state.get("last_attempt_at"):
             new_cands.append(cand)
+            continue
+        # A reliable list change (new date/tag signal) gets one bounded priority
+        # check; the signal is recorded on attempt so repeated identical lists
+        # fall back to the normal TTL/cooldown queue.
+        sig = str(cand.get("signal") or "")
+        if sig and state.get("signal_key") and sig != state.get("signal_key"):
+            signal_changed.append(cand)
             continue
         next_at = int(state.get("next_recheck_at") or 0)
         cooldown = int(state.get("cooldown_until") or 0)
@@ -374,17 +429,20 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             due_known.append(cand)
         else:
             stats["skipped_cooldown"] += 1
+    stats["signal_changed"] = len(signal_changed)
 
-    # New works first, but reserve a quarter of the budget for known-code rechecks.
+    # Signal-changed and new works share the non-reserved budget; a quarter of the
+    # budget stays for fair TTL rechecks of known works.
     reserve = min(max(1, max_details // 4), max_details)
-    new_quota = max(0, max_details - reserve)
-    plan = new_cands[:new_quota] + due_known[:reserve]
-    plan += new_cands[new_quota:] + due_known[reserve:]
+    fresh_quota = max(0, max_details - reserve)
+    fresh_pool = signal_changed + new_cands
+    plan = fresh_pool[:fresh_quota] + due_known[:reserve]
+    plan += fresh_pool[fresh_quota:] + due_known[reserve:]
     plan = plan[:max_details]
-    planned_keys = {c["code_key"] for c in plan}
+    planned_keys = {c["detail_key"] for c in plan}
     stats["details_planned"] = len(plan)
     stats["skipped_budget"] = sum(
-        1 for c in new_cands + due_known if c["code_key"] not in planned_keys
+        1 for c in new_cands + due_known if c["detail_key"] not in planned_keys
     )
 
     def _state_write(key: str, **values: Any) -> None:
@@ -394,20 +452,24 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             with db.session() as conn:
                 conn.execute(
                     """INSERT INTO detail_state(source_id, detail_key, code_key, last_attempt_at,
-                           last_success_at, next_recheck_at, last_result, fail_count, cooldown_until)
-                       VALUES(?,?,?,?,?,?,?,?,?)
+                           last_success_at, next_recheck_at, last_result, fail_count, cooldown_until,
+                           signal_key, signal_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(source_id, detail_key) DO UPDATE SET
                            last_attempt_at=excluded.last_attempt_at,
                            last_success_at=COALESCE(excluded.last_success_at, detail_state.last_success_at),
                            next_recheck_at=excluded.next_recheck_at,
                            last_result=excluded.last_result,
                            fail_count=excluded.fail_count,
-                           cooldown_until=excluded.cooldown_until""",
+                           cooldown_until=excluded.cooldown_until,
+                           signal_key=COALESCE(excluded.signal_key, detail_state.signal_key),
+                           signal_at=COALESCE(excluded.signal_at, detail_state.signal_at)""",
                     (
                         source_id, key, values.get("code_key"),
                         values.get("last_attempt_at"), values.get("last_success_at"),
                         values.get("next_recheck_at", 0), values.get("last_result"),
                         values.get("fail_count", 0), values.get("cooldown_until", 0),
+                        values.get("signal_key"), values.get("signal_at"),
                     ),
                 )
         except Exception as exc:  # noqa: BLE001
@@ -438,39 +500,42 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     sign = 1 if tz[0] == "+" else -1
                     tz = tz[1:].replace(":", "")
                     tzi = timezone(sign * __import__("datetime").timedelta(hours=int(tz[:2]), minutes=int(tz[2:])))
+            elif m.group(4) is not None:
+                # A clock time without an explicit offset cannot be trusted as an
+                # absolute publish time; date-only values remain day precision.
+                return None, "unknown", ""
             else:
                 tzi = SRC_TZ
             dt = datetime(y, mo, d, hh, mm, ss, tzinfo=tzi)
+            ts = int(dt.timestamp())
+            if ts > int(time.time()) + 86400:
+                return None, "unknown", ""
             precision = "day" if m.group(4) is None else "second"
-            return int(dt.timestamp()), precision, "javdb_detail"
+            return ts, precision, "javdb_detail"
         except Exception:  # noqa: BLE001
             return None, "unknown", ""
 
-    def _parse_size(raw: str, row_text: str = "") -> int:
+    def _parse_size(raw: str) -> int:
+        """Exact integer bytes via Decimal; no float rounding at 1/10 GiB boundaries."""
+        from decimal import Decimal, InvalidOperation
         text = (raw or "").strip()
-        candidates = [text]
-        if row_text:
-            candidates.append(row_text)
+        if not text:
+            return 0
         unit_re = re.compile(r"(\d+(?:\.\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB|B)\b", re.I)
-        for candidate in candidates:
-            if not candidate:
-                continue
-            m = unit_re.search(candidate)
+        m = unit_re.search(text)
+        try:
             if m:
-                value = float(m.group(1))
-                unit = m.group(2).lower()
+                value = Decimal(m.group(1))
                 mult = {
                     "tib": 1024**4, "tb": 1024**4, "gib": 1024**3, "gb": 1024**3,
                     "mib": 1024**2, "mb": 1024**2, "kib": 1024, "kb": 1024, "b": 1,
-                }[unit]
-                return int(round(value * mult))
-            try:
-                value = float(candidate)
-            except ValueError:
-                continue
+                }[m.group(2).lower()]
+                return int(value * mult)
+            value = Decimal(text)
             if value > 0:
-                # Legacy JavDB data-size is a plain number in MiB.
-                return int(round(value * 1024 * 1024))
+                return int(value * 1024 * 1024)
+        except (InvalidOperation, ValueError, ArithmeticError):
+            return 0
         return 0
 
     def _row_time(row: Any) -> str:
@@ -490,6 +555,8 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         d_proxy, d_slot = _pick(cand["view_url"])
         detail_raw = None
         try:
+            stats["detail_requests"] += 1
+            stats["http_requests"] += 1
             detail_raw, _c, _f = await net.get(
                 cand["view_url"], delay=_JD_DETAIL_DELAY, headers=headers,
                 timeout=config.HTTP_TIMEOUT, proxy=d_proxy, slot=d_slot,
@@ -507,6 +574,8 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         anchors = detail.css("div.magnet-name a[href^=magnet]")
         if not anchors and headers.get("Cookie"):
             try:
+                stats["detail_requests"] += 1
+                stats["http_requests"] += 1
                 detail_raw, _c, _f = await net.get(
                     cand["view_url"], delay=_JD_DETAIL_DELAY, headers=_JD_HEADERS,
                     timeout=config.HTTP_TIMEOUT,
@@ -550,29 +619,55 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 logger.warning("save rating failed for %s: %s", code, exc)
 
         release_ts = _date_ts_or_none(cand["date_text"])
-        counts = {"parsed": 0, "out_of_range": 0, "unknown_size": 0, "unknown_time": 0, "invalid_hash": 0}
+        counts = {"parsed": 0, "out_of_range": 0, "unknown_size": 0, "unknown_time": 0,
+                  "invalid_hash": 0, "anchors_total": len(anchors), "duplicate": 0,
+                  "truncated": max(0, len(anchors) - _JD_MAX_ANCHORS)}
         items: list[dict[str, Any]] = []
-        # Bounded storage per work: DOM order, at most 40 rows; never random-drop.
-        for anchor in anchors[:40]:
+        seen_hashes: set[str] = set()
+        # Enumerate a bounded metadata window (200 anchors), then keep at most 40
+        # submissions prioritized so bad/out-of-range rows cannot hide a valid 41st.
+        for anchor in anchors[:_JD_MAX_ANCHORS]:
             href = html.unescape(anchor.attributes.get("href") or "")
-            row = anchor.parent
-            size_node = None
+            # Bind size/tags/time to the tightest ancestor that actually contains
+            # this magnet row's evidence. Never scan a broad parent text blob.
             row_node = anchor.parent
-            while row is not None:
-                if row.attributes.get("data-size") or "magnet-name" in (row.attributes.get("class") or ""):
-                    size_node = row
-                    if row.attributes.get("data-size"):
+            cur = anchor.parent
+            for _depth in range(6):
+                if cur is None:
+                    break
+                cls = cur.attributes.get("class") or ""
+                has_tag = cur.css_first("span.tag") is not None
+                has_size = bool(cur.attributes.get("data-size")) or cur.css_first(".size, span.size") is not None
+                classes = cls.split()
+                if has_tag or has_size or "item" in classes:
+                    row_node = cur
+                # Stop at an explicit row container (div.item) or a standalone
+                # magnet-name block whose parent is not a row wrapper, so sibling
+                # tag/time evidence inside the row is included without ever
+                # climbing into the whole detail/list body.
+                if "item" in classes:
+                    break
+                if "magnet-name" in classes:
+                    parent_cls = (cur.parent.attributes.get("class") or "").split() if cur.parent is not None else []
+                    if "item" not in parent_cls:
                         break
-                row = row.parent
+                cur = cur.parent
             size_raw = ""
-            if size_node is not None:
-                size_raw = size_node.attributes.get("data-size") or ""
-            row_node = anchor.parent
-            row_text = row_node.text(strip=True) if row_node is not None else ""
-            # Prefer the immediate row for size text; fall back to a small parent scope.
-            size_bytes = _parse_size(size_raw, row_text)
-            if not size_bytes and row_node is not None and row_node.parent is not None:
-                size_bytes = _parse_size("", row_node.parent.text(strip=True)[:200])
+            if row_node is not None:
+                size_raw = row_node.attributes.get("data-size") or ""
+                if not size_raw:
+                    size_attr = row_node.css_first("[data-size]")
+                    if size_attr is not None:
+                        size_raw = size_attr.attributes.get("data-size") or ""
+                if not size_raw:
+                    size_node = row_node.css_first(".size, span.size")
+                    if size_node is not None:
+                        size_raw = size_node.text(strip=True)
+            if not size_raw:
+                # Some layouts put the size in the magnet-name meta line of this row.
+                meta = row_node.css_first(".meta, span.meta") if row_node is not None else None
+                size_raw = meta.text(strip=True) if meta is not None else ""
+            size_bytes = _parse_size(size_raw)
             match = re.search(r"urn:btih:([0-9a-zA-Z]{32,40})", href, re.I)
             if not match:
                 counts["invalid_hash"] += 1
@@ -581,9 +676,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             if not infohash or not re.fullmatch(r"[0-9a-f]{40}", infohash):
                 counts["invalid_hash"] += 1
                 continue
+            if infohash in seen_hashes:
+                counts["duplicate"] += 1
+                continue
+            seen_hashes.add(infohash)
             version_tags = [
-                t.text(strip=True) for t in anchor.parent.css("span.tag") if t.text(strip=True)
-            ] if anchor.parent is not None else []
+                t.text(strip=True) for t in row_node.css("span.tag") if t.text(strip=True)
+            ] if row_node is not None else []
             anchor_label = html.unescape(anchor.text(strip=True)) if anchor is not None else ""
             version_title = full_title
             if anchor_label and anchor_label.lower() not in full_title.lower():
@@ -627,37 +726,74 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 "desc_text": f'<p><img src="{cand["cover"]}" alt="{code}"></p>' if cand["cover"] else None,
                 "site_rank": cand.get("site_rank"),
                 "site_rank_at": cand.get("site_rank_at"),
-                "detail_key": cand["code_key"],
+                "detail_key": cand["detail_key"],
                 "work_title": full_title,
             })
+        if len(items) > _JD_MAX_SUBMIT:
+            def _submit_rank(it: dict[str, Any]) -> tuple[int, int, int]:
+                size = int(it.get("size_bytes") or 0)
+                in_range = 1 if (1 * 1024**3 <= size < 10 * 1024**3) else 0
+                tags = " ".join(it.get("version_tags") or [])
+                explicit = 1 if re.search(r"(2160p|4k|1080p|720p)", tags, re.I) else 0
+                return (in_range, explicit, size if in_range else -size)
+            dropped = len(items) - _JD_MAX_SUBMIT
+            items = sorted(items, key=_submit_rank, reverse=True)[:_JD_MAX_SUBMIT]
+            counts["truncated"] += dropped
+        counts["submitted"] = len(items)
         result = "stored" if items else ("all_out_of_range" if counts["parsed"] else "no_valid_versions")
         return items, result, counts
 
     out: list[dict[str, Any]] = []
+    stats.setdefault("_detail_success", [])
     for cand in plan:
-        key = cand["code_key"]
+        key = cand["detail_key"]
         state = states.get(key) or {}
         known = bool(state.get("last_attempt_at"))
         if known:
             stats["known_rechecks"] += 1
         fail_count = int(state.get("fail_count") or 0)
-        _state_write(key, code_key=key, last_attempt_at=now, last_result="attempt",
-                     next_recheck_at=now + ttl, fail_count=fail_count, cooldown_until=0)
-        items, result, counts = await _detail(cand)
+        _state_write(key, code_key=cand["code_key"], last_attempt_at=now, last_result="attempt",
+                     next_recheck_at=now + ttl, fail_count=fail_count, cooldown_until=0,
+                     signal_key=cand.get("signal"), signal_at=now)
+        cache_key = f"{key}|{scope}|{1 if cookie else 0}"
+        cached = _DETAIL_CACHE.get(cache_key)
+        cache_hit = bool(cached and now - cached[0] <= _DETAIL_CACHE_TTL)
+        if cache_hit and cached is not None:
+            _ts, cached_items, result, cached_counts = cached
+            items = [{**it, "site_rank": cand.get("site_rank"),
+                      "site_rank_at": cand.get("site_rank_at")} for it in cached_items]
+            counts = dict(cached_counts)
+            stats["detail_cache_hits"] = stats.get("detail_cache_hits", 0) + 1
+        else:
+            items, result, counts = await _detail(cand)
+            if result in ("stored", "all_out_of_range", "no_valid_versions"):
+                _DETAIL_CACHE[cache_key] = (now, [dict(it) for it in items], result, dict(counts))
+                if len(_DETAIL_CACHE) > _DETAIL_CACHE_MAX:
+                    oldest = sorted(_DETAIL_CACHE.items(), key=lambda kv: kv[1][0])[:len(_DETAIL_CACHE) - _DETAIL_CACHE_MAX]
+                    for k, _v in oldest:
+                        _DETAIL_CACHE.pop(k, None)
         stats["magnets_parsed"] += counts.get("parsed", 0)
         stats["out_of_range"] += counts.get("out_of_range", 0)
         stats["unknown_size"] += counts.get("unknown_size", 0)
         stats["unknown_time"] += counts.get("unknown_time", 0)
         stats["invalid_hash"] += counts.get("invalid_hash", 0)
+        stats["anchors_total"] += counts.get("anchors_total", 0)
+        stats["anchors_invalid"] += counts.get("invalid_hash", 0)
+        stats["anchors_duplicate"] += counts.get("duplicate", 0)
+        stats["anchors_truncated"] += counts.get("truncated", 0)
+        stats["anchors_submitted"] += counts.get("submitted", 0)
         if result in ("rate_limited", "timeout", "auth_fail", "network_error", "parse_error"):
             fail_count += 1
             backoff = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6)))
             stats["details_failed"] += 1
             if known:
                 stats["known_recheck_failed"] += 1
-            _state_write(key, code_key=key, last_attempt_at=now, last_result=result,
+            _state_write(key, code_key=cand["code_key"], last_attempt_at=now, last_result=result,
                          next_recheck_at=now + backoff, fail_count=fail_count,
                          cooldown_until=now + backoff)
+            if result in ("rate_limited", "auth_fail"):
+                stats["stopped_early"] += 1
+                break
             continue
         if not items:
             stats["details_empty"] += 1
@@ -665,10 +801,53 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             stats["details_success"] += 1
         if known:
             stats["known_recheck_success"] += 1
-        _state_write(key, code_key=key, last_attempt_at=now, last_success_at=now,
-                     last_result=result, next_recheck_at=now + ttl, fail_count=0, cooldown_until=0)
+        # Success is only committed after the items are persisted (feed calls
+        # javdb_commit_success). A failed DB commit must not look like a fresh scrape.
+        stats["_detail_success"].append({
+            "detail_key": key, "code_key": cand["code_key"], "result": result, "ttl": ttl,
+        })
         out.extend(items)
+
     return out
+
+
+def javdb_commit_success(source_id: int | None, entries: list[dict[str, Any]], now: int | None = None) -> int:
+    """Mark detail_state success only after the fetched versions were committed."""
+    if not source_id or not entries:
+        return 0
+    at = int(now or time.time())
+    try:
+        with db.session() as conn:
+            conn.executemany(
+                """UPDATE detail_state SET last_success_at=?, next_recheck_at=?,
+                       last_result=?, fail_count=0, cooldown_until=0
+                   WHERE source_id=? AND detail_key=?""",
+                [(at, at + int(e.get("ttl") or 86400), e.get("result") or "stored",
+                  int(source_id), str(e.get("detail_key") or "")) for e in entries],
+            )
+        return len(entries)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("detail_state success commit failed: %s", exc)
+        return 0
+
+
+def javdb_commit_failed(source_id: int | None, entries: list[dict[str, Any]], now: int | None = None) -> int:
+    """DB persistence failed after a successful scrape: retry soon, never wait full TTL."""
+    if not source_id or not entries:
+        return 0
+    at = int(now or time.time())
+    try:
+        with db.session() as conn:
+            conn.executemany(
+                """UPDATE detail_state SET next_recheck_at=?, cooldown_until=?,
+                       last_result='persist_failed', fail_count=COALESCE(fail_count,0)+1
+                   WHERE source_id=? AND detail_key=?""",
+                [(at + 300, at + 300, int(source_id), str(e.get("detail_key") or "")) for e in entries],
+            )
+        return len(entries)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("detail_state failure commit failed: %s", exc)
+        return 0
 
 def _year_of(text: str) -> int:
     """从 `2026-10-06` / `10/07/2026` 这类列表日期里取年份，取不到返回 0。"""

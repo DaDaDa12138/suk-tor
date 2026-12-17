@@ -1,7 +1,7 @@
 import { useState, type CSSProperties } from "react";
 import { asset } from "../api";
 import type { Torrent } from "../types";
-import { bytes, compactDateTime, dateOnly, dateTime, quality, relative } from "../format";
+import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
 import { codeLabel } from "./VersionsModal";
 
 export type DownloadBadge = { badge: string; button: string; hint: string; soft?: boolean; disabled?: boolean; pending?: boolean };
@@ -105,25 +105,40 @@ export function TorrentCard({
   const [imgFailed, setImgFailed] = useState(false);
 
   const masked = blur && !revealed;
-  const res = quality(item.title);
+  const rec = item.recommended_version || null;
+  const res = rec?.quality_label || null;
   const showZh = lang !== "src" && Boolean(item.title_zh);
   const pendingZh = lang !== "src" && !item.title_zh && item.title_zh_status === "pending";
   const dl = downloadBadge(item);
-  const trustedTime = item.torrent_posted_at || item.source_published_at || (item.time_kind === "source" ? item.published_at : 0);
+  const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
   const firstSeen = item.first_seen || item.global_first_seen_at || 0;
-  const workRelease = item.site_release_at || (item.source_kind === "javdb" ? item.release_date : 0);
-  const isProxy = item.time_is_proxy === true || !trustedTime;
-  const shownTime = trustedTime || firstSeen;
-  const dayPrecision = (item.time_precision || (trustedTime ? "second" : "unknown")) === "day";
+  const workRelease = item.site_release_at || item.release_date || 0;
+  const groupTime = item.group_time_at || 0;
+  const groupKind = item.group_time_kind || "";
+  const groupPrecision = item.group_time_precision || "unknown";
+  const shownTime = groupTime || trustedTime || firstSeen;
+  const shownKind = groupTime
+    ? groupKind === "source_published" ? "source_published" : "first_seen"
+    : trustedTime ? "source_published" : "first_seen";
+  const isProxy = shownKind !== "source_published";
+  const dayPrecision = groupTime
+    ? groupPrecision === "day"
+    : (item.time_precision || (trustedTime ? "second" : "unknown")) === "day";
   const timeText = (ts: number, day: boolean) => (day ? dateOnly(ts) : compactDateTime(ts));
+  const timeLabel = groupTime
+    ? shownKind === "source_published" ? "最新种子发布" : "最近发现"
+    : shownKind === "source_published" ? "种子发布" : "首次发现";
   const timeTitle = [
+    groupTime
+      ? `分组排序时间：${dateTime(groupTime)}（${groupKind === "source_published" ? "种子发布" : "首次发现"}${item.group_time_hash ? "，" + item.group_time_hash.slice(0, 8) : ""}）`
+      : "",
     trustedTime
-      ? "种子发布：" + dateTime(trustedTime) + "（" + (dayPrecision ? "日期精度" : "秒级") + "，" + (item.time_source || "源站") + "）"
+      ? "种子发布：" + dateTime(trustedTime) + "（" + (item.time_precision === "day" ? "日期精度" : "秒级") + "，" + (item.time_source || "源站") + "）"
       : "种子发布时间未知",
     firstSeen ? "首次发现：" + dateTime(firstSeen) : "",
     workRelease ? "作品发售：" + dateOnly(workRelease) : "",
   ].filter(Boolean).join(" · ");
-  const rec = item.recommended_version || null;
+  const displaySize = rec?.size_bytes || item.size_bytes;
   const versionCount = item.version_count ?? 0;
   const recText = rec
     ? "推荐 " + rec.quality_label + " · " + bytes(rec.size_bytes) + (versionCount > 1 ? " · " + versionCount + " 个版本" : "")
@@ -276,10 +291,10 @@ export function TorrentCard({
         {shownTime ? (
           <div className="card-meta card-time-row" title={timeTitle}>
             <span className={"card-time-kind" + (isProxy ? " proxy" : "")}>
-              {trustedTime ? "种子发布" : "首次发现"}
+              {timeLabel}
             </span>
-            <span className="card-pub">{timeText(shownTime, trustedTime ? dayPrecision : false)}</span>
-            {!trustedTime ? <span className="card-time-note">发布时间未知</span> : null}
+            <span className="card-pub">{timeText(shownTime, shownKind === "source_published" ? dayPrecision : false)}</span>
+            {isProxy ? <span className="card-time-note">发布时间未知</span> : null}
             {workRelease ? (
               <span className="card-meta-release">· 作品发售 {dateOnly(workRelease)}</span>
             ) : null}
@@ -299,8 +314,8 @@ export function TorrentCard({
         ) : null}
 
         <div className="card-stats">
-          <span className="chip chip-size" title="视频大小">
-            {bytes(item.size_bytes)}
+          <span className="chip chip-size" title={rec ? "推荐版本大小" : "视频大小"}>
+            {bytes(displaySize)}
           </span>
           <span
             className={`chip chip-seed${item.seeders === 0 ? " dead" : ""}`}
@@ -321,24 +336,32 @@ export function TorrentCard({
           <span className="card-time" title={timeTitle}>
             {siteView && item.site_rank_at
               ? "站点第 " + ((item.site_rank ?? 0) + 1) + " 位 · 更新 " + relative(item.site_rank_at)
-              : trustedTime
-                ? "种子发布 " + relative(trustedTime)
-                : firstSeen
-                  ? "首次发现 " + relative(firstSeen)
-                  : "时间未知"}
+              : shownTime
+                ? timeLabel + " " + relative(shownTime)
+                : "时间未知"}
           </span>
           <div className="card-btns">
             <button className="ghost-btn" onClick={() => onOpen(item)}>
               详情
             </button>
-            <button
-              className={`primary-btn${dl?.disabled || dl?.pending ? " is-pending" : dl ? " is-done" : ""}`}
-              disabled={busy || Boolean(dl?.disabled)}
-              title={dl?.hint}
-              onClick={() => onDownload(item)}
-            >
-              {busy ? "添加中…" : dl ? dl.button : "下载"}
-            </button>
+            {(() => {
+              const chooseVersion = Boolean(item.code_key) && !dl?.pending;
+              const actionLabel = chooseVersion
+                ? rec ? "查看推荐版本" : "选择版本"
+                : dl ? dl.button : "下载";
+              return (
+                <button
+                  className={`primary-btn${dl?.disabled || dl?.pending ? " is-pending" : dl ? " is-done" : ""}`}
+                  disabled={busy || Boolean(dl?.disabled)}
+                  title={chooseVersion
+                    ? "打开版本列表，按实测做种选择具体 infohash；不会直接发送代表版本"
+                    : dl?.hint}
+                  onClick={() => (chooseVersion ? (onCode ? onCode(item) : onOpen(item)) : onDownload(item))}
+                >
+                  {busy ? "处理中…" : actionLabel}
+                </button>
+              );
+            })()}
           </div>
         </div>
       </div>

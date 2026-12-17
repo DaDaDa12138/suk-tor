@@ -847,7 +847,7 @@ def test_code_live_sorts_by_live_seeders(monkeypatch) -> None:
     monkeypatch.setattr(
         codes_api.selector,
         "version_rows",
-        lambda key, limit=60: [
+        lambda key, limit=60, source_id=None: [
             {"infohash": "1" * 40, "title": "[1080p] small", "size_bytes": 2 * 1024**3,
              "published_at": NOW, "code": "ABC-001", "code_key": "ABC001", "source_kind": "javdb"},
             {"infohash": "2" * 40, "title": "[1080p] big", "size_bytes": 8 * 1024**3,

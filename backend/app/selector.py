@@ -127,26 +127,37 @@ def candidate_rows(code_key: str, *, limit: int = MAX_PER_CODE) -> list[dict[str
     return [dict(row) for row in rows]
 
 
-def version_rows(code_key: str, *, limit: int = 60) -> list[dict[str, Any]]:
+def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = None) -> list[dict[str, Any]]:
     """Every stored version for a code, including out-of-range/unknown sizes.
-    Used by the version modal to explain exclusions instead of hiding rows."""
+
+    No size-desc LIMIT: a pile of oversized rows must never push a valid 8 GiB/1080p
+    candidate out of the candidate set. Optional source_id restricts evidence to
+    rows that this source actually observed.
+    """
     raw = (code_key or "").strip().upper()
     key = normalize_query(raw) or raw
     if not key:
         return []
-    with db.session() as conn:
-        rows = conn.execute(
-            """SELECT t.*, (
+    sql = """SELECT t.*, (
                    SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
-                   WHERE si.infohash=t.infohash LIMIT 1
+                   WHERE si.infohash=t.infohash"""
+    args: list[Any] = []
+    if source_id:
+        sql += " AND si.source_id=?"
+        args.append(int(source_id))
+    sql += """ LIMIT 1
                ) AS source_kind
                FROM torrents t
-               WHERE t.code_key = ?
-               ORDER BY COALESCE(t.size_bytes, 0) DESC, COALESCE(t.seeders, 0) DESC, t.infohash ASC
-               LIMIT ?""",
-            (key, max(1, min(limit, 200))),
-        ).fetchall()
-    return [dict(row) for row in rows]
+               WHERE t.code_key = ?"""
+    args.append(key)
+    if source_id:
+        sql += " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)"
+        args.append(int(source_id))
+    sql += " ORDER BY COALESCE(t.size_bytes, 0) DESC, COALESCE(t.seeders, 0) DESC, t.infohash ASC LIMIT ?"
+    args.append(max(1, min(limit, 1000)))
+    with db.session() as conn:
+        rows = conn.execute(sql, tuple(args)).fetchall()
+    return repo.apply_source_evidence([dict(row) for row in rows], source_id)
 
 
 async def live_stats(rows: Iterable[dict[str, Any]]) -> dict[str, dict[str, int]]:
@@ -177,11 +188,17 @@ def _own_tokens(row: dict[str, Any]) -> list[str]:
 
 
 def quality_of(row: dict[str, Any]) -> dict[str, Any]:
-    """Extract resolution ONLY from this torrent's own title and version labels."""
+    """Resolution evidence ONLY from this torrent's own version title/tags.
+
+    Generic "HD" is not a resolution. It is recorded as a label but never promoted
+    to 720p, never conflicts with an explicit 720p/1080p/4K token, and never earns a
+    quality tier on its own.
+    """
     title = str(row.get("title") or "")[:MAX_TITLE_LEN]
     tags = str(row.get("version_tags") or "")
     text = title + " " + tags
-    found: list[tuple[str, int, str, str]] = []  # (token, tier, label, confidence)
+    found: list[tuple[str, int, str, str]] = []
+    generic_hd = False
     for m in _RES_RE.finditer(text):
         tok = m.group(1).lower()
         if tok in ("2160p", "4k"):
@@ -195,32 +212,10 @@ def quality_of(row: dict[str, Any]) -> dict[str, Any]:
         elif tok == "720p":
             found.append((tok, 2, "720p", "high"))
         elif tok == "hd":
-            found.append((tok, 2, "720p", "low"))
+            generic_hd = True
         elif tok in ("480p", "360p", "sd"):
             found.append((tok, 1, tok.upper(), "high"))
     tiers = sorted({t for _tok, t, _label, _conf in found}, reverse=True)
-    if not tiers:
-        return {
-            "tier": 0,
-            "label": "清晰度未知",
-            "confidence": "unknown",
-            "evidence": [],
-            "conflict": False,
-        }
-    if len(tiers) > 1:
-        labels = sorted({label for _tok, _tier, label, _c in found})
-        return {
-            "tier": 0,
-            "label": "清晰度冲突（" + " / ".join(labels) + "）",
-            "confidence": "conflict",
-            "evidence": sorted({tok for tok, *_ in found}),
-            "conflict": True,
-        }
-    tier = tiers[0]
-    labels = sorted({label for _tok, t, label, _c in found if t == tier})
-    conf_rank = {"high": 3, "medium": 2, "low": 1}
-    conf = max((c for _tok, t, _l, c in found if t == tier), key=lambda c: conf_rank.get(c, 0))
-    # Reliable secondary evidence only from this torrent's own labels.
     secondary = 0
     for pat, pts in (
         (r"(?<![a-z])(?:hdr10\+|hdr10|hdr|dolby\s*vision|dv)(?![a-z])", 3),
@@ -230,15 +225,37 @@ def quality_of(row: dict[str, Any]) -> dict[str, Any]:
     ):
         if re.search(pat, text, re.I):
             secondary += pts
+    if not tiers:
+        return {
+            "tier": 0,
+            "label": "高清标签（具体分辨率未知）" if generic_hd else "清晰度未知",
+            "confidence": "low" if generic_hd else "unknown",
+            "evidence": ["hd"] if generic_hd else [],
+            "secondary": secondary,
+            "conflict": False,
+        }
+    if len(tiers) > 1:
+        labels = sorted({label for _tok, _tier, label, _c in found})
+        return {
+            "tier": 0,
+            "label": "清晰度冲突（" + " / ".join(labels) + "）",
+            "confidence": "conflict",
+            "evidence": sorted({tok for tok, *_ in found} | ({"hd"} if generic_hd else set())),
+            "secondary": secondary,
+            "conflict": True,
+        }
+    tier = tiers[0]
+    labels = sorted({label for _tok, t, label, _c in found if t == tier})
+    conf_rank = {"high": 3, "medium": 2, "low": 1}
+    conf = max((c for _tok, t, _l, c in found if t == tier), key=lambda c: conf_rank.get(c, 0))
     return {
         "tier": tier,
         "label": labels[0],
         "confidence": conf,
-        "evidence": sorted({tok for tok, *_ in found}),
+        "evidence": sorted({tok for tok, *_ in found} | ({"hd"} if generic_hd else set())),
         "secondary": secondary,
         "conflict": False,
     }
-
 
 def _time_key(row: dict[str, Any]) -> int:
     """Trusted torrent publish time only. Work release date and first_seen proxy
@@ -250,12 +267,8 @@ def _time_key(row: dict[str, Any]) -> int:
             value = 0
         if value > 0:
             return value
-    kind = str(row.get("time_kind") or "")
-    if kind == "source":
-        try:
-            return max(0, int(row.get("published_at") or 0))
-        except (TypeError, ValueError):
-            return 0
+    # Legacy time_kind='source' without explicit evidence is historical and never
+    # treated as a trusted torrent publish time.
     return 0
 
 
@@ -451,6 +464,10 @@ def static_best(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
         "quality_evidence": best.get("quality_evidence") or [],
         "eligible": True,
     }
+
+
+def reason_text(item: dict[str, Any]) -> str:
+    return _reason_text(item)
 
 
 def _reason_text(item: dict[str, Any]) -> str:

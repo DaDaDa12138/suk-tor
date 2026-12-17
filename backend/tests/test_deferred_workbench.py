@@ -29,6 +29,27 @@ def _reset() -> None:
         ).fetchone()["id"])
 
 
+def _seed_torrent(h: str, *, size_bytes: int = 8 * 1024**3) -> None:
+    """A fresh torrents row + source relation: deferred sends now revalidate both."""
+    sid = int(_reset.source_id)
+    now = int(time.time())
+    with db.session() as conn:
+        conn.execute(
+            """INSERT INTO torrents(infohash, title, view_url, code, code_key, size_bytes,
+                   published_at, first_seen, last_seen, source_id, trusted, time_kind)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(infohash) DO UPDATE SET
+                   size_bytes=excluded.size_bytes, source_id=excluded.source_id,
+                   code=excluded.code, code_key=excluded.code_key, title=excluded.title""",
+            (h, f"候补 {h[:8]}", "https://example.invalid/view", f"TEST-{h[:6]}",
+             f"TEST-{h[:6]}", size_bytes, now, now, now, sid, 1, "first_seen"),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at) VALUES(?,?,?)",
+            (sid, h, now),
+        )
+
+
 def _row(h: str, *, title: str | None = None) -> dict[str, Any]:
     return {
         "infohash": h,
@@ -159,6 +180,7 @@ def test_terminal_requeue_and_disabled_worker_errors(monkeypatch) -> None:
     _reset()
     _enable(monkeypatch)
     h = "d" * 40
+    _seed_torrent(h)
     deferred.enqueue(_row(h), now=1000)
     deferred.mark(h, "cancelled", error="已手动取消", now=2000)
 
@@ -228,6 +250,7 @@ class SlowQbit:
 def test_cancel_waits_for_inflight_send_and_reports_conflict(monkeypatch) -> None:
     _reset()
     h = "1" * 40
+    _seed_torrent(h)
     deferred.enqueue(_row(h), now=1000)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 1)
@@ -306,6 +329,7 @@ def test_send_timeout_checks_qbit_before_marking_sent(monkeypatch) -> None:
     h = "3" * 40
     with db.session() as conn:
         conn.execute("DELETE FROM download_log WHERE infohash=?", (h,))
+    _seed_torrent(h)
     deferred.enqueue(_row(h), now=1000)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 1)
@@ -332,6 +356,7 @@ def test_send_timeout_checks_qbit_before_marking_sent(monkeypatch) -> None:
 def test_send_timeout_uncertain_reschedules_with_sanitized_error(monkeypatch) -> None:
     _reset()
     h = "4" * 40
+    _seed_torrent(h)
     deferred.enqueue(_row(h), now=1000)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 1)

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { Torrent } from "../types";
-import { dateOnly } from "../format";
+import { compactDateTime, dateOnly } from "../format";
 import { TorrentCard } from "./TorrentCard";
 
 function torrent(over: Partial<Torrent> = {}): Torrent {
@@ -87,6 +87,38 @@ describe("TorrentCard 时间与推荐", () => {
       }),
     );
     expect(screen.getByText(/推荐 1080p · 6\.0 GB · 3 个版本/)).toBeTruthy();
+  });
+
+  it("有番号的卡片主按钮进入版本选择，不直接发送代表行 infohash", () => {
+    const onDownload = vi.fn();
+    const onCode = vi.fn();
+    render(
+      <TorrentCard
+        item={torrent({ code_key: "ABC001", code: "ABC-001" })}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onCode={onCode}
+        onDownload={onDownload}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "选择版本" }));
+    expect(onCode).toHaveBeenCalledTimes(1);
+    expect(onDownload).not.toHaveBeenCalled();
+  });
+
+  it("卡片使用分组排序时间并标明最新种子或最近发现", () => {
+    renderCard(
+      torrent({
+        group_time_at: 1_799_500_000,
+        group_time_kind: "first_seen",
+        group_time_precision: "second",
+        group_time_hash: "b".repeat(40),
+        torrent_posted_at: 1_799_000_000,
+      }),
+    );
+    expect(screen.getByText("最近发现")).toBeTruthy();
+    expect(screen.getByText(compactDateTime(1_799_500_000))).toBeTruthy();
   });
 
   it("候补登记按钮为立即检查", () => {

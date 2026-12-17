@@ -35,7 +35,7 @@ export function LoginPage({ onDone }: { onDone: (username: string) => void }) {
       <form className="lock-card" onSubmit={submit}>
         <span className="logo">S</span>
         <h1>登录 Suk</h1>
-        <p className="muted small">种子库、下载任务和自动下载规则都在登录后才能访问。</p>
+        <p className="muted small">种子库、下载任务和订阅规则都在登录后才能访问。</p>
 
         <label className="lock-field">
           <span>用户名</span>

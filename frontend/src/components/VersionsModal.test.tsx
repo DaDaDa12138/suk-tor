@@ -129,9 +129,30 @@ describe("VersionsModal", () => {
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
     await waitFor(() => expect(screen.getByRole("button", { name: "检测活跃度" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "检测活跃度" }));
-    await waitFor(() => expect(codeLive).toHaveBeenCalledWith("ABC001", true));
+    await waitFor(() => expect(codeLive).toHaveBeenCalledWith("ABC001", false, undefined));
     await waitFor(() => expect(screen.getByText(/实测做种不足/)).toBeTruthy());
     expect(screen.queryByRole("button", { name: "发送至 qB" })).toBeNull();
+  });
+
+  it("版本列表与实测都限定当前来源，并复用后端缓存（refresh=false）", async () => {
+    codeVersions.mockResolvedValue(payload([version(HASH_A)]));
+    codeLive.mockResolvedValue({ code: "ABC-001", code_key: "ABC001", threshold: 2, checked_at: 1_800_000_100, cached: true, items: [] });
+    render(<ToastHost><VersionsModal codeKey="ABC001" sourceId={7} current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(codeVersions).toHaveBeenCalledWith("ABC001", 7));
+    fireEvent.click(screen.getByRole("button", { name: "检测活跃度" }));
+    await waitFor(() => expect(codeLive).toHaveBeenCalledWith("ABC001", false, 7));
+    expect(screen.getByText(/仅当前来源/)).toBeTruthy();
+  });
+
+  it("旧版本 time_kind=source 的上传时间不再当作种子发布时间", async () => {
+    codeVersions.mockResolvedValue(
+      payload([
+        version(HASH_A, { time_kind: "source", published_at: 1_799_000_000, torrent_posted_at: null, source_published_at: null, first_seen: 1_800_000_000, time_is_proxy: true }),
+      ]),
+    );
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText(/发布时间未知 · 首次发现/)).toBeTruthy());
+    expect(screen.queryByText(/种子发布 /)).toBeNull();
   });
 
   it("种子发布时间未知时显示首次发现代理，日期精度不伪造时刻", async () => {

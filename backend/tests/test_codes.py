@@ -160,7 +160,7 @@ def _live_fixture(monkeypatch, api, *, delay: float = 0.0, stats_calls: dict | N
         }
 
     monkeypatch.setattr(api.selector, "candidate_rows", fake_rows)
-    monkeypatch.setattr(api.selector, "version_rows", lambda key, limit=60: fake_rows(key))
+    monkeypatch.setattr(api.selector, "version_rows", lambda key, limit=60, source_id=None: fake_rows(key))
     monkeypatch.setattr(api.selector, "live_stats", fake_stats)
 
 
@@ -190,15 +190,15 @@ def test_live_cache_capacity_evicts_lru(live_cache, monkeypatch) -> None:
     for code in ("SSIS-858", "ABW-249", "FC2-PPV-5004007"):
         assert call("GET", f"/api/codes/{code}/live").status_code == 200
     assert len(live_cache._LIVE_CACHE) == 2
-    assert "SSIS858" not in live_cache._LIVE_CACHE
-    assert "ABW249" in live_cache._LIVE_CACHE and "FC25004007" in live_cache._LIVE_CACHE
+    assert "SSIS858|s0" not in live_cache._LIVE_CACHE
+    assert "ABW249|s0" in live_cache._LIVE_CACHE and "FC25004007|s0" in live_cache._LIVE_CACHE
 
     # 命中 ABW-249 会把它移到最近使用，再写新条目时淘汰 FC2
     assert call("GET", "/api/codes/ABW-249/live").json()["cached"] is True
     assert call("GET", "/api/codes/IPX-456/live").status_code == 200
     assert len(live_cache._LIVE_CACHE) == 2
-    assert "ABW249" in live_cache._LIVE_CACHE
-    assert "FC25004007" not in live_cache._LIVE_CACHE
+    assert "ABW249|s0" in live_cache._LIVE_CACHE
+    assert "FC25004007|s0" not in live_cache._LIVE_CACHE
 
 
 def test_live_cache_evicts_expired_entries(live_cache, monkeypatch) -> None:

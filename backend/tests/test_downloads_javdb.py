@@ -69,6 +69,17 @@ def post(payload: dict[str, Any]) -> httpx.Response:
     return asyncio.run(run())
 
 
+def _call_deferred() -> list[dict[str, Any]]:
+    async def run() -> list[dict[str, Any]]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://suk.test") as client:
+            r = await client.get("/api/deferred?status=")
+            assert r.status_code == 200
+            return r.json()["items"]
+
+    return asyncio.run(run())
+
+
 def test_javdb_download_sends_submit_only_payload(javdb_item, monkeypatch) -> None:
     fake = FakeQbit()
     monkeypatch.setattr(downloads, "shared_client", lambda: fake)
@@ -95,10 +106,14 @@ def test_javdb_download_rejects_when_no_live_seed(javdb_item, monkeypatch) -> No
     response = post({"infohash": HASH})
 
     assert response.status_code == 409
-    assert "已按这个原始 infohash 登记候补" in response.json()["detail"]
+    body = response.json()
+    assert body["code"] == "probe_unknown"
+    assert "未提交种子" in body["error"]
     assert fake.added == []
-    waiting = deferred.list_rows("waiting")
-    assert [row["infohash"] for row in waiting] == [HASH]
+    # An immediate send that cannot be confirmed must never auto-authorize a
+    # future deferred send, and must not insert or reset any waiting row.
+    assert deferred.list_rows("waiting") == []
+    assert _call_deferred() == []
 
 
 def test_javdb_download_rejects_out_of_range(javdb_item, monkeypatch) -> None:

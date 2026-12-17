@@ -39,9 +39,12 @@ import type {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** 机器可读错误码（后端 error responses 的 code 字段）；旧接口可能没有 */
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -103,10 +106,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     data = text;
   }
   if (!res.ok) {
+    const body = data as { detail?: string; error?: string; code?: string } | null;
     const detail =
-      (data as { detail?: string } | null)?.detail ??
+      body?.detail ??
+      body?.error ??
       (typeof data === "string" ? data : `HTTP ${res.status}`);
-    throw new ApiError(detail, res.status);
+    throw new ApiError(detail, res.status, body?.code);
   }
   const etag = res.headers.get("etag");
   if (isGet && etag) getCache.set(target, { etag, data });
@@ -292,12 +297,16 @@ export const api = {
       body: JSON.stringify({ nodes }),
     });
   },
-  codeVersions(codeKey: string) {
-    return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}`);
+  codeVersions(codeKey: string, sourceId?: number) {
+    const q = sourceId ? `?source_id=${sourceId}` : "";
+    return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}${q}`);
   },
-  codeLive(codeKey: string, refresh = false) {
-    const q = refresh ? "?refresh=1" : "";
-    return req<CodeLive>(`/api/codes/${encodeURIComponent(codeKey)}/live${q}`);
+  codeLive(codeKey: string, refresh = false, sourceId?: number) {
+    const params = new URLSearchParams();
+    if (refresh) params.set("refresh", "1");
+    if (sourceId) params.set("source_id", String(sourceId));
+    const q = params.toString();
+    return req<CodeLive>(`/api/codes/${encodeURIComponent(codeKey)}/live${q ? `?${q}` : ""}`);
   },
   retryCovers() {
     return req<{ ok: boolean; requeued: number }>("/api/covers/retry", { method: "POST" });

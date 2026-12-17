@@ -362,6 +362,19 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                         <span>已知番号复检 <b>{statText(item.last_stats, "known_rechecks")}</b></span>
                         <span>复检成功 <b>{statText(item.last_stats, "known_recheck_success")}</b></span>
                         <span>复检失败 <b>{statText(item.last_stats, "known_recheck_failed")}</b></span>
+                        <span>真实请求 <b>{statText(item.last_stats, "http_requests")}</b></span>
+                        <span>详情请求 <b>{statText(item.last_stats, "detail_requests")}</b></span>
+                        <span>详情缓存命中 <b>{statText(item.last_stats, "detail_cache_hits")}</b></span>
+                        <span>信号变化 <b>{statText(item.last_stats, "signal_changed")}</b></span>
+                        <span>磁力行总数 <b>{statText(item.last_stats, "anchors_total")}</b></span>
+                        <span>无效磁力 <b>{statText(item.last_stats, "anchors_invalid")}</b></span>
+                        <span>重复磁力 <b>{statText(item.last_stats, "anchors_duplicate")}</b></span>
+                        <span>截断/未检查 <b>{statText(item.last_stats, "anchors_truncated")}</b></span>
+                        <span>提交解析 <b>{statText(item.last_stats, "anchors_submitted")}</b></span>
+                        <span>限流/认证提前停止 <b>{statText(item.last_stats, "stopped_early")}</b></span>
+                        <span>无变化/重复 <b>{statText(item.last_stats, "versions_unchanged")}</b></span>
+                        <span>持久化详情状态 <b>{statText(item.last_stats, "detail_state_committed")}</b></span>
+                        <span>旁路元数据请求 <b>{statText(item.last_stats, "backfill_requests")}</b></span>
                       </div>
                       <p className="muted small">统计来自该源最近一轮抓取；缺少的计数显示「—」，不代表 0。</p>
                     </details>

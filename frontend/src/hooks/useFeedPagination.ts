@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError } from "../api";
 import { mergeTopItems, shouldDeferMerge, torrentGroupKey } from "../feedList";
 import type { FeedResponse, Torrent } from "../types";
 
@@ -54,6 +55,8 @@ export function useFeedPagination({
   // hideBefore：打开这一页的时间，只隐藏这之前下载过的番号，刚点的下载先留着
   const hideBeforeRef = useRef(Math.floor(Date.now() / 1000));
   const seq = useRef(0);
+  // 已读但尚未合并的变更分组键：同一分组重复轮询只算一条，pendingNew 不累加。
+  const pendingKeysRef = useRef<Set<string>>(new Set());
   const loadingRef = useRef(false);
   const lastSig = useRef(filterSig);
   // 调用方通常传内联箭头函数；如果让它们进依赖，父组件每次重渲染都会重新拉第一页。
@@ -82,6 +85,9 @@ export function useFeedPagination({
         // 只有一页时不要等触底再拿 page=2 才发现没有下一页
         setDone(!result.next_cursor);
         setError("");
+        setMoreError("");
+        pendingKeysRef.current.clear();
+        setPendingNew(0);
         statsRef.current(result.total);
       } catch (err) {
         if (id !== seq.current) return;
@@ -115,7 +121,19 @@ export function useFeedPagination({
       setError("");
       setMoreError("");
     } catch (err) {
-      if (id === seq.current) setMoreError((err as Error).message);
+      if (id !== seq.current) return;
+      if (err instanceof ApiError && err.code === "cursor_invalid") {
+        // 筛选/排序签名变了或游标过期：继续用旧游标只会重复或跳页。
+        // 明确丢弃游标并从第一页重新加载，由服务端给出权威列表。
+        cursorRef.current = "";
+        setMoreError((err as Error).message);
+        setDone(true);
+        loadingRef.current = false;
+        setLoadingMore(false);
+        void loadFirst(true);
+        return;
+      }
+      setMoreError((err as Error).message);
     } finally {
       if (id === seq.current) {
         loadingRef.current = false;
@@ -135,8 +153,11 @@ export function useFeedPagination({
       const merged = mergeTopItems(itemsRef.current, result.items);
       if (merged.changed > 0) {
         if (shouldDeferMerge(window.scrollY, merged.changed)) {
-          setPendingNew((value) => value + merged.changed);
+          merged.changedKeys.forEach((key) => pendingKeysRef.current.add(key));
+          setPendingNew(pendingKeysRef.current.size);
         } else {
+          pendingKeysRef.current.clear();
+          setPendingNew(0);
           setItems(merged.items);
         }
       }
@@ -149,6 +170,7 @@ export function useFeedPagination({
   }, []);
 
   const applyPending = useCallback(() => {
+    pendingKeysRef.current.clear();
     setPendingNew(0);
     window.scrollTo({ top: 0 });
     void loadFirst(true);
@@ -184,6 +206,7 @@ export function useFeedPagination({
       setLoaded(0);
       setTotal(0);
       setPages(0);
+      pendingKeysRef.current.clear();
       setPendingNew(0);
       // 筛选一变列表就从第一页重新开始，滚动位置必须一起回顶，
       // 否则停在上一屏底部会看到空白，接着触底又把旧筛选的下一页拼进来。

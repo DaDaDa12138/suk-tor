@@ -100,6 +100,14 @@ export type Torrent = {
   infohash: string;
   /** 后端分组键：有番号用 c:<code_key>，否则 h:<infohash> */
   group_key?: string;
+  /** 分组排序使用的权威时间（无则为 null） */
+  group_time_at?: number | null;
+  /** 提供分组时间的版本 infohash */
+  group_time_hash?: string | null;
+  /** source_published / first_seen */
+  group_time_kind?: string | null;
+  /** second / day / unknown */
+  group_time_precision?: string | null;
   /** 卡片静态推荐版本（只依据存储的元数据，不做实时探测） */
   recommended_version?: RecommendedVersion | null;
   /** 同番号版本总数 */
@@ -237,6 +245,7 @@ export type TorrentDetail = Torrent & {
 export type CodeVersions = {
   code: string;
   code_key: string;
+  source_id?: number | null;
   items: Torrent[];
   recommended_hash?: string | null;
   threshold?: number;

@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, mem, net, repo, selector, settings_store, sources
+from . import config, db, mem, net, repo, selector, settings_store, sources
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +393,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         else set()
     )
     stats: dict = {}
+    pending_success: list[dict[str, Any]] = []
     try:
         if kind == "nyaa":
             items = await _fetch_nyaa_pages(url)
@@ -491,16 +492,23 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         # Out-of-range/unknown-size versions are stored with exclusion reasons instead of
         # being discarded here; selector enforces 1 GiB <= size < 10 GiB at recommendation
         # and send time, and other valid versions in the same work must survive.
-        new_hashes = repo.upsert_items(items, source_id=source.get("id"))
-        stats["versions_new"] = len(new_hashes)
-        stats["versions_updated"] = max(0, len(items) - len(new_hashes))
-        stats["items_returned"] = len(items)
+        # Torrents + per-source relations + detail success share ONE transaction: a
+        # failure cannot leave detail_state saying success while versions are missing.
+        success_entries = stats.pop("_detail_success", []) if kind == "javdb" else []
+        pending_success = list(success_entries or [])
+        with db.atomic():
+            new_hashes = repo.upsert_items(items, source_id=source.get("id"), stats_out=stats)
+            stats["versions_new"] = len(new_hashes)
+            stats.setdefault("versions_updated", 0)
+            stats.setdefault("versions_unchanged", 0)
+            stats["items_returned"] = len(items)
+            if kind == "javdb":
+                stats["detail_state_committed"] = sites.javdb_commit_success(source.get("id"), success_entries)
         if kind == "javdb":
-            # 老条目还没标签的话，顺手补一批（详情页顺带就把「類別 / 片商」带回来了）
-            from . import sites
-
+            # Metadata backfill is a separate network pass and is counted in http_requests;
+            # never hold a SQLite write transaction open across await.
             try:
-                await sites.backfill_meta(12)
+                await sites.backfill_meta(12, stats_out=stats)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("javdb meta backfill skipped: %s", exc)
         # 封面必须在这里入队：手动「抓一轮」走的就是这个函数，只在 refresh_all 里入队的话，
@@ -559,6 +567,13 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         detail = str(exc) or type(exc).__name__
         from .redact import sanitize_error
 
+        try:
+            from . import sites as _sites
+            pending = pending_success or (stats.pop("_detail_success", None) if isinstance(stats, dict) else None)
+            if kind == "javdb" and pending:
+                _sites.javdb_commit_failed(source.get("id"), pending)
+        except Exception:  # noqa: BLE001
+            pass
         safe_detail = sanitize_error(detail)
         logger.warning("feed %s failed: %s", name, safe_detail)
         repo.save_feed_state(url, error=safe_detail, count=0)
