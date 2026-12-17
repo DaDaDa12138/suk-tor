@@ -53,4 +53,4 @@
 - 镜像 digest：`sha256:b02b9cddb814fa01aafdd0cc71fffb36363497c779cce0f8854e90bcfc0fb894`（linux/amd64 manifest `sha256:b8b6ea0b0d3cc248f39f877d879b4d096877bfa0f4eec1b090240bba8803d635`）
 - 生产部署与只读验证（2026-12-17，108.62.161.95）：`.suk-image=2026-12-17k`、`.suk-previous=2026-12-17i`，容器 `healthy`，运行镜像 ID `sha256:0701ccf3b36d6ba6618565bd1c36c265da475d7ea627d70c3addf81b9b3c5b15`；`/api/health` 返回 `ok=true`（数据库 37,176 条、有封面 30,442 条）。未登录访问 `/api/sources/health`、`/api/downloads/smart/operations`、`/api/feed` 均返回 401。使用临时只读管理员会话验证：`/api/feed?limit=1`、`/api/sources/health`、`/api/downloads/smart/operations?limit=20`、`/api/deferred`、`/api/downloads` 全部 200。
 - 生产数据快照：采集源 11 个全部启用且健康（`ok=2`、`ok_empty=9`），无失败/限流/禁用；轮次汇总扫描 799、尝试 41、持久化 42；实时待复检 820 条（8 个来源，其中可排期 0、已覆盖待清理 820、冷却 0）。发送记录 6 条；候补等待 94（需复核 94）、已送入 62、已过期 10、到期待复检 0，后台轮询存活；只读下载任务 39 个。
-- 生产截图（Playwright，标题/番号/封面/任务名已遮罩；采集源页无敏感数据）：桌面端种子库、采集源状态、qB 实时任务、发送记录、Suk 待发送；移动端种子库、采集源状态、qB 实时任务、发送记录、Suk 待发送，共 10 张，归档于 `audit-2026-12-17j` 交付目录。
+- 生产截图（Playwright，标题/番号/封面/任务名已遮罩；采集源页无敏感数据）：桌面端种子库、采集源状态、qB 实时任务、发送记录、Suk 待发送、版本弹窗；移动端种子库、采集源状态、qB 实时任务、发送记录、Suk 待发送、版本弹窗，共 12 张，归档于 `audit-2026-12-17k` 交付目录。
