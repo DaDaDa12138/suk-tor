@@ -48,9 +48,10 @@
 
 - 后端：`pytest -q backend/tests` → **536 passed**；前端：`tsc --noEmit` 通过、`vitest run` → **109 passed**；`pnpm build` 通过。
 - 迁移矩阵：`python scripts/migration_matrix.py` 全部用例 `ok=true`（空库+重复迁移、v17c/f/i/k、部分列 `smart_operations`、先列后索引）。
-- 候选镜像预检：待补充。
-- CI：[待补充]；Release workflow：[待补充]；GitHub Release：[待补充]；镜像 digest：[待补充]。
-- 生产部署与只读验证：待部署验证。
+- 候选镜像预检（升级前在生产库独立副本上执行）：副本 `/tmp/suk-preflight-17l/suk.db`（221M，SQLite backup + `secret.key` 复制），容器 `suk-preflight-17l` 使用 `--network none`、`SUK_WORKERS=0`、`SUK_DATA_DIR=/data`；启动日志为 `background workers disabled (SUK_WORKERS=0)`。`/api/health` 返回 `ok=true`（`db.total=37804`、`db.with_cover=31042`）；`smart_operations` 为 27 列（含 `owner_token`、`heartbeat_at`、`target_fp`、`auth_fp`），26 条旧记录保留（`no_eligible` 13、`no_live` 1、`sent` 10、`unknown` 2）；`PRAGMA integrity_check` 为 `ok`。预检后已删除临时容器与目录。
+- CI：[50101547500](https://github.com/DaDaDa12138/suk-tor/actions/runs/50101547500)（成功）；Release workflow：[50101930415](https://github.com/DaDaDa12138/suk-tor/actions/runs/50101930415)（成功）；GitHub Release：[v2026-12-17l](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17l)；镜像 digest：index `sha256:810df177aff00530fb378bc1aba4c249d2ccbe00b0d8e60126d0e562852d678c`，linux/amd64 manifest `sha256:6edbe3370a01f94fb6b35d81960b3502245289f86162f5c0cc75534106c3f0fa`。
+- 生产部署与只读验证：升级前在生产创建恢复点 `/opt/suk/restore-points/suk-pre-2026-12-17l.db`（221M，`integrity_check=ok`，`torrents=37804`、`smart_operations=26`）；执行 `scripts/upgrade.sh 2026-12-17l` 成功。升级后 `.suk-image=2026-12-17l`、`.suk-previous=2026-12-17k`，容器运行且健康，镜像 ID `sha256:3a43c81e6b79796fe42a465058a41fb9aa9d2ad0b56bad1b40c16fe56c4eb145`。`/api/health` 返回 `ok=true`（`db.total=37805`、`db.with_cover=31043`、feed `item_count=66`）。使用临时管理员会话只读核验：`/api/feed`、`/api/sources/health`、`/api/downloads/smart/operations`、`/api/deferred`、`/api/downloads` 均 200；未认证访问上述接口均 401。采集源 11 个、启用 11、健康 11、需关注 0（`ok=1`、`ok_empty=10`），worker 存活（`tick_age≈4.2s`），当前待复检 0；智能发送记录 26 条（`sent` 9、`no_eligible` 8、`unknown` 2、`no_live` 1）；候补 `waiting` 94、`review` 94、`sent` 62、`expired` 10、`due` 0；qB 实时任务 44 条、只读。未在生产执行发送、重试、探测或删除数据。
+- 生产截图（临时管理员会话，敏感字段模糊）与本地合成截图归档于 `audit-2026-12-17l`。
 - 生产截图与本地合成截图归档于 `audit-2026-12-17l`。
 
 ## 已知限制
