@@ -351,7 +351,7 @@ export function VersionsModal({
     const hash = selectedRow.infohash;
     if (busy.has(hash)) return;
     const ok = window.confirm(
-      `确认把此版本发送到 qBittorrent？\n${selectedRow.quality_label ?? "清晰度未知"} · ${bytes(selectedRow.size_bytes)} · 来源 ${selectedOption.name}（#${selectedOption.source_id}）`,
+      `确认把此版本发送到 qBittorrent？\n${bytes(selectedRow.size_bytes)} · ${selectedRow.quality_label ?? "清晰度未知"}（不影响发送） · 来源 ${selectedOption.name}（#${selectedOption.source_id}）`,
     );
     if (!ok) return;
     const done = await onDownload(selectedRow, {
@@ -389,7 +389,7 @@ export function VersionsModal({
         <div className="version-main">
           <div className="version-title" title={item.title}>
             {item.quality_label ? <span className="chip chip-res">{item.quality_label}</span> : null}
-            {item.staticBest ? <span className="chip chip-live">库内优选</span> : null}
+            {item.staticBest ? <span className="chip chip-live">库内最大候选</span> : null}
             {item.liveRecommended ? <span className="chip chip-live">实测推荐</span> : null}
             {item.sendable ? <span className="chip chip-live">实测可发送</span> : null}
             {isCurrent ? <span className="chip">当前查看</span> : null}
@@ -402,7 +402,7 @@ export function VersionsModal({
           <div className="version-meta muted small">
             质量依据：{evidence}
             {item.quality_confidence ? ` · 置信 ${item.quality_confidence}` : ""}
-            {item.quality_label === "未知" ? " · 清晰度未确认，未标为高画质" : ""}
+            {item.quality_label === "未知" ? " · 清晰度未确认，不影响发送" : ""}
           </div>
           <div className="version-meta muted small">
             活跃度：{availabilityText(item, threshold ?? 0)}
@@ -551,13 +551,13 @@ export function VersionsModal({
               )}
               {staticPick ? (
                 <span>
-                  静态建议：{staticPick.quality_label ?? "清晰度未知"} · {bytes(staticPick.size_bytes)} · {staticPick.infohash.slice(0, 8)}
+                  静态建议：{bytes(staticPick.size_bytes)} · {staticPick.quality_label ?? "清晰度未知"}（不影响发送） · {staticPick.infohash.slice(0, 8)}
                   （库内推荐，不代表可发送）
                 </span>
               ) : null}
               {smartSel?.infohash ? (
                 <span>
-                  最近一次智能选择：{smartSel.quality_label || "清晰度未知"} · {bytes(smartSel.size_bytes)} · 来源{" "}
+                  最近一次智能选择：{bytes(smartSel.size_bytes)} · {smartSel.quality_label || "清晰度未知"}（不影响发送） · 来源{" "}
                   {smartSel.source_name}（#{smartSel.source_id ?? "?"}）
                 </span>
               ) : null}
@@ -626,7 +626,7 @@ export function VersionsModal({
           </p>
           {smartSel && smartSel.infohash ? (
             <p className="muted small">
-              本次服务端选择：{smartSel.code} · {smartSel.quality_label || "清晰度未知"} · {bytes(smartSel.size_bytes)} · 实测{" "}
+              本次服务端选择：{smartSel.code} · {bytes(smartSel.size_bytes)} · {smartSel.quality_label || "清晰度未知"}（不影响发送） · 实测{" "}
               {smartSel.seeders} 做种 · 来源 {smartSel.source_name}（#{smartSel.source_id ?? "?"}） · 证据 {smartSel.evidence_rev}
               {" "}·{" "}
               {smartResult.status === "sent"

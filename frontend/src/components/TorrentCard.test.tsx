@@ -87,7 +87,7 @@ describe("TorrentCard 时间与推荐", () => {
       }),
     );
     const reco = document.querySelector(".card-reco");
-    expect(reco?.textContent).toContain("库内优选");
+    expect(reco?.textContent).toContain("库内最大候选");
     expect(reco?.textContent).toContain("6.0 GiB · 3 个版本");
     // 推荐体积只出现一次，避免推荐行与 chip 重复；质量只在封面角标出现。
     expect(document.querySelectorAll(".chip-size").length).toBe(0);
@@ -108,7 +108,7 @@ describe("TorrentCard 时间与推荐", () => {
         onSmart={onSmart}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "智能下载：ABC-001" }));
+    fireEvent.click(screen.getByRole("button", { name: "一键发送：ABC-001" }));
     expect(onSmart).toHaveBeenCalledTimes(1);
     expect(onSmart.mock.calls[0][1]).toBe("work");
     expect(onDownload).not.toHaveBeenCalled();
@@ -159,7 +159,7 @@ describe("TorrentCard 时间与推荐", () => {
     );
     expect(screen.queryByText(/推荐 4K/)).toBeNull();
     expect(screen.getByText("5.0 GiB")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "下载此版本：ABC-001" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "发送此版本：ABC-001" })).toBeTruthy();
   });
 
   it("无番号且不能发送时禁用发送按钮并说明原因", () => {

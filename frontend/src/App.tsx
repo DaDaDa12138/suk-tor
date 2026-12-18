@@ -42,7 +42,7 @@ function Shell() {
       ? value
       : "feed";
   });
-  const [blur, setBlur] = useState(true);
+  const [blur, setBlur] = useState(false);
   const [pageSize, setPageSize] = useState(48);
   const [settings, setSettings] = useState<SettingsMap>({});
   // 设置页有未保存改动时，切 tab / 关页面都要拦一下

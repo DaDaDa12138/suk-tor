@@ -659,36 +659,32 @@ def _prec_rank(value: Any) -> int:
     return {"second": 3, "minute": 2, "hour": 2, "day": 1}.get(str(value or ""), 0)
 
 
-def evidence_rev(row: dict[str, Any], source_id: int | None = None) -> str:
-    """Stable revision of the exact candidate evidence the user was shown.
+def send_evidence_rev(row: dict[str, Any], source_id: int | None = None) -> str:
+    """Critical evidence for sending: identity/source/size only.
 
-    Changes whenever the selected source's own size/title/tags/time/magnet changes,
-    so a send/wait request can reject a stale UI decision.
+    Quality labels, time metadata, titles and tags are display-only and may
+    change without invalidating a send decision.
     """
     payload = {
         "source_id": int(source_id) if source_id else None,
-        "infohash": str(row.get("infohash") or ""),
-        "code_key": row.get("code_key"),
-        "title": row.get("title") or "",
-        "work_title": row.get("work_title") or "",
-        "version_tags": row.get("version_tags") or "",
-        "version_title_raw": row.get("version_title_raw") or "",
-        "quality_evidence": row.get("quality_evidence") or "",
-        "quality_conflict": int(row.get("quality_conflict") or 0),
-        "time_conflict": int(row.get("time_conflict") or 0),
-        "size_raw": row.get("size_raw") or "",
-        "time_raw": row.get("time_raw") or "",
+        "infohash": str(row.get("infohash") or "").lower(),
+        "code_key": row.get("code_key") or "",
         "size_bytes": int(row.get("size_bytes") or 0),
-        "magnet": row.get("magnet") or "",
-        "time_kind": row.get("time_kind") or "",
-        "time_precision": row.get("time_precision") or "",
-        "torrent_posted_at": int(row.get("torrent_posted_at") or 0),
-        "source_published_at": int(row.get("source_published_at") or 0),
-        "source_kind": row.get("source_kind") or "",
         "size_conflict": int(row.get("size_conflict") or 0),
+        "magnet": row.get("magnet") or "",
+        "source_kind": row.get("source_kind") or "",
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def evidence_rev(row: dict[str, Any], source_id: int | None = None) -> str:
+    """Stable revision of send-critical evidence.
+
+    Only identity/source/size matter for sending. Quality labels, time,
+    titles and tags are display-only and never invalidate a send decision.
+    """
+    return send_evidence_rev(row, source_id)
 
 
 def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> list[dict[str, Any]]:

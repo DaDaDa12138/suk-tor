@@ -230,7 +230,7 @@ async def prometheus_metrics():
 async def ui_config() -> dict[str, Any]:
     settings = settings_store.public_settings()
     return {
-        "blur": bool(settings.get("ui.blur", True)),
+        "blur": bool(settings.get("ui.blur", False)),
         "page_size": int(settings.get("ui.page_size", 48)),
         "interval": int(settings.get("feed.interval_sec", 600)),
     }

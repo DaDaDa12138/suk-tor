@@ -48,7 +48,7 @@ describe("smart download state", () => {
       },
     };
     expect(smartSuccess(result)).toBe(true);
-    expect(smartResultLine(result)).toBe("已送入 qB · 4K · 6.0 GiB · 实测 7 做种 · 来源 JavDB 主源");
+    expect(smartResultLine(result)).toBe("已送入 qB · 6.0 GiB · 实测 7 做种 · 来源 JavDB 主源 · 清晰度 4K（不影响发送）");
     expect(smartSuccess({ ...result, status: "no_live" })).toBe(false);
     expect(smartSuccess({ ...result, status: "uncertain" })).toBe(false);
   });

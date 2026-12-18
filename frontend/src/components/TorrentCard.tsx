@@ -193,7 +193,7 @@ export function TorrentCard({
   const displaySeeders = !allVersions && rec && typeof rec.seeders === "number" ? rec.seeders : item.seeders;
   const displayLeechers = !allVersions && rec && typeof rec.leechers === "number" ? rec.leechers : item.leechers;
   const seedTitle = rec
-    ? "库内优选版本的存储做种数（历史记录，非本次实测）"
+    ? "候选版本的存储做种数（历史记录，非本次实测）"
     : item.seeders === 0
       ? "tracker 没报做种数（番号站入库时也没有），不代表一定下不动"
       : "存储的做种 / 下载中（历史记录，非本次实测）";
@@ -203,7 +203,7 @@ export function TorrentCard({
     : rec
       ? bytes(rec.size_bytes) + (versionCount > 1 ? " · " + versionCount + " 个版本" : "")
       : item.code_key
-        ? "当前筛选下暂无库内优选版本"
+        ? "当前筛选下暂无库内最大候选"
         : "";
   // 横版图（DVD 封底、截图站整页图）塞进 2:3 的卡片会被 object-fit: cover
   // 裁掉大半，只剩中间一条；这类图改成完整显示。
@@ -269,7 +269,7 @@ export function TorrentCard({
           </div>
         )}
 
-        {item.cover ? (
+        {item.cover && blur ? (
           <button
             className="reveal"
             onClick={(event) => {
@@ -281,6 +281,9 @@ export function TorrentCard({
           </button>
         ) : null}
 
+      </div>
+
+      <div className="cover-meta">
         <div className="cover-badges">
           {item.upcoming ? (
             <span className="badge badge-upcoming" title="发行日期在未来，暂时没有可用资源">
@@ -376,8 +379,8 @@ export function TorrentCard({
         )}
 
         {recText ? (
-          <div className={"card-reco" + (rec ? "" : " empty")} title="库内优选只依据已存储的自身清晰度标签与 1–10 GiB 体积，不代表实时做种可发送；是否可发送要在版本面板实时确认">
-            <span className="card-reco-label">库内优选</span>
+          <div className={"card-reco" + (rec ? "" : " empty")} title="库内最大候选只依据已存储的可信体积（1–10 GiB）与来源关系，不代表实时做种可发送；是否可发送由一键发送实时核验">
+            <span className="card-reco-label">库内最大候选</span>
             <span>{recText}</span>
           </div>
         ) : null}
@@ -453,8 +456,8 @@ export function TorrentCard({
                               : exactBlocked
                                 ? "不可发送"
                                 : target.mode === "work"
-                                  ? "智能下载"
-                                  : "下载此版本";
+                                  ? "一键发送"
+                                  : "发送此版本";
               const label = smartLabel;
               const disabled =
                 busy ||
@@ -484,7 +487,7 @@ export function TorrentCard({
                           : exactBlocked
                             ? exactBlocked
                             : target.mode === "work"
-                              ? "一键核验候选：按清晰度优先、同清晰度实测做种优先选出一个版本，只发送该精确 hash"
+                              ? "自动选择已确认活跃中体积最大的版本：按体积降序，同体积比较实测做种，只发送该精确 hash"
                               : "只下载当前这个版本；服务端仍会核验来源与实测做种";
               const onClick = () => {
                 if (deferredPending || manualAgain) {
@@ -603,7 +606,7 @@ export function TorrentCard({
                       </div>
                     ) : null}
                     <div className="smart-summary muted small">
-                      以上为本次服务端实测结果；卡片「库内优选」只是库内静态元数据建议，不代表实时可发送。
+                      以上为本次服务端实测结果；卡片「库内最大候选」只是库内静态体积元数据建议，不代表实时可发送；清晰度不影响发送。
                     </div>
                   </details>
                 </>

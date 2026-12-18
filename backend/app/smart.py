@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 GIB = 1024**3
 PROBE_TTL = 300
 POOL_MAX = 24
+PROBE_TOTAL_MAX = 48
 PROBE_TIMEOUT = 8.0
 SCOPE_TTL = 600
 SCOPE_VERSION = 2
@@ -31,7 +32,7 @@ PROBE_CACHE_MAX = 256
 OP_STALE_SEC = 120
 OP_RETENTION_DAYS = 30
 OP_KEEP = 500
-OP_POLICY_VERSION = 2
+OP_POLICY_VERSION = 3
 OP_UNRESOLVED = ("in_progress", "uncertain")
 OP_STATUSES = (
     "in_progress", "sent", "already_present", "not_sent", "uncertain",
@@ -237,16 +238,9 @@ def _overlay(base: dict[str, Any], sid: int, kind: str, via: str) -> dict[str, A
 
 
 def _smart_static(ev: dict[str, Any]) -> bool:
-    reasons = ev.get("reasons") or []
-    if not ev.get("eligible"):
-        return False
-    if int(ev.get("quality_tier") or 0) <= 0:
-        return False
-    if str(ev.get("quality_confidence") or "") == "conflict":
-        return False
-    if "quality_conflict" in reasons or "quality_unknown" in reasons:
-        return False
-    return True
+    """静态资格：有效 hash、来源/番号匹配、可信体积 1–10 GiB、无大小/身份/范围冲突。
+    清晰度、置信度、发布时间、历史完成数均不参与。"""
+    return bool(ev.get("eligible"))
 
 
 def _relations_for_hashes(hashes: list[str], scope_sid: int = 0) -> dict[str, list[dict[str, Any]]]:
@@ -318,48 +312,25 @@ def _build_candidates(base_rows: list[dict[str, Any]], scope: dict[str, Any], th
 
 
 def _select_pool(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[str], set[str], bool]:
+    """按体积降序选取独立 hash（每 hash 仅一条最佳来源），最多 POOL_MAX 个。
+    同体积时优先实测/存储做种更多、hash 更小；清晰度不设配额、不参与排序。"""
     eligible = [c for c in candidates if c["static_ok"]]
     eligible_hashes = {c["infohash"] for c in eligible}
     all_hashes = {c["infohash"] for c in candidates}
-    conf_rank = {"high": 3, "medium": 2, "low": 1}
 
     def ckey(c: dict[str, Any]) -> tuple:
-        ev = c["ev"]
         row = c["row"]
-        q = selector.quality_of(row)
         return (
-            -int(ev.get("quality_tier") or 0),
+            -int(row.get("size_bytes") or 0),
             -int(row.get("seeders") or 0),
-            -conf_rank.get(str(ev.get("quality_confidence") or ""), 0),
-            -int(row.get("completed") or 0),
-            -int(q.get("secondary") or 0),
-            abs(int(row.get("size_bytes") or 0) - 4 * GIB),
-            -selector._time_key(row),
             c["infohash"],
             int(c["source_id"]),
         )
 
-    # One best entry per hash for pool selection; all entries of a chosen hash
-    # stay in the pool so a conflict-free source of the same hash can win.
     best_by_hash: dict[str, dict[str, Any]] = {}
     for c in sorted(eligible, key=ckey):
         best_by_hash.setdefault(c["infohash"], c)
-    by_tier: dict[int, list[str]] = {}
-    for h, c in best_by_hash.items():
-        by_tier.setdefault(int(c["ev"].get("quality_tier") or 0), []).append(h)
-    for tier in by_tier:
-        by_tier[tier].sort(key=lambda h: ckey(best_by_hash[h]))
-
-    quotas = {4: 12, 3: 8, 2: 4, 1: 4}
-    chosen: list[str] = []
-    for tier in (4, 3, 2, 1):
-        for h in by_tier.get(tier, [])[: quotas[tier]]:
-            if h not in chosen:
-                chosen.append(h)
-    if len(chosen) < POOL_MAX:
-        leftovers = [h for h in sorted(best_by_hash, key=lambda h: ckey(best_by_hash[h])) if h not in chosen]
-        chosen.extend(leftovers[: POOL_MAX - len(chosen)])
-    chosen = chosen[:POOL_MAX]
+    chosen = sorted(best_by_hash, key=lambda h: ckey(best_by_hash[h]))[:POOL_MAX]
     chosen_set = set(chosen)
     pool = [c for c in candidates if c["infohash"] in chosen_set and c["static_ok"]]
     truncated = len(eligible_hashes) > len(chosen_set)
@@ -463,6 +434,11 @@ def _stat_fresh(stat: dict[str, Any] | None, now: int) -> bool:
     return 0 <= age <= min(PROBE_TTL, selector.LIVE_FRESH_SEC)
 
 
+def ev_seeders(c: dict[str, Any]) -> int:
+    ev = c.get("ev") or {}
+    return int(ev.get("seeders") if ev.get("seeders") is not None else c.get("row", {}).get("seeders") or 0)
+
+
 def _rank_available(candidates: list[dict[str, Any]], stats: dict[str, dict[str, int]], threshold: int, now: int) -> tuple[list[dict[str, Any]], set[str], set[str]]:
     conf_rank = {"high": 3, "medium": 2, "low": 1}
     available: list[dict[str, Any]] = []
@@ -480,21 +456,14 @@ def _rank_available(candidates: list[dict[str, Any]], stats: dict[str, dict[str,
         c["ev"] = ev
         if not _smart_static(ev):
             continue
-        if ev.get("availability") == "available" and int(ev.get("seeders") or 0) >= threshold:
+        if ev.get("availability") == "available" and ev_seeders(c) >= threshold:
             available_hashes.add(h)
             available.append(c)
     def key(c: dict[str, Any]) -> tuple:
-        ev = c["ev"]
         row = c["row"]
-        q = selector.quality_of(row)
         return (
-            -int(ev.get("quality_tier") or 0),
-            -int(ev.get("seeders") or 0),
-            -conf_rank.get(str(ev.get("quality_confidence") or ""), 0),
-            -int(ev.get("completed") or 0),
-            -int(q.get("secondary") or 0),
-            abs(int(row.get("size_bytes") or 0) - 4 * GIB),
-            -selector._time_key(row),
+            -int(row.get("size_bytes") or 0),
+            -int(ev_seeders(c)),
             c["infohash"],
             int(c["source_id"]),
         )
@@ -967,10 +936,10 @@ def _summary(eligible: set[str], all_hashes: set[str], probed: set[str], availab
     if below:
         notes.append(f"实测低于阈值 {below} 个")
     if truncated or scope_truncated:
-        notes.append("有限比较：候选较多，仅比较高清晰度与部分后备版本")
+        notes.append("有限比较：候选较多，仅按体积优先比较部分候选")
     if extra:
         notes.append(extra)
-    reason = "；".join(notes) or "有限比较：已核验全部候选"
+    reason = "；".join(notes) or "已核验全部候选"
     stats = reason_stats or {}
     return {
         "unique_hashes": len(all_hashes),
@@ -1104,7 +1073,7 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
         return {**base_result, "status": "target_changed",
                 "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
     # 1) Current scope membership for the target code (server re-evaluates).
-    scoped, scope_total, scope_truncated = await asyncio.to_thread(scope_rows_meta, scope, code_key)
+    scoped, scope_total, scope_truncated = await asyncio.to_thread(scope_rows_meta, scope, code_key, limit=100000)
     if mode == "work":
         if not scoped:
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该番号，请刷新列表后重试"}
@@ -1122,7 +1091,7 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
     if not _op_stage(request_id, owner, "probing", int(time.time())):
         return _ownership_lost(request_id, "操作状态写入失败或已被其他请求处理，未提交种子；请稍后重试")
 
-    # 2) Candidate matrix: per (hash, source) own evidence; smart requires known quality.
+    # 2) Candidate matrix: per (hash, source) own evidence; quality is display-only.
     base_rows = scoped
     candidates = await asyncio.to_thread(
         _build_candidates, base_rows, scope, threshold, now, infohash if mode == "exact" else None
@@ -1133,7 +1102,7 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
     reason_stats = _reason_stats(candidates, eligible_hashes)
     if not eligible_hashes:
         why = _reason_breakdown(reason_stats.get("primary_reasons") or {})
-        msg = "没有符合大小、清晰度和来源要求的候选" + (f"：{why}" if why else "")
+        msg = "没有符合大小和来源要求的候选" + (f"：{why}" if why else "")
         return {**base_result, "status": "no_eligible",
                 "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), False,
                                                msg, scope_total=scope_total, scope_truncated=scope_truncated,
@@ -1147,24 +1116,69 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
                                                reason_stats=reason_stats),
                 "error": "没有可核验的候选"}
 
-    # 3) Probe outside the write lock: distinct hashes once, bounded pool only.
-    pool_hashes = sorted({c["infohash"] for c in pool})
-    probe_now = int(time.time())
-    stats = await probe_hashes(pool_hashes, probe_now)
-    rank_now = int(time.time())
-    available, available_hashes, unknown_hashes = _rank_available(pool, stats, threshold, rank_now)
-    verified_hashes = {h for h in pool_hashes if _stat_fresh(stats.get(h), rank_now)}
-    summary = _summary(eligible_hashes, all_hashes, set(pool_hashes), available_hashes, unknown_hashes, truncated,
+    # 3) Probe outside the write lock: distinct hashes once, largest batches first.
+    # 每批最多 POOL_MAX 个独立 hash；全部实测低于阈值时才继续下一批，总预算 PROBE_TOTAL_MAX。
+    eligible_candidates = [c for c in candidates if c["static_ok"]]
+
+    def _hkey(c: dict[str, Any]) -> tuple:
+        row = c["row"]
+        return (-int(row.get("size_bytes") or 0), -int(row.get("seeders") or 0),
+                c["infohash"], int(c["source_id"]))
+
+    best_by_hash: dict[str, dict[str, Any]] = {}
+    for _c in sorted(eligible_candidates, key=_hkey):
+        best_by_hash.setdefault(_c["infohash"], _c)
+    ordered_hashes = sorted(best_by_hash, key=lambda h: _hkey(best_by_hash[h]))
+    by_hash: dict[str, list[dict[str, Any]]] = {}
+    for _c in eligible_candidates:
+        by_hash.setdefault(_c["infohash"], []).append(_c)
+    probed_hashes: list[str] = []
+    probed_candidates: list[dict[str, Any]] = []
+    stats: dict[str, dict[str, int]] = {}
+    available: list[dict[str, Any]] = []
+    available_hashes: set[str] = set()
+    unknown_hashes: set[str] = set()
+    for _start in range(0, min(len(ordered_hashes), PROBE_TOTAL_MAX), POOL_MAX):
+        _batch = ordered_hashes[_start:_start + POOL_MAX]
+        if not _batch:
+            break
+        stats.update(await probe_hashes(_batch, int(time.time())))
+        probed_hashes.extend(_batch)
+        for _h in _batch:
+            probed_candidates.extend(by_hash.get(_h, []))
+        rank_now = int(time.time())
+        available, available_hashes, unknown_hashes = _rank_available(
+            probed_candidates, stats, threshold, rank_now)
+        if available:
+            break
+    unverified_remaining = eligible_hashes - set(probed_hashes)
+    verified_hashes = {h for h in probed_hashes if _stat_fresh(stats.get(h), rank_now)}
+    summary = _summary(eligible_hashes, all_hashes, set(probed_hashes), available_hashes, unknown_hashes,
+                       bool(unverified_remaining),
                        verified=verified_hashes, scope_total=scope_total, scope_truncated=scope_truncated,
                        reason_stats=reason_stats)
     if not available:
-        if unknown_hashes or truncated or scope_truncated:
+        if unknown_hashes or unverified_remaining or scope_truncated:
             return {**base_result, "status": "unknown", "candidate_summary": summary,
                     "error": "未确认到可用的实测做种信息，未提交种子；可刷新后重试"}
         return {**base_result, "status": "no_live", "candidate_summary": summary,
                 "error": f"实测做种均低于阈值 {threshold}，未提交种子"}
 
     chosen = available[0]
+    chosen_size = int(chosen["row"].get("size_bytes") or 0)
+    size_by_hash: dict[str, int] = {}
+    for _c in eligible_candidates:
+        size_by_hash[_c["infohash"]] = max(size_by_hash.get(_c["infohash"], 0),
+                                           int(_c["row"].get("size_bytes") or 0))
+    unverified_larger = sum(1 for h in eligible_hashes - verified_hashes if size_by_hash.get(h, 0) > chosen_size)
+    unverified_equal = sum(1 for h in eligible_hashes - verified_hashes if size_by_hash.get(h, 0) == chosen_size and h != chosen["infohash"])
+    summary = dict(summary)
+    summary["unverified_larger"] = unverified_larger
+    summary["unverified_equal"] = unverified_equal
+    summary["limited_comparison"] = bool(summary.get("truncated") or unverified_larger or unverified_equal)
+    if unverified_larger or unverified_equal:
+        note = f"有限比较：另有 {unverified_larger} 个体积更大、{unverified_equal} 个同体积候选未取得有效实测"
+        summary["reason"] = (str(summary.get("reason") or "") + "；" + note).strip("；")
     selected_now = int(time.time())
     chosen_ev = selector.evaluate([chosen["row"]], stats, threshold=threshold, now=selected_now)[0]
     selected = _selected_payload(chosen, chosen["row"], chosen_ev, _source_name(chosen["source_id"]))
@@ -1223,15 +1237,19 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
         return {**base, "status": "scope_changed",
                 "error": "选中版本已不在当前筛选范围内，未提交种子；不会自动改用其他候选，请刷新列表后重试"}
     decision = selector.resolve_candidate(
-        infohash, chosen["source_id"], str(chosen["row"].get("evidence_rev") or ""), stats,
+        infohash, chosen["source_id"], None, stats,
         threshold=threshold, now=now,
     )
     if not decision.get("ok"):
         return {**base, "status": "evidence_changed", "error": "候选来源或证据已变化，未提交种子；请刷新后重试"}
     row = decision["row"]
+    # Quality/time/title-only changes are display-only and must not reject.
+    # Identity, source, size or size-conflict changes fail closed; never switch hash.
+    if repo.send_evidence_rev(chosen["row"], int(chosen["source_id"])) != repo.send_evidence_rev(row, int(decision["source_id"])):
+        return {**base, "status": "evidence_changed", "error": "候选来源或体积证据已变化，未提交种子；请刷新后重试"}
     ev = decision["evaluated"]
     if not _smart_static(ev) or not ev.get("sendable") or ev.get("availability") != "available":
-        return {**base, "status": "evidence_changed", "error": "候选已不符合发送条件（来源、清晰度或实测做种变化），未提交种子"}
+        return {**base, "status": "evidence_changed", "error": "候选已不符合发送条件（来源、大小或实测做种变化），未提交种子"}
     selected = _selected_payload({**chosen, "source_id": decision["source_id"], "infohash": infohash}, row, ev,
                                  _source_name(int(decision["source_id"])))
     base["selected"] = selected

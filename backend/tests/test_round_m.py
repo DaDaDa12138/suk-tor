@@ -187,7 +187,7 @@ def test_finish_persistence_failure_becomes_uncertain_and_verify_settles_once(mo
     assert row["status"] == "in_progress" and row["stage"] == "submitting"
 
     # Fresh in_progress: read-only verify sees the hash but lets the live flow settle.
-    fake.tasks = [{"hash": "b" * 40}]
+    fake.tasks = [{"hash": "a" * 40}]
     v1 = _call("POST", "/api/downloads/smart/operations/req-m2-0001/verify").json()
     assert v1["status"] == "present" and v1["settled"] is False and v1["read_only"] is True
     assert _call("GET", "/api/downloads/smart/operations/req-m2-0001").json()["status"] == "in_progress"
@@ -203,7 +203,7 @@ def test_finish_persistence_failure_becomes_uncertain_and_verify_settles_once(mo
     op = _call("GET", "/api/downloads/smart/operations/req-m2-0001").json()
     assert op["status"] == "already_present"
     with db.session() as conn:
-        n = conn.execute("SELECT COUNT(*) AS n FROM download_log WHERE infohash=? AND status='already_present'", ("b" * 40,)).fetchone()["n"]
+        n = conn.execute("SELECT COUNT(*) AS n FROM download_log WHERE infohash=? AND status='already_present'", ("a" * 40,)).fetchone()["n"]
     assert n == 1
     assert fake.add_calls == 1
     # A late finish by the old owner cannot upgrade/downgrade the settled record.
@@ -285,7 +285,7 @@ def test_verify_reports_target_change_and_credential_rotation_separately(monkeyp
         op = dict(conn.execute("SELECT target_fp, auth_fp FROM smart_operations WHERE request_id='req-m4-0001'").fetchone())
     assert op["target_fp"] and op["auth_fp"]
 
-    fake.tasks = [{"hash": "b" * 40}]
+    fake.tasks = [{"hash": "a" * 40}]
     old_save = settings_store.get("qbit.savepath")
     settings_store.set_many({"qbit.savepath": "/other-path"})
     v = _call("POST", "/api/downloads/smart/operations/req-m4-0001/verify").json()

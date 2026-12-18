@@ -222,10 +222,10 @@ export function smartResultLine(result: SmartResult): string {
   const head = result.status === "sent" ? "已送入 qB" : result.status === "already_present" ? "qB 中已有该版本" : SMART_STATUS_TEXT[result.status];
   const parts = [
     head,
-    s.quality_label || "清晰度未知",
     bytes(s.size_bytes),
     `实测 ${s.seeders} 做种`,
     s.source_name ? `来源 ${s.source_name}` : "",
+    s.quality_label ? `${s.quality_label.startsWith("清晰度") ? s.quality_label : `清晰度 ${s.quality_label}`}（不影响发送）` : "",
   ].filter(Boolean);
   return parts.join(" · ");
 }

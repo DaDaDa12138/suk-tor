@@ -144,8 +144,6 @@ def _policy_error(item: dict[str, Any]) -> JSONResponse:
         code = "size_out_of_range"
     elif "source_or_code_mismatch" in reasons:
         code = "source_mismatch"
-    elif "quality_conflict" in reasons:
-        code = "quality_unverified"
     return _err(400, code, reason)
 
 
@@ -223,8 +221,6 @@ async def add_download(body: DownloadRequest) -> Any:
         row = decision["row"]
         decided = decision["evaluated"]
         if not decided.get("eligible"):
-            return _policy_error(decided)
-        if "quality_conflict" in (decided.get("reasons") or []):
             return _policy_error(decided)
         if not decided.get("sendable"):
             reason = decided.get("reason_text") or "当前未确认足够做种"

@@ -147,9 +147,9 @@ def test_operation_history_records_stages_selected_and_target_without_secrets(mo
     assert listing["total"] == 1
     item = listing["items"][0]
     assert item["status"] == "sent" and item["stage"] == "done"
-    assert item["selected"]["infohash"] == "b" * 40
+    assert item["selected"]["infohash"] == "a" * 40
     assert item["selected"]["source_id"] == sid
-    assert item["selected"]["seeders"] == 20
+    assert item["selected"]["seeders"] == 5
     assert item["check_at"] and item["resolved_at"]
     assert "qbit_url" in item["target"] and "savepath" in item["target"]
     assert "password" not in json.dumps(item) and "magnet:?" not in json.dumps(item)
@@ -173,7 +173,7 @@ def test_uncertain_then_verify_present_settles_ledger_once(monkeypatch) -> None:
     }).json()
     assert body["status"] == "uncertain" and fake.add_calls == 1
     op = _call("GET", "/api/downloads/smart/operations/req-j2-0001").json()
-    assert op["status"] == "uncertain" and op["selected"]["infohash"] == "b" * 40
+    assert op["status"] == "uncertain" and op["selected"]["infohash"] == "a" * 40
 
     # Still uncertain: a different request for the same work is blocked before qB write.
     token2 = _mint("work", "ABC001", preferred="preferred")
@@ -186,16 +186,16 @@ def test_uncertain_then_verify_present_settles_ledger_once(monkeypatch) -> None:
     # Verify only: exact selected hash appears in qB -> settle, no resend.
     fake.info_fail = False
     fake.info_after_error = None
-    fake.tasks = [{"hash": "b" * 40}]
+    fake.tasks = [{"hash": "a" * 40}]
     v = _call("POST", "/api/downloads/smart/operations/req-j2-0001/verify").json()
     assert v["status"] == "present" and v["read_only"] is True
     assert fake.add_calls == 1
     op = _call("GET", "/api/downloads/smart/operations/req-j2-0001").json()
     assert op["status"] == "already_present" and op["resolved_at"]
     with db.session() as conn:
-        log = conn.execute("SELECT status, qbit_hash FROM download_log WHERE infohash=? ORDER BY id DESC LIMIT 1", ("b" * 40,)).fetchone()
+        log = conn.execute("SELECT status, qbit_hash FROM download_log WHERE infohash=? ORDER BY id DESC LIMIT 1", ("a" * 40,)).fetchone()
         code = conn.execute("SELECT status FROM downloaded_codes WHERE code_key=?", ("ABC001",)).fetchone()
-    assert log and log["status"] == "already_present" and log["qbit_hash"] == "b" * 40
+    assert log and log["status"] == "already_present" and log["qbit_hash"] == "a" * 40
     assert code and code["status"] == "already_present"
 
     # A now-confirmed operation no longer blocks a new explicit request.

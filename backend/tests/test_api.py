@@ -863,9 +863,10 @@ def test_code_live_sorts_by_live_seeders(monkeypatch) -> None:
 
     monkeypatch.setattr(codes_api.selector, "live_stats", stats)
     body = call("GET", "/api/codes/ABC-001/live?refresh=1").json()
-    assert [item["infohash"] for item in body["items"]] == ["1" * 40, "2" * 40]
-    assert body["items"][0]["seeders"] == 20
-    assert body["items"][0]["size_bytes"] == 2 * 1024**3
+    # 新策略：先按体积降序（8GiB 在前），清晰度不参与。
+    assert [item["infohash"] for item in body["items"]] == ["2" * 40, "1" * 40]
+    assert body["items"][0]["seeders"] == 5
+    assert body["items"][0]["size_bytes"] == 8 * 1024**3
 
 
 def test_feed_marks_deferred_waiting() -> None:

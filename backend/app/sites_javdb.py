@@ -37,6 +37,13 @@ _JD_DETAIL_DELAY = 2.5
 _JD_MAX_DETAILS = 60
 _JD_MAX_ANCHORS = 200
 _JD_MAX_SUBMIT = 40
+
+
+def _submit_rank_key(it: dict[str, Any]) -> tuple[int, int]:
+    """40 条提交上限的排序键：1–10 GiB 内体积大的优先，清晰度不参与。"""
+    size = int(it.get("size_bytes") or 0)
+    in_range = 1 if (1 * 1024**3 <= size < 10 * 1024**3) else 0
+    return (in_range, size if in_range else -size)
 # Cross-source parsed-detail cache for one collection cycle (bounded, short TTL).
 # A detail page is shared; each source still commits its own relations/rank/time.
 _DETAIL_CACHE: dict[str, tuple[float, list[dict[str, Any]], str, dict[str, Any]]] = {}
@@ -1230,12 +1237,8 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             by_hash[infohash] = len(items)
             items.append(item)
         if len(items) > _JD_MAX_SUBMIT:
-            def _submit_rank(it: dict[str, Any]) -> tuple[int, int, int]:
-                size = int(it.get("size_bytes") or 0)
-                in_range = 1 if (1 * 1024**3 <= size < 10 * 1024**3) else 0
-                q_rank = evidence.loads(it.get("quality_evidence")) or {}
-                tier = int(q_rank.get("tier") or 0)
-                return (in_range, tier, size if in_range else -size)
+            def _submit_rank(it: dict[str, Any]) -> tuple[int, int]:
+                return _submit_rank_key(it)
             dropped = len(items) - _JD_MAX_SUBMIT
             items = sorted(items, key=_submit_rank, reverse=True)[:_JD_MAX_SUBMIT]
             counts["truncated"] += dropped

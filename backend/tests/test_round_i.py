@@ -130,12 +130,13 @@ def test_a1_work_card_selects_4k_with_live_seeders_and_adds_once(monkeypatch) ->
     token = _mint("work", "ABC001", preferred="preferred")
     body = _smart({"request_id": "req-a1-0001", "mode": "work", "code_key": "ABC001", "scope_token": token}).json()
     assert body["status"] == "sent", body
-    assert body["selected"]["infohash"] == "b" * 40
+    # 新策略：8GiB 优先于 6GiB，即使 6GiB 是 4K 且做种更多。
+    assert body["selected"]["infohash"] == "a" * 40
     assert body["selected"]["quality_label"] == "4K"
-    assert body["selected"]["seeders"] == 30
+    assert body["selected"]["seeders"] == 7
     assert body["selected"]["source_id"] == sid
     assert body["qbit_result"]["accepted"] is True
-    assert len(fake.added) == 1 and ("b" * 40) in fake.added[0]
+    assert len(fake.added) == 1 and ("a" * 40) in fake.added[0]
     assert fake.add_calls == 1
 
 
@@ -164,8 +165,9 @@ def test_a2_ranking_thresholds_unknown_conflict_and_size(monkeypatch) -> None:
     token = _mint("work", "BAD001")
     before = fake.add_calls
     body = _smart({"request_id": "req-a2-bad", "mode": "work", "code_key": "BAD001", "scope_token": token}).json()
-    assert body["status"] == "no_eligible"
-    assert fake.add_calls == before
+    # 新策略：清晰度未知/冲突不再阻止发送，体积最大且实测达标者胜出。
+    assert body["status"] == "sent" and body["selected"]["infohash"] == "3" * 40
+    assert fake.add_calls == before + 1
 
 
 def test_a2_unknown_or_below_threshold_no_submit(monkeypatch) -> None:
@@ -209,11 +211,12 @@ def test_a3_same_hash_multi_source_probed_once_and_conflict_source_skipped(monke
     smart.reset_probe_cache()
     with db.session() as conn:
         conn.execute("DELETE FROM downloaded_codes")
-    token = _mint("work", "MUL001", source_id=s2)
+    token = _mint("work", "MUL001", source_id=s2, include_downloaded="true")
     before = fake.add_calls
     body = _smart({"request_id": "req-a3-0002", "mode": "work", "code_key": "MUL001", "scope_token": token}).json()
-    assert body["status"] == "no_eligible"
-    assert fake.add_calls == before
+    # 新策略：清晰度冲突不阻止发送；来源过滤后只使用 s2 自己的证据。
+    assert body["status"] == "sent" and body["selected"]["source_id"] == s2, body
+    assert fake.add_calls == before + 1
 
 
 def test_a3_disabled_source_and_evidence_change_fail_closed(monkeypatch) -> None:
@@ -567,3 +570,133 @@ def test_a10_qbit_write_401_is_not_retried(monkeypatch) -> None:
 
     calls = asyncio.run(run())
     assert len(calls) == 1
+
+
+def test_a13_limited_comparison_larger_unknown_sends_smaller_active(monkeypatch) -> None:
+    sid = _source()
+    repo.upsert_items([
+        _item("d" * 40, "LM1-001", 9 * GIB, "LM1-001 4K 2160p"),
+        _item("e" * 40, "LM1-001", 6 * GIB, "LM1-001 1080p"),
+    ], source_id=sid)
+    fake = FakeQbit()
+    monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    monkeypatch.setattr(selector, "live_stats", _live({"e" * 40: 5}))
+    token = _mint("work", "LM1001")
+    body = _smart({"request_id": "req-a13-limited", "mode": "work", "code_key": "LM1001", "scope_token": token}).json()
+    assert body["status"] == "sent", body
+    assert body["selected"]["infohash"] == "e" * 40
+    summary = body["candidate_summary"]
+    assert summary["unverified_larger"] == 1
+    assert summary["limited_comparison"] is True
+    assert "有限比较" in summary["reason"]
+    assert fake.add_calls == 1
+
+
+def test_a14_probe_continues_next_batch_when_first_batch_all_inactive(monkeypatch) -> None:
+    sid = _source()
+    items = []
+    for i in range(24):
+        items.append(_item(f"{i:040x}", "BAT-001", 8 * GIB, f"BAT-001 4K {i}", seeders=100 - i))
+    last = f"{99:040x}"
+    items.append(_item(last, "BAT-001", 7 * GIB, "BAT-001 1080p", seeders=0))
+    repo.upsert_items(items, source_id=sid)
+    live = {f"{i:040x}": 0 for i in range(24)}
+    live[last] = 5
+    fake = FakeQbit()
+    monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    monkeypatch.setattr(selector, "live_stats", _live(live))
+    token = _mint("work", "BAT001")
+    body = _smart({"request_id": "req-a14-batch", "mode": "work", "code_key": "BAT001", "scope_token": token}).json()
+    assert body["status"] == "sent", body
+    assert body["selected"]["infohash"] == last
+    assert body["candidate_summary"]["probed"] == 25
+    assert fake.add_calls == 1
+
+
+def test_a15_quality_only_change_accepted_size_change_rejected(monkeypatch) -> None:
+    sid = _source()
+    h = "f" * 40
+    repo.upsert_items([_item(h, "QCH-001", 8 * GIB, "QCH-001 1080p")], source_id=sid)
+    fake = FakeQbit()
+    monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    monkeypatch.setattr(selector, "live_stats", _live({h: 9}))
+    real_probe = smart.probe_hashes
+
+    async def probe_quality_change(hashes, now, **kw):
+        out = await real_probe(hashes, now, **kw)
+        with db.session() as conn:
+            conn.execute("UPDATE source_items SET title=?, version_tags=? WHERE infohash=?",
+                         ("QCH-001 2160p 4K", "2160p", h))
+        return out
+
+    monkeypatch.setattr(smart, "probe_hashes", probe_quality_change)
+    token = _mint("work", "QCH001")
+    body = _smart({"request_id": "req-a15-quality", "mode": "work", "code_key": "QCH001", "scope_token": token}).json()
+    assert body["status"] == "sent", body
+    assert fake.add_calls == 1
+
+    # Substantive size change must fail closed and never add.
+    smart.reset_probe_cache()
+    h2 = "1" * 40
+    repo.upsert_items([_item(h2, "QCH-002", 8 * GIB, "QCH-002 1080p")], source_id=sid)
+    monkeypatch.setattr(selector, "live_stats", _live({h2: 9}))
+
+    async def probe_size_change(hashes, now, **kw):
+        out = await real_probe(hashes, now, **kw)
+        with db.session() as conn:
+            conn.execute("UPDATE source_items SET size_bytes=? WHERE infohash=?", (7 * GIB, h2))
+        return out
+
+    monkeypatch.setattr(smart, "probe_hashes", probe_size_change)
+    token = _mint("work", "QCH002")
+    body = _smart({"request_id": "req-a15-size", "mode": "work", "code_key": "QCH002", "scope_token": token}).json()
+    assert body["status"] == "evidence_changed", body
+    assert fake.add_calls == 1
+
+
+def test_a16_probe_total_budget_48_and_second_batch(monkeypatch) -> None:
+    sid = _source()
+    items = [
+        _item(f"{i:040x}", "CAP-001", 9 * GIB - i * (GIB // 100), f"CAP-001 4K {i}", seeders=0)
+        for i in range(60)
+    ]
+    repo.upsert_items(items, source_id=sid)
+    fake = FakeQbit()
+    monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    live = {f"{i:040x}": 0 for i in range(60)}
+    calls: list[list[str]] = []
+    monkeypatch.setattr(selector, "live_stats", _live(live, calls))
+    token = _mint("work", "CAP001")
+    body = _smart({"request_id": "req-a16-budget", "mode": "work", "code_key": "CAP001", "scope_token": token}).json()
+    summary = body["candidate_summary"]
+    assert body["status"] == "unknown", body
+    assert summary["probed"] == 48
+    assert summary["unprobed"] == 12
+    assert sorted(len(c) for c in calls) == [24, 24]
+    assert len({h for c in calls for h in c}) == 48
+    assert fake.add_calls == 0
+
+
+def test_a17_scope_over_500_rows_keeps_largest_candidate(monkeypatch) -> None:
+    sid = _source()
+    now = int(time.time())
+    items = [
+        _item(
+            f"{i:040x}", "BIG-001",
+            9 * GIB if i == 519 else 6 * GIB,
+            f"BIG-001 {'4K' if i == 519 else '1080p'} {i}",
+            published_at=now - i * 60,
+        )
+        for i in range(520)
+    ]
+    repo.upsert_items(items, source_id=sid)
+    fake = FakeQbit()
+    monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    live = {f"{i:040x}": 5 for i in range(520)}
+    monkeypatch.setattr(selector, "live_stats", _live(live))
+    token = _mint("work", "BIG001")
+    body = _smart({"request_id": "req-a17-scope", "mode": "work", "code_key": "BIG001", "scope_token": token}).json()
+    assert body["status"] == "sent", body
+    assert body["selected"]["infohash"] == f"{519:040x}"
+    assert body["selected"]["size_bytes"] == 9 * GIB
+    assert fake.add_calls == 1

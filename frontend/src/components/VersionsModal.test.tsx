@@ -121,7 +121,7 @@ describe("VersionsModal", () => {
       ]),
     );
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_B} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
-    await waitFor(() => expect(screen.getByText("库内优选")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("库内最大候选")).toBeTruthy());
     const rows = document.querySelectorAll(".versions .version");
     expect(rows[0].textContent).toContain(HASH_B.slice(0, 4));
     expect(rows[1].textContent).toContain(HASH_A.slice(0, 4));
@@ -278,7 +278,7 @@ describe("VersionsModal", () => {
     await waitFor(() => expect(screen.getByText(/展开版本决定 · 已核验 2 \/ 候选 3/)).toBeTruthy());
     const bar = screen.getByRole("region", { name: "已选版本操作" });
     await waitFor(() => expect(within(bar).getByRole("button", { name: "发送此版本至 qB" })).toBeTruthy());
-    expect(screen.getByText(/本次服务端选择：ABC-001 · 4K/)).toBeTruthy();
+    expect(screen.getByText(/本次服务端选择：ABC-001 · 8.0 GiB · 4K（不影响发送）/)).toBeTruthy();
     expect(screen.getAllByText(/有限比较：已核验 2 \/ 候选 3/).length).toBeGreaterThan(0);
     expect(onDownload).not.toHaveBeenCalled();
   });

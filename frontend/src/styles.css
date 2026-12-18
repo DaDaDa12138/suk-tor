@@ -1859,40 +1859,7 @@ button {
   }
 }
 
-@media (max-width: 380px) {
-  /* 超窄屏（iPhone SE 一类）：一列，封面尽量大 */
-  .grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 @media (max-width: 640px) {
-  /* 手机上横向紧凑卡：左封面 112px，右侧标题/核心数据/CTA 同一屏可见 */
-  .grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
-  .card {
-    flex-direction: row;
-    height: auto;
-  }
-  .cover {
-    flex: 0 0 112px;
-    width: 112px;
-    aspect-ratio: auto;
-    min-height: 170px;
-  }
-  .card-body {
-    flex: 1 1 auto;
-    min-width: 0;
-    padding: 10px 10px 8px;
-  }
-  .card-body h3 {
-    min-height: 0;
-  }
-  .card-actions {
-    padding-top: 6px;
-  }
   .src-bar {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -5015,4 +4982,43 @@ section.panel {
 @media (max-width: 380px) {
   .page.downloads .page-head-actions { width: auto; }
   .dl-tab { font-size: 11.5px; }
+}
+
+/* v2026-12-18b：统一响应式网格 + 封面完整显示（contain），显式密度设置优先 */
+.grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+@media (max-width: 1200px) { .grid:not([class*="density-"]) { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 1000px) { .grid:not([class*="density-"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .grid:not([class*="density-"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 340px) { .grid:not([class*="density-"]) { grid-template-columns: minmax(0, 1fr); } }
+.grid.density-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.grid.density-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.grid.density-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.cover-main, .cover-main.wide, .grid.density-1 .cover.wide .cover-main.wide {
+  object-fit: contain;
+  object-position: center;
+  transform: none;
+  background: transparent;
+}
+.card:hover .cover-main { transform: none; }
+.cover.masked .cover-main { transform: none; }
+.cover-blur { display: none; }
+.cover-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px 0;
+}
+.cover-meta .cover-badges, .cover-meta .cover-res, .cover-meta .cover-score, .cover-meta .cover-code, .cover-meta .cover-progress {
+  position: static;
+  z-index: auto;
+  max-width: 100%;
+  backdrop-filter: none;
+}
+.cover-meta .cover-progress { flex: 1 0 100%; height: 3px; margin: 0; }
+.cover-meta .cover-code { margin-left: auto; }
+@media (max-width: 640px) {
+  .grid { gap: 10px; }
+  .card-body { padding: 8px 8px 8px; }
+  .cover-meta { padding: 6px 8px 0; }
 }

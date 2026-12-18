@@ -97,7 +97,7 @@ DEFAULTS: dict[str, Any] = {
     "cover.delay_sec": 2.0,
     "cover.workers": 3,
     "cover.strict_ssrf": False,
-    "ui.blur": True,
+    "ui.blur": False,
     "ui.page_size": 48,
     "notify.enabled": False,
     "notify.on_new": True,

@@ -303,13 +303,7 @@ def evaluate(
         if _UNRELATED_RE.search(title):
             hard_ok = False
             reasons.append("unrelated_collection")
-        if q["conflict"]:
-            hard_ok = False
-            reasons.append("quality_conflict")
-        elif q["tier"] == 0:
-            reasons.append("quality_unknown")
-        if int(item.get("time_conflict") or 0):
-            reasons.append("time_conflict")
+        # 清晰度/发布时间仅作展示与辅助信息，不参与发送资格、排序或漏斗。
 
         stat = stats.get(infohash)
         if stat is not None:
@@ -340,13 +334,10 @@ def evaluate(
                 reasons.append("not_probed")
         item["checked_at"] = checked_at
         item["eligible"] = bool(hard_ok)
-        # Unresolved quality conflict is never a sending basis; unknown quality
-        # (no explicit resolution evidence) is not promoted to 4K but does not
-        # block sending on its own.
+        # v2026-12-18b：清晰度（含冲突/未知）只作展示，不参与发送资格或排序。
         item["sendable"] = bool(
             hard_ok
             and item["availability"] == "available"
-            and not q["conflict"]
         )
         item["reasons"] = reasons
         item["_quality"] = q
@@ -355,23 +346,11 @@ def evaluate(
 
 
 def sort_key(item: dict[str, Any]) -> tuple:
-    """Deterministic: hard-eligible+available, quality tier (known over unknown),
-    confidence, secondary evidence, health, completed, reasonable size, trusted time, hash."""
-    q = item.get("_quality") or {}
-    conf_rank = {"high": 3, "medium": 2, "low": 1}.get(str(item.get("quality_confidence") or ""), 0)
-    seeders = int(item.get("seeders") or 0)
-    completed = int(item.get("completed") or 0)
-    size = int(item.get("size_bytes") or 0)
+    """确定性排序：可发送优先，随后体积、实测做种、hash。清晰度/时间不参与。"""
     return (
         1 if item.get("sendable") else 0,
-        int(item.get("quality_tier") or 0),
-        seeders,
-        completed,
-        conf_rank,
-        int(q.get("secondary") or 0),
-        -abs(size - 4 * GIB),
-        _time_key(item),
-        # ascending hash as final stable tie-breaker
+        int(item.get("size_bytes") or 0),
+        int(item.get("seeders") or 0),
     )
 
 
@@ -398,23 +377,12 @@ def recommend(
     available.sort(key=lambda r: r["infohash"])
     available.sort(key=sort_key, reverse=True)
     recommended_hash = available[0]["infohash"] if available else None
-    best_available_tier = available[0]["quality_tier"] if available else -1
     for r in evaluated:
         r["recommended"] = r["infohash"] == recommended_hash
-        r["wait_candidate"] = bool(
-            r.get("eligible")
-            and not r.get("sendable")
-            and r["quality_tier"] > best_available_tier
-            and r["quality_tier"] > 0
-        )
+        r["wait_candidate"] = False
         if r["recommended"]:
             r["reasons"] = ["recommended"] + [x for x in r["reasons"] if x != "not_probed"]
-            r["reason_text"] = f"推荐：{r['quality_label']}，当前有做种"
-        elif r["wait_candidate"]:
-            r["reasons"] = ["higher_quality_unavailable"] + r["reasons"]
-            r["reason_text"] = (
-                f"{r['quality_label']} 更高清晰度，但当前未确认足够做种；可明确选择等待此种"
-            )
+            r["reason_text"] = f"推荐：{r.get('size_bytes', 0) / GIB:.2f} GiB，当前有做种（清晰度不影响发送）"
         else:
             r["reason_text"] = _reason_text(r)
     # Remove internal helper object before returning to callers.
@@ -438,17 +406,11 @@ def static_best(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
     eligible = [r for r in evaluated if r.get("eligible")]
     if not eligible:
         return None
-    conf_rank = {"high": 3, "medium": 2, "low": 1}
     eligible.sort(key=lambda r: r["infohash"])
     eligible.sort(
         key=lambda r: (
-            int(r.get("quality_tier") or 0),
+            int(r.get("size_bytes") or 0),
             int(r.get("seeders") or 0),
-            int(r.get("completed") or 0),
-            conf_rank.get(str(r.get("quality_confidence") or ""), 0),
-            int((r.get("_quality") or {}).get("secondary") or 0),
-            -abs(int(r.get("size_bytes") or 0) - 4 * GIB),
-            _time_key(r),
         ),
         reverse=True,
     )
@@ -875,13 +837,13 @@ def _reason_text(item: dict[str, Any]) -> str:
     if "unrelated_collection" in reasons:
         return "合集或无关内容，不参与推荐"
     if "quality_conflict" in reasons:
-        return "清晰度证据冲突，按未知处理，不参与发送"
+        return "清晰度信息冲突（不影响发送）"
     if "time_conflict" in reasons:
-        return "时间证据冲突，未确认发布时间"
+        return "发布时间信息冲突（不影响发送）"
     if "seeders_below_threshold" in reasons:
         return "当前做种低于阈值"
     if "not_probed" in reasons or "probe_expired" in reasons:
         return "尚未实测做种（不视为死种）"
     if "quality_unknown" in reasons:
-        return "清晰度未知（仅按自身标题/版本标签判断）"
+        return "清晰度未知（不影响发送）"
     return "未入选"

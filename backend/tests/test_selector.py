@@ -118,7 +118,8 @@ def test_higher_quality_unavailable_is_wait_candidate_not_auto_sent() -> None:
     assert out["recommended_hash"] == "d2" * 20
     assert by_hash["d1" * 20]["sendable"] is False
     assert by_hash["d1" * 20]["availability"] == "unprobed"
-    assert by_hash["d1" * 20]["wait_candidate"] is True
+    # 新策略：不再按清晰度等待；已实测可发送的 5GiB 版本胜出。
+    assert by_hash["d1" * 20]["wait_candidate"] is False
     assert by_hash["d2" * 20]["sendable"] is True
 
 
@@ -140,9 +141,10 @@ def test_9gib_unknown_quality_ranks_behind_reliable_1080p() -> None:
     ]
     out = selector.recommend(rows, _stats("f1" * 20, "f2" * 20), threshold=2)
     by_hash = {r["infohash"]: r for r in out["items"]}
-    assert out["recommended_hash"] == "f2" * 20
+    # 新策略：9GiB 且实测达标，即使清晰度未知也优先于 3GiB。
+    assert out["recommended_hash"] == "f1" * 20
     assert by_hash["f1" * 20]["quality_tier"] == 0
-    assert "quality_unknown" in by_hash["f1" * 20]["reasons"]
+    assert "quality_unknown" not in by_hash["f1" * 20]["reasons"]
 
 
 def test_sample_and_unrelated_titles_are_excluded() -> None:

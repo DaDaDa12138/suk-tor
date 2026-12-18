@@ -244,7 +244,7 @@ describe("FeedPage", () => {
       </ToastHost>,
     );
     await screen.findByText("SSIS-001 テスト");
-    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
     await waitFor(() => expect(feedScope).toHaveBeenCalledTimes(1));
     expect(feedScope.mock.calls[0][1]).toMatchObject({ mode: "work", code_key: "SSIS-001" });
     expect(feedScope.mock.calls[0][0]).toMatchObject({ preferred: "preferred", limit: 48 });
@@ -257,7 +257,7 @@ describe("FeedPage", () => {
     expect(onDownload).not.toHaveBeenCalled();
     const done = screen.getByRole("button", { name: "查看任务：SSIS-001" });
     expect(done).toBeEnabled();
-    expect(await screen.findAllByText(/已送入 qB · 4K · 6.0 GiB/)).toBeTruthy();
+    expect(await screen.findAllByText(/已送入 qB · 6.0 GiB/)).toBeTruthy();
     expect(screen.getByText(/已核验 3 \/ 候选 3/)).toBeInTheDocument();
     await user.click(done);
     expect(onGoDownloads).toHaveBeenCalledWith(selected.infohash);
@@ -287,7 +287,7 @@ describe("FeedPage", () => {
       </ToastHost>,
     );
     await screen.findByText("SSIS-001 テスト");
-    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
     await waitFor(() => expect(onDownload).not.toHaveBeenCalled());
     await waitFor(() => expect(screen.getAllByText(/实测做种均低于阈值/).length).toBeGreaterThan(0));
     expect(onSmartDone).not.toHaveBeenCalled();
@@ -311,7 +311,7 @@ describe("FeedPage", () => {
       </ToastHost>,
     );
     await screen.findByText("SSIS-001 テスト");
-    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
     await waitFor(() => expect(screen.getAllByText(/未提交：范围接口失败/).length).toBeGreaterThan(0));
     expect(smartDownload).not.toHaveBeenCalled();
     expect(screen.queryByText(/可重新发起/)).not.toBeInTheDocument();
@@ -335,7 +335,7 @@ describe("FeedPage", () => {
       </ToastHost>,
     );
     await screen.findByText("SSIS-001 テスト");
-    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
     await waitFor(() => expect(screen.getAllByText(/提交结果未确认/).length).toBeGreaterThan(0));
     expect(smartDownload).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/未提交：Failed to fetch/)).not.toBeInTheDocument();
