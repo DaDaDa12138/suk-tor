@@ -227,12 +227,29 @@ def test_operation_state_cas_is_monotonic() -> None:
     assert smart._op_stage("req-m3-0001", "owner-b", "probing", now) is False
     assert smart._op_mark_submitting("req-m3-0001", "owner-b", now) is False
     assert smart._op_finish("req-m3-0001", "owner-b", {"status": "sent"}, now) is False
-    # Correct owner can settle stale -> uncertain; a later finish cannot overwrite it.
+    # Correct owner can settle a stale pre-submit stage -> not_sent (it can
+    # never reach the add call after losing the CAS); a later finish cannot
+    # overwrite the settled record.
     assert smart._op_settle_stale("req-m3-0001", "owner-a", now) is True
     assert smart._op_finish("req-m3-0001", "owner-a", {"status": "sent"}, now) is False
     with db.session() as conn:
-        row = conn.execute("SELECT status FROM smart_operations WHERE request_id='req-m3-0001'").fetchone()
-    assert row["status"] == "uncertain"
+        row = conn.execute("SELECT status, stage FROM smart_operations WHERE request_id='req-m3-0001'").fetchone()
+    assert row["status"] == "not_sent" and row["stage"] == "not_sent"
+
+    # A stale row already in submitting may have reached qB: it must stay
+    # in_progress/uncertain and never be settled to not_sent by timeout.
+    with db.session() as conn:
+        conn.execute(
+            """INSERT INTO smart_operations(request_id,user,fingerprint,mode,code_key,infohash,status,
+                   result_json,created_at,updated_at,stage,owner_token,heartbeat_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("req-m3-0003", "anonymous", "fp3", "work", "ABC001", "", "in_progress", "{}",
+             old, old, "submitting", "owner-c", old),
+        )
+    assert smart._op_settle_stale("req-m3-0003", "owner-c", now) is False
+    with db.session() as conn:
+        row3 = conn.execute("SELECT status, stage FROM smart_operations WHERE request_id='req-m3-0003'").fetchone()
+    assert row3["status"] == "in_progress" and row3["stage"] == "submitting"
 
     # Terminal sent records are never downgraded by finish or verify.
     with db.session() as conn:

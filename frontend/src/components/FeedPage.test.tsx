@@ -10,6 +10,7 @@ const javdbFacets = vi.fn();
 const sourceHealth = vi.fn();
 const feedScope = vi.fn();
 const smartDownload = vi.fn();
+const smartOperations = vi.fn();
 
 vi.mock("../api", () => ({
   ApiError: class ApiError extends Error {},
@@ -20,13 +21,14 @@ vi.mock("../api", () => ({
     sourceHealth: (...args: unknown[]) => sourceHealth(...args),
     feedScope: (...args: unknown[]) => feedScope(...args),
     smartDownload: (...args: unknown[]) => smartDownload(...args),
+    smartOperations: (...args: unknown[]) => smartOperations(...args),
     retrySource: vi.fn(),
     refresh: vi.fn(),
   },
 }));
 
 import { FeedPage } from "./FeedPage";
-import { resetSmartStore } from "../smart";
+import { rememberSmartRef, resetSmartStore } from "../smart";
 
 const row = {
   infohash: "a".repeat(40),
@@ -59,6 +61,7 @@ describe("FeedPage", () => {
     resetSmartStore();
     feedScope.mockReset();
     smartDownload.mockReset();
+    smartOperations.mockReset().mockResolvedValue({ ok: true, items: [], total: 0, limit: 40, offset: 0 });
     feed.mockReset().mockResolvedValue({
       items: [row],
       total: 1,
@@ -289,6 +292,84 @@ describe("FeedPage", () => {
     await waitFor(() => expect(screen.getAllByText(/实测做种均低于阈值/).length).toBeGreaterThan(0));
     expect(onSmartDone).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "重试检查：SSIS-001" })).toBeEnabled();
+  });
+
+  it("取范围令牌失败可证明未提交，不调用发送接口", async () => {
+    const user = userEvent.setup();
+    feedScope.mockRejectedValue(new Error("范围接口失败"));
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await waitFor(() => expect(screen.getAllByText(/未提交：范围接口失败/).length).toBeGreaterThan(0));
+    expect(smartDownload).not.toHaveBeenCalled();
+    expect(screen.queryByText(/可重新发起/)).not.toBeInTheDocument();
+  });
+
+  it("POST 响应丢失按未确认处理，不宣称未提交", async () => {
+    const user = userEvent.setup();
+    feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1, mode: "work", target: "SSIS-001" });
+    smartDownload.mockRejectedValue(new Error("Failed to fetch"));
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: "智能下载：SSIS-001" }));
+    await waitFor(() => expect(screen.getAllByText(/提交结果未确认/).length).toBeGreaterThan(0));
+    expect(smartDownload).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/未提交：Failed to fetch/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/可重新发起/)).not.toBeInTheDocument();
+  });
+
+  it("服务端查不到记录时只显示未确认，不推断未提交", async () => {
+    rememberSmartRef({
+      request_id: "soldreq12345",
+      user: null,
+      key: "c:SSIS-001",
+      mode: "work",
+      code_key: "SSIS-001",
+      infohash: row.infohash,
+      created_at: Date.now() - 6000,
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(smartOperations).toHaveBeenCalled());
+    expect(await screen.findByText(/暂未找到操作记录/)).toBeInTheDocument();
+    expect(screen.queryByText(/未提交种子/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/可重新发起/)).not.toBeInTheDocument();
   });
 
   it("首屏加载失败时显示错误与重试，不误报空列表", async () => {

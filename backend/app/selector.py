@@ -12,7 +12,7 @@ import re
 import time
 from typing import Any, Iterable
 
-from . import db, peers, redact, repo
+from . import db, evidence, peers, redact, repo
 from .numbering import normalize_query
 
 logger = logging.getLogger(__name__)
@@ -201,74 +201,30 @@ def _own_tokens(row: dict[str, Any]) -> list[str]:
 
 
 def quality_of(row: dict[str, Any]) -> dict[str, Any]:
-    """Resolution evidence ONLY from this torrent's own version title/tags.
+    """Resolution evidence ONLY from this version's own label/tags.
 
-    Generic "HD" is not a resolution. It is recorded as a label but never promoted
-    to 720p, never conflicts with an explicit 720p/1080p/4K token, and never earns a
-    quality tier on its own.
+    New rows persist a structured quality_evidence JSON computed from
+    version_title_raw + version_tags. Legacy rows without it are parsed from
+    their own title only when the title is not the shared work title; a legacy
+    row whose title equals/extends work_title is conservatively unknown because
+    the old parser had merged the shared page title into it.
     """
-    title = str(row.get("title") or "")[:MAX_TITLE_LEN]
+    cached = row.get("_quality")
+    if isinstance(cached, dict) and "tier" in cached:
+        return cached
+    cached = evidence.loads(row.get("quality_evidence"))
+    if cached is not None:
+        return cached
     tags = str(row.get("version_tags") or "")
-    text = title + " " + tags
-    found: list[tuple[str, int, str, str]] = []
-    generic_hd = False
-    for m in _RES_RE.finditer(text):
-        tok = m.group(1).lower()
-        if tok in ("2160p", "4k"):
-            found.append((tok, 4, "4K", "high"))
-        elif tok == "uhd":
-            found.append((tok, 4, "4K", "medium"))
-        elif tok == "1080p":
-            found.append((tok, 3, "1080p", "high"))
-        elif tok == "fhd":
-            found.append((tok, 3, "1080p", "medium"))
-        elif tok == "720p":
-            found.append((tok, 2, "720p", "high"))
-        elif tok == "hd":
-            generic_hd = True
-        elif tok in ("480p", "360p", "sd"):
-            found.append((tok, 1, tok.upper(), "high"))
-    tiers = sorted({t for _tok, t, _label, _conf in found}, reverse=True)
-    secondary = 0
-    for pat, pts in (
-        (r"(?<![a-z])(?:hdr10\+|hdr10|hdr|dolby\s*vision|dv)(?![a-z])", 3),
-        (r"(?<![a-z])(?:hevc|h\.?265|x265|av1)(?![a-z0-9])", 2),
-        (r"(?<![a-z])(?:x264|h\.?264|avc)(?![a-z0-9])", 1),
-        (r"(?:中字|字幕|subtitle|sub)(?![a-z])", 1),
-    ):
-        if re.search(pat, text, re.I):
-            secondary += pts
-    if not tiers:
-        return {
-            "tier": 0,
-            "label": "高清标签（具体分辨率未知）" if generic_hd else "清晰度未知",
-            "confidence": "low" if generic_hd else "unknown",
-            "evidence": ["hd"] if generic_hd else [],
-            "secondary": secondary,
-            "conflict": False,
-        }
-    if len(tiers) > 1:
-        labels = sorted({label for _tok, _tier, label, _c in found})
-        return {
-            "tier": 0,
-            "label": "清晰度冲突（" + " / ".join(labels) + "）",
-            "confidence": "conflict",
-            "evidence": sorted({tok for tok, *_ in found} | ({"hd"} if generic_hd else set())),
-            "secondary": secondary,
-            "conflict": True,
-        }
-    tier = tiers[0]
-    labels = sorted({label for _tok, t, label, _c in found if t == tier})
-    conf_rank = {"high": 3, "medium": 2, "low": 1}
-    conf = max((c for _tok, t, _l, c in found if t == tier), key=lambda c: conf_rank.get(c, 0))
-    return {
-        "tier": tier,
-        "label": labels[0],
-        "confidence": conf,
-        "evidence": sorted({tok for tok, *_ in found} | ({"hd"} if generic_hd else set())),
-        "secondary": secondary,
-        "conflict": False,
-    }
+    raw_title = row.get("version_title_raw")
+    if raw_title is not None:
+        return evidence.compute_quality(str(raw_title or ""), tags)
+    title = str(row.get("title") or "")[:MAX_TITLE_LEN]
+    work = str(row.get("work_title") or "")
+    contaminated = bool(work) and (title == work or title.startswith(work))
+    if contaminated:
+        return evidence.compute_quality("", tags, legacy_title=title, legacy_contaminated=True)
+    return evidence.compute_quality("", tags, legacy_title=title)
 
 def _time_key(row: dict[str, Any]) -> int:
     """Trusted torrent publish time only. Work release date and first_seen proxy
@@ -306,7 +262,16 @@ def evaluate(
         infohash = str(item.get("infohash") or "").lower()
         item["infohash"] = infohash
         size = int(item.get("size_bytes") or 0)
+        if not item.get("evidence_rev"):
+            sid = item.get("source_id") if item.get("evidence_source") == "source" else None
+            item["evidence_rev"] = repo.evidence_rev(item, sid)
         q = quality_of(item)
+        if int(item.get("quality_conflict") or 0) and not q.get("conflict"):
+            q = dict(q)
+            q["conflict"] = True
+            q["tier"] = 0
+            q["confidence"] = "conflict"
+            q["label"] = "清晰度证据冲突（同 hash 多条记录不一致）"
         item["quality_label"] = q["label"]
         item["quality_tier"] = q["tier"]
         item["quality_evidence"] = q["evidence"]
@@ -342,6 +307,8 @@ def evaluate(
             reasons.append("quality_conflict")
         elif q["tier"] == 0:
             reasons.append("quality_unknown")
+        if int(item.get("time_conflict") or 0):
+            reasons.append("time_conflict")
 
         stat = stats.get(infohash)
         if stat is not None:
@@ -382,9 +349,6 @@ def evaluate(
         )
         item["reasons"] = reasons
         item["_quality"] = q
-        if not item.get("evidence_rev"):
-            sid = item.get("source_id") if item.get("evidence_source") == "source" else None
-            item["evidence_rev"] = repo.evidence_rev(item, sid)
         out.append(item)
     return out
 
@@ -400,10 +364,10 @@ def sort_key(item: dict[str, Any]) -> tuple:
     return (
         1 if item.get("sendable") else 0,
         int(item.get("quality_tier") or 0),
-        conf_rank,
-        int(q.get("secondary") or 0),
         seeders,
         completed,
+        conf_rank,
+        int(q.get("secondary") or 0),
         -abs(size - 4 * GIB),
         _time_key(item),
         # ascending hash as final stable tie-breaker
@@ -478,10 +442,10 @@ def static_best(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
     eligible.sort(
         key=lambda r: (
             int(r.get("quality_tier") or 0),
-            conf_rank.get(str(r.get("quality_confidence") or ""), 0),
-            int((r.get("_quality") or {}).get("secondary") or 0),
             int(r.get("seeders") or 0),
             int(r.get("completed") or 0),
+            conf_rank.get(str(r.get("quality_confidence") or ""), 0),
+            int((r.get("_quality") or {}).get("secondary") or 0),
             -abs(int(r.get("size_bytes") or 0) - 4 * GIB),
             _time_key(r),
         ),
@@ -580,8 +544,8 @@ def scope_versions(
         size = int(r.get("size_bytes") or 0)
         if min_size > 0 and (size <= 0 or size < int(min_size)):
             continue
-        # SQL max_size only checks <= max; size 0/unknown stays visible unless min_size filters it.
-        if max_size > 0 and size > int(max_size):
+        # Explicit upper bound excludes unknown size (NULL/0), matching SQL.
+        if max_size > 0 and (size <= 0 or size > int(max_size)):
             continue
         if min_seeders > 0 and int(r.get("seeders") or 0) < int(min_seeders):
             continue

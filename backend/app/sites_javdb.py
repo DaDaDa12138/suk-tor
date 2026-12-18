@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, db, net, repo
+from . import config, db, evidence, net, repo
 from .sites_util import hex_from_btih as _hex_from_btih, to_int as _int
 
 logger = logging.getLogger(__name__)
@@ -494,6 +494,11 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("anchors_duplicate", 0)
     stats.setdefault("anchors_truncated", 0)
     stats.setdefault("anchors_submitted", 0)
+    stats.setdefault("quality_unknown", 0)
+    stats.setdefault("quality_conflict", 0)
+    stats.setdefault("size_conflict", 0)
+    stats.setdefault("time_conflict", 0)
+    stats.setdefault("duplicate_conflict", 0)
     stats.setdefault("stopped_early", 0)
     stats.setdefault("details_attempted", 0)
     stats.setdefault("works_new", 0)
@@ -900,14 +905,23 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         except Exception:  # noqa: BLE001
             return None, "unknown", ""
 
-    def _parse_size(raw: str) -> int:
-        """Exact integer bytes via Decimal; no float rounding at 1/10 GiB boundaries."""
+    def _parse_size(raw: str, *, bare_mb: bool = False) -> int:
+        """Strict exact integer bytes via Decimal.
+
+        Text must be a complete "<number> <unit>" value; negatives, NaN/Inf,
+        comma-grouped or truncated/ambiguous strings are rejected (0 = unknown).
+        A bare number is accepted ONLY for JavDB's own data-size attribute, whose
+        established source semantics are MiB (existing fixtures: 4951 -> 4951 MiB).
+        GB/GiB (and MB/MiB, TB/TiB) keep this source's binary multiplier semantics.
+        """
         from decimal import Decimal, InvalidOperation
         text = (raw or "").strip()
-        if not text:
+        if not text or len(text) > 60:
             return 0
-        unit_re = re.compile(r"(\d+(?:\.\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB|B)\b", re.I)
-        m = unit_re.search(text)
+        if re.search(r"(?<![a-z])(?:nan|inf)(?![a-z])", text, re.I) or "-" in text or "," in text:
+            return 0
+        unit_re = re.compile(r"^(\d+(?:\.\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB|B)$", re.I)
+        m = unit_re.match(text)
         try:
             if m:
                 value = Decimal(m.group(1))
@@ -915,9 +929,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     "tib": 1024**4, "tb": 1024**4, "gib": 1024**3, "gb": 1024**3,
                     "mib": 1024**2, "mb": 1024**2, "kib": 1024, "kb": 1024, "b": 1,
                 }[m.group(2).lower()]
+                if value <= 0 or not value.is_finite():
+                    return 0
                 return int(value * mult)
-            value = Decimal(text)
-            if value > 0:
+            if bare_mb and re.fullmatch(r"\d+(?:\.\d+)?", text):
+                value = Decimal(text)
+                if value <= 0 or not value.is_finite():
+                    return 0
                 return int(value * 1024 * 1024)
         except (InvalidOperation, ValueError, ArithmeticError):
             return 0
@@ -1006,30 +1024,58 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         release_ts = _date_ts_or_none(cand["date_text"])
         counts = {"parsed": 0, "out_of_range": 0, "unknown_size": 0, "unknown_time": 0,
                   "invalid_hash": 0, "anchors_total": len(anchors), "duplicate": 0,
+                  "quality_unknown": 0, "quality_conflict": 0, "size_conflict": 0,
+                  "time_conflict": 0, "duplicate_conflict": 0,
                   "truncated": max(0, len(anchors) - _JD_MAX_ANCHORS)}
         items: list[dict[str, Any]] = []
-        seen_hashes: set[str] = set()
+        by_hash: dict[str, int] = {}
+
+        def _anchor_hash(node: Any) -> tuple[str | None, str]:
+            raw_href = html.unescape(node.attributes.get("href") or "")
+            mm = re.search(r"urn:btih:([0-9a-zA-Z]{32,40})", raw_href, re.I)
+            if not mm:
+                return None, raw_href
+            hh = _hex_from_btih(mm.group(1))
+            if not hh or not re.fullmatch(r"[0-9a-f]{40}", hh):
+                return None, raw_href
+            return hh, raw_href
+
+        def _node_hashes(node: Any) -> set[str]:
+            found: set[str] = set()
+            try:
+                anchors_in = node.css("a[href^=magnet]")
+            except Exception:  # noqa: BLE001
+                anchors_in = []
+            for a in anchors_in:
+                hh, _h = _anchor_hash(a)
+                if hh:
+                    found.add(hh)
+            return found
+
         # Enumerate a bounded metadata window (200 anchors), then keep at most 40
         # submissions prioritized so bad/out-of-range rows cannot hide a valid 41st.
         for anchor in anchors[:_JD_MAX_ANCHORS]:
-            href = html.unescape(anchor.attributes.get("href") or "")
-            # Bind size/tags/time to the tightest ancestor that actually contains
-            # this magnet row's evidence. Never scan a broad parent text blob.
-            row_node = anchor.parent
+            infohash, href = _anchor_hash(anchor)
+            if not infohash:
+                counts["invalid_hash"] += 1
+                continue
+            # Assert a UNIQUE-hash container: bind size/tags/time only to an ancestor
+            # whose magnet anchors all resolve to this same infohash. If a broad row
+            # mixes sibling hashes, fall back to the tightest unique ancestor and
+            # leave evidence unknown instead of borrowing another version's data.
+            row_node = anchor.parent if anchor.parent is not None else anchor
             cur = anchor.parent
+            best = None
             for _depth in range(6):
                 if cur is None:
                     break
-                cls = cur.attributes.get("class") or ""
+                classes = (cur.attributes.get("class") or "").split()
                 has_tag = cur.css_first("span.tag") is not None
                 has_size = bool(cur.attributes.get("data-size")) or cur.css_first(".size, span.size") is not None
-                classes = cls.split()
-                if has_tag or has_size or "item" in classes:
-                    row_node = cur
-                # Stop at an explicit row container (div.item) or a standalone
-                # magnet-name block whose parent is not a row wrapper, so sibling
-                # tag/time evidence inside the row is included without ever
-                # climbing into the whole detail/list body.
+                evidence_here = has_tag or has_size or "item" in classes
+                unique_here = not (_node_hashes(cur) - {infohash})
+                if evidence_here and unique_here:
+                    best = cur
                 if "item" in classes:
                     break
                 if "magnet-name" in classes:
@@ -1037,13 +1083,23 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     if "item" not in parent_cls:
                         break
                 cur = cur.parent
+            if best is not None:
+                row_node = best
+            else:
+                node = anchor.parent
+                while node is not None and (_node_hashes(node) - {infohash}):
+                    node = node.parent
+                row_node = node if node is not None else anchor
             size_raw = ""
+            size_from_attr = False
             if row_node is not None:
                 size_raw = row_node.attributes.get("data-size") or ""
+                size_from_attr = bool(size_raw)
                 if not size_raw:
                     size_attr = row_node.css_first("[data-size]")
                     if size_attr is not None:
                         size_raw = size_attr.attributes.get("data-size") or ""
+                        size_from_attr = bool(size_raw)
                 if not size_raw:
                     size_node = row_node.css_first(".size, span.size")
                     if size_node is not None:
@@ -1052,28 +1108,72 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 # Some layouts put the size in the magnet-name meta line of this row.
                 meta = row_node.css_first(".meta, span.meta") if row_node is not None else None
                 size_raw = meta.text(strip=True) if meta is not None else ""
-            size_bytes = _parse_size(size_raw)
-            match = re.search(r"urn:btih:([0-9a-zA-Z]{32,40})", href, re.I)
-            if not match:
-                counts["invalid_hash"] += 1
-                continue
-            infohash = _hex_from_btih(match.group(1))
-            if not infohash or not re.fullmatch(r"[0-9a-f]{40}", infohash):
-                counts["invalid_hash"] += 1
-                continue
-            if infohash in seen_hashes:
-                counts["duplicate"] += 1
-                continue
-            seen_hashes.add(infohash)
+            size_bytes = _parse_size(size_raw, bare_mb=size_from_attr)
             version_tags = [
                 t.text(strip=True) for t in row_node.css("span.tag") if t.text(strip=True)
             ] if row_node is not None else []
             anchor_label = html.unescape(anchor.text(strip=True)) if anchor is not None else ""
-            version_title = full_title
-            if anchor_label and anchor_label.lower() not in full_title.lower():
-                version_title = f"{full_title} [{anchor_label[:80]}]"
             time_raw = _row_time(row_node) if row_node is not None else ""
             t_post, t_prec, t_source = _parse_abs_time(time_raw)
+
+            if infohash in by_hash:
+                counts["duplicate"] += 1
+                ex = items[by_hash[infohash]]
+                merged_conflict = False
+                if size_bytes > 0:
+                    if int(ex.get("size_bytes") or 0) <= 0:
+                        ex["size_bytes"] = size_bytes
+                        ex["size_raw"] = size_raw[:120]
+                    elif int(ex["size_bytes"]) != size_bytes:
+                        ex["size_conflict"] = 1
+                        counts["size_conflict"] += 1
+                        merged_conflict = True
+                old_tags = list(ex.get("version_tags") or [])
+                if version_tags:
+                    if old_tags and set(old_tags) != set(version_tags):
+                        ex["quality_conflict"] = 1
+                        counts["quality_conflict"] += 1
+                        merged_conflict = True
+                        ex["version_tags"] = list(dict.fromkeys(old_tags + version_tags))
+                    elif not old_tags:
+                        ex["version_tags"] = version_tags
+                old_raw = str(ex.get("version_title_raw") or "")
+                if anchor_label:
+                    if old_raw and old_raw.strip().lower() != anchor_label.strip().lower():
+                        ex["quality_conflict"] = 1
+                        counts["quality_conflict"] += 1
+                        merged_conflict = True
+                    elif not old_raw:
+                        ex["version_title_raw"] = anchor_label[:300]
+                if t_post is not None:
+                    old_t = int(ex.get("torrent_posted_at") or 0)
+                    if old_t > 0 and old_t != t_post:
+                        ex["time_conflict"] = 1
+                        counts["time_conflict"] += 1
+                        merged_conflict = True
+                    elif old_t <= 0 or ex.get("time_kind") != "source_published":
+                        ex["torrent_posted_at"] = t_post
+                        ex["source_published_at"] = t_post
+                        ex["time_kind"] = "source_published"
+                        ex["time_precision"] = t_prec
+                        ex["time_source"] = t_source
+                        ex["time_raw"] = time_raw[:120]
+                if merged_conflict:
+                    counts["duplicate_conflict"] += 1
+                q_merged = evidence.compute_quality(
+                    str(ex.get("version_title_raw") or ""),
+                    " ".join(ex.get("version_tags") or []),
+                )
+                if int(ex.get("quality_conflict") or 0) and not q_merged["conflict"]:
+                    q_merged = dict(q_merged)
+                    q_merged["conflict"] = True
+                    q_merged["tier"] = 0
+                    q_merged["confidence"] = "conflict"
+                    q_merged["label"] = "清晰度证据冲突（同 hash 多条记录不一致）"
+                ex["quality_evidence"] = evidence.dumps(q_merged)
+                ex["quality_conflict"] = 1 if (q_merged["conflict"] or int(ex.get("quality_conflict") or 0)) else 0
+                continue
+
             if t_post is None:
                 counts["unknown_time"] += 1
             if size_bytes <= 0:
@@ -1081,7 +1181,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             elif not (1 * 1024**3 <= size_bytes < 10 * 1024**3):
                 counts["out_of_range"] += 1
             counts["parsed"] += 1
-            items.append({
+            version_title = full_title
+            if anchor_label and anchor_label.lower() not in full_title.lower():
+                version_title = f"{full_title} [{anchor_label[:80]}]"
+            q = evidence.compute_quality(anchor_label[:300], " ".join(version_tags))
+            if int(q.get("tier") or 0) <= 0 and not q.get("conflict"):
+                counts["quality_unknown"] += 1
+            item = {
                 "infohash": infohash,
                 "title": version_title,
                 "view_url": cand["view_url"],
@@ -1091,6 +1197,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 "category_name": JD_SCOPE_LABEL.get(scope, "JavDB"),
                 "tags": list(dict.fromkeys(version_tags + genres)),
                 "version_tags": version_tags,
+                "version_title_raw": anchor_label[:300],
+                "quality_evidence": evidence.dumps(q),
+                "quality_conflict": 1 if q["conflict"] else 0,
+                "size_conflict": 0,
+                "time_conflict": 0,
+                "size_raw": size_raw[:120],
+                "time_raw": time_raw[:120],
                 "code": code,
                 "code_key": cand.get("code_key"),
                 "maker": maker or None,
@@ -1113,14 +1226,16 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 "site_rank_at": cand.get("site_rank_at"),
                 "detail_key": cand["detail_key"],
                 "work_title": full_title,
-            })
+            }
+            by_hash[infohash] = len(items)
+            items.append(item)
         if len(items) > _JD_MAX_SUBMIT:
             def _submit_rank(it: dict[str, Any]) -> tuple[int, int, int]:
                 size = int(it.get("size_bytes") or 0)
                 in_range = 1 if (1 * 1024**3 <= size < 10 * 1024**3) else 0
-                tags = " ".join(it.get("version_tags") or [])
-                explicit = 1 if re.search(r"(2160p|4k|1080p|720p)", tags, re.I) else 0
-                return (in_range, explicit, size if in_range else -size)
+                q_rank = evidence.loads(it.get("quality_evidence")) or {}
+                tier = int(q_rank.get("tier") or 0)
+                return (in_range, tier, size if in_range else -size)
             dropped = len(items) - _JD_MAX_SUBMIT
             items = sorted(items, key=_submit_rank, reverse=True)[:_JD_MAX_SUBMIT]
             counts["truncated"] += dropped
@@ -1181,6 +1296,11 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         stats["anchors_duplicate"] += counts.get("duplicate", 0)
         stats["anchors_truncated"] += counts.get("truncated", 0)
         stats["anchors_submitted"] += counts.get("submitted", 0)
+        stats["quality_unknown"] += counts.get("quality_unknown", 0)
+        stats["quality_conflict"] += counts.get("quality_conflict", 0)
+        stats["size_conflict"] += counts.get("size_conflict", 0)
+        stats["time_conflict"] += counts.get("time_conflict", 0)
+        stats["duplicate_conflict"] += counts.get("duplicate_conflict", 0)
         if result in ("rate_limited", "timeout", "auth_fail", "network_error", "parse_error"):
             fail_count += 1
             backoff = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6)))

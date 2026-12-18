@@ -96,6 +96,7 @@ export function SendHistory({
   const toast = useToast();
   const [items, setItems] = useState<SmartOperation[]>([]);
   const [total, setTotal] = useState<number | null>(null);
+  const [globalTotal, setGlobalTotal] = useState<number | null>(null);
   const [offset, setOffset] = useState(0);
   const [status, setStatus] = useState("");
   const [query, setQuery] = useState("");
@@ -180,9 +181,13 @@ export function SendHistory({
       });
       if (!alive.current || mine !== seq.current) return;
       const rows = result.items ?? [];
+      const filteredTotal = result.total ?? rows.length;
+      const allTotal = result.global_total ?? filteredTotal;
       setItems(rows);
-      setTotal(result.total ?? rows.length);
-      onTotal?.(result.total ?? rows.length);
+      setTotal(filteredTotal);
+      setGlobalTotal(allTotal);
+      // 顶层计数始终是全部记录数，筛选后的 total 只用于当前列表与分页。
+      onTotal?.(allTotal);
       setError("");
       setGoodAt(Date.now());
     } catch (err) {
@@ -233,6 +238,7 @@ export function SendHistory({
 
   const pages = Math.max(1, Math.ceil((total ?? items.length) / PAGE_SIZE));
   const page = Math.floor(offset / PAGE_SIZE) + 1;
+  const filtered = Boolean(status || search);
   const shown = located ? [located, ...items.filter((item) => item.request_id !== located.request_id)] : items;
 
   return (
@@ -267,7 +273,11 @@ export function SendHistory({
 
       <p className="muted small send-history-meta">
         {goodAt ? `记录更新于 ${dateTime(Math.floor(goodAt / 1000))}` : "正在读取发送记录"}
-        {" · "}共 {total ?? "…"} 条 · 第 {page} / {pages} 页 · 只读，不会自动重发
+        {" · "}
+        {filtered
+          ? `当前筛选 ${total ?? "…"} 条 / 全部 ${globalTotal ?? "…"} 条`
+          : `共 ${globalTotal ?? total ?? "…"} 条`}
+        {" · "}第 {page} / {pages} 页 · 只读，不会自动重发
       </p>
 
       {error ? (
@@ -404,15 +414,25 @@ export function SendHistory({
                   </dl>
                   {summary ? (
                     <div className="send-summary">
+                      {summary.unique_hashes !== undefined ? <span>唯一 hash {summary.unique_hashes}</span> : null}
                       <span>候选 {summary.included} 个</span>
+                      <span>未入选 {summary.excluded}</span>
+                      <span>进入实测 {summary.probed}</span>
                       <span>已实测 {summary.verified ?? summary.probed}</span>
                       <span>可发送 {summary.available}</span>
+                      {summary.below !== undefined ? <span>实测不足 {summary.below}</span> : null}
                       <span>结果未知 {summary.unknown}</span>
                       <span>未入实测池 {summary.unprobed ?? Math.max(0, summary.included - summary.probed)}</span>
                       {summary.scope_total !== undefined ? (
                         <span>当前范围 {summary.scope_total} 个{summary.scope_truncated ? "（已截断）" : ""}</span>
                       ) : null}
                       <span>{summary.truncated ? "候选池已截断" : "候选池未截断"}</span>
+                      {summary.primary_reasons && Object.keys(summary.primary_reasons).length ? (
+                        <span className="muted">
+                          主要未入选原因：
+                          {Object.entries(summary.primary_reasons).map(([code, n]) => `${code} ×${n}`).join("；")}
+                        </span>
+                      ) : null}
                       {summary.reason ? <span className="muted">{summary.reason}</span> : null}
                     </div>
                   ) : <p className="muted small">这条记录没有候选统计。</p>}

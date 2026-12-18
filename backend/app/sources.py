@@ -139,6 +139,8 @@ _STAT_KEYS = {
     "pending_reconciled", "pending_age_1d", "pending_age_3d", "pending_age_7d",
     "plan_fresh", "plan_pending", "plan_due", "detail_committed",
     "detail_outqueued", "detail_missing",
+    "quality_unknown", "quality_conflict", "size_conflict", "time_conflict",
+    "duplicate_conflict",
 }
 
 

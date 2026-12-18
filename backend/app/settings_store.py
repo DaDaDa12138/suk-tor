@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import threading
@@ -165,3 +167,111 @@ def qbit_credentials() -> tuple[str, str, str]:
         str(data.get("qbit.username") or "admin"),
         decrypt(str(data.get("qbit.password_enc") or "")),
     )
+
+
+# ---------------------------------------------------------------------------
+# qBittorrent 目标配置快照 / 配置版本（v2026-12-17m）
+#
+# 发送链路不能在开始时用调用方自报的 client 属性算指纹，再用同一份自报数据
+# 做「没变」检查——那样设置页改了目标也拦不住。这里从持久化设置生成一份权威
+# 快照，并用 secret.key 做 HMAC，得到不可逆、不含明文的 target_fp / auth_fp /
+# config_fp，供发送临界区在开始、最后 await、提交许可和 add 边界反复比对。
+# ---------------------------------------------------------------------------
+
+def normalize_qbit_url(url: str) -> str:
+    from .security import normalize_base_url
+    raw = str(url or "").strip()
+    if not raw:
+        raw = "http://127.0.0.1:8080"
+    try:
+        return normalize_base_url(raw)
+    except ValueError:
+        return raw.rstrip("/")
+
+
+def _config_hmac_key() -> bytes:
+    # 只读取、不在快照里创建 secret.key：创建文件会改变 auth._sign_key()
+    # 的缓存指纹，可能让同一请求内刚签发的 scope token 验签失败。
+    try:
+        raw = config.SECRET_PATH.read_bytes().strip()
+    except FileNotFoundError:
+        raw = b"suk"
+    return hashlib.sha256(raw + b"suk.qbit.config.v1").digest()
+
+
+def _config_digest(kind: str, payload: str) -> str:
+    msg = ("suk-qbit-config-v1:" + kind + ":" + payload).encode("utf-8")
+    return hmac.new(_config_hmac_key(), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def qbit_config_snapshot() -> dict[str, Any]:
+    """Authoritative qBittorrent destination + credential revision.
+
+    返回值含明文口令，只允许后端内部使用；对外只暴露 *_fp 摘要。
+    """
+    data = get_all()
+    raw_url = str(data.get("qbit.url") or "http://127.0.0.1:8080")
+    url = normalize_qbit_url(raw_url)
+    username = str(data.get("qbit.username") or "admin")
+    password = decrypt(str(data.get("qbit.password_enc") or ""))
+    api_key = decrypt(str(data.get("qbit.api_key_enc") or ""))
+    auth_mode = "api_key" if api_key else "password"
+    savepath = str(data.get("qbit.savepath") or "")
+    category = str(data.get("qbit.category") or "")
+    target_payload = json.dumps(
+        {"v": 1, "url": url, "savepath": savepath, "category": category},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    auth_payload = json.dumps(
+        {"v": 1, "username": username, "password": password,
+         "api_key": api_key, "auth_mode": auth_mode},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    target_fp = _config_digest("target", target_payload)
+    auth_fp = _config_digest("auth", auth_payload)
+    config_fp = _config_digest("config", target_fp + "." + auth_fp)
+    return {
+        "url": url,
+        "raw_url": raw_url,
+        "username": username,
+        "password": password,
+        "api_key": api_key,
+        "auth_mode": auth_mode,
+        "savepath": savepath,
+        "category": category,
+        "target": {"qbit_url": url, "savepath": savepath, "category": category},
+        "target_fp": target_fp,
+        "auth_fp": auth_fp,
+        "config_fp": config_fp,
+    }
+
+
+def qbit_client_matches(client: Any, snapshot: dict[str, Any] | None = None) -> bool:
+    """True when the client about to be used still matches current settings.
+
+    只比较归一化后的 URL、生效认证方式与对应凭据；测试替身没有完整属性时
+    放行，由快照指纹门（每次重新取设置）负责兜底。
+    """
+    snap = snapshot or qbit_config_snapshot()
+    attrs = ("base_url", "password", "api_key")
+    if not any(hasattr(client, attr) for attr in attrs):
+        return True
+    try:
+        client_url = normalize_qbit_url(str(getattr(client, "base_url", "") or ""))
+    except Exception:  # noqa: BLE001
+        return False
+    if client_url != snap["url"]:
+        return False
+    username = str(getattr(client, "username", "") or "")
+    if username and username != snap["username"]:
+        return False
+    api_key = str(getattr(client, "api_key", "") or "")
+    password = str(getattr(client, "password", "") or "")
+    mode = "api_key" if api_key else "password"
+    if mode != snap["auth_mode"]:
+        return False
+    if api_key != snap["api_key"]:
+        return False
+    if mode == "password" and password != snap["password"]:
+        return False
+    return True

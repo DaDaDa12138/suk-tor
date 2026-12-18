@@ -78,6 +78,7 @@ def list_torrents(
     min_size: int = 0,
     max_size: int = 0,
     code: str = "",
+    infohash: str = "",
     source_id: int = 0,
     filter_id: str = "",
     days: int = 0,
@@ -164,6 +165,11 @@ def list_torrents(
     # Work release date is a work-level fact (site_codes), never the torrent upload time.
     join += " LEFT JOIN (SELECT code_key, MAX(release_at) AS release_at FROM site_codes WHERE release_at > 0 GROUP BY code_key) wrel ON wrel.code_key = t.code_key"
     params: list[Any] = []
+    if infohash:
+        # Explicit single-hash membership probe for the smart final gate
+        # (works even when the ordered scope window is truncated at 500 rows).
+        where.append("t.infohash = ?")
+        params.append(str(infohash).strip().lower())
     if query:
         from .numbering import normalize_query
 
@@ -225,7 +231,8 @@ def list_torrents(
         where.append(f"{eff_size} >= ? AND {eff_size} > 0")
         params.append(min_size)
     if max_size > 0:
-        where.append(f"{eff_size} <= ?")
+        # Unknown size (NULL/0) is NOT within an explicit upper bound.
+        where.append(f"{eff_size} IS NOT NULL AND {eff_size} > 0 AND {eff_size} <= ?")
         params.append(max_size)
     if tag:
         # tags 存成 |高清|字幕|，用两侧竖线保证是整词匹配（否则「巨」会命中「巨乳」）
@@ -240,7 +247,9 @@ def list_torrents(
         where.append("COALESCE(cr.score, -1) >= ?")
         params.append(float(min_rating))
     if max_rating > 0:
-        where.append("COALESCE(cr.score, -1) <= ?")
+        # Unrated rows are excluded by an explicit rating upper bound, matching
+        # selector.scope_versions (Python excludes None). COALESCE(-1) wrongly kept them.
+        where.append("cr.score IS NOT NULL AND cr.score <= ?")
         params.append(float(max_rating))
     if unrated:
         where.append("cr.score IS NULL")

@@ -47,6 +47,7 @@ export type SourceHealthItem = {
   retry_after: number | null;
   last_stats?: Record<string, number> | null;
   coverage?: SourceCoverage;
+  latest_round?: SourceRound | null;
   rounds?: SourceRound[];
 };
 
@@ -72,6 +73,17 @@ export type SourcePlan = {
   pending_redundant_oldest_at?: number | null;
 };
 
+export type SourceEvidenceCounters = {
+  quality_unknown: number | null;
+  quality_conflict: number | null;
+  size_conflict: number | null;
+  time_conflict: number | null;
+  duplicate_conflict: number | null;
+  truncated: number | null;
+  unknown_size: number | null;
+  unknown_time: number | null;
+};
+
 export type SourceCoverage = {
   applicable?: boolean;
   plan?: SourcePlan | null;
@@ -89,6 +101,7 @@ export type SourceCoverage = {
   unknown_time: number | null;
   versions_new: number | null;
   versions_updated: number | null;
+  evidence?: SourceEvidenceCounters;
   known?: { scanned: boolean; attempted: boolean; persisted: boolean };
 };
 
@@ -146,6 +159,7 @@ export type SourceCoverageSummary = {
     } | null;
   };
   pending_known?: boolean;
+  evidence?: Partial<Record<keyof SourceEvidenceCounters, { sum: number; participants: number }>>;
 };
 
 export type SourceHealthSnapshot = {
@@ -161,6 +175,7 @@ export type SourceHealthSnapshot = {
     plan_known?: boolean;
     plan_complete?: boolean;
     counts: Record<string, number>;
+    evidence?: Partial<Record<keyof SourceEvidenceCounters, { sum: number; participants: number }>>;
   };
   coverage?: SourceCoverageSummary;
   worker: {
@@ -204,6 +219,8 @@ export type SourceOption = {
   version_tags?: string;
   size_bytes: number;
   size_conflict?: number | boolean;
+  time_conflict?: number | boolean;
+  quality_conflict?: number | boolean;
   first_seen?: number | null;
   time_kind?: string | null;
   time_precision?: string | null;
@@ -244,6 +261,8 @@ export type Torrent = {
   evidence_rev?: string;
   evidence_source?: string;
   size_conflict?: boolean;
+  time_conflict?: number | boolean;
+  quality_conflict?: number | boolean;
   version_tags?: string;
   work_title?: string;
   /** 后端分组键：有番号用 c:<code_key>，否则 h:<infohash> */
@@ -1047,9 +1066,11 @@ export type SmartSelected = {
 };
 
 export type SmartCandidateSummary = {
+  unique_hashes?: number;
   included: number;
   excluded: number;
   probed: number;
+  below?: number;
   /** 本次拿到新鲜实测结果的候选数（与候选池大小不同） */
   verified?: number;
   unprobed?: number;
@@ -1059,6 +1080,8 @@ export type SmartCandidateSummary = {
   unknown: number;
   truncated: boolean;
   reason?: string;
+  reason_codes?: Record<string, number>;
+  primary_reasons?: Record<string, number>;
 };
 
 export type SmartResult = {
@@ -1114,6 +1137,8 @@ export type SmartOperationsResponse = {
   ok: boolean;
   items: SmartOperation[];
   total: number;
+  /** 用户全部记录数（不受当前筛选影响） */
+  global_total?: number;
   limit: number;
   offset: number;
 };

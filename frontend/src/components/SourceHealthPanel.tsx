@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
-import type { SourceHealthItem, SourceHealthSnapshot } from "../types";
+import type { SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
@@ -48,6 +48,27 @@ function statText(stats: Record<string, number> | null | undefined, key: string)
 /** 未知（缺计数）与真实的 0 分开显示；不把缺失写成 0。 */
 function numText(value: number | null | undefined, suffix = ""): string {
   return typeof value === "number" ? `${value}${suffix}` : "未知";
+}
+
+const EVIDENCE_FIELDS: Array<{ key: keyof SourceEvidenceCounters; label: string }> = [
+  { key: "quality_unknown", label: "清晰度未知" },
+  { key: "quality_conflict", label: "清晰度冲突" },
+  { key: "size_conflict", label: "体积证据冲突" },
+  { key: "time_conflict", label: "时间证据冲突" },
+  { key: "duplicate_conflict", label: "同 hash 重复冲突" },
+  { key: "truncated", label: "磁力行截断/未检查" },
+  { key: "unknown_size", label: "大小未知" },
+  { key: "unknown_time", label: "时间未知" },
+];
+
+/** 证据质量汇总：缺失字段显示「尚无记录」，不写成 0。 */
+function evidenceSumText(
+  summary: Partial<Record<keyof SourceEvidenceCounters, { sum: number; participants: number }>> | undefined,
+  key: keyof SourceEvidenceCounters,
+): string {
+  const row = summary?.[key];
+  if (!row || typeof row.sum !== "number") return "尚无记录";
+  return `${row.sum}（${row.participants} 个源记录）`;
 }
 
 export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
@@ -293,6 +314,17 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
               <span>尚无记录（没有 JavDB 计划统计；不代表积压为 0）</span>
             )}
           </div>
+          <div className="src-health-coverage-item" aria-label="版本证据质量汇总">
+            <span className="chip">版本证据质量（最近一轮）</span>
+            {EVIDENCE_FIELDS.map((f) => (
+              <span key={f.key}>
+                {f.label} <b>{evidenceSumText(data?.summary.evidence, f.key)}</b>
+              </span>
+            ))}
+            <span className="muted">
+              只统计各源最近一轮抓取里的证据计数；缺失的字段显示「尚无记录」，不代表 0。旧记录缺少版本级证据时，清晰度按未知处理，不沿用作品标题。
+            </span>
+          </div>
         </div>
 
         {worker?.error ? (
@@ -490,6 +522,17 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                     </div>
                   ) : null}
 
+                  {item.latest_round ? (
+                    <p className="muted small src-health-round-note">
+                      最近自然轮次：{dateTime(item.latest_round.at)} ·{" "}
+                      {item.latest_round.ok ? "成功" : "失败/部分失败"} · 扫描{" "}
+                      {item.latest_round.stats.works_scanned ?? item.latest_round.stats.works_unique ?? "—"} · 尝试{" "}
+                      {item.latest_round.stats.details_attempted ?? item.latest_round.stats.detail_requests ?? "—"} ·
+                      成功 {item.latest_round.stats.details_success ?? "—"} · 待复检{" "}
+                      {item.latest_round.stats.pending_total ?? "—"}
+                    </p>
+                  ) : null}
+
                   {item.last_stats ? (
                     <details className="src-health-stats-detail">
                       <summary>最近一轮版本与详情统计（上次运行）</summary>
@@ -526,6 +569,11 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                         <span>超出 1–10 GiB <b>{statText(item.last_stats, "out_of_range")}</b></span>
                         <span>大小未知 <b>{statText(item.last_stats, "unknown_size")}</b></span>
                         <span>时间未知 <b>{statText(item.last_stats, "unknown_time")}</b></span>
+                        <span>清晰度未知 <b>{statText(item.last_stats, "quality_unknown")}</b></span>
+                        <span>清晰度冲突 <b>{statText(item.last_stats, "quality_conflict")}</b></span>
+                        <span>体积证据冲突 <b>{statText(item.last_stats, "size_conflict")}</b></span>
+                        <span>时间证据冲突 <b>{statText(item.last_stats, "time_conflict")}</b></span>
+                        <span>重复证据冲突 <b>{statText(item.last_stats, "duplicate_conflict")}</b></span>
                         <span>冷却跳过 <b>{statText(item.last_stats, "skipped_cooldown")}</b></span>
                         <span>预算跳过 <b>{statText(item.last_stats, "skipped_budget")}</b></span>
                         <span>已知番号复检 <b>{statText(item.last_stats, "known_rechecks")}</b></span>

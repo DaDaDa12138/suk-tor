@@ -137,6 +137,18 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "attempted": attempted is not None,
             "persisted": persisted is not None,
         },
+        # Version-level evidence quality counters (v2026-12-17m). Missing in old
+        # rounds stays None ("尚无记录"), never a fake zero.
+        "evidence": {
+            "quality_unknown": _stat(stats, "quality_unknown"),
+            "quality_conflict": _stat(stats, "quality_conflict"),
+            "size_conflict": _stat(stats, "size_conflict"),
+            "time_conflict": _stat(stats, "time_conflict"),
+            "duplicate_conflict": _stat(stats, "duplicate_conflict"),
+            "truncated": _stat(stats, "anchors_truncated"),
+            "unknown_size": _stat(stats, "unknown_size"),
+            "unknown_time": _stat(stats, "unknown_time"),
+        },
     }
 
 
@@ -235,6 +247,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         # 源名默认取自 URL；万一 URL 里带凭据，健康面板也不能原样展示。
         raw_name = source.get("name") or f"源 #{sid}"
         safe_name = redact.sanitize_error(raw_name, limit=80)
+        rounds = _recent_rounds(sid)
         items.append(
             {
                 "id": sid,
@@ -259,7 +272,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "retry_after": int(block.get("retry_after") or 0),
                 "last_stats": safe_stats,
                 "coverage": coverage,
-                "rounds": _recent_rounds(sid),
+                "rounds": rounds,
+                "latest_round": rounds[0] if rounds else None,
             }
         )
         counts[status] += 1
@@ -347,6 +361,20 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "current": current,
         "pending_known": pending_known,
     }
+    ev_fields = ("quality_unknown", "quality_conflict", "size_conflict",
+                 "time_conflict", "duplicate_conflict", "truncated",
+                 "unknown_size", "unknown_time")
+    evidence_summary: dict[str, dict[str, Any]] = {}
+    for field in ev_fields:
+        vals = [
+            int(c["evidence"][field])
+            for c in cov_items
+            if isinstance(c.get("evidence"), dict) and c["evidence"].get(field) is not None
+        ]
+        evidence_summary[field] = {
+            "sum": sum(vals) if vals else None,
+            "participants": len(vals),
+        }
     summary = {
         "total": len(items),
         "enabled": sum(1 for item in items if item["enabled"]),
@@ -358,6 +386,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "plan_known": plan_known,
         "plan_complete": plan_complete,
         "counts": counts,
+        "evidence": evidence_summary,
     }
     return {
         "generated_at": int(now),

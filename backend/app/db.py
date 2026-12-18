@@ -223,6 +223,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("time_precision", "ALTER TABLE torrents ADD COLUMN time_precision TEXT"),
         ("time_source", "ALTER TABLE torrents ADD COLUMN time_source TEXT"),
         ("work_title", "ALTER TABLE torrents ADD COLUMN work_title TEXT"),
+        ("version_title_raw", "ALTER TABLE torrents ADD COLUMN version_title_raw TEXT"),
+        ("quality_evidence", "ALTER TABLE torrents ADD COLUMN quality_evidence TEXT"),
+        ("quality_conflict", "ALTER TABLE torrents ADD COLUMN quality_conflict INTEGER NOT NULL DEFAULT 0"),
+        ("time_conflict", "ALTER TABLE torrents ADD COLUMN time_conflict INTEGER NOT NULL DEFAULT 0"),
+        ("size_raw", "ALTER TABLE torrents ADD COLUMN size_raw TEXT"),
+        ("time_raw", "ALTER TABLE torrents ADD COLUMN time_raw TEXT"),
     ):
         if name not in cols:
             conn.execute(ddl)
@@ -248,6 +254,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("version_tags", "ALTER TABLE source_items ADD COLUMN version_tags TEXT"),
         ("work_title", "ALTER TABLE source_items ADD COLUMN work_title TEXT"),
         ("size_conflict", "ALTER TABLE source_items ADD COLUMN size_conflict INTEGER NOT NULL DEFAULT 0"),
+        ("version_title_raw", "ALTER TABLE source_items ADD COLUMN version_title_raw TEXT"),
+        ("quality_evidence", "ALTER TABLE source_items ADD COLUMN quality_evidence TEXT"),
+        ("quality_conflict", "ALTER TABLE source_items ADD COLUMN quality_conflict INTEGER NOT NULL DEFAULT 0"),
+        ("time_conflict", "ALTER TABLE source_items ADD COLUMN time_conflict INTEGER NOT NULL DEFAULT 0"),
+        ("size_raw", "ALTER TABLE source_items ADD COLUMN size_raw TEXT"),
+        ("time_raw", "ALTER TABLE source_items ADD COLUMN time_raw TEXT"),
     ):
         if name not in si_cols:
             conn.execute(ddl)

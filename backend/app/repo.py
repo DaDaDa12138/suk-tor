@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any, Iterable
 
-from . import db
+from . import db, evidence
 from .numbering import normalize_query, parse_code, payload_key as make_payload_key
 # 这几条查询搬到了 repo_payload.py，这里再导出一次：`repo.versions(...)` 之类的
 # 调用点（api/feed.py、covers.py、translate_worker.py、测试）一行都不用改。
@@ -153,7 +153,8 @@ def upsert_items(
                 """SELECT title, source_id, time_kind, time_precision, time_source,
                           torrent_posted_at, source_published_at, version_tags,
                           size_bytes, magnet, seeders, leechers, completed, work_title,
-                          code_key
+                          code_key, version_title_raw, quality_evidence,
+                          quality_conflict, time_conflict
                      FROM torrents WHERE infohash=?""",
                 (item["infohash"],),
             ).fetchone()
@@ -187,6 +188,19 @@ def upsert_items(
                 else int(s_pub or item.get("published_at") or now)
             )
             version_tags = _tag_blob(item.get("version_tags") or [])
+            # Version-level evidence (v2026-12-17m): the version's OWN label/tags,
+            # never the shared work title. New writes without an explicit raw label
+            # use their own item title (legacy DB rows keep NULL and stay unknown).
+            if "version_title_raw" in item and item.get("version_title_raw") is not None:
+                version_title_raw = str(item.get("version_title_raw"))[:300]
+            else:
+                version_title_raw = str(item.get("title") or "")[:300]
+            q_ev = evidence.compute_quality(version_title_raw, version_tags)
+            quality_evidence = evidence.dumps(q_ev)
+            quality_conflict = 1 if (item.get("quality_conflict") or q_ev.get("conflict")) else 0
+            time_conflict = 1 if item.get("time_conflict") else 0
+            size_raw = str(item.get("size_raw") or "")[:120]
+            time_raw = str(item.get("time_raw") or "")[:120]
 
             if not exists:
                 new_hashes.append(item["infohash"])
@@ -195,11 +209,13 @@ def upsert_items(
                         infohash, title, work_title, view_url, torrent_url, magnet, category_id, category_name,
                         code, code_key, size_bytes, seeders, leechers, completed, published_at,
                         source_posted_at, torrent_posted_at, source_published_at, version_tags,
+                        version_title_raw, quality_evidence, quality_conflict, time_conflict,
+                        size_raw, time_raw,
                         time_kind, time_precision, time_source,
                         trusted, remake, first_seen, last_seen, source_id,
                         desc_text, tags, maker, samples, title_src_hash, title_zh_status,
                         site_rank, site_rank_at, payload_key, primary_key, sort_added, source_scope)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         item["infohash"], item["title"], item.get("work_title"), item["view_url"], item.get("torrent_url"),
                         item.get("magnet"), item.get("category_id"), item.get("category_name"),
@@ -207,6 +223,8 @@ def upsert_items(
                         item.get("size_bytes", 0), item.get("seeders", 0), item.get("leechers", 0),
                         item.get("completed", 0), item.get("published_at") or 0,
                         legacy_posted, t_post, s_pub, version_tags,
+                        version_title_raw, quality_evidence, quality_conflict, time_conflict,
+                        size_raw, time_raw,
                         t_kind, t_prec, t_src,
                         1 if item.get("trusted") else 0, 1 if item.get("remake") else 0,
                         now, now, source_id, item.get("desc_text"),
@@ -281,6 +299,14 @@ def upsert_items(
                            tags=COALESCE(?, tags), maker=COALESCE(?, maker),
                            samples=COALESCE(?, samples),
                            version_tags=COALESCE(?, version_tags),
+                           version_title_raw=CASE WHEN source_id = ? OR source_id IS NULL
+                                                  THEN COALESCE(?, version_title_raw) ELSE version_title_raw END,
+                           quality_evidence=CASE WHEN source_id = ? OR source_id IS NULL
+                                                 THEN COALESCE(?, quality_evidence) ELSE quality_evidence END,
+                           quality_conflict=CASE WHEN ? = 1 THEN 1 ELSE COALESCE(quality_conflict,0) END,
+                           time_conflict=CASE WHEN ? = 1 THEN 1 ELSE COALESCE(time_conflict,0) END,
+                           size_raw=COALESCE(NULLIF(?, ''), size_raw),
+                           time_raw=COALESCE(NULLIF(?, ''), time_raw),
                            published_at=CASE WHEN COALESCE(published_at,0)=0 THEN COALESCE(?,0) ELSE published_at END,
                            source_posted_at=COALESCE(source_posted_at, ?),
                            torrent_posted_at=?, source_published_at=?,
@@ -307,6 +333,9 @@ def upsert_items(
                         now, code, code_key,
                         item.get("desc_text"), _tag_blob(item.get("tags")), item.get("maker"),
                         _samples_blob(item.get("samples")), version_tags,
+                        source_id, version_title_raw,
+                        source_id, quality_evidence,
+                        quality_conflict, time_conflict, size_raw, time_raw,
                         item.get("published_at") or 0, legacy_posted,
                         new_t_post, new_s_pub, new_kind, new_prec, new_src,
                         source_id, item.get("category_id"),
@@ -384,18 +413,32 @@ def upsert_items(
                     si_kind = item.get("time_kind") or ("source_published" if t_post is not None else "first_seen")
                     si_prec = item.get("time_precision") or "second"
                     si_src = item.get("time_source") or ("javdb_detail" if t_post is not None else "first_seen_proxy")
+                # Per-item version evidence (never the loop's last row's values).
+                si_tags = _tag_blob(item.get("version_tags") or [])
+                if "version_title_raw" in item and item.get("version_title_raw") is not None:
+                    si_vtitle = str(item.get("version_title_raw"))[:300]
+                else:
+                    si_vtitle = str(item.get("title") or "")[:300]
+                si_q_ev = evidence.compute_quality(si_vtitle, si_tags)
+                si_q_ev_json = evidence.dumps(si_q_ev)
+                si_q_conflict = 1 if (item.get("quality_conflict") or si_q_ev.get("conflict")) else 0
+                si_t_conflict = 1 if item.get("time_conflict") else 0
                 rows.append((
                     source_id, item["infohash"], now, posted,
                     item.get("title"), item.get("view_url"),
                     si_kind, si_prec, si_src,
                     int(item.get("size_bytes") or 0), item.get("magnet"),
-                    _tag_blob(item.get("version_tags") or []), item.get("work_title"),
+                    si_tags, item.get("work_title"),
+                    si_vtitle, si_q_ev_json, si_q_conflict, si_t_conflict,
+                    str(item.get("size_raw") or "")[:120], str(item.get("time_raw") or "")[:120],
                 ))
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
                                             time_kind, time_precision, time_source,
-                                            size_bytes, magnet, version_tags, work_title, size_conflict)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+                                            size_bytes, magnet, version_tags, work_title,
+                                            version_title_raw, quality_evidence, quality_conflict,
+                                            time_conflict, size_raw, time_raw, size_conflict)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url),
@@ -408,6 +451,24 @@ def upsert_items(
                      magnet = COALESCE(excluded.magnet, source_items.magnet),
                      version_tags = COALESCE(excluded.version_tags, source_items.version_tags),
                      work_title = COALESCE(excluded.work_title, source_items.work_title),
+                     version_title_raw = COALESCE(source_items.version_title_raw, excluded.version_title_raw),
+                     quality_evidence = CASE WHEN COALESCE(source_items.quality_evidence,'')=''
+                                             THEN excluded.quality_evidence ELSE source_items.quality_evidence END,
+                     quality_conflict = CASE WHEN COALESCE(source_items.quality_evidence,'')<>''
+                                                  AND COALESCE(excluded.quality_evidence,'')<>''
+                                                  AND source_items.quality_evidence<>excluded.quality_evidence
+                                             THEN 1
+                                             ELSE COALESCE(source_items.quality_conflict, excluded.quality_conflict, 0) END,
+                     time_conflict = CASE WHEN COALESCE(source_items.time_conflict,0)=1
+                                               OR COALESCE(excluded.time_conflict,0)=1 THEN 1
+                                          WHEN source_items.time_kind='source_published'
+                                               AND excluded.time_kind='source_published'
+                                               AND COALESCE(source_items.posted_at,0)>0
+                                               AND COALESCE(excluded.posted_at,0)>0
+                                               AND source_items.posted_at<>excluded.posted_at THEN 1
+                                          ELSE 0 END,
+                     size_raw = COALESCE(NULLIF(excluded.size_raw,''), source_items.size_raw),
+                     time_raw = COALESCE(NULLIF(excluded.time_raw,''), source_items.time_raw),
                      posted_at = CASE WHEN excluded.time_kind = 'source_published'
                                             AND COALESCE(excluded.posted_at,0) > 0
                                             AND (COALESCE(source_items.time_kind,'') <> 'source_published'
@@ -437,6 +498,8 @@ def upsert_items(
                       OR COALESCE(source_items.size_bytes, 0) <> COALESCE(excluded.size_bytes, source_items.size_bytes, 0)
                       OR COALESCE(source_items.version_tags, '') <> COALESCE(excluded.version_tags, source_items.version_tags, '')
                       OR COALESCE(source_items.work_title, '') <> COALESCE(excluded.work_title, source_items.work_title, '')
+                      OR COALESCE(source_items.version_title_raw, '') <> COALESCE(excluded.version_title_raw, source_items.version_title_raw, '')
+                      OR COALESCE(source_items.quality_evidence, '') <> COALESCE(excluded.quality_evidence, source_items.quality_evidence, '')
                       OR (COALESCE(source_items.size_bytes,0)>0 AND excluded.size_bytes>0
                           AND source_items.size_bytes<>excluded.size_bytes AND COALESCE(source_items.size_conflict,0)=0)
                       OR (excluded.time_kind = 'source_published' AND COALESCE(excluded.posted_at,0) > 0
@@ -609,6 +672,12 @@ def evidence_rev(row: dict[str, Any], source_id: int | None = None) -> str:
         "title": row.get("title") or "",
         "work_title": row.get("work_title") or "",
         "version_tags": row.get("version_tags") or "",
+        "version_title_raw": row.get("version_title_raw") or "",
+        "quality_evidence": row.get("quality_evidence") or "",
+        "quality_conflict": int(row.get("quality_conflict") or 0),
+        "time_conflict": int(row.get("time_conflict") or 0),
+        "size_raw": row.get("size_raw") or "",
+        "time_raw": row.get("time_raw") or "",
         "size_bytes": int(row.get("size_bytes") or 0),
         "magnet": row.get("magnet") or "",
         "time_kind": row.get("time_kind") or "",
@@ -648,7 +717,9 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             marks = ",".join("?" for _ in chunk)
             for row in conn.execute(
                 f"""SELECT infohash, first_at, posted_at, title, url, time_kind, time_precision,
-                           time_source, size_bytes, magnet, version_tags, work_title, size_conflict
+                           time_source, size_bytes, magnet, version_tags, work_title, size_conflict,
+                           version_title_raw, quality_evidence, quality_conflict, time_conflict,
+                           size_raw, time_raw
                     FROM source_items WHERE source_id=? AND infohash IN ({marks})""",
                 tuple([int(source_id)] + chunk),
             ).fetchall():
@@ -666,6 +737,12 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["title"] = ""
             row["work_title"] = ""
             row["version_tags"] = ""
+            row["version_title_raw"] = None
+            row["quality_evidence"] = None
+            row["quality_conflict"] = 0
+            row["time_conflict"] = 0
+            row["size_raw"] = ""
+            row["time_raw"] = ""
             row["magnet"] = ""
             row["view_url"] = ""
             row["size_bytes"] = 0
@@ -683,6 +760,12 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
         row["title"] = item.get("title") or ""
         row["work_title"] = item.get("work_title") or ""
         row["version_tags"] = item.get("version_tags") or ""
+        row["version_title_raw"] = item.get("version_title_raw")
+        row["quality_evidence"] = item.get("quality_evidence")
+        row["quality_conflict"] = int(item.get("quality_conflict") or 0)
+        row["time_conflict"] = int(item.get("time_conflict") or 0)
+        row["size_raw"] = item.get("size_raw") or ""
+        row["time_raw"] = item.get("time_raw") or ""
         row["magnet"] = item.get("magnet") or ""
         row["view_url"] = item.get("url") or ""
         # The source's own relation time wins; untrusted/unknown stays unknown.

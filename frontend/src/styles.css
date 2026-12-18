@@ -2161,6 +2161,63 @@ button {
   margin: 2px 0 10px;
   flex-wrap: wrap;
 }
+.versions-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.versions-work-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.versions-work-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.versions-work-title .muted {
+  overflow-wrap: anywhere;
+}
+.versions-work-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.45;
+}
+.versions-filter {
+  display: flex;
+  flex-wrap: wrap;
+  width: fit-content;
+  max-width: 100%;
+}
+.versions-filter .view-seg-btn {
+  min-height: 32px;
+}
+.version-detail {
+  margin-top: 2px;
+}
+.version-detail > summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.version-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--line);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
 
 /* 自动下载规则 */
 .rules {
@@ -4920,6 +4977,20 @@ section.panel {
   padding: 2px 0;
 }
 .deferred-facts-wrap .deferred-facts { margin-top: var(--s2); }
+.deferred-advanced {
+  margin: 0 var(--s3) var(--s2);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+.deferred-advanced > summary {
+  cursor: pointer;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.deferred-advanced .dl-deferred-controls { padding: 0; margin-top: 6px; }
+.deferred-advanced .dl-filters { padding: 0; margin-bottom: 4px; }
 
 @media (max-width: 640px) {
   .page.downloads .page-head {

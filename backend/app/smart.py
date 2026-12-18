@@ -171,7 +171,8 @@ def verify_scope_token(token: str, user: str, *, now: int | None = None) -> dict
     return payload
 
 
-def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500) -> tuple[list[dict[str, Any]], int, bool]:
+def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500,
+                    infohash: str = "") -> tuple[list[dict[str, Any]], int, bool]:
     """Rows of one code under the exact feed filter semantics of the scope.
 
     Returns (rows, total, truncated). The feed applies sort/hide_before before
@@ -195,6 +196,7 @@ def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500) -
         min_size=int(scope.get("min_size") or 0),
         max_size=int(scope.get("max_size") or 0),
         code=code_key,
+        infohash=infohash,
         source_id=source_id,
         hide_before=int(scope.get("hide_before") or 0),
         hide_downloaded=bool(scope.get("hide_downloaded")),
@@ -551,70 +553,41 @@ def _prune_operations(now: int) -> None:
         logger.warning("smart operation retention cleanup failed")
 
 
-def _target_config(client: Any) -> tuple[dict[str, Any], str]:
-    """Public target description + fingerprint; never includes password/API key."""
-    data = settings_store.get_all()
-    url = str(getattr(client, "base_url", "") or "")
-    username = str(getattr(client, "username", "") or "")
-    api_key = str(getattr(client, "api_key", "") or "")
-    savepath = str(data.get("qbit.savepath") or "")
-    category = str(data.get("qbit.category") or "")
-    target = {"qbit_url": url, "savepath": savepath, "category": category}
-    fp_payload = {**target, "qbit_username": username, "api_key_present": bool(api_key)}
-    fp = hashlib.sha256(
-        json.dumps(fp_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return target, fp
+def _target_config(client: Any = None) -> tuple[dict[str, Any], str]:
+    """Public target description + config revision (never a password/API key).
 
-
-def _target_identity(client: Any) -> tuple[dict[str, Any], str, str, str]:
-    """(target, config_fp, target_fp, auth_fp).
-
-    target_fp covers the destination identity (URL + savepath + category);
-    auth_fp is a one-way digest of the credentials revision.  Rotating the
-    qBittorrent credentials changes auth_fp but not target_fp, so read-only
-    verification can still query the same destination and report the rotation
-    instead of pretending the target itself changed.
+    快照来自持久化设置，不采信调用方自报的 client 属性。
     """
-    data = settings_store.get_all()
-    url = str(getattr(client, "base_url", "") or "")
-    username = str(getattr(client, "username", "") or "")
-    password = str(getattr(client, "password", "") or "")
-    api_key = str(getattr(client, "api_key", "") or "")
-    savepath = str(data.get("qbit.savepath") or "")
-    category = str(data.get("qbit.category") or "")
-    target = {"qbit_url": url, "savepath": savepath, "category": category}
-    target_fp = hashlib.sha256(
-        json.dumps(target, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    auth_fp = hashlib.sha256(
-        json.dumps({"qbit_username": username, "qbit_password": password, "qbit_api_key": api_key}, ensure_ascii=False,
-                   sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    config_fp = hashlib.sha256((target_fp + ":" + auth_fp).encode("utf-8")).hexdigest()
-    return target, config_fp, target_fp, auth_fp
+    snap = settings_store.qbit_config_snapshot()
+    return dict(snap["target"]), snap["config_fp"]
+
+
+def _target_identity(client: Any = None) -> tuple[dict[str, Any], str, str, str]:
+    """(target, config_fp, target_fp, auth_fp) from the authoritative settings.
+
+    target_fp covers the destination identity (normalized URL + savepath +
+    category); auth_fp is a keyed one-way digest of the active credential
+    revision (username + password + API key + auth mode).  Both are HMACs
+    keyed by secret.key, so they are stable across processes and reveal
+    nothing about the secrets.
+    """
+    snap = settings_store.qbit_config_snapshot()
+    return dict(snap["target"]), snap["config_fp"], snap["target_fp"], snap["auth_fp"]
 
 
 def _target_changed(client: Any, config_fp: str) -> bool:
     if not config_fp:
         return True
-    _target, current, _tf, _af = _target_identity(client)
+    _target, current, _tf, _af = _target_identity(None)
     return not hmac.compare_digest(current, config_fp)
 
 
-def _client_current(client: Any) -> bool:
-    """True when the live settings still describe this exact qB client."""
-    if not all(hasattr(client, attr) for attr in ("base_url", "username", "password")):
-        # Minimal test doubles do not model credentials; the fingerprint gate
-        # still covers URL/savepath/category changes for them.
-        return True
+def _client_current(client: Any, snapshot: dict[str, Any] | None = None) -> bool:
+    """True when the qB client about to be used matches current settings."""
     try:
-        url, username, password = settings_store.qbit_credentials()
+        return settings_store.qbit_client_matches(client, snapshot)
     except Exception:  # noqa: BLE001
         return False
-    return (str(getattr(client, "base_url", "") or "") == url
-            and str(getattr(client, "username", "") or "") == username
-            and str(getattr(client, "password", "") or "") == password)
 
 
 def _new_owner() -> str:
@@ -728,18 +701,32 @@ def _op_finish(request_id: str, owner: str, result: dict[str, Any], now: int) ->
         return False
 
 
+# Stages that provably cannot have reached the qB add call.  A stale row in
+# one of these may be settled as "not sent"; "submitting" and any legacy /
+# unknown stage must stay uncertain (it may already have reached qB).
+PRE_SUBMIT_STAGES = ("", "preparing", "probing", "selecting", "before_submit")
+
+
 def _op_settle_stale(request_id: str, owner: str, now: int) -> bool:
-    """Atomically mark a heartbeat-stale in_progress operation uncertain."""
-    error = "上次处理中断，无法确认是否已发送；请先在 qBittorrent 查看，再决定是否重新发起"
-    result = {"request_id": request_id, "status": "uncertain", "error": error}
+    """CAS-settle a heartbeat-stale operation that never reached the submit gate.
+
+    Only pre-submit stages qualify: the single submitting transition is an
+    atomic CAS from before_submit, so once the old owner lost the heartbeat
+    race and this UPDATE matches, the old execution can no longer obtain the
+    submit permit.  submitting/unknown stages are left untouched (uncertain
+    when read) — a timeout must never be treated as proof of "not sent".
+    """
+    error = "上次处理在提交前中断，未提交种子；可以重新发起"
+    result = {"request_id": request_id, "status": "not_sent", "stage": "not_sent", "error": error}
     try:
         with db.session() as conn:
             cur = conn.execute(
                 """UPDATE smart_operations
-                      SET status='uncertain', stage='uncertain', result_json=?, last_error=?,
+                      SET status='not_sent', stage='not_sent', result_json=?, last_error=?,
                           resolved_at=?, updated_at=?
                     WHERE request_id=? AND status='in_progress' AND COALESCE(owner_token,'')=?
-                      AND COALESCE(heartbeat_at, updated_at) <= ?""",
+                      AND COALESCE(heartbeat_at, updated_at) <= ?
+                      AND COALESCE(stage, '') IN ('', 'preparing', 'probing', 'selecting', 'before_submit')""",
                 (json.dumps(result, ensure_ascii=False), error, now, now,
                  request_id, owner, now - OP_STALE_SEC),
             )
@@ -819,11 +806,12 @@ def list_operations(user: str, *, limit: int = 30, offset: int = 0, status: str 
     sql_where = " AND ".join(where)
     with db.session() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) AS c FROM smart_operations WHERE {sql_where}", args).fetchone()["c"])
+        global_total = int(conn.execute("SELECT COUNT(*) AS c FROM smart_operations WHERE user=?", [user]).fetchone()["c"])
         rows = conn.execute(
             f"SELECT * FROM smart_operations WHERE {sql_where} ORDER BY CASE WHEN status IN ('in_progress','uncertain') THEN 0 ELSE 1 END, updated_at DESC, created_at DESC LIMIT ? OFFSET ?",
             [*args, limit, offset],
         ).fetchall()
-    return {"ok": True, "items": [_op_public(dict(r)) for r in rows], "total": total, "limit": limit, "offset": offset}
+    return {"ok": True, "items": [_op_public(dict(r)) for r in rows], "total": total, "global_total": global_total, "limit": limit, "offset": offset}
 
 
 def get_operation(request_id: str, user: str) -> dict[str, Any] | None:
@@ -913,40 +901,99 @@ async def _work_duplicate_state(client: Any, code_key: str, present_hashes: set[
     return qb_same_code, history
 
 
+def _reason_stats(candidates: list[dict[str, Any]], eligible_hashes: set[str]) -> dict[str, Any]:
+    """Structured exclusion reasons over unique hashes (one vote per hash).
+
+    For each excluded hash the candidate with the fewest reasons supplies the
+    reason codes; "primary" is that hash's first (most fundamental) reason.
+    """
+    best: dict[str, list[str]] = {}
+    for c in candidates:
+        h = c["infohash"]
+        if h in eligible_hashes:
+            continue
+        ev = c.get("ev") or {}
+        rs = [r for r in (ev.get("reasons") or []) if r not in ("not_probed", "probe_expired")]
+        if not rs:
+            rs = ["excluded"]
+        if h not in best or len(rs) < len(best[h]):
+            best[h] = rs
+    codes: dict[str, int] = {}
+    primary: dict[str, int] = {}
+    for rs in best.values():
+        for r in rs:
+            codes[r] = codes.get(r, 0) + 1
+        p = rs[0]
+        primary[p] = primary.get(p, 0) + 1
+    order = lambda kv: (-kv[1], kv[0])  # noqa: E731
+    return {
+        "reason_codes": dict(sorted(codes.items(), key=order)),
+        "primary_reasons": dict(sorted(primary.items(), key=order)),
+    }
+
+
+def _reason_breakdown(primary: dict[str, int]) -> str:
+    parts: list[str] = []
+    for code, count in list(primary.items())[:3]:
+        label = selector._reason_text({"reasons": [code]})  # noqa: SLF001 - shared wording
+        parts.append(f"{label} × {count}")
+    return "；".join(parts)
+
+
 def _summary(eligible: set[str], all_hashes: set[str], probed: set[str], available: set[str], unknown: set[str],
              truncated: bool, extra: str = "", *, verified: set[str] | None = None,
-             scope_total: int | None = None, scope_truncated: bool = False) -> dict[str, Any]:
-    """Candidate funnel counts. "probed" is the bounded pool that was attempted;
-    "verified" is the subset with fresh tracker evidence; "unprobed" never
-    entered the pool because of the comparison cap."""
+             scope_total: int | None = None, scope_truncated: bool = False,
+             reason_stats: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Candidate funnel over unique hashes.
+
+    identities: included + excluded == unique_hashes; verified <= probed <=
+    included; verified == available + below + unknown; unprobed counts only
+    eligible hashes that never entered the bounded probe pool.
+    """
     notes: list[str] = []
     verified_set = (verified or set()) & all_hashes
     pool_set = probed & all_hashes
-    unprobed = all_hashes - pool_set
-    excluded = len(all_hashes - eligible)
+    eligible_set = eligible & all_hashes
+    unprobed = eligible_set - pool_set
+    unknown_set = (unknown or set()) & pool_set - verified_set
+    below = len(verified_set - available)
+    excluded = len(all_hashes - eligible_set)
     if excluded:
         notes.append(f"已排除 {excluded} 个不符合条件的候选")
     if unprobed:
-        notes.append(f"另有 {len(unprobed)} 个候选未进入实测池（仅比较部分候选）")
-    if unknown:
-        notes.append(f"未知 {len(unknown)} 个候选未取得实测结果")
+        notes.append(f"另有 {len(unprobed)} 个符合条件但未进入实测池（仅比较部分候选）")
+    if unknown_set:
+        notes.append(f"未知 {len(unknown_set)} 个候选未取得实测结果")
+    if below:
+        notes.append(f"实测低于阈值 {below} 个")
     if truncated or scope_truncated:
         notes.append("有限比较：候选较多，仅比较高清晰度与部分后备版本")
     if extra:
         notes.append(extra)
     reason = "；".join(notes) or "有限比较：已核验全部候选"
+    stats = reason_stats or {}
     return {
-        "included": len(eligible),
+        "unique_hashes": len(all_hashes),
+        "included": len(eligible_set),
         "excluded": excluded,
         "probed": len(pool_set),
         "verified": len(verified_set),
+        "below": below,
         "unprobed": len(unprobed),
         "available": len(available),
-        "unknown": len(unknown),
+        "unknown": len(unknown_set),
+        "reason_codes": stats.get("reason_codes") or {},
+        "primary_reasons": stats.get("primary_reasons") or {},
         "truncated": bool(truncated or scope_truncated),
         "scope_total": int(scope_total if scope_total is not None else len(all_hashes)),
         "reason": reason,
     }
+
+
+def _scope_has_hash(scope: dict[str, Any], code_key: str, infohash: str) -> bool:
+    """Single-hash membership probe under the exact scope filters."""
+    rows, _total, _truncated = scope_rows_meta(scope, code_key, limit=2, infohash=infohash)
+    return any(str(r.get("infohash") or "").lower() == infohash for r in rows)
 
 
 async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
@@ -1063,7 +1110,15 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该番号，请刷新列表后重试"}
     else:
         if not any(str(r.get("infohash") or "").lower() == infohash for r in scoped):
-            return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
+            # Deep exact target beyond the 500-row ordered window: verify via
+            # one explicit single-hash membership query and include that row.
+            extra_rows, _et, _etr = await asyncio.to_thread(
+                scope_rows_meta, scope, code_key, limit=2, infohash=infohash
+            )
+            extra_rows = [r for r in extra_rows if str(r.get("infohash") or "").lower() == infohash]
+            if not extra_rows:
+                return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
+            scoped = list(scoped) + extra_rows
     if not _op_stage(request_id, owner, "probing", int(time.time())):
         return _ownership_lost(request_id, "操作状态写入失败或已被其他请求处理，未提交种子；请稍后重试")
 
@@ -1075,17 +1130,21 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
     if source_id is not None:
         candidates = [c for c in candidates if int(c["source_id"]) == int(source_id)]
     pool, eligible_hashes, all_hashes, truncated = _select_pool(candidates)
+    reason_stats = _reason_stats(candidates, eligible_hashes)
     if not eligible_hashes:
+        why = _reason_breakdown(reason_stats.get("primary_reasons") or {})
+        msg = "没有符合大小、清晰度和来源要求的候选" + (f"：{why}" if why else "")
         return {**base_result, "status": "no_eligible",
                 "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), False,
-                                               "没有符合大小、清晰度和来源要求的候选",
-                                               scope_total=scope_total, scope_truncated=scope_truncated),
-                "error": "没有符合大小、清晰度和来源要求的候选"}
+                                               msg, scope_total=scope_total, scope_truncated=scope_truncated,
+                                               reason_stats=reason_stats),
+                "error": msg}
     if not pool:
         return {**base_result, "status": "no_eligible",
                 "candidate_summary": _summary(eligible_hashes, all_hashes, set(), set(), set(), truncated,
                                                "没有可核验的候选",
-                                               scope_total=scope_total, scope_truncated=scope_truncated),
+                                               scope_total=scope_total, scope_truncated=scope_truncated,
+                                               reason_stats=reason_stats),
                 "error": "没有可核验的候选"}
 
     # 3) Probe outside the write lock: distinct hashes once, bounded pool only.
@@ -1096,7 +1155,8 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
     available, available_hashes, unknown_hashes = _rank_available(pool, stats, threshold, rank_now)
     verified_hashes = {h for h in pool_hashes if _stat_fresh(stats.get(h), rank_now)}
     summary = _summary(eligible_hashes, all_hashes, set(pool_hashes), available_hashes, unknown_hashes, truncated,
-                       verified=verified_hashes, scope_total=scope_total, scope_truncated=scope_truncated)
+                       verified=verified_hashes, scope_total=scope_total, scope_truncated=scope_truncated,
+                       reason_stats=reason_stats)
     if not available:
         if unknown_hashes or truncated or scope_truncated:
             return {**base_result, "status": "unknown", "candidate_summary": summary,
@@ -1115,7 +1175,7 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
         if verify_scope_token(scope_token, user, now=check_now) is None:
             return {**base_result, "status": "scope_changed", "selected": selected, "candidate_summary": summary,
                     "error": "筛选范围已过期，请刷新列表后重试"}
-        if _target_changed(client, config_fp):
+        if _target_changed(client, config_fp) or not _client_current(client):
             return {**base_result, "status": "target_changed", "selected": selected, "candidate_summary": summary,
                     "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
         return await _finalize_smart(request_id, owner, mode, code_key, chosen, selected, summary, stats, scope,
@@ -1133,15 +1193,23 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     # Fail closed when the live-seed threshold changed while probing.
     if selector.min_seeders() != threshold:
         return {**base, "status": "evidence_changed", "error": "实测做种阈值已变化，未提交种子；请刷新后重试"}
-    if _target_changed(client, config_fp):
+    if _target_changed(client, config_fp) or not _client_current(client):
         return {**base, "status": "target_changed", "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
     infohash = chosen["infohash"]
     if not _stat_fresh(stats.get(infohash), now):
         return {**base, "status": "unknown", "error": "实测做种结果已过期，未提交种子；请刷新后重试"}
-    # Scope membership again (a refresh may have changed filters/data during probing).
+    # Scope membership again (a refresh may have changed filters/data during
+    # probing).  Both work and exact modes must verify the ACTUAL chosen hash
+    # under the current filters — never just "some sibling row still exists".
+    # When the ordered window is truncated at 500 rows, fall back to one
+    # explicit single-hash membership query so a valid deep candidate is not
+    # misjudged and a removed one is never submitted.
     rows, _scope_total, _scope_truncated = await asyncio.to_thread(scope_rows_meta, scope, code_key)
-    if not rows:
-        if mode == "work":
+    chosen_in_scope = any(str(r.get("infohash") or "").lower() == infohash for r in rows)
+    if not chosen_in_scope:
+        chosen_in_scope = await asyncio.to_thread(_scope_has_hash, scope, code_key, infohash)
+    if not chosen_in_scope:
+        if mode == "work" and not rows:
             history = await asyncio.to_thread(_code_has_history, code_key)
             qb_same = False
             try:
@@ -1152,9 +1220,8 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
                 return {**base, "status": "duplicate_review",
                         "qbit_result": {"ok": True, "same_code_present": qb_same, "local_history": history},
                         "error": "qBittorrent 中已有该番号的版本或历史下载记录，未自动发送；请先人工确认"}
-        return {**base, "status": "scope_changed", "error": "当前筛选范围已变化，未提交种子；请刷新列表后重试"}
-    if mode == "exact" and not any(str(r.get("infohash") or "").lower() == infohash for r in rows):
-        return {**base, "status": "scope_changed", "error": "该版本已不在当前筛选范围内，未提交种子；请刷新列表后重试"}
+        return {**base, "status": "scope_changed",
+                "error": "选中版本已不在当前筛选范围内，未提交种子；不会自动改用其他候选，请刷新列表后重试"}
     decision = selector.resolve_candidate(
         infohash, chosen["source_id"], str(chosen["row"].get("evidence_rev") or ""), stats,
         threshold=threshold, now=now,
@@ -1184,9 +1251,9 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
         return {**base, "status": "unknown", "qbit_result": {"checked": False, "error": redact.sanitize_error(exc, 160)},
                 "error": "无法读取 qBittorrent 任务列表，未提交种子；请稍后重试"}
     present_hashes = {str(t.get("hash") or "").lower() for t in tasks}
-    settings = settings_store.get_all()
-    savepath = str(settings.get("qbit.savepath") or "")
-    category = str(settings.get("qbit.category") or "")
+    snap = settings_store.qbit_config_snapshot()
+    savepath = snap["savepath"]
+    category = snap["category"]
     if infohash in present_hashes:
         reason = "已在 qBittorrent 任务列表里"
         try:
@@ -1209,6 +1276,9 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     if not hmac.compare_digest(cur_fp, config_fp):
         return {**base, "status": "target_changed",
                 "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
+    if not _client_current(client):
+        return {**base, "status": "target_changed",
+                "error": "当前 qBittorrent 客户端与最新设置不一致，未提交种子；请刷新后重试"}
     if not _op_before_submit(request_id, owner, selected, summary, scope, cur_target, cur_fp,
                             cur_tf, cur_af, now):
         return _ownership_lost(request_id, "未能写入发送前记录或已被其他请求处理，未提交种子；请稍后重试")
@@ -1216,7 +1286,7 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
         return _ownership_lost(request_id, "发送前状态更新失败或已被其他请求处理，未提交种子；请稍后重试")
     # Last look at the live settings immediately before the single add call.
     _last_target, last_fp, _ltf, _laf = _target_identity(client)
-    if not hmac.compare_digest(last_fp, cur_fp):
+    if not hmac.compare_digest(last_fp, cur_fp) or not _client_current(client):
         return {**base, "status": "target_changed",
                 "error": "qBittorrent 目标配置在提交前发生变化，未提交种子；请刷新后重试"}
 

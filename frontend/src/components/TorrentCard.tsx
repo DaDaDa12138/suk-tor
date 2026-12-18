@@ -565,13 +565,48 @@ export function TorrentCard({
                 </span>
               </div>
               {smartResult.candidate_summary && typeof smartResult.candidate_summary.probed === "number" && typeof smartResult.candidate_summary.included === "number" ? (
-                <div className="smart-summary">
-                  已核验 {smartResult.candidate_summary.probed} / 候选 {smartResult.candidate_summary.included}
-                  {smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated
-                    ? `（未知 ${smartResult.candidate_summary.unknown}，有限比较）`
-                    : ""}
-                  {smartResult.candidate_summary.reason ? ` · ${smartResult.candidate_summary.reason}` : ""}
-                </div>
+                <>
+                  <div className="smart-summary">
+                    已核验 {smartResult.candidate_summary.probed} / 候选 {smartResult.candidate_summary.included}
+                    {smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated
+                      ? `（未知 ${smartResult.candidate_summary.unknown}，有限比较）`
+                      : ""}
+                    {smartResult.candidate_summary.reason ? ` · ${smartResult.candidate_summary.reason}` : ""}
+                  </div>
+                  <details className="smart-funnel">
+                    <summary className="muted small">查看候选漏斗与未入选原因（服务端实测）</summary>
+                    <div className="smart-summary muted small">
+                      {smartResult.candidate_summary.unique_hashes !== undefined
+                        ? `唯一 hash ${smartResult.candidate_summary.unique_hashes} · `
+                        : ""}
+                      符合条件 {smartResult.candidate_summary.included} · 未入选 {smartResult.candidate_summary.excluded} · 进入实测{" "}
+                      {smartResult.candidate_summary.probed} · 已核验{" "}
+                      {smartResult.candidate_summary.verified ?? smartResult.candidate_summary.probed} · 实测达标{" "}
+                      {smartResult.candidate_summary.available}
+                      {smartResult.candidate_summary.below !== undefined
+                        ? ` · 实测不足 ${smartResult.candidate_summary.below}`
+                        : ""}
+                      {smartResult.candidate_summary.unknown > 0 ? ` · 未知 ${smartResult.candidate_summary.unknown}` : ""}
+                      {smartResult.candidate_summary.unprobed !== undefined
+                        ? ` · 符合但未入池 ${smartResult.candidate_summary.unprobed}`
+                        : ""}
+                      {smartResult.candidate_summary.truncated || smartResult.candidate_summary.scope_truncated
+                        ? " · 有限比较，不声称全局最优"
+                        : ""}
+                    </div>
+                    {smartResult.candidate_summary.primary_reasons && Object.keys(smartResult.candidate_summary.primary_reasons).length ? (
+                      <div className="smart-summary muted small">
+                        主要未入选原因：
+                        {Object.entries(smartResult.candidate_summary.primary_reasons)
+                          .map(([code, n]) => `${code} ×${n}`)
+                          .join("；")}
+                      </div>
+                    ) : null}
+                    <div className="smart-summary muted small">
+                      以上为本次服务端实测结果；卡片「库内优选」只是库内静态元数据建议，不代表实时可发送。
+                    </div>
+                  </details>
+                </>
               ) : null}
               <div className="smart-actions">
                 {smartOk && smartSelectedHash && onGoDownloads ? (

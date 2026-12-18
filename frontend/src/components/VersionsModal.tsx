@@ -34,6 +34,8 @@ const REASON_LABELS: Record<string, string> = {
   probe_expired: "探测已过期，需重新检测",
   quality_conflict: "清晰度证据冲突",
   quality_unknown: "清晰度未知",
+  time_conflict: "时间证据冲突",
+  excluded: "不符合发送条件",
 };
 function reasonLabel(code: string): string {
   return REASON_LABELS[code] || code;
@@ -191,6 +193,7 @@ export function VersionsModal({
   const [waitingBusy, setWaitingBusy] = useState<Set<string>>(new Set());
   const [choice, setChoice] = useState<Record<string, number>>({});
   const [selected, setSelected] = useState<string | null>(null);
+  const [filter, setFilter] = useState<"eligible" | "all" | "excluded">("eligible");
   const [sentKey, setSentKey] = useState<string>("");
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
@@ -202,6 +205,7 @@ export function VersionsModal({
     setData(null);
     setError("");
     setSelected(null);
+    setFilter("eligible");
     setSentKey("");
     setWaiting(new Set());
     api
@@ -295,6 +299,11 @@ export function VersionsModal({
   const excluded = rows.filter((item) => !item.eligible);
   const selectedRow = rows.find((r) => r.infohash === selected) ?? null;
   const selectedOption = selectedRow?.selectedOption ?? null;
+  const workTitle = rows.find((r) => r.work_title)?.work_title || "";
+  const staticPick = rows.find((r) => r.staticBest && r.eligible) ?? null;
+  const liveVerified = rows.filter((r) => r.liveFresh).length;
+  const liveAvailable = rows.filter((r) => r.sendable).length;
+  const shownRows = filter === "excluded" ? excluded : filter === "all" ? [...eligible, ...excluded] : eligible;
 
   const approximate = useMemo(() => {
     const marked = new Set<string>();
@@ -402,6 +411,30 @@ export function VersionsModal({
               : ""}
             {item.liveFresh ? ` · 实测 ▲ ${item.seeders ?? 0} · ▼ ${item.leechers ?? 0} · ✓ ${item.completed ?? 0}` : ""}
           </div>
+          <details className="version-detail">
+            <summary className="muted small">证据与时间精度</summary>
+            <div className="version-detail-body muted small">
+              <div>infohash {item.infohash}</div>
+              <div>
+                清晰度依据：{evidence}
+                {item.quality_confidence ? ` · 置信 ${item.quality_confidence}` : ""}
+              </div>
+              <div>
+                时间依据：
+                {time.trusted
+                  ? item.time_precision === "day"
+                    ? "源站日期（日精度，不伪造时刻）"
+                    : "源站绝对时间（含时区）"
+                  : "首次发现代理（不是种子发布时间）"}
+                {item.time_conflict ? " · 时间证据冲突" : ""}
+              </div>
+              <div>
+                来源：{item.selectedOption ? optionLabel(item.selectedOption) : "未选择来源"}
+                {item.selectedOption?.evidence_rev ? ` · 证据 ${item.selectedOption.evidence_rev}` : ""}
+              </div>
+              {item.reasons?.length ? <div>原始原因码：{item.reasons.join(", ")}</div> : null}
+            </div>
+          </details>
           <div className="version-sources">
             <label className="muted small">
               来源{" "}
@@ -497,23 +530,83 @@ export function VersionsModal({
       ) : null}
 
       {data ? (
-        <>
+        <div className="versions-workbench" role="group" aria-label="版本对比工作台">
+          <div className="versions-work-head">
+            <div className="versions-work-title">
+              <strong>{data.code}</strong>
+              {workTitle ? <span className="muted small"> {workTitle}</span> : null}
+            </div>
+            <div className="muted small">
+              符合 {eligible.length} · 未入选 {excluded.length} · 共 {rows.length} 个独立 infohash
+            </div>
+            <div className="versions-work-status muted small">
+              <span className="chip">静态：库内元数据，不是实测</span>
+              {checkedAt ? (
+                <span className="chip chip-live">
+                  实测：已核验 {liveVerified} · 可发送 {liveAvailable}
+                  {liveExpired ? "（已过期）" : ""}
+                </span>
+              ) : (
+                <span>尚未检测活跃度（未探测不视为死种）</span>
+              )}
+              {staticPick ? (
+                <span>
+                  静态建议：{staticPick.quality_label ?? "清晰度未知"} · {bytes(staticPick.size_bytes)} · {staticPick.infohash.slice(0, 8)}
+                  （库内推荐，不代表可发送）
+                </span>
+              ) : null}
+              {smartSel?.infohash ? (
+                <span>
+                  最近一次智能选择：{smartSel.quality_label || "清晰度未知"} · {bytes(smartSel.size_bytes)} · 来源{" "}
+                  {smartSel.source_name}（#{smartSel.source_id ?? "?"}）
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <div className="view-seg versions-filter" role="group" aria-label="版本筛选">
+            <button
+              type="button"
+              className={filter === "eligible" ? "view-seg-btn active" : "view-seg-btn"}
+              aria-pressed={filter === "eligible"}
+              onClick={() => setFilter("eligible")}
+            >
+              符合条件 {eligible.length}
+            </button>
+            <button
+              type="button"
+              className={filter === "all" ? "view-seg-btn active" : "view-seg-btn"}
+              aria-pressed={filter === "all"}
+              onClick={() => setFilter("all")}
+            >
+              全部 {rows.length}
+            </button>
+            <button
+              type="button"
+              className={filter === "excluded" ? "view-seg-btn active" : "view-seg-btn"}
+              aria-pressed={filter === "excluded"}
+              onClick={() => setFilter("excluded")}
+            >
+              未入选 {excluded.length}
+            </button>
+          </div>
           <div className="versions">
-            {eligible.length ? (
-              eligible.map((item) => row(item))
+            {shownRows.length ? (
+              shownRows.map((item) => row(item, !item.eligible))
             ) : (
               <p className="muted">
-                没有符合 1–10 GiB、来源与番号有效的版本；未入选记录保留在下方。
+                {filter === "eligible"
+                  ? "没有符合 1–10 GiB、来源与番号有效的版本；未入选记录保留在下方。"
+                  : "当前筛选下没有版本。"}
               </p>
             )}
           </div>
-          {excluded.length ? (
+          {filter !== "excluded" && excluded.length ? (
             <details className="version-excluded">
               <summary>未入选（{excluded.length}）· 超出 1–10 GiB、大小未知、来源不符或证据冲突</summary>
               <div className="versions">{excluded.map((item) => row(item, true))}</div>
             </details>
           ) : null}
-        </>
+        </div>
       ) : null}
 
       {smartResult ? (
@@ -543,6 +636,25 @@ export function VersionsModal({
                   : smartResult.status === "uncertain"
                     ? "本次发送结果未确认，请到发送记录核对"
                     : "本次未发送"}
+            </p>
+          ) : null}
+          {smartResult.candidate_summary ? (
+            <p className="muted small">
+              候选漏斗：唯一 hash {smartResult.candidate_summary.unique_hashes ?? "—"} · 符合{" "}
+              {smartResult.candidate_summary.included} · 未入选 {smartResult.candidate_summary.excluded} · 进入实测{" "}
+              {smartResult.candidate_summary.probed} · 已核验{" "}
+              {smartResult.candidate_summary.verified ?? smartResult.candidate_summary.probed} · 实测达标{" "}
+              {smartResult.candidate_summary.available} · 实测不足 {smartResult.candidate_summary.below ?? "—"} · 未知{" "}
+              {smartResult.candidate_summary.unknown} · 符合但未入池 {smartResult.candidate_summary.unprobed ?? "—"}
+              {smartResult.candidate_summary.truncated || smartResult.candidate_summary.scope_truncated ? " · 有限比较" : ""}
+            </p>
+          ) : null}
+          {smartResult.candidate_summary?.primary_reasons && Object.keys(smartResult.candidate_summary.primary_reasons).length ? (
+            <p className="muted small">
+              主要未入选原因（按 hash 计数）：
+              {Object.entries(smartResult.candidate_summary.primary_reasons)
+                .map(([code, n]) => `${reasonLabel(code)} ×${n}`)
+                .join("；")}
             </p>
           ) : null}
           {smartResult.candidate_summary?.reason ? (

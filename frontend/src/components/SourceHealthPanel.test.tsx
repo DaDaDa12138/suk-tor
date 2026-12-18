@@ -143,6 +143,27 @@ describe("SourceHealthPanel", () => {
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
   });
 
+  it("展示版本证据质量汇总与最近自然轮次，缺失显示尚无记录", async () => {
+    const snap = snapshot([
+      item({
+        last_stats: { quality_unknown: 2, quality_conflict: 1, size_conflict: 0 },
+        latest_round: { at: NOW - 10, ok: true, stats: { works_scanned: 10, details_attempted: 2, details_success: 2, pending_total: 5 } } as never,
+      }),
+    ]);
+    snap.summary.evidence = {
+      quality_unknown: { sum: 2, participants: 1 },
+      quality_conflict: { sum: 1, participants: 1 },
+    };
+    sourceHealth.mockResolvedValue(snap);
+    const { container } = render(<ToastHost><SourceHealthPanel onClose={() => {}} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText("版本证据质量（最近一轮）")).toBeTruthy());
+    expect(screen.getByText("2（1 个源记录）")).toBeTruthy();
+    expect(screen.getByText("1（1 个源记录）")).toBeTruthy();
+    expect(screen.getByText(/最近自然轮次/)).toBeTruthy();
+    expect(container.textContent).toContain("清晰度未知 2");
+    expect(container.textContent).toContain("清晰度冲突 1");
+  });
+
   it("展示各源状态、缺失数据和失败原因与建议", async () => {
     renderPanel();
     expect(await screen.findByText("Nyaa 主源")).toBeInTheDocument();

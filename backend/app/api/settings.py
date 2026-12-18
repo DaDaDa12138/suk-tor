@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from .. import feed, net, qbit, security, settings_store, translate_worker, translator
+from .. import deferred, feed, net, qbit, security, settings_store, translate_worker, translator
 from . import downloads as downloads_api
 
 router = APIRouter()
@@ -389,8 +389,12 @@ async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
         updates["qbit.api_key_enc"] = settings_store.encrypt(api_key.strip()) if api_key.strip() else ""
 
     if updates:
-        settings_store.set_many(updates)
-        downloads_api.reset_shared()
+        # Serialize config writes with the smart-submit critical section: a
+        # send that already passed its last gate must not add a torrent with
+        # a destination/credential snapshot that changed in between.
+        async with deferred.mutation_lock():
+            settings_store.set_many(updates)
+            downloads_api.reset_shared()
         if "feed.url" in updates or "feed.interval_sec" in updates:
             feed.wake()
         if any(key.startswith("translate.") for key in updates):

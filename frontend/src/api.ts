@@ -46,10 +46,13 @@ export class ApiError extends Error {
   status: number;
   /** 机器可读错误码（后端 error responses 的 code 字段）；旧接口可能没有 */
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /** 解析后的响应体（可能为 null）；仅用于区分后端明确拒绝与代理/网关 4xx */
+  body?: unknown;
+  constructor(message: string, status: number, code?: string, body?: unknown) {
     super(message);
     this.status = status;
     this.code = code;
+    this.body = body;
   }
 }
 
@@ -116,7 +119,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       body?.detail ??
       body?.error ??
       (typeof data === "string" ? data : `HTTP ${res.status}`);
-    throw new ApiError(detail, res.status, body?.code);
+    throw new ApiError(detail, res.status, body?.code, data);
   }
   const etag = res.headers.get("etag");
   if (isGet && etag) getCache.set(target, { etag, data });

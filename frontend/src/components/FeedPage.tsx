@@ -331,6 +331,8 @@ export function FeedPage({
           scopeIsCat: isJavdb,
         },
       );
+      // 本地阶段：拿到范围令牌之前可证明未提交；POST 已发出后只能以服务端账本为准。
+      let postAttempted = false;
       try {
         const scope = await api.feedScope(query, {
           mode,
@@ -339,6 +341,7 @@ export function FeedPage({
         });
         if (getSmart(target.key)?.requestId !== requestId) return;
         setSmart(target.key, { key: target.key, requestId, status: "verifying", startedAt });
+        postAttempted = true;
         const result = await api.smartDownload({
           request_id: requestId,
           mode,
@@ -371,52 +374,74 @@ export function FeedPage({
         }
       } catch (err) {
         const message = err instanceof ApiError ? err.message : (err as Error).message || "提交失败";
-        // 4xx 是明确的拒绝，可确定未提交；网络中断或 5xx 可能已在服务端送出，
-        // 标成 uncertain，让用户先看 qB 状态而不是再次点击。
-        const knownUnsubmitted = err instanceof ApiError && err.status >= 400 && err.status < 500;
-        const status: SmartResult["status"] = knownUnsubmitted ? "failed" : "uncertain";
-        const shown = knownUnsubmitted ? message : "提交结果未确认，请刷新列表或查看 qB 状态";
+        const body = err instanceof ApiError && err.body && typeof err.body === "object"
+          ? (err.body as { request_id?: string; status?: string; error?: string })
+          : null;
+        // 只有两种本地可证明的未提交：还没拿到范围令牌（POST 未发出），或
+        // 后端明确返回同一 request_id 的 status=failed（提交前拒绝）。代理/网关
+        // 4xx、网络中断、5xx 都可能是响应丢失，统一按未确认处理，不提示重试。
+        const serverRejected = !!body && body.request_id === requestId && body.status === "failed";
+        const provablyUnsubmitted = !postAttempted || serverRejected;
+        const status: SmartResult["status"] = provablyUnsubmitted ? (serverRejected ? "failed" : "not_sent") : "uncertain";
+        const reason = serverRejected ? (body?.error || message) : message;
+        const shown = provablyUnsubmitted ? `未提交：${reason}` : "提交结果未确认，请查看发送历史或 qB 状态，勿重复提交";
         const result: SmartResult = { ok: false, request_id: requestId, status, error: shown };
         if (getSmart(target.key)?.requestId === requestId) {
           setSmart(target.key, { key: target.key, requestId, status, result, startedAt, error: shown });
         }
-        toast("err", knownUnsubmitted ? `未提交：${shown}` : shown);
+        toast("err", shown);
       }
     },
     [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast, user, windowAnchor],
   );
 
-  // 刷新/重新登录后只读恢复最近请求的结果；不重发、不轮询、不存 token。
+  // 刷新/重新登录后只读恢复最近请求的结果；不重发、不存 token。
+  // 页面可见时低频（30s）向服务端账本核对本机未决引用；不可见时不请求，
+  // 请求失败保留现有状态，登录隔离依赖按 user 读取本机引用与切换用户时清空内存态。
   useEffect(() => {
     if (!active) return;
     const refs = loadSmartRefs(user);
     if (!refs.length) return;
     let cancelled = false;
-    // Bounded own unresolved list: ask only about request ids saved on this
-    // device, not the latest-30 history window (older unresolved ops still recover).
-    api.smartOperations({ request_ids: refs.map((ref) => ref.request_id).join(","), limit: 40 }).then((res) => {
-      if (cancelled) return;
-      const byId = new Map(res.items.map((item) => [item.request_id, item]));
-      refs.forEach((ref) => {
-        const current = getSmart(ref.key);
-        if (current && (isSmartBusy(current) || current.requestId !== ref.request_id)) return;
-        const op = byId.get(ref.request_id);
-        if (!op) {
-          // The server has no record of this request id: it never reached the
-          // operation ledger. Do not mark fresh in-flight refs too eagerly.
-          if (Date.now() - ref.created_at < 5000) return;
-          const error = "请求未到达服务器（或记录已过期），未提交种子；可重新发起";
-          setSmart(ref.key, {
-            key: ref.key, requestId: ref.request_id, status: "failed", startedAt: ref.created_at,
-            error, result: { ok: false, request_id: ref.request_id, status: "failed", error },
-          });
-          return;
-        }
-        const state = smartStateFromOperation(op, user);
-        if (state) setSmart(state.key, state);
-      });
-    }).catch(() => undefined);
-    return () => { cancelled = true; };
+    let inFlight = false;
+    const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
+    const recover = () => {
+      if (cancelled || inFlight || !visible()) return;
+      inFlight = true;
+      // Bounded own unresolved list: ask only about request ids saved on this
+      // device, not the latest-30 history window (older unresolved ops still recover).
+      api.smartOperations({ request_ids: refs.map((ref) => ref.request_id).join(","), limit: 40 }).then((res) => {
+        if (cancelled) return;
+        const byId = new Map(res.items.map((item) => [item.request_id, item]));
+        refs.forEach((ref) => {
+          const current = getSmart(ref.key);
+          if (current && (isSmartBusy(current) || current.requestId !== ref.request_id)) return;
+          const op = byId.get(ref.request_id);
+          if (!op) {
+            // 没有记录不等于没提交：可能仍在处理、记录已过期，或请求从未到达。
+            // 只有超过 5 秒仍查不到时才降级为「未确认」，不提示可重新发起。
+            if (Date.now() - ref.created_at < 5000) return;
+            const error = "暂未找到操作记录（可能已过期或尚未落库），结果未确认；请查看发送历史或 qB 状态";
+            setSmart(ref.key, {
+              key: ref.key, requestId: ref.request_id, status: "uncertain", startedAt: ref.created_at,
+              error, result: { ok: false, request_id: ref.request_id, status: "uncertain", error },
+            });
+            return;
+          }
+          const state = smartStateFromOperation(op, user);
+          if (state) setSmart(state.key, state);
+        });
+      }).catch(() => undefined).finally(() => { inFlight = false; });
+    };
+    recover();
+    const timer = window.setInterval(recover, 30_000);
+    const onVisibility = () => { if (visible()) recover(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [active, user]);
 
   const refreshFeed = async () => {

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { bytes, dateTime } from "../format";
 import type { DeferredItem, DeferredStats } from "../types";
 
@@ -103,6 +104,67 @@ export function DeferredWorkbench({
     : null;
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + items.length, total);
+  const [narrow, setNarrow] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 640px)").matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 640px)");
+    const onChange = () => setNarrow(mq.matches);
+    onChange();
+    if (typeof mq.addEventListener === "function") mq.addEventListener("change", onChange);
+    else if (typeof mq.addListener === "function") mq.addListener(onChange);
+    return () => {
+      if (typeof mq.removeEventListener === "function") mq.removeEventListener("change", onChange);
+      else if (typeof mq.removeListener === "function") mq.removeListener(onChange);
+    };
+  }, []);
+
+  const controls = (
+    <div className="dl-deferred-controls">
+      <input
+        type="text"
+        value={query}
+        onChange={(event) => onQuery(event.target.value)}
+        placeholder="搜索标题 / 番号 / infohash"
+        aria-label="搜索候补记录"
+      />
+      <select value={sort} onChange={(event) => onSort(event.target.value)} aria-label="候补排序">
+        <option value="next_at">下次复检（最近优先）</option>
+        <option value="first_at">首次登记（最早优先）</option>
+        <option value="last_at">最近检查（最新优先）</option>
+        <option value="attempts">复检次数（最多优先）</option>
+        <option value="seeders">做种数（最多优先）</option>
+      </select>
+      <button className="ghost-btn" onClick={onRefresh} disabled={loading}>
+        {loading ? "刷新中…" : "刷新候补"}
+      </button>
+    </div>
+  );
+
+  const filters = (
+    <div className="dl-filters" role="group" aria-label="候补状态筛选">
+      {([
+        ["", "全部"],
+        ["waiting", "等待复检"],
+        ["sent", "已确认在 qB"],
+        ["cancelled", "已取消"],
+        ["expired", "已过期"],
+      ] as const).map(([key, label]) => (
+        <button
+          key={key || "all"}
+          className={`dl-filter${status === key ? " active" : ""}`}
+          aria-pressed={status === key}
+          onClick={() => onStatus(key)}
+        >
+          {label}
+          <span className="cat-count">{counts ? counts[key] : "…"}</span>
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <section className="deferred-workbench" aria-label="待发送 / 种子候补">
@@ -129,9 +191,11 @@ export function DeferredWorkbench({
         </p>
       </details>
 
-      <div className="deferred-review-note" role="note">
-        需复核 <b>{stats?.review ?? 0}</b> 条不会自动发送；需在种子库重新选择来源并明确授权。
-      </div>
+      {!narrow ? (
+        <div className="deferred-review-note" role="note">
+          需复核 <b>{stats?.review ?? 0}</b> 条不会自动发送；需在种子库重新选择来源并明确授权。
+        </div>
+      ) : null}
 
       {stats && !stats.enabled ? (
         <div className="deferred-banner warn" role="status">
@@ -159,45 +223,22 @@ export function DeferredWorkbench({
         </div>
       ) : null}
 
-      <div className="dl-deferred-controls">
-        <input
-          type="text"
-          value={query}
-          onChange={(event) => onQuery(event.target.value)}
-          placeholder="搜索标题 / 番号 / infohash"
-          aria-label="搜索候补记录"
-        />
-        <select value={sort} onChange={(event) => onSort(event.target.value)} aria-label="候补排序">
-          <option value="next_at">下次复检（最近优先）</option>
-          <option value="first_at">首次登记（最早优先）</option>
-          <option value="last_at">最近检查（最新优先）</option>
-          <option value="attempts">复检次数（最多优先）</option>
-          <option value="seeders">做种数（最多优先）</option>
-        </select>
-        <button className="ghost-btn" onClick={onRefresh} disabled={loading}>
-          {loading ? "刷新中…" : "刷新候补"}
-        </button>
-      </div>
-
-      <div className="dl-filters" role="group" aria-label="候补状态筛选">
-        {([
-          ["", "全部"],
-          ["waiting", "等待复检"],
-          ["sent", "已确认在 qB"],
-          ["cancelled", "已取消"],
-          ["expired", "已过期"],
-        ] as const).map(([key, label]) => (
-          <button
-            key={key || "all"}
-            className={`dl-filter${status === key ? " active" : ""}`}
-            aria-pressed={status === key}
-            onClick={() => onStatus(key)}
-          >
-            {label}
-            <span className="cat-count">{counts ? counts[key] : "…"}</span>
-          </button>
-        ))}
-      </div>
+      {narrow ? (
+        <details className="deferred-advanced">
+          <summary className="muted small">
+            搜索与筛选
+            {status ? ` · 当前：${STATUS_LABELS[status] ?? status}` : ""}
+            {query.trim() ? ` · 搜索「${query.trim()}」` : ""}
+          </summary>
+          {controls}
+          {filters}
+        </details>
+      ) : (
+        <>
+          {controls}
+          {filters}
+        </>
+      )}
 
       {loading && items.length === 0 ? (
         <div className="empty-state">

@@ -134,6 +134,27 @@ describe("VersionsModal", () => {
     expect(within(bar).getByRole("button", { name: "不可发送" })).toBeDisabled();
   });
 
+  it("工作台按符合条件/全部/未入选切换，未入选也能单独查看", async () => {
+    codeVersions.mockResolvedValue(
+      payload([
+        version(HASH_C, { eligible: false, size_bytes: 25 * 1024 ** 3, reason_text: "大小不在 1–10 GiB 范围" }),
+        version(HASH_B, { sendable: true, availability: "available", seeders: 3 }),
+        version(HASH_A, { recommended: true, sendable: true, availability: "available", seeders: 5 }),
+      ]),
+    );
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_B} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByRole("group", { name: "版本对比工作台" })).toBeTruthy());
+    const mainList = () => document.querySelector(".versions-workbench > .versions") as HTMLElement;
+    expect(mainList().querySelectorAll(".version")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: /未入选 1/ }));
+    const rows = mainList().querySelectorAll(".version");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].textContent).toContain(HASH_C.slice(0, 4));
+    expect(document.querySelector("details.version-excluded")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /全部 3/ }));
+    expect(mainList().querySelectorAll(".version")).toHaveLength(3);
+  });
+
   it("先选择版本再操作：可发送走确认发送，未达标走等待登记", async () => {
     waitDeferred.mockResolvedValue({ ok: true });
     const onDownload = vi.fn(async () => true);
