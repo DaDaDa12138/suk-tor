@@ -461,23 +461,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                     timeout=budget,
                 )
         skipped = 0
-        if blocked:
-            kept: list[dict[str, Any]] = []
-            for item in items:
-                key = item_code_key(item)
-                if key and key in blocked:
-                    skipped += 1
-                    repo.record_skip(
-                        key,
-                        code=str(item.get("code") or ""),
-                        title=str(item.get("title") or ""),
-                        infohash=str(item.get("infohash") or ""),
-                        source_id=source.get("id"),
-                        source_name=name,
-                    )
-                    continue
-                kept.append(item)
-            items = kept
+        # Downloaded-code skip is a DISPLAY/notification filter, never an ingestion
+        # filter: newer versions or differently sized releases of a downloaded work
+        # must still be stored with their evidence. Old side effects (record_skip)
+        # remain historical; this round makes no new skip records.
         if kind == "javdb":
             planned = int(stats.get("details_planned") or 0)
             failed = int(stats.get("details_failed") or 0)
@@ -613,9 +600,10 @@ async def refresh_all() -> dict[str, Any]:
         return {"ok": False, "error": "refresh already running", "busy": True, "results": []}
     async with _refresh_lock:
         active = sources.list_sources(only_enabled=True)
-        if not active:  # 全被关掉时退回设置里的那条，避免整个轮询空转
-            url = str(settings_store.get("feed.url") or config.DEFAULT_RSS)
-            active = [{"name": "Real Life - Videos", "url": url, "id": None}]
+        if not active:
+            # All sources disabled means zero fetch. Never bypass the disabled list
+            # with the legacy feed.url/default RSS fallback.
+            return {"ok": True, "skipped": "all_sources_disabled", "results": [], "hashes": []}
         results = []
         stopped_sites: set[str] = set()
         for source in active:

@@ -80,14 +80,19 @@ class HostThrottle:
 
     def __init__(self, concurrency: int = 2) -> None:
         self.concurrency = max(1, concurrency)
-        self._sem: dict[tuple[str, int], asyncio.Semaphore] = {}
+        # One semaphore per logical host, regardless of which concurrency
+        # argument a caller passes or which proxy exit is used.
+        self._sem: dict[str, asyncio.Semaphore] = {}
         self._last: dict[str, float] = {}
         self._start = asyncio.Lock()
 
     @asynccontextmanager
     async def slot(self, host: str, delay: float, concurrency: int | None = None) -> AsyncIterator[None]:
         size = max(1, int(concurrency or self.concurrency))
-        sem = self._sem.setdefault((host, size), asyncio.Semaphore(size))
+        sem = self._sem.get(host)
+        if sem is None:
+            sem = asyncio.Semaphore(size)
+            self._sem[host] = sem
         await sem.acquire()
         try:
             loop = asyncio.get_running_loop()
@@ -138,7 +143,7 @@ async def get(url: str, *, delay: float = 0.0, max_bytes: int | None = None,
 
     async def attempt(px: str | None) -> tuple[bytes, str, str]:
         c = await client(px)
-        async with throttle.slot(px or host, delay, concurrency):
+        async with throttle.slot(host or px or "", delay, concurrency):
             if max_bytes is None:
                 resp = await c.request(method, url, **kw)
                 resp.raise_for_status()

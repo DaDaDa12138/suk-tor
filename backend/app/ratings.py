@@ -149,28 +149,15 @@ def _detail_code(tree: Any) -> str:
 
 
 def _same_code(expected: str, found: str) -> bool:
-    """页面的「番號」栏不一定是干净的番号。
+    """Exact normalized identity only.
 
-    两种实际遇到的形态：javdb 有些页面写成 `scute-1585-yuna`（番号 + 女优名），
-    有些页面因为标题本身写错而对不上（`STD-02EXSP` 的页面是 `STD-026`）。
-
-    相等之外只放行一种：页面番号以期望番号**开头**，且多出来的部分含字母。
-    多出来全是数字说明是另一个更长的番号（`SIRO57` 不能匹配 `SIRO5715`）。
+    No suffix/slug or omitted-prefix heuristics: a near match is another work
+    (or an unverified page) and must not be used to write the rating.
     """
     if not expected or not found:
         return False
     want, got = normalize_query(expected), normalize_query(found)
-    if not want or not got:
-        return False
-    if want == got:
-        return True
-    # 页面的番号栏带后缀（`scute-1585-yuna`）：多出来的部分含字母才算同一条，
-    # 全是数字说明是另一个更长的番号（`SIRO57` 不能匹配 `SIRO5715`）
-    if got.startswith(want) and not got[len(want):].isdigit():
-        return True
-    # 页面把三位数字厂牌前缀省了（`300MIUM-1456` 的页面写 `MIUM-1456`）。
-    # 只有当被省掉的正好是一段纯数字前缀时才算——否则 `SSNI392` 会匹配 `SI392` 之类。
-    return want.endswith(got) and want[:len(want) - len(got)].isdigit()
+    return bool(want and got and want == got)
 
 
 async def _search_urls(code_key: str, *, proxy: str | None = None, slot: str | None = None) -> list[str]:
@@ -181,16 +168,16 @@ async def _search_urls(code_key: str, *, proxy: str | None = None, slot: str | N
     except Blocked as exc:
         raise Blocked(str(exc), search=True) from exc
     tree = HTMLParser(html)
-    wanted = format_code(code_key).upper()
-    loose = re.sub(r"[^A-Z0-9]", "", wanted)
+    wanted = (format_code(code_key) or code_key).upper()
+    token_re = re.compile(r"^" + re.escape(wanted) + r"(?![A-Z0-9])")
     out: list[str] = []
     for box in tree.css("div.movie-list a.box"):
         href = (box.attributes.get("href") or "").strip()
         title = box.css_first("div.video-title")
-        text = re.sub(r"[^A-Z0-9]", "", (title.text(strip=True) if title else "").upper())
+        text = (title.text(strip=True) if title else "").upper().strip()
         if not href.startswith("/v/"):
             continue
-        if loose and text.startswith(loose):
+        if token_re.match(text):
             out.append(f"{_JD_BASE}{href}")
         if len(out) >= MAX_CANDIDATES:
             break
@@ -224,22 +211,9 @@ async def fetch_one(code_key: str, url: str | None = None, *,
             slot, proxy = picked
             logger.info("代理不可用，换槽位重试 %s（第 %d 次）：%s", code_key, attempt + 1, slot)
             continue
-        except Blocked as exc:
-            last = exc
-            if not slot:
-                raise
-            if attempt + 1 >= retries:
-                raise
-            node = await proxy_pool.on_block(slot, code=403)
-            if node:
-                logger.info("换出口重试 %s（第 %d 次）：%s", code_key, attempt + 1, node)
-                continue
-            # 换不到节点（每分钟换节点的额度用完 / 组里没别的了）→ 换一个还活着的槽位
-            picked = proxy_pool.pick("javdb.com") if slot else None
-            if not picked:
-                raise
-            slot, proxy = picked
-            logger.info("换槽位重试 %s（第 %d 次）：%s", code_key, attempt + 1, slot)
+        except Blocked:
+            # 403/429 是明确的限流信号：立即停手交给上层全局退避，不换代理重试。
+            raise
     raise last if last else RuntimeError("fetch failed")
 
 

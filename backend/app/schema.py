@@ -368,7 +368,12 @@ CREATE TABLE IF NOT EXISTS code_ratings (
     url      TEXT,
     at       INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
-    error    TEXT
+    error    TEXT,
+    attempt_status TEXT,
+    attempted_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    retry_after INTEGER,
+    verified_detail_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cr_status ON code_ratings(status, at);
 

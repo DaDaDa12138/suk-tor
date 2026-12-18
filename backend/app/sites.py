@@ -149,10 +149,10 @@ def _magnet(infohash: str, title: str) -> str:
     return build_magnet(infohash, title)
 
 
-def _iso_to_ts(value: str | None) -> int:
-    """`2026-10-30T09:09:02+00:00` → unix 秒；解析不了就用当前时间。"""
+def _iso_to_ts(value: str | None) -> int | None:
+    """ISO timestamp → unix seconds; missing/invalid returns None (never now())."""
     if not value:
-        return int(time.time())
+        return None
     try:
         from datetime import datetime
 
@@ -161,19 +161,19 @@ def _iso_to_ts(value: str | None) -> int:
             dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp())
     except (TypeError, ValueError):
-        return int(time.time())
+        return None
 
 
-def _rfc822_to_ts(value: str | None) -> int:
+def _rfc822_to_ts(value: str | None) -> int | None:
     if not value:
-        return int(time.time())
+        return None
     try:
         dt = email.utils.parsedate_to_datetime(value)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp())
     except (TypeError, ValueError):
-        return int(time.time())
+        return None
 
 
 
@@ -203,20 +203,26 @@ async def _fetch_knaben(source: dict[str, Any], limit: int) -> list[dict[str, An
         if len(infohash) != 40 or not title:
             continue
         cats = hit.get("categoryId") or []
+        published = _iso_to_ts(hit.get("date"))
         items.append(
             {
                 "infohash": infohash,
                 "title": title,
                 "view_url": hit.get("details") or hit.get("magnetUrl") or "",
                 "torrent_url": None,
-                "magnet": hit.get("magnetUrl") or _magnet(infohash, title),
+                "magnet": hit.get("magnetUrl") or None,
                 "category_id": str(cats[0]) if cats else None,
                 "category_name": hit.get("category"),
                 "size_bytes": _int(hit.get("bytes")),
                 "seeders": _int(hit.get("seeders")),
                 "leechers": _int(hit.get("peers")),
                 "completed": _int(hit.get("grabs")),
-                "published_at": _iso_to_ts(hit.get("date")),
+                "published_at": published or 0,
+                "torrent_posted_at": published,
+                "source_published_at": published,
+                "time_kind": "source_published" if published else "unknown",
+                "time_precision": "second" if published else "unknown",
+                "time_source": "knaben_date" if published else "",
                 "trusted": False,
                 "remake": False,
                 # TPB / 1337x 的描述里有截图站链接（trafficimage 等），封面和图集都用得上
@@ -245,20 +251,26 @@ async def _fetch_apibay(source: dict[str, Any], limit: int) -> list[dict[str, An
         title = html.unescape(str(row.get("name") or "")).strip()
         if len(infohash) != 40 or not title:
             continue
+        added = _int(row.get("added")) or None
         items.append(
             {
                 "infohash": infohash,
                 "title": title,
                 "view_url": f"https://thepiratebay.org/description.php?id={row.get('id')}",
                 "torrent_url": None,
-                "magnet": _magnet(infohash, title),
+                "magnet": None,
                 "category_id": f"tpb-{row.get('category')}",
                 "category_name": _TPB_CATS.get(str(row.get("category")), "Porn"),
                 "size_bytes": _int(row.get("size")),
                 "seeders": _int(row.get("seeders")),
                 "leechers": _int(row.get("leechers")),
                 "completed": 0,
-                "published_at": _int(row.get("added")) or int(time.time()),
+                "published_at": added or 0,
+                "torrent_posted_at": added,
+                "source_published_at": added,
+                "time_kind": "source_published" if added else "unknown",
+                "time_precision": "second" if added else "unknown",
+                "time_source": "apibay_added" if added else "",
                 "trusted": False,
                 "remake": False,
             }
@@ -274,63 +286,13 @@ _SEED_RE = re.compile(r"<(?:torrent:)?(?:seeders|seeds)>(\d+)<", re.I)
 _LEECH_RE = re.compile(r"<(?:torrent:)?(?:leechers|peers)>(\d+)<", re.I)
 
 
-def parse_generic_rss(xml_text: str) -> list[dict[str, Any]]:
-    """任意 RSS：只要条目里能挖出 infohash（磁力 / `<torrent:infoHash>`）就收。"""
-    import xml.etree.ElementTree as ET
+def parse_generic_rss(xml_text: str | bytes) -> list[dict[str, Any]]:
+    """Parse RSS/Atom/Torznab via the structured, safety-limited parser."""
+    from .feedparse import parse_feed
 
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return []
-    items: list[dict[str, Any]] = []
-    for node in root.iter("item"):
-        title = html.unescape((node.findtext("title") or "").strip())
-        if not title:
-            continue
-        blob = " ".join(
-            filter(
-                None,
-                [
-                    node.findtext("description") or "",
-                    node.findtext("link") or "",
-                    node.findtext("guid") or "",
-                ],
-            )
-        )
-        enclosure = node.find("enclosure")
-        if enclosure is not None and enclosure.get("url"):
-            blob += " " + enclosure.get("url", "")
-        infohash = None
-        for match in _BTIH_RE.finditer(blob):
-            infohash = _hex_from_btih(match.group(1))
-            if infohash:
-                break
-        if not infohash:
-            continue
-        magnet_match = _MAGNET_RE.search(blob)
-        size = _SIZE_RE.search(blob)
-        seeds = _SEED_RE.search(blob)
-        leech = _LEECH_RE.search(blob)
-        link = (node.findtext("link") or "").strip()
-        items.append(
-            {
-                "infohash": infohash,
-                "title": title,
-                "view_url": link or "",
-                "torrent_url": link if link.endswith(".torrent") else None,
-                "magnet": html.unescape(magnet_match.group(0)) if magnet_match else _magnet(infohash, title),
-                "category_id": None,
-                "category_name": (node.findtext("category") or "").strip() or None,
-                "size_bytes": _int(size.group(1)) if size else 0,
-                "seeders": _int(seeds.group(1)) if seeds else 0,
-                "leechers": _int(leech.group(1)) if leech else 0,
-                "completed": 0,
-                "published_at": _rfc822_to_ts(node.findtext("pubDate")),
-                "trusted": False,
-                "remake": False,
-            }
-        )
-    return items
+    result = parse_feed(xml_text)
+    return result.items if result.ok else []
+
 
 
 
@@ -358,8 +320,37 @@ from .sites_javdb import (  # noqa: E402
 )
 
 async def _fetch_rss(source: dict[str, Any], limit: int) -> list[dict[str, Any]]:
-    raw, _ctype, _final = await net.get(source["url"], delay=1.5, timeout=config.HTTP_TIMEOUT)
-    return parse_generic_rss(raw.decode("utf-8", errors="replace"))[:limit]
+    from .feedparse import MAX_BYTES, FeedFetchError, parse_feed, validate_feed_url
+    import httpx
+
+    params = source.get("params") or {}
+    url = str(source.get("url") or "")
+    allow = params.get("allow_private_hosts") if isinstance(params, dict) else None
+    ok, reason = await validate_feed_url(url, allow if isinstance(allow, list) else None)
+    if not ok:
+        raise FeedFetchError("network_error", f"订阅地址被拒绝：{reason}")
+    try:
+        raw, ctype, final_url = await net.get(
+            url, delay=1.5, timeout=config.HTTP_TIMEOUT, max_bytes=MAX_BYTES,
+        )
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code if exc.response is not None else 0
+        if code in (401,):
+            raise FeedFetchError("auth_required", "订阅需要认证（401）") from exc
+        if code in (403, 451):
+            raise FeedFetchError("access_denied", f"订阅访问被拒绝（HTTP {code}），保持未接入/不绕过") from exc
+        if code == 429:
+            raise FeedFetchError("rate_limited", "订阅被限流（HTTP 429），稍后再试") from exc
+        raise FeedFetchError("network_error", f"订阅请求失败（HTTP {code}）") from exc
+    except (httpx.TransportError, OSError, ValueError) as exc:
+        raise FeedFetchError("network_error", "订阅请求失败或响应超过大小上限") from exc
+    ok2, reason2 = await validate_feed_url(final_url or url, allow if isinstance(allow, list) else None)
+    if not ok2:
+        raise FeedFetchError("access_denied", f"重定向目标被拒绝：{reason2}")
+    result = parse_feed(raw, ctype)
+    if not result.ok:
+        raise FeedFetchError(result.kind, result.message or "订阅解析失败")
+    return result.items[:limit]
 
 
 # --------------------------------------------------------------------------- #

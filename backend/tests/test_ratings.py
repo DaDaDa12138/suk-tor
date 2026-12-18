@@ -114,9 +114,13 @@ def test_set_rating_upsert_and_missing(clean):
     # 这次没给 url，已有的 url 不能被冲成 NULL
     assert row["url"] == "https://javdb.com/v/abc"
 
-    # score 为空 + status=ok 会降级成 missing，避免 0 分污染排序
+    # 后续一次没有分数：只记录本次尝试为 missing，上次有效分数保留
     repo.set_rating("SSIS858", None, 0)
-    assert repo.rating_of("SSIS858")["status"] == "missing"
+    row = repo.rating_of("SSIS858")
+    assert row["status"] == "ok"
+    assert row["attempt_status"] == "missing"
+    assert float(row["score"]) == pytest.approx(4.61)
+    assert row["votes"] == 700
 
 
 def test_rating_stats_counts_by_status(clean):
@@ -127,6 +131,8 @@ def test_rating_stats_counts_by_status(clean):
     assert stats["rated"] == 1
     assert stats["missing"] == 1
     assert stats["error"] == 1
+    assert stats["attempt_missing"] == 1
+    assert stats["attempt_error"] == 1
 
 
 # ---------------------------------------------------------------- 队列
@@ -158,10 +164,10 @@ def test_error_rows_come_back_after_error_ttl(clean):
     repo.upsert_items([_item("AAA111", "a" * 40)])
     repo.set_rating("AAA111", None, 0, status="error")
     with db.session() as conn:
-        conn.execute("UPDATE code_ratings SET attempts = 3")
+        conn.execute("UPDATE code_ratings SET attempts = 3, consecutive_failures = 3")
     assert not repo.codes_needing_rating(5, ttl_days=30, error_ttl_days=30)   # 刚失败，不重试
     with db.session() as conn:
-        conn.execute("UPDATE code_ratings SET at = ?", (int(time.time()) - 40 * 86400,))
+        conn.execute("UPDATE code_ratings SET at = ?, attempted_at = ?", (int(time.time()) - 40 * 86400, int(time.time()) - 40 * 86400))
     assert repo.codes_needing_rating(5, ttl_days=30, error_ttl_days=30)       # 40 天前的事，再来一次
     assert not repo.codes_needing_rating(5, ttl_days=30, error_ttl_days=0)    # 0 = 永不重试
 
@@ -170,7 +176,7 @@ def test_codes_needing_rating_respects_ttl(clean):
     repo.upsert_items([_item("AAA111", "a" * 40)])
     repo.set_rating("AAA111", 4.2, 30)
     with db.session() as conn:
-        conn.execute("UPDATE code_ratings SET at = ?", (int(time.time()) - 40 * 86400,))
+        conn.execute("UPDATE code_ratings SET at = ?, attempted_at = ?", (int(time.time()) - 40 * 86400, int(time.time()) - 40 * 86400))
     assert repo.codes_needing_rating(5, ttl_days=30)          # 过期了要重抓
     assert not repo.codes_needing_rating(5, ttl_days=90)      # 90 天有效期内不抓
 
@@ -230,20 +236,19 @@ def test_backfill_skips_wrong_code(clean, monkeypatch):
 @pytest.mark.parametrize(
     ("expected", "found", "same"),
     [
-        # 页面写成「番号-女优名」，页面对、番号也对
-        ("SCUTE1585", "scute-1585-yuna", True),
-        # 多出来的全是数字：那是另一个更长的番号，不能算同一条
+        ("SCUTE1585", "scute-1585", True),
+        ("SCUTE1585", "scute-1585-yuna", False),
+        ("CREAM1585", "CREAM-1585-YUNA", False),
         ("SIRO57", "SIRO5715", False),
-        # 完全对不上
         ("REAL906", "OTHER-111", False),
         ("REAL906", "REAL-906", True),
-        # 页面把三位数字厂牌前缀省了
-        ("300MIUM1456", "MIUM-1456", True),
-        # 被省掉的不是纯数字前缀就不能算
+        ("300MIUM1456", "MIUM-1456", False),
         ("SSNI392", "NI-392", False),
+        ("", "REAL-906", False),
+        ("REAL906", "", False),
     ],
 )
-def test_same_code_accepts_slug_suffix_but_not_longer_number(expected, found, same):
+def test_same_code_is_exact_normalized_identity_only(expected, found, same):
     assert ratings._same_code(expected, found) is same
 
 

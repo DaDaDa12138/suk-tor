@@ -1,45 +1,36 @@
-// 设置页顶部的分节目录：按滚动位置高亮，点一下跳到对应面板。
-import { useEffect, useRef, useState } from "react";
+// 设置页分组导航：只挂载当前分组的表单面板，避免整页同时发起所有探活请求。
+export type SettingsGroupId = "download" | "sources" | "intelligence" | "maintenance" | "security";
 
-/** 设置页的目录：11 个面板、一万多像素长，没有跳转只能靠滚。 */
-export function SettingsNav() {
-  const els = useRef<HTMLElement[]>([]);
-  const [titles, setTitles] = useState<string[]>([]);
-  const [active, setActive] = useState(0);
+export const SETTINGS_GROUPS: { id: SettingsGroupId; label: string; hint: string }[] = [
+  { id: "download", label: "下载与网络", hint: "qBittorrent、待发送与代理网络" },
+  { id: "sources", label: "采集与筛选", hint: "来源抓取、JavDB、下载记录与查重" },
+  { id: "intelligence", label: "评分与信息", hint: "评分、翻译与种子库显示" },
+  { id: "maintenance", label: "维护与通知", hint: "磁盘清理、通知与维护任务" },
+  { id: "security", label: "账号与安全", hint: "登录账号与访问控制" },
+];
 
-  useEffect(() => {
-    const panels = Array.from(document.querySelectorAll<HTMLElement>("section.panel"));
-    els.current = panels;
-    setTitles(
-      panels.map(
-        (panel, index) => panel.querySelector("h2, h3")?.textContent?.trim() || `第 ${index + 1} 节`,
-      ),
-    );
-    const onScroll = () => {
-      let current = 0;
-      els.current.forEach((panel, index) => {
-        // 目录本身 46px 高 + 顶栏 56px，命中线要留出这段，否则刚跳过去高亮还停在上一个
-        if (panel.getBoundingClientRect().top <= 200) current = index;
-      });
-      setActive(current);
-    };
-    onScroll();
-    window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
-  }, []);
-
-  if (titles.length < 3) return null;
+export function SettingsNav({
+  active,
+  onChange,
+  dirty,
+}: {
+  active: SettingsGroupId;
+  onChange: (id: SettingsGroupId) => void;
+  dirty: Record<SettingsGroupId, boolean>;
+}) {
   return (
-    <nav className="settings-nav" aria-label="设置分节">
-      {titles.map((title, index) => (
+    <nav className="settings-nav" aria-label="设置分组">
+      {SETTINGS_GROUPS.map((group) => (
         <button
-          key={`${index}-${title}`}
-          className={`cat-chip${index === active ? " active" : ""}`}
-          aria-current={index === active ? "true" : undefined}
-          onClick={() => els.current[index]?.scrollIntoView({ behavior: "smooth", block: "start" })}
-          title={title}
+          key={group.id}
+          type="button"
+          className={`cat-chip${active === group.id ? " active" : ""}`}
+          aria-current={active === group.id ? "page" : undefined}
+          title={group.hint}
+          onClick={() => onChange(group.id)}
         >
-          {title}
+          <span>{group.label}</span>
+          {dirty[group.id] ? <span className="settings-dirty-dot" aria-label="有未保存修改" /> : null}
         </button>
       ))}
     </nav>

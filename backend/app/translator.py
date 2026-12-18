@@ -60,7 +60,13 @@ MAX_CONSECUTIVE_FAILS = 3
 
 _KANA = re.compile(r"[\u3040-\u30ff]")
 _CJK = re.compile(r"[\u3400-\u9fff]")
-_LETTER = re.compile(r"[A-Za-z\u3040-\u30ff\u3400-\u9fff]")
+# Unicode scripts worth sending: Latin (incl. extensions), Japanese kana, CJK,
+# Cyrillic, Greek, Arabic, Hebrew, Thai, Devanagari, Hangul.
+_LETTER = re.compile(
+    r"[A-Za-z\u00c0-\u024f\u0300-\u036f\u0370-\u03ff\u0400-\u052f"
+    r"\u0590-\u06ff\u0900-\u097f\u0e00-\u0e7f"
+    r"\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]"
+)
 
 
 class TranslateError(Exception):

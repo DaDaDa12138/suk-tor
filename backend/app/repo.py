@@ -187,10 +187,13 @@ def upsert_items(
             t_src = t_src or "unknown"
             # JavDB 没有逐条可信发布时间时不写 legacy source_posted_at（保持 NULL），
             # 否则源站视图会把「首次发现」误当成种子发布时间。
-            legacy_posted = (
-                None if kind == "javdb"
-                else int(s_pub or item.get("published_at") or now)
-            )
+            legacy_ts = s_pub or item.get("published_at")
+            try:
+                legacy_posted = None if kind == "javdb" or not legacy_ts else int(legacy_ts)
+            except (TypeError, ValueError):
+                legacy_posted = None
+            if legacy_posted is not None and legacy_posted <= 0:
+                legacy_posted = None
             version_tags = _tag_blob(item.get("version_tags") or [])
             # Version-level evidence (v2026-12-17m): the version's OWN label/tags,
             # never the shared work title. New writes without an explicit raw label
@@ -1899,13 +1902,21 @@ def set_meta(
 
 def set_translation(
     infohash: str, title_zh: str | None, *, status: str = "ok", src_hash: str = ""
-) -> None:
+) -> bool:
+    """Write a translation only if it belongs to the current title fingerprint.
+
+    A late response for an older title must never overwrite a newer translation
+    or reset its status. Legacy rows without a fingerprint are allowed once.
+    """
     with db.session() as conn:
-        conn.execute(
+        cur = conn.execute(
             """UPDATE torrents SET title_zh=?, title_zh_status=?, title_zh_at=?, title_src_hash=?
-               WHERE infohash=?""",
-            (title_zh, status, int(time.time()), src_hash or None, infohash),
+               WHERE infohash=?
+                 AND (title_src_hash IS NULL OR ? = '' OR title_src_hash = ?)""",
+            (title_zh, status, int(time.time()), src_hash or None, infohash,
+             src_hash, src_hash),
         )
+        return bool(cur.rowcount)
 
 
 def mark_translation_failed(infohash: str, *, status: str = "failed") -> int:

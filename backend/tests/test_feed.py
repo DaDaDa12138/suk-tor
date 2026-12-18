@@ -191,7 +191,7 @@ def test_refresh_source_enqueues_covers(monkeypatch):
 
 
 def test_refresh_source_skips_downloaded_code(monkeypatch):
-    """台账里有的番号：不入库、不排封面，返回里记 skipped。"""
+    """skip_downloaded 只影响展示过滤，不能丢弃新版本（v2026-12-19 全量审计）。"""
     body = SAMPLE.replace("Example &amp; Title", "+++ SIRO-5715 test").encode()
     infohash = "abcdef0123456789abcdef0123456789abcdef01"
 
@@ -206,17 +206,15 @@ def test_refresh_source_skips_downloaded_code(monkeypatch):
     try:
         out = asyncio.run(feed.refresh_source({"name": "t", "url": "https://x/rss"}))
         assert out["ok"] is True
-        assert out["skipped"] == 1
-        assert out["new"] == 0
-        assert repo.get(infohash) is None
-        skips = repo.list_skips()
-        assert skips and skips[0]["code_key"] == "SIRO5715"
+        assert out["skipped"] == 0
+        assert out["new"] == 1
+        assert repo.get(infohash) is not None
 
-        # 关掉开关就照常入库
+        # 关掉开关再次抓取：同一版本不重复计数，记录仍在
         settings_store.set_many({"feed.skip_downloaded": False})
         out = asyncio.run(feed.refresh_source({"name": "t", "url": "https://x/rss"}))
         assert out["skipped"] == 0
-        assert out["new"] == 1
+        assert out["new"] == 0
         assert repo.get(infohash) is not None
     finally:
         settings_store.set_many({"feed.skip_downloaded": True})

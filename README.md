@@ -81,16 +81,16 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-18d**（可信发布时间与智能发送状态口径修复：发布时间按源核对、日精度日历日与时区、冲突不参与排序且不阻止发送；只把可证未提交的记录用于重试，旧记录不再误判未提交；采集源状态的证据与积压折叠到「采集详情」；候补工作台区分已授权等待/需复核/到期可检查并给出查看版本入口；移动端采集源首屏可见汇总、筛选与首张源卡片）。
+当前正式版本：**v2026-12-19a**（全盘审计升级：缺失时间不再用当前时间补全，修复近似体积分桶与重复关联，收紧 JavDB 番号身份与评分状态，全部禁用采集源时停止抓取且不再回退默认源，结构化 RSS/Atom/Torznab 安全解析与通用订阅 URL 防护，评分成功与最近尝试分离，设置页分类主从导航且仅挂载当前面板、详情弹窗独立固定底部操作栏与明确发送结果。）
 
 ```bash
-TAG=2026-12-18d PUSH=1 scripts/release.sh 2026-12-18d   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-18d     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-19a PUSH=1 scripts/release.sh 2026-12-19a   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-19a     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-18d               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-19a               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-18d` / `v2026-12-18d`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-19a` / `v2026-12-19a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 
@@ -108,6 +108,7 @@ data/                 运行数据（不入库）
 - [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-19a 发布说明](docs/RELEASE-NOTES-v2026-12-19a.md)：时间与体积身份安全、JavDB 精确身份与评分状态、全部禁用不抓取、RSS/Atom/Torznab 安全解析、设置与详情平板体验。
 - [v2026-12-18d 发布说明](docs/RELEASE-NOTES-v2026-12-18d.md)：可信发布时间与来源时区、冲突隔离、智能发送提交去向口径收紧、采集源采集详情折叠与候补需复核入口。
 - [v2026-12-18c 发布说明](docs/RELEASE-NOTES-v2026-12-18c.md)：同体积跨批补测、有界候选读取、最大确认口径、持久化提交去向与安全重试，移动端首屏两张完整卡片与单行版本标签。
 - [v2026-12-18b 发布说明](docs/RELEASE-NOTES-v2026-12-18b.md)：体积优先选版、卡片一键发送、候选池 24/48 预算、清晰度仅展示，以及 320–1440 响应式封面适配。

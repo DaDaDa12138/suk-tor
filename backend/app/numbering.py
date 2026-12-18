@@ -120,20 +120,37 @@ def normalize_query(text: str) -> str | None:
 # 又不会把 4K(12GB) 和 1080p(5GB) 混成一个；下限 64MB 保证几百 MB 的短片
 # 不会因为 1% 太小而被拆开。
 
-PAYLOAD_MIN_BUCKET = 64 * 1024 * 1024
+PAYLOAD_BUCKET_BYTES = 64 * 1024 * 1024
+PAYLOAD_MIN_BUCKET = PAYLOAD_BUCKET_BYTES
 PAYLOAD_TOLERANCE = 0.01
 
 
 def payload_bucket(size_bytes: int) -> int:
-    """体积分桶：同一桶视为同一份文件（容差 1%，最小 64MB）。"""
+    """Fixed 64 MiB coarse bucket. Unknown/zero sizes never form a payload group."""
     size = max(0, int(size_bytes or 0))
     if size == 0:
         return 0
-    width = max(PAYLOAD_MIN_BUCKET, int(size * PAYLOAD_TOLERANCE))
-    return size // width
+    return size // PAYLOAD_BUCKET_BYTES
 
 
-def payload_key(code_key: str | None, infohash: str, size_bytes: int) -> str:
-    """同一份文件的去重键；没有番号时退回 infohash（同 hash 必然同一份）。"""
+def payload_tolerance(size_bytes: int) -> int:
+    """Pairwise tolerance: at least 64 MiB, or 1% of the smaller size."""
+    size = max(0, int(size_bytes or 0))
+    return max(PAYLOAD_MIN_BUCKET, int(size * PAYLOAD_TOLERANCE))
+
+
+def payload_same_size(a: int | None, b: int | None) -> bool:
+    """Unknown sizes never match; comparison is direct, callers must not chain groups."""
+    x, y = int(a or 0), int(b or 0)
+    if x <= 0 or y <= 0:
+        return False
+    return abs(x - y) <= payload_tolerance(min(x, y))
+
+
+def payload_key(code_key: str | None, infohash: str, size_bytes: int) -> str | None:
+    """Coarse discovery key; pairwise checks are still required before reuse."""
+    size = int(size_bytes or 0)
+    if size <= 0:
+        return None
     ident = code_key or f"h:{infohash}"
-    return f"{ident}:{payload_bucket(size_bytes)}"
+    return f"{ident}:{payload_bucket(size)}"

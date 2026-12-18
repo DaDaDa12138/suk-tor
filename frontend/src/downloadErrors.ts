@@ -1,5 +1,20 @@
 import { ApiError } from "./api";
 
+/** 详情弹窗发送按钮的显式结果，不允许用布尔值糊过去。 */
+export type SendOutcomeKind = "sent" | "already_present" | "confirmed_not_sent" | "uncertain" | "blocked";
+export type SendOutcome = { kind: SendOutcomeKind; message?: string };
+
+/** 把后端 4xx 明确拒绝与网络/5xx/超时区分开：前者确认未提交，后者可能已提交。 */
+export function sendOutcomeFromError(err: unknown): SendOutcome {
+  const notice = downloadErrorNotice(err);
+  if (notice) return { kind: "blocked", message: notice };
+  const message = err instanceof Error ? err.message : "发送失败";
+  if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+    return { kind: "confirmed_not_sent", message };
+  }
+  return { kind: "uncertain", message: `${message}（结果未确认，请先检查 qBittorrent 任务列表，勿重复提交）` };
+}
+
 /**
  * 立即发送失败时，按后端机器码给出下一步。
  * 返回 null 表示不是这三种「未执行发送」的契约错误，交给调用方显示原始错误。

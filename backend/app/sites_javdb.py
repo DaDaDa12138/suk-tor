@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import math
 import json
 import logging
 import re
@@ -105,9 +106,52 @@ def _parse_rating(detail: Any) -> tuple[float | None, int]:
         return None, 0
     votes = re.search(r"(?:由|by)\s*(\d+)\s*(?:人|users?)", text, re.I)
     count = int(votes.group(1)) if votes else 0
-    if score <= 0:
-        return None, count
+    if score <= 0 or score > 5.0 or not math.isfinite(score):
+        return None, 0 if score <= 0 else count
     return round(score, 2), count
+
+
+_TITLE_CODE_RE = re.compile(
+    r"^(?:FC2[\s_-]*(?:PPV[\s_-]*)?\d{5,8}|\d{3}[A-Z]{2,6}[-_]?\d{3,5}"
+    r"|[A-Z]{2,6}[-_]\d{2,5}|\d{6}[-_]\d{2,3}(?:[-_][A-Z0-9]{2,7})?)",
+    re.I,
+)
+
+
+def _detail_claimed_code(detail: Any) -> str:
+    """Code printed by the detail page itself (never the list candidate code)."""
+    for block in detail.css("div.panel-block"):
+        label = block.css_first("strong")
+        if label and "番號" in label.text(strip=True) or label and "番号" in label.text(strip=True):
+            value = block.css_first("span.value")
+            text = (value.text(strip=True) if value is not None else "")
+            if not text:
+                text = block.text(strip=True).replace(label.text(strip=True), "", 1).strip()
+            return text
+    return ""
+
+
+def _detail_identity_ok(detail: Any, code_key: str) -> bool:
+    """Exact normalized code proof: panel code, else title code at its start."""
+    from .numbering import normalize_query
+
+    want = normalize_query(code_key or "")
+    if not want:
+        return False
+    claimed = _detail_claimed_code(detail)
+    got = normalize_query(claimed) if claimed else None
+    if got:
+        return got == want
+    title_node = detail.css_first("h2.title")
+    title = html.unescape(title_node.text(strip=True)) if title_node else ""
+    m = _TITLE_CODE_RE.match(title.strip())
+    if not m:
+        return False
+    # reject a longer alphanumeric continuation such as SSIS-8584
+    end = m.end()
+    if end < len(title) and title[end].isascii() and title[end].isalnum():
+        return False
+    return normalize_query(m.group(0)) == want
 
 
 def _parse_samples(detail: Any, limit: int = 20) -> list[str]:
@@ -208,6 +252,8 @@ async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None
                     return -1
                 continue
             detail = HTMLParser(raw.decode("utf-8", errors="replace"))
+            if not _detail_identity_ok(detail, row.get("code_key") or ""):
+                return 0
             meta = _parse_meta(detail)
             if meta["tags"] or meta["maker"]:
                 break
@@ -219,7 +265,8 @@ async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None
         votes = meta.pop("rating_votes", 0)
         repo.set_meta(row["infohash"], **meta)
         if score and row.get("code_key"):
-            repo.set_rating(row["code_key"], score, votes, url=row.get("view_url"))
+            repo.set_rating(row["code_key"], score, votes, url=row.get("view_url"),
+                            detail_id=_detail_identity(row.get("view_url", ""), row.get("code_key", "")))
         return 1
 
     # 逐条抓，别并发：补数据不值得把账号搭进去
@@ -996,15 +1043,29 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             except Exception:  # noqa: BLE001
                 pass
         has_page = detail.css_first("h2.title") is not None or detail.css_first("div.panel-block") is not None
+        verified = bool(has_page and _detail_identity_ok(detail, cand.get("code_key") or ""))
+        if not has_page or not verified:
+            return [], ("parse_error" if not has_page else "identity_mismatch"), {
+                "empty": 1, "fail": 1, "identity_mismatch": 1 if has_page else 0}
+        detail_id = _detail_identity(cand.get("view_url", ""), cand.get("code_key", ""))
+        rating_probe, rating_votes = _parse_rating(detail)
+        if rating_probe is not None:
+            try:
+                key = cand.get("code_key")
+                if key:
+                    repo.set_rating(key, rating_probe, rating_votes, url=cand["view_url"],
+                                    detail_id=detail_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("save rating failed: %s", exc)
         if not anchors:
-            return [], ("no_magnet" if has_page else "parse_error"), {"empty": 1, "fail": 0 if has_page else 1}
+            counts = {"empty": 1, "fail": 0, "rating_saved": 1 if rating_probe is not None else 0}
+            return [], "no_magnet", counts
 
         detail_title = detail.css_first("h2.title")
         full_title = html.unescape(detail_title.text(strip=True)) if detail_title else cand["title"]
         code = cand["code"]
-        if code and not full_title.startswith(code):
-            full_title = f"{code} {full_title}"
-        elif code and len(full_title) > len(code) and not full_title[len(code)].isspace():
+        # Verified detail: only formatting normalization (space after the code token).
+        if code and full_title.startswith(code) and len(full_title) > len(code) and not full_title[len(code)].isspace():
             full_title = f"{code} {full_title[len(code):]}"
 
         genres = [
@@ -1020,15 +1081,6 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     maker = link.text(strip=True)
                 break
         samples = _parse_samples(detail)
-        rating, rating_votes = _parse_rating(detail)
-        if rating:
-            try:
-                key = cand.get("code_key")
-                if key:
-                    repo.set_rating(key, rating, rating_votes, url=cand["view_url"])
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("save rating failed for %s: %s", code, exc)
-
         release_ts = _date_ts_or_none(cand["date_text"])
         counts = {"parsed": 0, "out_of_range": 0, "unknown_size": 0, "unknown_time": 0,
                   "invalid_hash": 0, "anchors_total": len(anchors), "duplicate": 0,

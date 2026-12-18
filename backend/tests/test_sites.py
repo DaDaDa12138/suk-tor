@@ -239,7 +239,8 @@ def test_javdb_fetches_details_even_without_tag(monkeypatch):
     """列表页没有「含磁鏈」标签的条目，详情页其实也有磁力——默认不再跳过。"""
     async def fake_get(url, **kwargs):
         if "/v/" in url:
-            return DETAIL_HTML.encode(), "text/html", url
+            code = "ABW-249" if "BBB222" in url else "SSIS-858"
+            return DETAIL_HTML.replace("SSIS-858", code).encode(), "text/html", url
         return LIST_HTML.encode(), "text/html", url
 
     monkeypatch.setattr(sites.net, "get", fake_get)
@@ -395,7 +396,8 @@ def test_javdb_known_codes_are_rechecked_with_bounded_budget(monkeypatch):
     async def fake_get(url, **kwargs):
         calls.append(url)
         if "/v/" in url:
-            return DETAIL_HTML.encode(), "text/html", url
+            code = "ABW-249" if "BBB222" in url else "SSIS-858"
+            return DETAIL_HTML.replace("SSIS-858", code).encode(), "text/html", url
         return LIST_HTML.encode(), "text/html", url
 
     monkeypatch.setattr(sites.net, "get", fake_get)

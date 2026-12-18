@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, asset } from "../api";
 import { bytes, dateOnly, dateTime } from "../format";
 import type { GalleryImage, Torrent, TorrentDetail } from "../types";
+import { sendOutcomeFromError, type SendOutcome } from "../downloadErrors";
 import { Modal, Spinner, useToast } from "../ui";
 
 export function DetailModal({
@@ -21,7 +22,7 @@ export function DetailModal({
   blur: boolean;
   busy: boolean;
   onClose: () => void;
-  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => void | Promise<unknown>;
+  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => void | Promise<boolean | SendOutcome>;
   onPrev?: () => void;
   onNext?: () => void;
   index?: number;
@@ -41,6 +42,8 @@ export function DetailModal({
   const [zoom, setZoom] = useState<number | null>(null);
   // 弹窗里的按钮点完要立刻变「已添加」，不必等列表重新拉一遍
   const [sent, setSent] = useState(false);
+  const [outcome, setOutcome] = useState<SendOutcome | null>(null);
+  const sendSeq = useRef(0);
   const [sourceChoice, setSourceChoice] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
   // 评分：列表里可能还没抓到，这里允许现取一次，取到后本地立刻显示
@@ -69,6 +72,12 @@ export function DetailModal({
       setTaking(false);
     }
   }, [item.code_key, taking, toast]);
+
+  useEffect(() => {
+    sendSeq.current += 1;
+    setOutcome(null);
+    setSent(false);
+  }, [item.infohash]);
 
   const galleryKicked = useRef(false);
   const viewedCb = useRef(onViewed);
@@ -251,6 +260,101 @@ export function DetailModal({
     }
   };
 
+  const actions = (
+    <div className="detail-actions">
+      {outcome ? (
+        <p className={`send-outcome outcome-${outcome.kind}`} role="status" aria-live="polite">
+          {outcome.kind === "sent" ? "已发送：" : outcome.kind === "already_present" ? "已在 qBittorrent：" : outcome.kind === "blocked" ? "未发送：" : outcome.kind === "confirmed_not_sent" ? "确认未发送：" : "结果未确认："}
+          {outcome.message || (outcome.kind === "sent" ? "已提交到 qBittorrent" : "请检查任务列表后再决定是否重试")}
+        </p>
+      ) : null}
+
+            {sourceOpts.length ? (
+              <div className="detail-source">
+                <label className="muted small">
+                  发送来源{" "}
+                  <select
+                    value={selectedSource?.source_id ?? ""}
+                    onChange={(e) => setSourceChoice(Number(e.target.value))}
+                    disabled={enabledSourceOpts.length <= 1}
+                    aria-label="发送来源"
+                  >
+                    {!selectedSource ? <option value="">请选择来源（{enabledSourceOpts.length} 个可用）</option> : null}
+                    {sourceOpts.map((opt) => (
+                      <option key={opt.source_id} value={opt.source_id} disabled={!opt.enabled}>
+                        {opt.name}（#{opt.source_id}）{opt.enabled ? "" : " · 已禁用"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {selectedSource ? (
+                  <span className="muted small">证据版本 {selectedSource.evidence_rev || "—"}</span>
+                ) : (
+                  <span className="deferred-reason">此 hash 有多个启用来源，请先选择一个来源再发送。</span>
+                )}
+              </div>
+            ) : (
+              <div className="deferred-reason">没有可用来源关系，不能发送到 qB；可继续查看详情。</div>
+            )}
+            <button
+              className={`primary-btn wide${item.downloaded ? " is-done" : ""}${outcome?.kind === "uncertain" ? " is-uncertain" : ""}`}
+              disabled={busy || !selectedSource || !selectedSource.enabled}
+              title={!selectedSource ? "请先选择启用来源" : undefined}
+              onClick={async () => {
+                if (!selectedSource || busy) return;
+                const seq = ++sendSeq.current;
+                const infohash = item.infohash;
+                setOutcome(null);
+                try {
+                  const out = await Promise.resolve(onDownload(detail ?? item, {
+                    source_id: selectedSource.source_id,
+                    evidence_rev: selectedSource.evidence_rev,
+                  }));
+                  if (seq !== sendSeq.current) return;
+                  let next: SendOutcome;
+                  if (typeof out === "boolean") {
+                    next = { kind: out ? "sent" : "confirmed_not_sent" };
+                  } else if (out && typeof out === "object" && "kind" in out) {
+                    next = out;
+                  } else {
+                    next = { kind: "uncertain", message: "发送结果未确认，请先检查 qBittorrent 任务列表。" };
+                  }
+                  setOutcome(next);
+                  if (next.kind === "sent" || next.kind === "already_present") setSent(true);
+                } catch (err) {
+                  if (seq !== sendSeq.current || item.infohash !== infohash) return;
+                  setOutcome(sendOutcomeFromError(err));
+                }
+              }}
+            >
+              {busy
+                ? "添加中…（等待结果）"
+                : outcome?.kind === "sent" || outcome?.kind === "already_present" || sent
+                  ? "✓ 已发送到 qBittorrent"
+                  : outcome?.kind === "blocked"
+                    ? "未发送 · 查看原因后重试"
+                    : outcome?.kind === "confirmed_not_sent"
+                      ? "确认未发送 · 重试"
+                      : outcome?.kind === "uncertain"
+                        ? "结果未确认 · 先检查 qB 再发"
+                        : item.download_status === "completed"
+                          ? "✓ 已下载（点一下再发一次）"
+                          : item.download_status === "removed"
+                            ? "再次发送到 qBittorrent"
+                            : item.downloaded
+                              ? "✓ 已在 qBittorrent 里"
+                              : item.code_downloaded
+                                ? "仍要发送（同番号已下过）"
+                                : "发送到 qBittorrent"}
+            </button>
+            <button className="ghost-btn wide" onClick={copy} disabled={!magnet}>
+              复制磁力链接
+            </button>
+
+      <p className="muted small detail-hash">精确 infohash：<code>{item.infohash}</code></p>
+    </div>
+  );
+
   return (
     <Modal
       title={titleZh || titleSrc}
@@ -258,6 +362,7 @@ export function DetailModal({
       onClose={onClose}
       wide
       fixed
+      footer={actions}
     >
       <div className="detail">
         {total > 1 ? (
@@ -294,69 +399,6 @@ export function DetailModal({
               ⚠ 同番号 {item.code || ""} 的其它版本已经下载过，确认需要再下一份？
             </p>
           ) : null}
-
-          <div className="detail-actions">
-            {sourceOpts.length ? (
-              <div className="detail-source">
-                <label className="muted small">
-                  发送来源{" "}
-                  <select
-                    value={selectedSource?.source_id ?? ""}
-                    onChange={(e) => setSourceChoice(Number(e.target.value))}
-                    disabled={enabledSourceOpts.length <= 1}
-                    aria-label="发送来源"
-                  >
-                    {!selectedSource ? <option value="">请选择来源（{enabledSourceOpts.length} 个可用）</option> : null}
-                    {sourceOpts.map((opt) => (
-                      <option key={opt.source_id} value={opt.source_id} disabled={!opt.enabled}>
-                        {opt.name}（#{opt.source_id}）{opt.enabled ? "" : " · 已禁用"}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {selectedSource ? (
-                  <span className="muted small">证据版本 {selectedSource.evidence_rev || "—"}</span>
-                ) : (
-                  <span className="deferred-reason">此 hash 有多个启用来源，请先选择一个来源再发送。</span>
-                )}
-              </div>
-            ) : (
-              <div className="deferred-reason">没有可用来源关系，不能发送到 qB；可继续查看详情。</div>
-            )}
-            <button
-              className={`primary-btn wide${item.downloaded ? " is-done" : ""}`}
-              disabled={busy || !selectedSource || !selectedSource.enabled}
-              title={!selectedSource ? "请先选择启用来源" : undefined}
-              onClick={() => {
-                if (!selectedSource) return;
-                void Promise.resolve(
-                  onDownload(detail ?? item, {
-                    source_id: selectedSource.source_id,
-                    evidence_rev: selectedSource.evidence_rev,
-                  }),
-                ).then((out) => {
-                  if (out !== false) setSent(true);
-                });
-              }}
-            >
-              {busy
-                ? "添加中…"
-                : sent
-                  ? "✓ 已发送到 qBittorrent"
-                  : item.download_status === "completed"
-                  ? "✓ 已下载（点一下再发一次）"
-                  : item.download_status === "removed"
-                    ? "再次发送到 qBittorrent"
-                    : item.downloaded
-                      ? "✓ 已在 qBittorrent 里"
-                      : item.code_downloaded
-                        ? "仍要发送（同番号已下过）"
-                        : "发送到 qBittorrent"}
-            </button>
-            <button className="ghost-btn wide" onClick={copy} disabled={!magnet}>
-              复制磁力链接
-            </button>
-          </div>
 
           <div className="detail-links">
             <a href={item.view_url} target="_blank" rel="noreferrer">

@@ -180,7 +180,7 @@ export function VersionsModal({
   codeKey: string;
   current: string;
   onClose: () => void;
-  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean>;
+  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean | import("../downloadErrors").SendOutcome>;
   busy: Set<string>;
   /** 当前来源视图：只参与该来源见过的版本与推荐 */
   sourceId?: number;
@@ -362,7 +362,7 @@ export function VersionsModal({
       source_id: selectedOption.source_id,
       evidence_rev: selectedOption.evidence_rev,
     });
-    if (done) setSentKey(`${hash}:${selectedOption.evidence_rev}`);
+    if (done === true || (typeof done === "object" && (done.kind === "sent" || done.kind === "already_present"))) setSentKey(`${hash}:${selectedOption.evidence_rev}`);
   };
 
   const row = (item: VersionRow, excludedRow = false) => {

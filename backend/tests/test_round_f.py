@@ -420,7 +420,10 @@ def test_javdb_detail_cache_is_scoped_by_auth_context(monkeypatch):
     calls = []
     async def fake_get(url, **kwargs):
         calls.append(url)
-        return (DETAIL_HTML if "/v/" in url else LIST_HTML).encode(), "text/html", url
+        if "/v/" in url:
+            detail = DETAIL_HTML.replace("SSIS-858", "ABW-249") if "BBB222" in url else DETAIL_HTML
+            return detail.encode(), "text/html", url
+        return LIST_HTML.encode(), "text/html", url
     monkeypatch.setattr(sites.net, "get", fake_get)
     sites_javdb._DETAIL_CACHE.clear()
     db.init_db()

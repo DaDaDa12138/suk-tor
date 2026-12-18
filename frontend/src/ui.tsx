@@ -54,6 +54,7 @@ export function Modal({
   children,
   wide = false,
   fixed = false,
+  footer,
 }: {
   title: string;
   subtitle?: string;
@@ -62,6 +63,8 @@ export function Modal({
   wide?: boolean;
   /** 固定外框：标题区高度恒定、内容区内部滚动，翻上/下一条时按钮不会上下跳 */
   fixed?: boolean;
+  /** 独立于滚动内容区的底部操作栏（详情发送/复制等） */
+  footer?: ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -138,6 +141,7 @@ export function Modal({
           </button>
         </header>
         <div className="modal-body">{children}</div>
+        {footer ? <footer className="modal-foot">{footer}</footer> : null}
       </div>
     </div>
   );

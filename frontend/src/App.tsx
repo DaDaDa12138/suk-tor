@@ -20,7 +20,7 @@ const SettingsPage = lazy(() =>
   import("./components/SettingsPage").then((mod) => ({ default: mod.SettingsPage })),
 );
 import { ErrorBoundary, Menu, ToastHost, useToast } from "./ui";
-import { downloadErrorNotice } from "./downloadErrors";
+import { sendOutcomeFromError } from "./downloadErrors";
 import { resetSmartStore } from "./smart";
 
 type Tab = "feed" | "downloads" | "rules" | "settings";
@@ -189,7 +189,7 @@ function Shell() {
     async (
       item: Torrent,
       opts?: { source_id?: number; evidence_rev?: string },
-    ): Promise<boolean> => {
+    ): Promise<import("./downloadErrors").SendOutcome> => {
       setBusy((prev) => new Set(prev).add(item.infohash));
       try {
         if (item.deferred) {
@@ -197,7 +197,7 @@ function Shell() {
           // 不能再次走 /api/downloads 重新登记。
           await api.retryDeferred(item.infohash, "retry");
           toast("ok", "已安排立即复检；达到做种阈值后才会送入 qB");
-          return true;
+          return { kind: "confirmed_not_sent", message: "已安排立即复检；达到做种阈值后才会送入 qB" };
         }
         // 发送必须带用户在版本面板选中的来源与证据版本；只有一条启用来源时
         // 旧调用方（卡片/详情）才允许回退到该唯一来源。多来源未选择时传空，
@@ -232,17 +232,16 @@ function Shell() {
         // 加完立刻高亮这张卡，让"到底加没加进去"一眼可见
         setJustAdded(item.infohash);
         window.setTimeout(() => setJustAdded(null), 2400);
-        return true;
+        return result.already
+          ? { kind: "already_present", message: result.reason ?? label }
+          : { kind: "sent", message: label };
       } catch (err) {
         // 立即发送失败绝不自动登记候补：只有用户在版本面板明确点「等待此种可用」
         // 才会写入授权记录。这里只按后端机器码显示下一步，不改卡片状态。
-        const notice = downloadErrorNotice(err);
-        if (notice) {
-          toast("err", notice);
-          return false;
-        }
-        toast("err", (err as Error).message);
-        return false;
+        const outcome = sendOutcomeFromError(err);
+        toast("err", outcome.message ?? (err as Error).message);
+        if (outcome.kind === "sent" || outcome.kind === "already_present") return outcome;
+        return { ...outcome, message: outcome.message };
       } finally {
         setBusy((prev) => {
           const next = new Set(prev);

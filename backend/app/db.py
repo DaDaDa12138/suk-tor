@@ -307,6 +307,19 @@ def _migrate(conn: sqlite3.Connection) -> None:
                WHERE category_id IN ('ranking','censored','uncensored','western','fc2','anime')"""
         )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_scope ON torrents(source_scope)")
+    cr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(code_ratings)")}
+    for name, ddl in (
+        ("attempt_status", "ALTER TABLE code_ratings ADD COLUMN attempt_status TEXT"),
+        ("attempted_at", "ALTER TABLE code_ratings ADD COLUMN attempted_at INTEGER"),
+        ("consecutive_failures", "ALTER TABLE code_ratings ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0"),
+        ("retry_after", "ALTER TABLE code_ratings ADD COLUMN retry_after INTEGER"),
+        ("verified_detail_id", "ALTER TABLE code_ratings ADD COLUMN verified_detail_id TEXT"),
+    ):
+        if name not in cr_cols:
+            conn.execute(ddl)
+    # Existing rows: latest attempt mirrors the last stored state until superseded.
+    conn.execute("UPDATE code_ratings SET attempt_status=status WHERE attempt_status IS NULL")
+    conn.execute("UPDATE code_ratings SET attempted_at=at WHERE attempted_at IS NULL")
     rcols = {r["name"] for r in conn.execute("PRAGMA table_info(rules)")}
     for name, ddl in (
         ("want_tags", "ALTER TABLE rules ADD COLUMN want_tags TEXT DEFAULT ''"),
@@ -684,10 +697,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
             ("migration.clean_nyaa_site_rank", "1", int(time.time())),
         )
 
-    # 同一份文件只算一份：payload_key = 番号（或 infohash）+ 体积桶。
-    # 加列在 init_db 里就地完成，这里只回填一次。
+    # 同一份文件只算一份：payload_key = 番号（或 infohash）+ 固定 64 MiB 粗桶。
+    # v2 修正旧动态桶在 >6.25 GiB 时丢失分辨力的问题；未知体积写成 NULL。
     if not conn.execute(
-        "SELECT 1 FROM settings WHERE key='migration.payload_key_v1'"
+        "SELECT 1 FROM settings WHERE key='migration.payload_key_v2'"
     ).fetchone():
         rows = conn.execute("SELECT infohash, code_key, size_bytes FROM torrents").fetchall()
         payload = [
@@ -698,7 +711,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.executemany("UPDATE torrents SET payload_key=? WHERE infohash=?", payload)
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
-            ("migration.payload_key_v1", "1", int(time.time())),
+            ("migration.payload_key_v2", "1", int(time.time())),
         )
 
     # 折叠物化的一次性回填（之后由 feed 每轮 rebuild_primary 维护）

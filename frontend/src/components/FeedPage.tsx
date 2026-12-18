@@ -101,7 +101,7 @@ export function FeedPage({
   onOpen: (item: Torrent, list?: Torrent[]) => void;
   /** 把「当前列表 / 还能不能再拉」交给上层，详情弹窗翻到末尾时能自动续页 */
   onFeedApi?: (api: { list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean }) => void;
-  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean>;
+  onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean | import("../downloadErrors").SendOutcome>;
   busy: Set<string>;
   justAdded?: string | null;
   /** 下载成功后就地更新那一张卡（不重拉列表，避免滚动位置被重置） */
