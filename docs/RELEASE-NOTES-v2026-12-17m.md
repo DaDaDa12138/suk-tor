@@ -1,5 +1,7 @@
 # Suk v2026-12-17m 发布说明
 
+> **已知问题（已由 v2026-12-18a 修复）**：清晰度证据冲突的版本仍被算作「符合条件」，且未探测时原因显示为「尚未实测做种」而非清晰度冲突。生产请使用 v2026-12-18a。
+
 发布标签：`v2026-12-17m`（镜像 `nick404/suk:2026-12-17m` / `latest`）。本版本围绕「版本证据可信化、候选一致性与提交安全」：清晰度只读版本自身证据并保留冲突，体积/时间严格解析，列表/版本弹窗/范围令牌/智能发送共用同一候选集与漏斗，提交前按实际选中 hash 复核范围，qB 目标配置用服务端 HMAC 快照在提交边界校验；同时补齐版本对比工作台、发送记录全局/筛选总数、移动端候补首屏与采集源证据统计。上一版 v2026-12-17l 的窄投影查询、游标/筛选修复与智能发送恢复保持兼容。
 
 ## 新增
@@ -49,6 +51,6 @@
 
 ## 验证与镜像
 
-- 候选镜像预检：待补充。
-- CI：待补充；Release workflow：待补充；GitHub Release：待补充；镜像 digest：待补充。
-- 生产部署与只读验证：待补充。
+- 候选镜像预检：在独立生产库副本（`--network none`、`SUK_WORKERS=0`、容器 `suk-preflight-17m`）启动，旧库自动迁移通过；预检副本与容器随后清理。
+- CI：[50203552363](https://github.com/DaDaDa12138/suk-tor/actions/runs/50203552363) 成功；Release workflow：[50203951552](https://github.com/DaDaDa12138/suk-tor/actions/runs/50203951552) 成功；GitHub Release：[v2026-12-17m](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-17m)；镜像 digest：`sha256:04d1a382d264316a467c5288b32b962606348fa7966c7bccdb78a8623cb2beb2`（index），linux/amd64 manifest `sha256:cb3c33f24e84a2d935f5dea499658cded8689c474e98b6d92679134ce7b4714b`。
+- 生产部署与只读验证：已升级到 `2026-12-17m`（上一版 `2026-12-17l`），容器 healthy，运行镜像 ID `sha256:2b008055cf50a37e05a3416abae72caa328524cb14ca5cd7aae75121ee23b9ca`；`/api/health` ok=true。升级前恢复点 `/opt/suk/restore-points/suk-pre-2026-12-17m.db`（224M）。清晰度冲突资格与原因文案的两处缺陷已由 v2026-12-18a 修复，生产应升级到 v2026-12-18a。

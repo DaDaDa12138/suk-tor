@@ -79,16 +79,16 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-17m**（版本级证据可信化：清晰度只读版本自己的标题/标签并记录证据与冲突；体积/时间严格解析；列表、版本弹窗、范围与智能发送共用同一候选集与漏斗；提交前按实际选中 hash 复核范围；qB 目标配置 HMAC 快照与提交临界区；发送记录全局/筛选总数分离；版本对比工作台与移动端候补首屏）。
+当前正式版本：**v2026-12-18a**（v2026-12-17m 热修复：清晰度证据冲突的版本不再进入「符合条件」，未入选原因优先显示冲突；其余版本级证据、候选漏斗、提交闸门、发送记录与采集源统计保持不变）。
 
 ```bash
-TAG=2026-12-17m PUSH=1 scripts/release.sh 2026-12-17m   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-17m     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-18a PUSH=1 scripts/release.sh 2026-12-18a   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-18a     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-17m               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-18a               # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-17m` / `v2026-12-17m`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-18a` / `v2026-12-18a`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
 
 ## 目录
 
@@ -106,6 +106,7 @@ data/                 运行数据（不入库）
 - [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-18a 发布说明](docs/RELEASE-NOTES-v2026-12-18a.md)：v2026-12-17m 热修复，清晰度冲突不再算作符合条件，原因文案优先显示冲突。
 - [v2026-12-17m 发布说明](docs/RELEASE-NOTES-v2026-12-17m.md)：版本级证据与冲突、候选一致性与漏斗、qB 配置快照闸门、版本对比工作台与移动端候补首屏。
 - [v2026-12-17l 发布说明](docs/RELEASE-NOTES-v2026-12-17l.md)：种子库窄投影与游标/筛选修复、智能发送恢复与单调状态、迁移矩阵与回滚闸、移动端紧凑化。
 - [v2026-12-17k 发布说明](docs/RELEASE-NOTES-v2026-12-17k.md)：修复 v2026-12-17j 旧库升级索引顺序问题；含智能发送操作账本、发送历史、JavDB 待复检分类与紧凑工作台。
