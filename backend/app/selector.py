@@ -304,6 +304,7 @@ def evaluate(
             hard_ok = False
             reasons.append("unrelated_collection")
         if q["conflict"]:
+            hard_ok = False
             reasons.append("quality_conflict")
         elif q["tier"] == 0:
             reasons.append("quality_unknown")
@@ -873,12 +874,14 @@ def _reason_text(item: dict[str, Any]) -> str:
         return "样本或预告，不参与推荐"
     if "unrelated_collection" in reasons:
         return "合集或无关内容，不参与推荐"
+    if "quality_conflict" in reasons:
+        return "清晰度证据冲突，按未知处理，不参与发送"
+    if "time_conflict" in reasons:
+        return "时间证据冲突，未确认发布时间"
     if "seeders_below_threshold" in reasons:
         return "当前做种低于阈值"
     if "not_probed" in reasons or "probe_expired" in reasons:
         return "尚未实测做种（不视为死种）"
-    if "quality_conflict" in reasons:
-        return "清晰度证据冲突，按未知处理"
     if "quality_unknown" in reasons:
         return "清晰度未知（仅按自身标题/版本标签判断）"
     return "未入选"

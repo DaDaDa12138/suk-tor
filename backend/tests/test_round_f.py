@@ -289,8 +289,15 @@ def test_quality_conflict_blocks_send_but_unknown_quality_does_not():
             "size_bytes": 5 * GIB, "seeders": 0, "leechers": 0, "completed": 0}
     conflict = selector.evaluate([{**base, "title": "CCC-001 2160p", "version_tags": "1080p"}],
                                  {"c1" * 20: stat}, now=now)[0]
-    assert conflict["eligible"] and not conflict["sendable"]
+    assert not conflict["eligible"] and not conflict["sendable"]
     assert "quality_conflict" in conflict["reasons"]
+    assert selector.reason_text(conflict) == "清晰度证据冲突，按未知处理，不参与发送"
+    # A conflicting row with no probe still reports the conflict, not "not probed".
+    conflict_unprobed = selector.evaluate([{**base, "infohash": "c3" * 20, "title": "CCC-001 2160p", "version_tags": "1080p"}],
+                                          {}, now=now)[0]
+    assert not conflict_unprobed["eligible"]
+    assert "quality_conflict" in conflict_unprobed["reasons"]
+    assert selector.reason_text(conflict_unprobed) == "清晰度证据冲突，按未知处理，不参与发送"
     unknown = selector.evaluate([{**base, "infohash": "c2" * 20, "title": "CCC-001", "version_tags": ""}],
                                 {"c2" * 20: stat}, now=now)[0]
     assert unknown["eligible"] and unknown["sendable"]
