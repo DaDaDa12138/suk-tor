@@ -41,8 +41,8 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充；CI：待补充；Release workflow：待补充；GitHub Release：待补充。
-- 镜像 digest：待补充；amd64 manifest：待补充。
-- 候选镜像预检：待补充。
-- 生产部署与只读验证：待补充。
-- 截图与合成场景：待补充（交付物 `/opt/projects/suk-deliverables/audit-2026-12-19a`）。
+- 代码提交：`8a6b445ea09a0adceeee977e5ba58d66b9eebd0b`（30 个文件，+1435/-559）；CI [50359707041](https://github.com/DaDaDa12138/suk-tor/actions/runs/50359707041) 通过；Release workflow [50360048300](https://github.com/DaDaDa12138/suk-tor/actions/runs/50360048300) 通过；GitHub Release [v2026-12-19a](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-19a) 于 2026-12-18T18:25:33Z 发布。
+- 镜像 digest（index）：`sha256:22be45f5fd792b7bef3e439a3e6030278637f421fdb834738de8526cc052b62d`；linux/amd64 manifest：`sha256:3534fe15b60fe5f43d5e5dcef9221f2b1ddc9ea842b6786aed9b79f2568a4a0e`；attestation manifest：`sha256:daccaa0edaf1f0d6ef7011195d8453f09ca81b201aa37e5ab721327f02f93033`。
+- 候选镜像预检：在生产独立 SQLite 备份副本 `/tmp/suk-preflight-19a` 上以 `--network none`、`SUK_WORKERS=0` 启动 `nick404/suk:2026-12-19a`；启动日志显示后台 worker 已禁用，`PRAGMA integrity_check` 为 ok，torrents 40851、已有 `smart_operations` 46 条、`code_ratings` 已含新增尝试/重试/验证列；`/api/health` 返回 ok=true（db total 40851，with_cover 33974，pending_cover 0）。预检容器与目录已删除。
+- 生产部署与只读验证：升级前创建 SQLite 恢复点 `/opt/suk/restore-points/suk-pre-2026-12-19a.db`（241M）；`scripts/upgrade.sh 2026-12-19a` 完成，`.suk-image=2026-12-19a`、`.suk-previous=2026-12-18d`，容器 healthy（运行镜像 ID `sha256:cd9188227e592196b37edd2d6db75ec2b58a96b85ad37a6123cecc5e129ce5f5`）。`/api/health` ok=true（db total 40855，with_cover 33978，pending_cover 0，feed 75）；未认证访问 `/api/feed`、`/api/sources/health`、`/api/downloads/smart/operations`、`/api/deferred`、`/api/downloads` 均为 401。临时只读会话验证：登录身份 nick；feed total 23600；采集源 11 个全部启用（运行中 1、ok 4、ok_empty 6，healthy 统计 10，attention 0），最近轮次汇总 scanned 740、attempted 143、persisted 146、round_pending 120，当前待复检 120 且计划完整；发送记录 46 条（sent 27、no_eligible 15、no_live 2、unknown 2），其中 40 条旧记录去向为空、6 条为 confirmed_present，均未回填或自动重试；候补 waiting 94、review 94、sent 63、expired 10、due 0；qB 下载列表只读 17 条。未在生产执行发送、重试、探测或设置写入。
+- 截图与合成场景：生产只读截图 20 张，覆盖 1440×900、1024×768、834×1194、393×659 四个视口，各含种子库、详情底部操作栏、设置分类页（下载与网络 / 采集与筛选）与采集源状态；截图对标题、番号、封面、版本、磁力/哈希、输入值与来源地址使用不透明色块遮罩，采集源状态不含敏感数据保持未遮罩。本轮未创建本地合成预览服务，也未调用假 qB 的 add（0 次）；仅进行生产只读验证，交付物 `/opt/projects/suk-deliverables/audit-2026-12-19a`。
