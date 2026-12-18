@@ -41,7 +41,8 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充；CI：待补充；Release workflow：待补充；GitHub Release：待补充；镜像 digest：待补充。
-- 候选镜像预检：待补充。
-- 生产部署与只读验证：待补充。
-- 截图：生产只读截图（桌面 1440×900、移动 393×659 及 430/320 宽度）与本地合成截图（页面带「合成数据」）收进交付物 `screenshots.zip` 与清单，不保留展开目录。
+- 代码提交：`606970a367e0106daff7573d35ba3cd93021510d`（27 个文件，+927/-226）；CI [50309805122](https://github.com/DaDaDa12138/suk-tor/actions/runs/50309805122) 通过；Release workflow [50310163566](https://github.com/DaDaDa12138/suk-tor/actions/runs/50310163566) 通过；GitHub Release [v2026-12-18d](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-18d) 于 2026-12-18T13:59:20Z 发布。
+- 镜像 digest（index）：`sha256:c23a2c79aed3e67c5b968231ff31b3b02f22f008938f535cb635a00343e6465a`；linux/amd64 manifest：`sha256:da686531601167794c9e8d1f891648c1b0a3173888723ba7b8a008da0587e0b7`；attestation manifest：`sha256:d2dc3fa8cefb24c9e5ae072f8c30894a94112b80e864201d79e6b6d5b2d56984`。
+- 候选镜像预检：在生产独立 SQLite 备份副本 `/opt/suk/preflight-18d` 上以 `--network none`、`SUK_WORKERS=0` 启动 `nick404/suk:2026-12-18d`；`PRAGMA integrity_check` 为 ok，torrents 40433、已有 `smart_operations` 40 条且 `submit_disposition` 全为空（旧记录未被回填）、候补 waiting/review 各 94；`/api/health` 返回 ok=true（db total 40433，with_cover 33574，pending_cover 0），启动日志显示后台 worker 已禁用。预检容器与目录已删除。
+- 生产部署与只读验证：升级前创建 SQLite 恢复点 `/opt/suk/restore-points/suk-pre-2026-12-18d.db`（237M）；`scripts/upgrade.sh 2026-12-18d` 完成，`.suk-image=2026-12-18d`、`.suk-previous=2026-12-18c`，容器 healthy。`/api/health` ok=true（db total 40434，with_cover 33578，pending_cover 0）；未认证访问 `/api/feed`、`/api/sources/health`、`/api/downloads/smart/operations`、`/api/deferred`、`/api/downloads` 均为 401。临时只读会话验证：feed total 23484；sources 11 个全部启用且健康（ok 2 / ok_empty 9）；coverage scanned 803、attempted 16、persisted 16；发送记录 40 条，状态含 sent 18 / no_eligible 8 / no_live 2 / unknown 2，`submit_disposition` 全为空（旧记录未回填）；候补 waiting 94 / review 94 / sent 63 / expired 10 / due 0；qB 下载列表只读 20 条。未在生产执行发送、重试、探测或写入。
+- 截图：生产只读截图 17 张（桌面 1440×900，移动 393×659 及 430/320 宽度，敏感字段以不透明色块遮罩）与本地合成截图 28 张（页面带「合成数据」）收进交付物 `screenshots.zip` 与清单，不保留展开目录。
