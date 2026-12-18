@@ -291,7 +291,77 @@ describe("FeedPage", () => {
     await waitFor(() => expect(onDownload).not.toHaveBeenCalled());
     await waitFor(() => expect(screen.getAllByText(/实测做种均低于阈值/).length).toBeGreaterThan(0));
     expect(onSmartDone).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "重试检查：SSIS-001" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "重试发送：SSIS-001" })).toBeEnabled();
+  });
+
+  it("服务端证明未提交的 unknown 可显式重新核验，且生成新请求编号", async () => {
+    const user = userEvent.setup();
+    feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1, mode: "work", target: "SSIS-001" });
+    smartDownload
+      .mockResolvedValueOnce({
+        ok: false, request_id: "req-u1", status: "unknown", submit_disposition: "not_attempted",
+        error: "实测做种结果已过期，未提交种子；请刷新后重试",
+        candidate_summary: { included: 1, excluded: 0, probed: 1, verified: 0, available: 0, unknown: 1, truncated: false },
+      })
+      .mockResolvedValueOnce({
+        ok: false, request_id: "req-u2", status: "no_live", submit_disposition: "not_attempted",
+        error: "实测做种均低于阈值", candidate_summary: { included: 1, excluded: 0, probed: 1, verified: 1, available: 0, below: 1, unknown: 0, truncated: false },
+      });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+    const retry = await screen.findByRole("button", { name: "重新核验：SSIS-001" });
+    expect(retry).toBeEnabled();
+    expect(smartDownload).toHaveBeenCalledTimes(1);
+    await user.click(retry);
+    await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(2));
+    expect(smartDownload.mock.calls[1][0].request_id).not.toBe(smartDownload.mock.calls[0][0].request_id);
+    expect(smartDownload.mock.calls[1][0]).toMatchObject({ mode: "work", code_key: "SSIS-001", scope_token: "t" });
+  });
+
+  it("旧记录 unknown 没有提交证明时只给查看发送记录，不给重试按钮", async () => {
+    rememberSmartRef({
+      request_id: "legacyreq123", user: null, key: "c:SSIS-001", mode: "work",
+      code_key: "SSIS-001", infohash: row.infohash, created_at: Date.now() - 6000,
+    });
+    smartOperations.mockResolvedValue({
+      ok: true,
+      items: [{
+        request_id: "legacyreq123", user: null, mode: "work", code_key: "SSIS-001", infohash: row.infohash,
+        status: "unknown", stage: "done", policy_version: 3, created_at: Math.floor(Date.now() / 1000) - 6,
+        error: "处理异常，未确认是否已提交",
+      }],
+      total: 1, limit: 40, offset: 0,
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          onGoSendHistory={() => undefined}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    expect(await screen.findByRole("button", { name: "查看发送记录：SSIS-001" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /重新核验|重试发送/ })).toBeNull();
   });
 
   it("取范围令牌失败可证明未提交，不调用发送接口", async () => {
@@ -367,7 +437,7 @@ describe("FeedPage", () => {
     );
     await screen.findByText("SSIS-001 テスト");
     await waitFor(() => expect(smartOperations).toHaveBeenCalled());
-    expect(await screen.findByText(/暂未找到操作记录/)).toBeInTheDocument();
+    expect((await screen.findAllByText(/暂未找到操作记录/)).length).toBeGreaterThan(0);
     expect(screen.queryByText(/未提交种子/)).not.toBeInTheDocument();
     expect(screen.queryByText(/可重新发起/)).not.toBeInTheDocument();
   });

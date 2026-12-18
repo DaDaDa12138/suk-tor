@@ -3,7 +3,7 @@ import { api } from "../api";
 import type { CodeLive, CodeVersions, LiveVersion, SourceOption, Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, relative } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
-import { useSmart, smartResultLine, smartSuccess } from "../smart";
+import { useSmart, smartLimited, smartMaxLabel, smartResultLine, smartSuccess } from "../smart";
 
 /**
  * 同一番号的多版本选择器。
@@ -570,7 +570,7 @@ export function VersionsModal({
               aria-pressed={filter === "eligible"}
               onClick={() => setFilter("eligible")}
             >
-              符合条件 {eligible.length}
+              符合 {eligible.length}
             </button>
             <button
               type="button"
@@ -614,12 +614,12 @@ export function VersionsModal({
           <summary>
             展开版本决定 · 已核验 {smartResult.candidate_summary?.verified ?? smartResult.candidate_summary?.probed ?? 0} / 候选{" "}
             {smartResult.candidate_summary?.included ?? 0}
-            {smartResult.candidate_summary && (smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated)
-              ? `（未知 ${smartResult.candidate_summary.unknown}，有限比较）`
+            {smartResult.candidate_summary && smartLimited(smartResult.candidate_summary)
+              ? `（${smartMaxLabel(smartResult.candidate_summary) || "有限比较"}）`
               : ""}
           </summary>
           <p className="smart-policy">
-            智能下载先按可信清晰度分档（4K/2160p 高于 1080p，高于 720p），同档按实测做种排序，再做置信度、完成数与体积等决胜；清晰度未知或冲突、体积不在 1–10 GiB、来源不符、实测低于阈值的候选不会被自动发送。
+            智能下载按可信体积优先：在 1–10 GiB 内先取体积最大，同体积比较实测做种，再按 hash、来源决胜；清晰度只展示，不影响选择。体积未知或冲突、来源不符、实测低于阈值的候选不会被自动发送。
           </p>
           <p className={smartOk ? "smart-decision-ok" : "smart-decision-err"}>
             {smartOk ? smartResultLine(smartResult) : smartResult.error || smartResultLine(smartResult)}
@@ -646,7 +646,7 @@ export function VersionsModal({
               {smartResult.candidate_summary.verified ?? smartResult.candidate_summary.probed} · 实测达标{" "}
               {smartResult.candidate_summary.available} · 实测不足 {smartResult.candidate_summary.below ?? "—"} · 未知{" "}
               {smartResult.candidate_summary.unknown} · 符合但未入池 {smartResult.candidate_summary.unprobed ?? "—"}
-              {smartResult.candidate_summary.truncated || smartResult.candidate_summary.scope_truncated ? " · 有限比较" : ""}
+              {smartLimited(smartResult.candidate_summary) ? " · 有限比较" : smartResult.candidate_summary.maximum_confirmed ? " · 已确认最大候选" : ""}
             </p>
           ) : null}
           {smartResult.candidate_summary?.primary_reasons && Object.keys(smartResult.candidate_summary.primary_reasons).length ? (
@@ -660,8 +660,8 @@ export function VersionsModal({
           {smartResult.candidate_summary?.reason ? (
             <p className="muted small">候选说明：{smartResult.candidate_summary.reason}</p>
           ) : null}
-          {smartResult.candidate_summary?.truncated ? (
-            <p className="muted small">候选数量较多，本次只做有限比较，不声称找到全局最优；可缩小筛选范围后重试。</p>
+          {smartLimited(smartResult.candidate_summary) ? (
+            <p className="muted small">本次为有限比较：仍有更大或同体积候选未取得有效实测，或候选范围被有界读取截断，不声称找到全局最优；可缩小筛选范围后重试。</p>
           ) : null}
           {smartOk ? (
             <p className="muted small">以上是最近一次智能下载的核验与提交结果；下方仍可手动选择来源与版本（手动发送会再次确认）。</p>

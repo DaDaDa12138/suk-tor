@@ -691,10 +691,9 @@ button {
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+  /* 桌面 5 列；窄屏由文件尾的响应式规则限制有效列数 */
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--s4);
-  /* 统一卡片高度：封面固定 2:3 裁切，标题两行、副标题一行、操作区一行都留够位置，
-     这样每一行都是齐的。以前按原始比例做瀑布流，一屏里能出现五六种高度，很难扫读 */
   align-items: stretch;
 }
 
@@ -747,8 +746,8 @@ button {
 
 .cover {
   position: relative;
-  /* 海报多数是 600×900 / 493×900，容器按 2:3 走，配合 object-fit: contain 不再裁剪 */
-  aspect-ratio: 2 / 3;
+  /* 紧凑 1:1 封面框：完整显示整张封面（contain），不裁切、不拉伸、不放大裁图 */
+  aspect-ratio: 1 / 1;
   background: linear-gradient(160deg, #1b1b22, #101014);
   cursor: pointer;
   overflow: hidden;
@@ -762,53 +761,21 @@ button {
   display: block;
 }
 
-/* 主图：容器比例 = 图片原始比例，所以 cover 既不会裁切，也不会有留白 */
+/* 主图：contain 完整显示（原比例、完整四角），由 1:1 画框留出 letterbox */
 .cover-main {
-  /* 海报绝大多数是 2:3，容器也按 2:3；比例不对的（横版截图）从上往下裁，
-     保留标题/封面字那一带，不要从中间切 */
-  object-fit: cover;
-  object-position: center top;
+  object-fit: contain;
+  object-position: center;
   z-index: 1;
   opacity: 0;
-  transition: opacity 0.3s, filter 0.25s, transform 0.4s;
+  transition: opacity 0.3s, filter 0.25s;
 }
 
 .cover-main.loaded {
   opacity: 1;
 }
 
-/* 横版图（DVD 封底、截图站整页图）：卡片是 2:3 的竖格，contain 一定留下
-   上下两条边——不管填黑还是填模糊图，看起来都还是「边」。这里改成铺满，
-   按中心偏上裁切，宁可少看两边，也不要在信息流里出现一条条横带。 */
-.cover-main.wide {
-  object-fit: cover;
-  object-position: center 32%;
-  background: transparent;
-}
-
-/* 单列模式下一张封面可以有一屏宽，横图再按 2:3 容器 contain 就会上下各留
-   一大条黑边。单列时容器直接采用图片自己的比例，图片铺满，黑边消失；
-   多列仍按 2:3 排，保持每行卡片高度一致。 */
-.grid.density-1 .cover.wide {
-  aspect-ratio: var(--cover-ratio, 2 / 3);
-  background: #0b0b0f;
-}
-
-.grid.density-1 .cover.wide .cover-main.wide {
-  object-fit: cover;
-}
-
-.grid.density-1 .cover.wide .cover-blur {
-  display: none;
-}
-
-.card:hover .cover-main {
-  transform: scale(1.02);
-}
-
 .cover.masked .cover-main {
   filter: blur(22px) saturate(0.7);
-  transform: scale(1.02);
 }.cover-empty {
   display: flex;
   flex-direction: column;
@@ -2161,12 +2128,21 @@ button {
 }
 .versions-filter {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   width: fit-content;
   max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 .versions-filter .view-seg-btn {
   min-height: 32px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
+@media (max-width: 380px) {
+  .versions-filter .view-seg-btn { font-size: 12px; padding: 5px 7px; }
 }
 .version-detail {
   margin-top: 2px;
@@ -3292,17 +3268,6 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
 }
 .detail-nav .ghost-btn:last-child { margin-left: auto; }
 
-/* 手机上选 1/2 列（大封面）；4/5/6 只在宽屏有意义 */
-.grid.density-1 { grid-template-columns: minmax(0, 1fr); }
-.grid.density-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.grid.density-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-
-@media (min-width: 1100px) {
-  .grid.density-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .grid.density-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .grid.density-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-}
-
 /* 首屏骨架屏：比空白 + 半透明更像在加载 */
 .skeleton { pointer-events: none; }
 .cover .sk-cover {
@@ -3745,14 +3710,6 @@ section.panel {
   .site-select select {
     max-width: 46vw;
   }
-}
-
-/* 横版官方封面（DMM 的 pl.jpg 就是 800×538）塞进竖版卡片会只占中间一条，
-   用同一张图做模糊底，既保留完整画面，又不至于看起来像没加载出来。 */
-.cover-blur {
-  /* 旧方案用来填 contain 留白的模糊层；现在横图直接 cover，不再需要。
-     保留元素是为了不改 TorrentCard 的结构，等下一次清理再删。 */
-  display: none;
 }
 
 
@@ -4984,24 +4941,30 @@ section.panel {
   .dl-tab { font-size: 11.5px; }
 }
 
-/* v2026-12-18b：统一响应式网格 + 封面完整显示（contain），显式密度设置优先 */
+/* v2026-12-18c：响应式网格 + 紧凑 1:1 封面 + 可展开状态（显式密度在支持宽度生效） */
 .grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-@media (max-width: 1200px) { .grid:not([class*="density-"]) { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-@media (max-width: 1000px) { .grid:not([class*="density-"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 760px) { .grid:not([class*="density-"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 340px) { .grid:not([class*="density-"]) { grid-template-columns: minmax(0, 1fr); } }
+.grid.density-1 { grid-template-columns: minmax(0, 1fr); }
+.grid.density-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.grid.density-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .grid.density-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .grid.density-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .grid.density-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-.cover-main, .cover-main.wide, .grid.density-1 .cover.wide .cover-main.wide {
-  object-fit: contain;
-  object-position: center;
-  transform: none;
-  background: transparent;
+@media (max-width: 1200px) {
+  .grid:not([class*="density-"]) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .grid.density-6 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
-.card:hover .cover-main { transform: none; }
-.cover.masked .cover-main { transform: none; }
-.cover-blur { display: none; }
+@media (max-width: 1000px) {
+  .grid:not([class*="density-"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid.density-5, .grid.density-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .grid:not([class*="density-"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid.density-3, .grid.density-4, .grid.density-5, .grid.density-6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 340px) {
+  .grid:not([class*="density-"]) { grid-template-columns: minmax(0, 1fr); }
+  .grid.density-2, .grid.density-3, .grid.density-4, .grid.density-5, .grid.density-6 { grid-template-columns: minmax(0, 1fr); }
+}
 .cover-meta {
   display: flex;
   flex-wrap: wrap;
@@ -5017,8 +4980,56 @@ section.panel {
 }
 .cover-meta .cover-progress { flex: 1 0 100%; height: 3px; margin: 0; }
 .cover-meta .cover-code { margin-left: auto; }
-@media (max-width: 640px) {
+.smart-text-compact {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.smart-details {
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.smart-details > summary {
+  cursor: pointer;
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.smart-details .smart-summary { margin-top: 3px; }
+@media (max-width: 760px) {
+  .page { padding-top: 8px; }
+  .src-bar { display: none; }
+  .toolbar { gap: 5px; margin-bottom: 8px; }
+  .search input { padding-top: 6px; padding-bottom: 6px; }
+  .view-seg-btn { min-height: 32px; padding: 4px 10px; font-size: 12.5px; }
+  .toolbar-primary { padding-bottom: 0; }
+  .toolbar-summary { margin: 0; padding: 0; line-height: 1.25; font-size: 11px; }
   .grid { gap: 10px; }
-  .card-body { padding: 8px 8px 8px; }
-  .cover-meta { padding: 6px 8px 0; }
+  .card-body { padding: 4px 8px 6px; gap: 3px; }
+  .card-body h3 { font-size: 13px; line-height: 1.3; min-height: 2.6em; }
+  .cover-meta {
+    flex-wrap: nowrap;
+    gap: 3px;
+    padding: 3px 8px 0;
+    height: 22px;
+    overflow: hidden;
+  }
+  .cover-meta .cover-badges { max-width: calc(100% - 36px); flex-wrap: nowrap; overflow: hidden; }
+  .cover-meta .cover-code { display: none; }
+  .card-code-row { margin-bottom: 0; }
+  .card-time-row { flex-wrap: nowrap; gap: 3px 4px; overflow: hidden; }
+  .card-time-kind { font-size: 10px; padding: 0 3px; }
+  .card-pub { font-size: 10.5px; }
+  .card-meta-release { display: none; }
+  .card-reco { margin-top: 0; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; }
+  .card-reco-label { display: none; }
+  .card-stats .chip { padding: 2px 6px; }
+  .card-actions { padding-top: 4px; }
+  .card-actions .card-time { display: none; }
+  .smart-status { margin-top: 4px; padding-top: 5px; gap: 3px; }
+  .smart-details > summary { min-height: 30px; }
+  .card-btns .primary-btn.smart-cta { font-size: 12px; padding: 0 8px; }
 }

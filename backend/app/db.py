@@ -736,6 +736,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("heartbeat_at", "INTEGER"),
         ("target_fp", "TEXT"),
         ("auth_fp", "TEXT"),
+        # v2026-12-18c：提交许可证据（是否可能已调用 qB add），旧记录保持 '' 不自动重试
+        ("submit_disposition", "TEXT NOT NULL DEFAULT ''"),
     ):
         if name not in op_cols:
             conn.execute(f"ALTER TABLE smart_operations ADD COLUMN {name} {ddl}")

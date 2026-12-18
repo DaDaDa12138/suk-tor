@@ -250,7 +250,8 @@ CREATE TABLE IF NOT EXISTS smart_operations (
     policy_version INTEGER NOT NULL DEFAULT 1,
     check_at      INTEGER,
     resolved_at   INTEGER,
-    last_error    TEXT
+    last_error    TEXT,
+    submit_disposition TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_smart_operations_code ON smart_operations(user, mode, code_key, updated_at);
 

@@ -98,6 +98,7 @@ def list_torrents(
     hide_before: int = 0,
     preferred: str = "",
     window_anchor: int = 0,
+    candidate_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
 
@@ -314,6 +315,48 @@ def list_torrents(
     elif cover == "no":
         where.append("t.cover_status <> 'ok'")
     clause = (" WHERE " + " AND ".join(where)) if where else ""
+
+    if candidate_mode:
+        # 智能发送的候选读取：只按「候选体积上界」降序取有界前缀，不读全库。
+        # 源视图用本源 size_bytes（与 feed 的源视图口径一致）；全局视图取该
+        # hash 所有已启用来源关系的最大 size_bytes（候选矩阵的体积上界），
+        # 让截断只可能落在体积更小的一侧，绝不漏掉可能挑战当前选择的候选。
+        if source_view:
+            cand_order = "COALESCE(si.size_bytes, 0)"
+        else:
+            cand_order = (
+                """COALESCE((SELECT MAX(sz) FROM (
+                        SELECT si2.size_bytes AS sz
+                          FROM source_items si2 JOIN sources s2 ON s2.id = si2.source_id
+                         WHERE si2.infohash = t.infohash AND s2.enabled = 1
+                        UNION ALL
+                        SELECT t.size_bytes AS sz
+                          FROM torrents t3
+                         WHERE t3.infohash = t.infohash AND t3.source_id = t.source_id
+                           AND EXISTS (SELECT 1 FROM sources s3
+                                        WHERE s3.id = t3.source_id AND s3.enabled = 1)
+                           AND NOT EXISTS (SELECT 1 FROM source_items sx
+                                            WHERE sx.infohash = t3.infohash
+                                              AND sx.source_id = t3.source_id)
+                    ) _sizes), 0)"""
+            )
+        with db.session() as conn:
+            total = int(conn.execute(
+                f"SELECT COUNT(*) AS c FROM torrents t{join}{clause}", join_params + params
+            ).fetchone()["c"])
+            rows = conn.execute(
+                f"""SELECT t.infohash, t.code_key, t.code, t.title, t.work_title, t.version_tags,
+                           t.version_title_raw, t.quality_evidence, t.quality_conflict, t.time_conflict,
+                           t.size_bytes, t.seeders, t.source_id, t.magnet,
+                           t.torrent_url, t.view_url, t.time_kind, t.time_precision,
+                           t.torrent_posted_at, t.source_published_at, t.first_seen, t.published_at,
+                           t.peers_at, {cand_order} AS _cand_order_size
+                      FROM torrents t{join}{clause}
+                     ORDER BY _cand_order_size DESC, t.infohash ASC, t.rowid ASC
+                     LIMIT ?""",
+                [*join_params, *params, max(1, int(limit))],
+            ).fetchall()
+        return [dict(r) for r in rows], total
 
     # 排序键 + 游标：无限滚动不能用 OFFSET——抓取一插新种子，整页就往下错位，
     # 下一页会把上一页末尾的条目再发一遍（用户看到的就是「滚动时又出现一遍」）。

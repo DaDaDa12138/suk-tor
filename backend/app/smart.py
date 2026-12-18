@@ -25,6 +25,7 @@ GIB = 1024**3
 PROBE_TTL = 300
 POOL_MAX = 24
 PROBE_TOTAL_MAX = 48
+CANDIDATE_READ_MAX = 2000
 PROBE_TIMEOUT = 8.0
 SCOPE_TTL = 600
 SCOPE_VERSION = 2
@@ -32,13 +33,14 @@ PROBE_CACHE_MAX = 256
 OP_STALE_SEC = 120
 OP_RETENTION_DAYS = 30
 OP_KEEP = 500
-OP_POLICY_VERSION = 3
+OP_POLICY_VERSION = 4
 OP_UNRESOLVED = ("in_progress", "uncertain")
 OP_STATUSES = (
     "in_progress", "sent", "already_present", "not_sent", "uncertain",
     "no_eligible", "no_live", "unknown", "duplicate_review", "unresolved_conflict",
     "evidence_changed", "scope_changed", "target_changed", "failed",
 )
+SUBMIT_DISPOSITIONS = ("", "not_attempted", "confirmed_not_sent", "may_have_submitted", "confirmed_present")
 SCOPE_SORTS = ("date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size")
 
 SCOPE_KEYS = (
@@ -172,22 +174,16 @@ def verify_scope_token(token: str, user: str, *, now: int | None = None) -> dict
     return payload
 
 
-def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500,
-                    infohash: str = "") -> tuple[list[dict[str, Any]], int, bool]:
-    """Rows of one code under the exact feed filter semantics of the scope.
-
-    Returns (rows, total, truncated). The feed applies sort/hide_before before
-    pagination; smart must evaluate the same window instead of always using
-    "date" and ignoring the client's snapshot boundary.
-    """
+def _scope_list_kwargs(scope: dict[str, Any], code_key: str, infohash: str) -> dict[str, Any]:
+    """Shared feed-filter kwargs for smart's scope reads (one source of truth)."""
     source_id = int(scope.get("source_id") or 0)
     code_source_id = 0
     if source_id:
         src = sources.get_source(source_id)
         if src and (src.get("kind") or "nyaa") == "javdb":
             code_source_id = source_id
-    rows, total = repo_list.list_torrents(
-        page=1, limit=limit, query=str(scope.get("q") or ""),
+    return dict(
+        page=1, query=str(scope.get("q") or ""),
         sort=repo_list.normalize_sort(str(scope.get("sort") or "date"), code_source_id=code_source_id),
         code_source_id=code_source_id,
         category=str(scope.get("category") or ""),
@@ -216,9 +212,50 @@ def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500,
         preferred=str(scope.get("preferred") or ""),
         window_anchor=int(scope.get("window_anchor") or 0),
     )
+
+
+def _scope_read(scope: dict[str, Any], code_key: str, *, limit: int, infohash: str,
+                candidate_mode: bool) -> tuple[list[dict[str, Any]], int, bool]:
+    kwargs = _scope_list_kwargs(scope, code_key, infohash)
+    kwargs["limit"] = limit
+    if candidate_mode:
+        kwargs["candidate_mode"] = True
+    rows, total = repo_list.list_torrents(**kwargs)
+    source_id = int(scope.get("source_id") or 0)
     if source_id:
         rows = repo.apply_source_evidence(rows, source_id)
-    return rows, int(total or 0), int(total or 0) > len(rows)
+    total = int(total or 0)
+    return rows, total, total > len(rows)
+
+
+def scope_rows_meta(scope: dict[str, Any], code_key: str, *, limit: int = 500,
+                    infohash: str = "") -> tuple[list[dict[str, Any]], int, bool]:
+    """Rows of one code under the exact feed filter semantics of the scope.
+
+    Returns (rows, total, truncated). The feed applies sort/hide_before before
+    pagination; smart must evaluate the same window instead of always using
+    "date" and ignoring the client's snapshot boundary.
+    """
+    return _scope_read(scope, code_key, limit=limit, infohash=infohash, candidate_mode=False)
+
+
+def scope_candidates_meta(scope: dict[str, Any], code_key: str, *, limit: int = CANDIDATE_READ_MAX,
+                          infohash: str = "") -> tuple[list[dict[str, Any]], int, bool]:
+    """体积优先的有界候选读取（只按候选体积上界降序取前缀，不读全库）。
+
+    Returns (rows, total, truncated). 与 scope_rows_meta 共用 feed 的全部筛选语义；
+    不同点只有读取顺序与有界条数。source 视图的 size 取本源 source_items，
+    全局视图的排序体积取该 hash 所有已启用来源的最大 size（体积上界）。
+    """
+    return _scope_read(scope, code_key, limit=limit, infohash=infohash, candidate_mode=True)
+
+
+def _candidate_cutoff(rows: list[dict[str, Any]], truncated: bool) -> int:
+    """截断读取里最后一行的候选体积上界；未截断时为 0（没有未读候选）。"""
+    if not truncated or not rows:
+        return 0
+    vals = [int(r.get("_cand_order_size") or 0) for r in rows]
+    return min(vals) if vals else 0
 
 
 def scope_rows(scope: dict[str, Any], code_key: str, *, limit: int = 500) -> list[dict[str, Any]]:
@@ -335,6 +372,36 @@ def _select_pool(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     pool = [c for c in candidates if c["infohash"] in chosen_set and c["static_ok"]]
     truncated = len(eligible_hashes) > len(chosen_set)
     return pool, eligible_hashes, all_hashes, truncated
+
+
+def _snapshot_from_candidates(candidates: list[dict[str, Any]], min_size: int,
+                              source_filter: int | None = None) -> list[tuple[str, int, int, str]]:
+    """Lightweight finalize snapshot: every static-eligible candidate whose size
+    is at least `min_size`, keyed by (hash, source, size, send-evidence rev).
+
+    Quality/title/time changes never enter the snapshot; any identity/source/
+    size/magnet change does, so a newly appeared larger candidate or a changed
+    larger candidate cannot be silently ignored at the final gate.
+    """
+    out: list[tuple[str, int, int, str]] = []
+    for c in candidates:
+        if not c["static_ok"]:
+            continue
+        sid = int(c["source_id"])
+        if source_filter is not None and sid != int(source_filter):
+            continue
+        size = int(c["row"].get("size_bytes") or 0)
+        if size < int(min_size):
+            continue
+        out.append((c["infohash"], sid, size, repo.send_evidence_rev(c["row"], sid)))
+    out.sort()
+    return out
+
+
+def _candidate_snapshot(rows: list[dict[str, Any]], scope: dict[str, Any], threshold: int, now: int,
+                        min_size: int, source_filter: int | None = None) -> list[tuple[str, int, int, str]]:
+    candidates = _build_candidates(rows, scope, threshold, now, None)
+    return _snapshot_from_candidates(candidates, min_size, source_filter)
 
 
 def _probe_cache_prune(now: int) -> None:
@@ -648,6 +715,28 @@ def _op_mark_submitting(request_id: str, owner: str, now: int) -> bool:
         return False
 
 
+def _submit_disposition(status: str, stage: str) -> str:
+    """Whether the qB add call may have been attempted, from status + persisted stage.
+
+    Only the single before_submit -> submitting CAS grants the add permit, so a
+    pre-submit stage proves the seed never reached qB.  Legacy rows with no
+    stage evidence return "" and must not be auto-retried by the UI.
+    """
+    if status in ("sent", "already_present"):
+        return "confirmed_present"
+    if status == "not_sent":
+        return "confirmed_not_sent"
+    if status in ("in_progress", "uncertain", "unknown"):
+        # An empty stage is the pre-stage-column default: no trustworthy
+        # evidence either way, so it is never promoted to "not attempted".
+        if stage and stage in PRE_SUBMIT_STAGES:
+            return "not_attempted"
+        if stage == "submitting" or status == "uncertain":
+            return "may_have_submitted"
+        return ""
+    return "not_attempted"
+
+
 def _op_finish(request_id: str, owner: str, result: dict[str, Any], now: int) -> bool:
     """Owner-CAS finish. sent/already_present are terminal and never downgraded."""
     status = str(result.get("status") or "failed")
@@ -655,14 +744,25 @@ def _op_finish(request_id: str, owner: str, result: dict[str, Any], now: int) ->
     safe_error = redact.sanitize_error(error, 240) if error else None
     try:
         with db.session() as conn:
+            row = conn.execute(
+                "SELECT stage FROM smart_operations WHERE request_id=? AND owner_token=? AND status='in_progress'",
+                (request_id, owner),
+            ).fetchone()
+            if not row:
+                return False
+            stage = str(row["stage"] or "")
+            disposition = str(result.get("submit_disposition") or "") or _submit_disposition(status, stage)
+            if disposition not in SUBMIT_DISPOSITIONS:
+                disposition = ""
+            result = {**result, "submit_disposition": disposition}
             cur = conn.execute(
                 """UPDATE smart_operations
                       SET status=?, result_json=?, stage=?, last_error=?, resolved_at=?,
-                          updated_at=?, heartbeat_at=?
+                          updated_at=?, heartbeat_at=?, submit_disposition=?
                     WHERE request_id=? AND owner_token=? AND status='in_progress'""",
                 (status, json.dumps(result, ensure_ascii=False),
                  "uncertain" if status == "uncertain" else "done",
-                 safe_error, now, now, now, request_id, owner),
+                 safe_error, now, now, now, disposition, request_id, owner),
             )
             return cur.rowcount == 1
     except Exception:  # noqa: BLE001
@@ -686,13 +786,14 @@ def _op_settle_stale(request_id: str, owner: str, now: int) -> bool:
     when read) — a timeout must never be treated as proof of "not sent".
     """
     error = "上次处理在提交前中断，未提交种子；可以重新发起"
-    result = {"request_id": request_id, "status": "not_sent", "stage": "not_sent", "error": error}
+    result = {"request_id": request_id, "status": "not_sent", "stage": "not_sent",
+              "submit_disposition": "confirmed_not_sent", "error": error}
     try:
         with db.session() as conn:
             cur = conn.execute(
                 """UPDATE smart_operations
                       SET status='not_sent', stage='not_sent', result_json=?, last_error=?,
-                          resolved_at=?, updated_at=?
+                          submit_disposition='confirmed_not_sent', resolved_at=?, updated_at=?
                     WHERE request_id=? AND status='in_progress' AND COALESCE(owner_token,'')=?
                       AND COALESCE(heartbeat_at, updated_at) <= ?
                       AND COALESCE(stage, '') IN ('', 'preparing', 'probing', 'selecting', 'before_submit')""",
@@ -734,10 +835,16 @@ def _op_public(op: dict[str, Any]) -> dict[str, Any]:
     summary = _json_or_empty(op.get("summary_json"))
     if not isinstance(summary, dict) or not summary:
         summary = result.get("candidate_summary") or {}
+    status = str(op.get("status") or "")
+    stage = str(op.get("stage") or "")
+    disposition = str(op.get("submit_disposition") or "") or str(result.get("submit_disposition") or "")
+    if not disposition and status == "in_progress":
+        disposition = _submit_disposition(status, stage)
     out: dict[str, Any] = {
         "request_id": op.get("request_id"),
-        "status": op.get("status"),
-        "stage": op.get("stage") or "",
+        "status": status,
+        "stage": stage,
+        "submit_disposition": disposition,
         "mode": op.get("mode"),
         "code_key": op.get("code_key") or "",
         "infohash": op.get("infohash") or "",
@@ -912,34 +1019,57 @@ def _reason_breakdown(primary: dict[str, int]) -> str:
 def _summary(eligible: set[str], all_hashes: set[str], probed: set[str], available: set[str], unknown: set[str],
              truncated: bool, extra: str = "", *, verified: set[str] | None = None,
              scope_total: int | None = None, scope_truncated: bool = False,
-             reason_stats: dict[str, Any] | None = None) -> dict[str, Any]:
+             reason_stats: dict[str, Any] | None = None,
+             maximum_confirmed: bool | None = None, limited_comparison: bool | None = None,
+             unverified_larger: int = 0, unverified_equal: int = 0, unprobed_smaller: int = 0,
+             unverified_truncated: bool = False, all_below_threshold: bool | None = None,
+             chosen_size: int | None = None) -> dict[str, Any]:
     """Candidate funnel over unique hashes.
 
-    identities: included + excluded == unique_hashes; verified <= probed <=
-    included; verified == available + below + unknown; unprobed counts only
-    eligible hashes that never entered the bounded probe pool.
+    identities: included + excluded == unique_hashes; probed <= included;
+    probed == verified + unknown; verified == available + below;
+    unprobed == included - probed.  `truncated` is kept for old records and
+    means "some eligible candidates were never probed or the scope read was
+    bounded"; `limited_comparison` is the authoritative "not proven maximal".
     """
     notes: list[str] = []
     verified_set = (verified or set()) & all_hashes
-    pool_set = probed & all_hashes
     eligible_set = eligible & all_hashes
+    pool_set = (probed & all_hashes) & eligible_set
     unprobed = eligible_set - pool_set
-    unknown_set = (unknown or set()) & pool_set - verified_set
-    below = len(verified_set - available)
+    unknown_count = len(pool_set - verified_set)
+    avail_set = (available or set()) & verified_set
+    below = len(verified_set - avail_set)
     excluded = len(all_hashes - eligible_set)
+    if limited_comparison is None:
+        limited_comparison = bool(truncated or scope_truncated or unverified_larger
+                                  or unverified_equal or unverified_truncated)
     if excluded:
         notes.append(f"已排除 {excluded} 个不符合条件的候选")
     if unprobed:
-        notes.append(f"另有 {len(unprobed)} 个符合条件但未进入实测池（仅比较部分候选）")
-    if unknown_set:
-        notes.append(f"未知 {len(unknown_set)} 个候选未取得实测结果")
+        notes.append(f"另有 {len(unprobed)} 个符合条件但未实测的候选")
+    if unknown_count:
+        notes.append(f"未知 {unknown_count} 个候选未取得实测结果")
     if below:
         notes.append(f"实测低于阈值 {below} 个")
-    if truncated or scope_truncated:
-        notes.append("有限比较：候选较多，仅按体积优先比较部分候选")
+    if unverified_larger or unverified_equal:
+        notes.append(f"另有 {unverified_larger} 个体积更大、{unverified_equal} 个同体积候选未取得有效实测")
+    if unverified_truncated:
+        notes.append("候选范围被有界读取截断，未覆盖的体积可能不小于当前选择")
     if extra:
-        notes.append(extra)
-    reason = "；".join(notes) or "已核验全部候选"
+        head = extra
+        tail = notes + (["有限比较：仅按体积优先比较部分候选"] if limited_comparison else [])
+    else:
+        if limited_comparison:
+            head = "有限比较：仅按体积优先比较部分候选"
+        elif maximum_confirmed:
+            head = "已确认最大候选"
+        elif all_below_threshold:
+            head = "已核验全部候选，实测均低于阈值"
+        else:
+            head = "已核验全部候选"
+        tail = notes
+    reason = "；".join([head, *tail]) if tail else head
     stats = reason_stats or {}
     return {
         "unique_hashes": len(all_hashes),
@@ -949,12 +1079,21 @@ def _summary(eligible: set[str], all_hashes: set[str], probed: set[str], availab
         "verified": len(verified_set),
         "below": below,
         "unprobed": len(unprobed),
-        "available": len(available),
-        "unknown": len(unknown_set),
+        "available": len(avail_set),
+        "unknown": unknown_count,
         "reason_codes": stats.get("reason_codes") or {},
         "primary_reasons": stats.get("primary_reasons") or {},
         "truncated": bool(truncated or scope_truncated),
+        "scope_truncated": bool(scope_truncated),
         "scope_total": int(scope_total if scope_total is not None else len(all_hashes)),
+        "unverified_larger": int(unverified_larger),
+        "unverified_equal": int(unverified_equal),
+        "unprobed_smaller": int(unprobed_smaller),
+        "unverified_truncated": bool(unverified_truncated),
+        "maximum_confirmed": maximum_confirmed,
+        "limited_comparison": bool(limited_comparison),
+        "all_below_threshold": all_below_threshold,
+        "confirmed_size_bytes": int(chosen_size or 0),
         "reason": reason,
     }
 
@@ -965,7 +1104,7 @@ def _scope_has_hash(scope: dict[str, Any], code_key: str, infohash: str) -> bool
     return any(str(r.get("infohash") or "").lower() == infohash for r in rows)
 
 
-async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
+async def _handle_smart_impl(body: Any, user: str, client: Any) -> dict[str, Any]:
     now = int(time.time())
     request_id = str(getattr(body, "request_id", "") or "").strip()
     mode = str(getattr(body, "mode", "") or "")
@@ -1061,6 +1200,21 @@ async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
         if result.get("status") in ("sent", "already_present"):
             return {**result, "status": "uncertain",
                     "error": "发送结果已确认，但操作记录写入失败；请先在 qBittorrent 核对，勿重复提交"}
+    elif finished:
+        cur = _op_get(request_id)
+        if cur:
+            disp = str(cur.get("submit_disposition") or "") or _submit_disposition(
+                str(result.get("status") or ""), str(cur.get("stage") or ""))
+            result = {**result, "submit_disposition": disp}
+    return result
+
+
+async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
+    """Public entry: always attach a server-authoritative submit disposition."""
+    result = await _handle_smart_impl(body, user, client)
+    if isinstance(result, dict) and not result.get("submit_disposition"):
+        result = {**result,
+                  "submit_disposition": _submit_disposition(str(result.get("status") or ""), "")}
     return result
 
 
@@ -1073,52 +1227,42 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
         return {**base_result, "status": "target_changed",
                 "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
     # 1) Current scope membership for the target code (server re-evaluates).
-    scoped, scope_total, scope_truncated = await asyncio.to_thread(scope_rows_meta, scope, code_key, limit=100000)
+    # Bounded size-first candidate read (narrow projection, ordered by source-
+    # level size upper bound); never a 100k-row display-sorted projection.
+    scoped, scope_total, scope_truncated = await asyncio.to_thread(
+        scope_candidates_meta, scope, code_key, limit=CANDIDATE_READ_MAX,
+        infohash=infohash if mode == "exact" else "")
+    scope_cutoff = _candidate_cutoff(scoped, scope_truncated)
     if mode == "work":
         if not scoped:
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该番号，请刷新列表后重试"}
     else:
         if not any(str(r.get("infohash") or "").lower() == infohash for r in scoped):
-            # Deep exact target beyond the 500-row ordered window: verify via
-            # one explicit single-hash membership query and include that row.
-            extra_rows, _et, _etr = await asyncio.to_thread(
-                scope_rows_meta, scope, code_key, limit=2, infohash=infohash
-            )
-            extra_rows = [r for r in extra_rows if str(r.get("infohash") or "").lower() == infohash]
-            if not extra_rows:
-                return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
-            scoped = list(scoped) + extra_rows
+            return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
     if not _op_stage(request_id, owner, "probing", int(time.time())):
         return _ownership_lost(request_id, "操作状态写入失败或已被其他请求处理，未提交种子；请稍后重试")
 
     # 2) Candidate matrix: per (hash, source) own evidence; quality is display-only.
-    base_rows = scoped
     candidates = await asyncio.to_thread(
-        _build_candidates, base_rows, scope, threshold, now, infohash if mode == "exact" else None
+        _build_candidates, scoped, scope, threshold, now, infohash if mode == "exact" else None
     )
     if source_id is not None:
         candidates = [c for c in candidates if int(c["source_id"]) == int(source_id)]
-    pool, eligible_hashes, all_hashes, truncated = _select_pool(candidates)
+    eligible_candidates = [c for c in candidates if c["static_ok"]]
+    all_hashes = {str(c["infohash"]) for c in candidates}
+    eligible_hashes = {str(c["infohash"]) for c in eligible_candidates}
     reason_stats = _reason_stats(candidates, eligible_hashes)
     if not eligible_hashes:
         why = _reason_breakdown(reason_stats.get("primary_reasons") or {})
         msg = "没有符合大小和来源要求的候选" + (f"：{why}" if why else "")
         return {**base_result, "status": "no_eligible",
-                "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), False,
+                "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), bool(scope_truncated),
                                                msg, scope_total=scope_total, scope_truncated=scope_truncated,
-                                               reason_stats=reason_stats),
+                                               reason_stats=reason_stats, maximum_confirmed=False,
+                                               limited_comparison=bool(scope_truncated),
+                                               unverified_truncated=bool(scope_truncated),
+                                               all_below_threshold=False),
                 "error": msg}
-    if not pool:
-        return {**base_result, "status": "no_eligible",
-                "candidate_summary": _summary(eligible_hashes, all_hashes, set(), set(), set(), truncated,
-                                               "没有可核验的候选",
-                                               scope_total=scope_total, scope_truncated=scope_truncated,
-                                               reason_stats=reason_stats),
-                "error": "没有可核验的候选"}
-
-    # 3) Probe outside the write lock: distinct hashes once, largest batches first.
-    # 每批最多 POOL_MAX 个独立 hash；全部实测低于阈值时才继续下一批，总预算 PROBE_TOTAL_MAX。
-    eligible_candidates = [c for c in candidates if c["static_ok"]]
 
     def _hkey(c: dict[str, Any]) -> tuple:
         row = c["row"]
@@ -1129,59 +1273,90 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
     for _c in sorted(eligible_candidates, key=_hkey):
         best_by_hash.setdefault(_c["infohash"], _c)
     ordered_hashes = sorted(best_by_hash, key=lambda h: _hkey(best_by_hash[h]))
+    size_by_hash: dict[str, int] = {}
+    for _c in eligible_candidates:
+        _h = _c["infohash"]
+        size_by_hash[_h] = max(size_by_hash.get(_h, 0), int(_c["row"].get("size_bytes") or 0))
     by_hash: dict[str, list[dict[str, Any]]] = {}
     for _c in eligible_candidates:
         by_hash.setdefault(_c["infohash"], []).append(_c)
+
+    # 3) Layered size-first probing outside the write lock: at most POOL_MAX
+    # distinct hashes per batch, total budget PROBE_TOTAL_MAX.  Once an active
+    # candidate exists, only unverified hashes that can still challenge the
+    # current best (same or larger size) are probed; a hash is never re-probed.
     probed_hashes: list[str] = []
+    probed_set: set[str] = set()
     probed_candidates: list[dict[str, Any]] = []
     stats: dict[str, dict[str, int]] = {}
     available: list[dict[str, Any]] = []
     available_hashes: set[str] = set()
     unknown_hashes: set[str] = set()
-    for _start in range(0, min(len(ordered_hashes), PROBE_TOTAL_MAX), POOL_MAX):
-        _batch = ordered_hashes[_start:_start + POOL_MAX]
-        if not _batch:
-            break
-        stats.update(await probe_hashes(_batch, int(time.time())))
-        probed_hashes.extend(_batch)
-        for _h in _batch:
-            probed_candidates.extend(by_hash.get(_h, []))
+    budget_left = PROBE_TOTAL_MAX
+    rank_now = now
+    while budget_left > 0:
         rank_now = int(time.time())
         available, available_hashes, unknown_hashes = _rank_available(
             probed_candidates, stats, threshold, rank_now)
-        if available:
+        unprobed = [h for h in ordered_hashes if h not in probed_set]
+        if not unprobed:
             break
-    unverified_remaining = eligible_hashes - set(probed_hashes)
+        if available:
+            best_now = int(available[0]["row"].get("size_bytes") or 0)
+            next_hashes = [h for h in unprobed if size_by_hash.get(h, 0) >= best_now]
+        else:
+            next_hashes = unprobed
+        if not next_hashes:
+            break
+        batch = next_hashes[:min(POOL_MAX, budget_left)]
+        stats.update(await probe_hashes(batch, int(time.time())))
+        probed_hashes.extend(batch)
+        probed_set.update(batch)
+        for _h in batch:
+            probed_candidates.extend(by_hash.get(_h, []))
+        budget_left -= len(batch)
+    rank_now = int(time.time())
+    available, available_hashes, unknown_hashes = _rank_available(
+        probed_candidates, stats, threshold, rank_now)
     verified_hashes = {h for h in probed_hashes if _stat_fresh(stats.get(h), rank_now)}
-    summary = _summary(eligible_hashes, all_hashes, set(probed_hashes), available_hashes, unknown_hashes,
-                       bool(unverified_remaining),
-                       verified=verified_hashes, scope_total=scope_total, scope_truncated=scope_truncated,
-                       reason_stats=reason_stats)
-    if not available:
-        if unknown_hashes or unverified_remaining or scope_truncated:
+    available = [c for c in available if c["infohash"] in verified_hashes]
+    available_hashes = {c["infohash"] for c in available}
+    probed_set = set(probed_hashes) & all_hashes
+    unprobed_hashes = eligible_hashes - probed_set
+    if available:
+        chosen = available[0]
+        chosen_size = int(chosen["row"].get("size_bytes") or 0)
+        unverified_larger = sum(1 for h in eligible_hashes - verified_hashes if size_by_hash.get(h, 0) > chosen_size)
+        unverified_equal = sum(1 for h in eligible_hashes - verified_hashes
+                               if size_by_hash.get(h, 0) == chosen_size and h != chosen["infohash"])
+        unprobed_smaller = sum(1 for h in unprobed_hashes if size_by_hash.get(h, 0) < chosen_size)
+        limited = bool(scope_truncated or unverified_larger or unverified_equal)
+        summary = _summary(eligible_hashes, all_hashes, probed_set, available_hashes, unknown_hashes,
+                           limited,
+                           verified=verified_hashes, scope_total=scope_total, scope_truncated=scope_truncated,
+                           reason_stats=reason_stats, maximum_confirmed=not limited,
+                           limited_comparison=limited, unverified_larger=unverified_larger,
+                           unverified_equal=unverified_equal, unprobed_smaller=unprobed_smaller,
+                           unverified_truncated=bool(scope_truncated), all_below_threshold=None,
+                           chosen_size=chosen_size)
+    else:
+        limited = bool(scope_truncated or unprobed_hashes or (probed_set - verified_hashes))
+        summary = _summary(eligible_hashes, all_hashes, probed_set, set(), unknown_hashes,
+                           limited,
+                           verified=verified_hashes, scope_total=scope_total, scope_truncated=scope_truncated,
+                           reason_stats=reason_stats, maximum_confirmed=None,
+                           limited_comparison=limited, unverified_truncated=bool(scope_truncated),
+                           all_below_threshold=not limited, chosen_size=0)
+        if limited:
             return {**base_result, "status": "unknown", "candidate_summary": summary,
                     "error": "未确认到可用的实测做种信息，未提交种子；可刷新后重试"}
         return {**base_result, "status": "no_live", "candidate_summary": summary,
                 "error": f"实测做种均低于阈值 {threshold}，未提交种子"}
 
-    chosen = available[0]
-    chosen_size = int(chosen["row"].get("size_bytes") or 0)
-    size_by_hash: dict[str, int] = {}
-    for _c in eligible_candidates:
-        size_by_hash[_c["infohash"]] = max(size_by_hash.get(_c["infohash"], 0),
-                                           int(_c["row"].get("size_bytes") or 0))
-    unverified_larger = sum(1 for h in eligible_hashes - verified_hashes if size_by_hash.get(h, 0) > chosen_size)
-    unverified_equal = sum(1 for h in eligible_hashes - verified_hashes if size_by_hash.get(h, 0) == chosen_size and h != chosen["infohash"])
-    summary = dict(summary)
-    summary["unverified_larger"] = unverified_larger
-    summary["unverified_equal"] = unverified_equal
-    summary["limited_comparison"] = bool(summary.get("truncated") or unverified_larger or unverified_equal)
-    if unverified_larger or unverified_equal:
-        note = f"有限比较：另有 {unverified_larger} 个体积更大、{unverified_equal} 个同体积候选未取得有效实测"
-        summary["reason"] = (str(summary.get("reason") or "") + "；" + note).strip("；")
     selected_now = int(time.time())
     chosen_ev = selector.evaluate([chosen["row"]], stats, threshold=threshold, now=selected_now)[0]
     selected = _selected_payload(chosen, chosen["row"], chosen_ev, _source_name(chosen["source_id"]))
+    snapshot = _snapshot_from_candidates(candidates, chosen_size, source_id)
 
     # 4) Short final critical section: re-check token, scope, evidence, qB state/config.
     async with deferred.mutation_lock():
@@ -1194,13 +1369,19 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
                     "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
         return await _finalize_smart(request_id, owner, mode, code_key, chosen, selected, summary, stats, scope,
                                      threshold, client, check_now, config_fp=config_fp,
-                                     target=target or {})
+                                     target=target or {}, snapshot=snapshot, chosen_size=chosen_size,
+                                     scope_cutoff=scope_cutoff, scope_truncated=scope_truncated,
+                                     source_filter=source_id)
 
 
 async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str, chosen: dict[str, Any], selected: dict[str, Any],
                           summary: dict[str, Any], stats: dict[str, dict[str, int]], scope: dict[str, Any],
                           threshold: int, client: Any, now: int, *, config_fp: str = "",
-                          target: dict[str, Any] | None = None) -> dict[str, Any]:
+                          target: dict[str, Any] | None = None,
+                          snapshot: list[tuple[str, int, int, str]] | None = None,
+                          chosen_size: int = 0, scope_cutoff: int = 0,
+                          scope_truncated: bool = False,
+                          source_filter: int | None = None) -> dict[str, Any]:
     from .api import downloads as downloads_api
 
     base: dict[str, Any] = {"request_id": request_id, "selected": selected, "candidate_summary": summary}
@@ -1215,10 +1396,12 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     # Scope membership again (a refresh may have changed filters/data during
     # probing).  Both work and exact modes must verify the ACTUAL chosen hash
     # under the current filters — never just "some sibling row still exists".
-    # When the ordered window is truncated at 500 rows, fall back to one
-    # explicit single-hash membership query so a valid deep candidate is not
-    # misjudged and a removed one is never submitted.
-    rows, _scope_total, _scope_truncated = await asyncio.to_thread(scope_rows_meta, scope, code_key)
+    # The bounded size-first read replaces the old 500/100k display window; when
+    # the chosen hash is not in the bounded prefix, fall back to one explicit
+    # single-hash membership query so a valid deep candidate is not misjudged.
+    rows, _scope_total, _scope_truncated_now = await asyncio.to_thread(
+        scope_candidates_meta, scope, code_key, limit=CANDIDATE_READ_MAX,
+        infohash=infohash if mode == "exact" else "")
     chosen_in_scope = any(str(r.get("infohash") or "").lower() == infohash for r in rows)
     if not chosen_in_scope:
         chosen_in_scope = await asyncio.to_thread(_scope_has_hash, scope, code_key, infohash)
@@ -1236,6 +1419,15 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
                         "error": "qBittorrent 中已有该番号的版本或历史下载记录，未自动发送；请先人工确认"}
         return {**base, "status": "scope_changed",
                 "error": "选中版本已不在当前筛选范围内，未提交种子；不会自动改用其他候选，请刷新列表后重试"}
+    # Lightweight range snapshot: any new/changed candidate at or above the
+    # chosen size (or a newly truncated range) aborts before qB is touched;
+    # quality/rating/title-only changes never enter the snapshot.
+    if snapshot is not None:
+        current_snapshot = await asyncio.to_thread(
+            _candidate_snapshot, rows, scope, threshold, now, int(chosen_size or 0), source_filter)
+        if bool(_scope_truncated_now) != bool(scope_truncated) or current_snapshot != snapshot:
+            return {**base, "status": "evidence_changed",
+                    "error": "核验期间候选范围发生变化，未提交种子；请刷新后重试"}
     decision = selector.resolve_candidate(
         infohash, chosen["source_id"], None, stats,
         threshold=threshold, now=now,
@@ -1459,13 +1651,14 @@ def _confirm_operation_present(op: dict[str, Any], infohash: str, now: int) -> b
     target = _json_or_empty(op.get("target_json"))
     old_result = _json_or_empty(op.get("result_json"))
     result = {**old_result, "request_id": request_id, "status": "already_present", "error": "",
-              "selected": selected}
+              "submit_disposition": "confirmed_present", "selected": selected}
     try:
         with db.atomic():
             with db.session() as conn:
                 cur = conn.execute(
                     """UPDATE smart_operations
                           SET status='already_present', stage='done', result_json=?, last_error=NULL,
+                              submit_disposition='confirmed_present',
                               resolved_at=?, updated_at=?, heartbeat_at=?
                         WHERE request_id=? AND status NOT IN ('sent','already_present')
                           AND (status IN ('uncertain','not_sent','failed')

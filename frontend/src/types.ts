@@ -1082,7 +1082,18 @@ export type SmartCandidateSummary = {
   reason?: string;
   reason_codes?: Record<string, number>;
   primary_reasons?: Record<string, number>;
+  /** 有界读取被截断：未覆盖的体积可能不小于当前选择（v18c） */
+  maximum_confirmed?: boolean | null;
+  limited_comparison?: boolean;
+  unverified_larger?: number;
+  unverified_equal?: number;
+  unprobed_smaller?: number;
+  unverified_truncated?: boolean;
+  all_below_threshold?: boolean | null;
+  confirmed_size_bytes?: number;
 };
+
+export type SmartDisposition = "not_attempted" | "confirmed_not_sent" | "may_have_submitted" | "confirmed_present" | "";
 
 export type SmartResult = {
   ok: boolean;
@@ -1091,6 +1102,8 @@ export type SmartResult = {
   error?: string;
   detail?: string;
   replayed?: boolean;
+  submit_disposition?: SmartDisposition | string;
+  policy_version?: number;
   selected?: SmartSelected | null;
   candidate_summary?: SmartCandidateSummary;
   qbit_result?: {
@@ -1118,6 +1131,7 @@ export type SmartOperation = {
   request_id: string;
   status: SmartStatus | "in_progress";
   stage: string;
+  submit_disposition?: SmartDisposition | string;
   mode: "work" | "exact";
   code_key: string;
   infohash: string;

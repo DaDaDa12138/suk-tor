@@ -6,7 +6,16 @@ import {
   newRequestId,
   resetSmartStore,
   setSmart,
+  smartBadgeText,
+  smartCanRetry,
+  smartCompactLine,
+  smartLimited,
+  smartMaxLabel,
+  smartMayHaveSubmitted,
+  smartProvenNotSent,
   smartResultLine,
+  smartRetryLabel,
+  smartStageText,
   smartSuccess,
   smartTarget,
 } from "./smart";
@@ -51,5 +60,49 @@ describe("smart download state", () => {
     expect(smartResultLine(result)).toBe("已送入 qB · 6.0 GiB · 实测 7 做种 · 来源 JavDB 主源 · 清晰度 4K（不影响发送）");
     expect(smartSuccess({ ...result, status: "no_live" })).toBe(false);
     expect(smartSuccess({ ...result, status: "uncertain" })).toBe(false);
+  });
+
+  it("未提交语义只由服务端 disposition 决定：not_attempted 可重新核验，旧 unknown 只能查记录", () => {
+    const base: SmartResult = { ok: false, request_id: "req-1", status: "unknown", error: "实测结果未知" };
+    expect(smartProvenNotSent({ ...base, submit_disposition: "not_attempted" })).toBe(true);
+    expect(smartCanRetry({ ...base, submit_disposition: "not_attempted" })).toBe(true);
+    expect(smartRetryLabel({ ...base, submit_disposition: "not_attempted" })).toBe("重新核验");
+    expect(smartMayHaveSubmitted({ ...base, submit_disposition: "not_attempted" })).toBe(false);
+    expect(smartProvenNotSent(base)).toBe(false);
+    expect(smartCanRetry(base)).toBe(false);
+    expect(smartMayHaveSubmitted(base)).toBe(true);
+    expect(smartCanRetry({ ...base, status: "uncertain", submit_disposition: "may_have_submitted" })).toBe(false);
+    expect(smartMayHaveSubmitted({ ...base, status: "uncertain", submit_disposition: "may_have_submitted" })).toBe(true);
+    expect(smartProvenNotSent({ ...base, status: "not_sent", submit_disposition: "confirmed_not_sent" })).toBe(true);
+    expect(smartCanRetry({ ...base, status: "not_sent", submit_disposition: "confirmed_not_sent" })).toBe(true);
+    expect(smartCanRetry({ ...base, status: "sent", submit_disposition: "confirmed_present" })).toBe(false);
+    expect(smartCanRetry({ ...base, status: "already_present", submit_disposition: "confirmed_present" })).toBe(false);
+  });
+
+  it("紧凑结果行、阶段与最大证明文案", () => {
+    const result: SmartResult = {
+      ok: true, request_id: "req-1", status: "already_present",
+      selected: {
+        code: "ABC-001", code_key: "ABC001", infohash: row.infohash, source_id: 1,
+        evidence_rev: "rev", source_name: "JavDB 主源", quality_label: "4K",
+        size_bytes: 6 * 1024 ** 3, seeders: 7, checked_at: 1_800_000_000,
+      },
+    };
+    expect(smartCompactLine(result)).toBe("已有 · 6.0 GiB · 实测 7 做种");
+    expect(smartCompactLine(result, false)).toBe("6.0 GiB · 实测 7 做种");
+    expect(smartCompactLine({ ok: false, request_id: "r", status: "unknown", error: "原因" })).toBe("原因");
+    expect(smartBadgeText(result)).toBe("已有");
+    expect(smartBadgeText({ ok: false, request_id: "r", status: "unknown" })).toBe("待确认");
+    expect(smartStageText("preparing")).toBe("核验候选");
+    expect(smartStageText("probing")).toBe("检测活跃度");
+    expect(smartStageText("before_submit")).toBe("提交至 qB");
+    expect(smartStageText("submitting")).toBe("提交至 qB");
+    const summary = { included: 24, excluded: 0, probed: 24, verified: 24, available: 1, unknown: 0, truncated: false };
+    expect(smartMaxLabel({ ...summary, maximum_confirmed: true, limited_comparison: false })).toBe("已确认最大候选");
+    expect(smartLimited({ ...summary, maximum_confirmed: true, limited_comparison: false })).toBe(false);
+    expect(smartMaxLabel({ ...summary, maximum_confirmed: false, limited_comparison: true })).toBe("有限比较");
+    expect(smartLimited({ ...summary, maximum_confirmed: false, limited_comparison: true })).toBe(true);
+    expect(smartMaxLabel({ ...summary, all_below_threshold: true, limited_comparison: false })).toBe("已核验全部候选，实测均低于阈值");
+    expect(smartLimited({ ...summary, truncated: true })).toBe(true);
   });
 });

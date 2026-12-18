@@ -1,11 +1,18 @@
-import { useState, type CSSProperties } from "react";
+import { useState } from "react";
 import { asset } from "../api";
 import type { Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
 import { codeLabel } from "./VersionsModal";
 import {
   isSmartBusy,
+  smartBadgeText,
+  smartCanRetry,
+  smartCompactLine,
   smartError,
+  smartLimited,
+  smartMayHaveSubmitted,
+  smartMaxLabel,
+  smartRetryLabel,
   smartResultLine,
   smartStageText,
   smartSuccess,
@@ -205,21 +212,13 @@ export function TorrentCard({
       : item.code_key
         ? "当前筛选下暂无库内最大候选"
         : "";
-  // 横版图（DVD 封底、截图站整页图）塞进 2:3 的卡片会被 object-fit: cover
-  // 裁掉大半，只剩中间一条；这类图改成完整显示。
-  const wide = Boolean(item.cover_w && item.cover_h && item.cover_w / item.cover_h > 1.2);
 
   return (
     <article
       className={`card${item.downloaded ? " added" : ""}${!item.downloaded && item.code_downloaded ? " sibling" : ""}${flash ? " flash" : ""}`}
     >
       <div
-        className={`cover${masked ? " masked" : ""}${item.cover ? "" : " empty"}${wide ? " wide" : ""}`}
-        style={
-          wide && item.cover_w && item.cover_h
-            ? ({ "--cover-ratio": `${item.cover_w} / ${item.cover_h}` } as CSSProperties)
-            : undefined
-        }
+        className={`cover${masked ? " masked" : ""}${item.cover ? "" : " empty"}`}
         onClick={() => onOpen(item)}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
@@ -231,16 +230,9 @@ export function TorrentCard({
         tabIndex={0}
         aria-label={`查看详情：${item.title}`}
       >
-        {item.cover && !imgFailed && wide ? (
-          <div
-            className="cover-blur"
-            aria-hidden
-            style={{ backgroundImage: `url(${asset(item.cover)})` }}
-          />
-        ) : null}
         {item.cover && !imgFailed ? (
           <img
-            className={`cover-main${wide ? " wide" : ""}${imgLoaded ? " loaded" : ""}`}
+            className={`cover-main${imgLoaded ? " loaded" : ""}`}
             src={asset(item.cover)}
             alt=""
             loading={priority ? "eager" : "lazy"}
@@ -422,15 +414,12 @@ export function TorrentCard({
             ) : null}
             {(() => {
               const smartStatus = smartResult?.status;
-              const smartUncertain = smartStatus === "uncertain" || smartStatus === "unknown";
+              const smartMaySubmitted = smartMayHaveSubmitted(smartResult);
               const smartReview = smartStatus === "duplicate_review";
               const smartStale = smartStatus === "scope_changed";
               const smartConflict = smartStatus === "unresolved_conflict";
               const smartTargetChanged = smartStatus === "target_changed";
-              const smartRetryable = Boolean(
-                smartFail && !smartUncertain && !smartReview && !smartStale && !smartConflict && !smartTargetChanged &&
-                ["failed", "no_live", "no_eligible", "evidence_changed", "not_sent"].includes(String(smartStatus)),
-              );
+              const smartRetryable = Boolean(smartResult && !smartBusy && smartCanRetry(smartResult));
               const smartLabel = deferredPending
                 ? dl?.button || "立即检查"
                 : manualAgain
@@ -438,12 +427,10 @@ export function TorrentCard({
                   : smartInProgress
                     ? "查看处理进度"
                     : smartBusy
-                    ? smart?.status === "checking" ? "检查中…"
-                      : smart?.stage === "submitting" ? "提交中…"
-                        : smart?.status === "verifying" ? "核验版本…" : "处理中…"
+                    ? `${smartStageText(smart?.stage)}…`
                     : smartOk
                       ? "查看任务"
-                      : smartUncertain
+                      : smartMaySubmitted
                         ? "查看发送记录"
                         : smartReview
                           ? "查看版本"
@@ -452,7 +439,7 @@ export function TorrentCard({
                             : smartConflict
                               ? "查看发送记录"
                               : smartRetryable
-                                ? "重试检查"
+                                ? smartRetryLabel(smartResult)
                               : exactBlocked
                                 ? "不可发送"
                                 : target.mode === "work"
@@ -462,10 +449,15 @@ export function TorrentCard({
               const disabled =
                 busy ||
                 (smartBusy && !smartInProgress) ||
-                (smartOk && !smartSelectedHash && !onGoSendHistory) ||
-                (smartOk && smartSelectedHash && !onGoDownloads) ||
-                (!deferredPending && !manualAgain && !smartOk && !smartUncertain && !smartReview && !smartStale && !smartTargetChanged && !smartConflict && Boolean(exactBlocked)) ||
-                (!deferredPending && !manualAgain && !onSmart && !smartOk && !smartUncertain && !smartReview && !smartStale && !smartTargetChanged && !smartConflict);
+                (smartOk && (smartSelectedHash ? !onGoDownloads : !onGoSendHistory)) ||
+                (smartMaySubmitted && !onGoSendHistory) ||
+                (smartConflict && !onGoSendHistory) ||
+                (!smartOk && !smartMaySubmitted && !smartReview && !smartStale && !smartTargetChanged && !smartConflict &&
+                  (smartRetryable
+                    ? !onSmart
+                    : (deferredPending || manualAgain
+                      ? false
+                      : Boolean(exactBlocked) || !onSmart)));
               const title = deferredPending
                 ? dl?.hint
                 : manualAgain
@@ -473,17 +465,17 @@ export function TorrentCard({
                   : smartInProgress
                     ? "服务器仍在处理同一请求；打开发送记录查看进度，不会重复提交"
                     : smartBusy
-                    ? "正在核验候选并提交，请稍候"
+                    ? `正在处理：${smartStageText(smart?.stage)}，请稍候`
                     : smartOk
-                      ? (smartSelectedHash ? "已送入 qB；打开下载任务查看该 hash" : "已确认；打开发送记录查看该请求")
-                      : smartUncertain
-                        ? "上次发送结果未确认；打开发送记录查看同一请求，勿重复提交"
+                      ? (smartSelectedHash ? "已确认在 qB 中；打开下载任务查看该 hash" : "已确认；打开发送记录查看该请求")
+                      : smartMaySubmitted
+                        ? "服务端未能证明未提交；只允许查看发送记录并做只读核对，不会自动重发"
                         : smartReview
                           ? "同番号已有任务或历史记录；打开版本列表人工确认"
                           : smartStale
                         ? "筛选范围或证据已变化；刷新列表后重新核验"
                         : smartRetryable
-                          ? "重新生成请求编号并再次核验；不会自动重试"
+                          ? "服务端已确认未进入 qB 添加；点击后生成新的请求编号重新核验，不会自动重试"
                           : exactBlocked
                             ? exactBlocked
                             : target.mode === "work"
@@ -504,7 +496,7 @@ export function TorrentCard({
                   else onGoSendHistory?.(smartRequestId);
                   return;
                 }
-                if (smartUncertain) {
+                if (smartMaySubmitted) {
                   onGoSendHistory?.(smartRequestId);
                   return;
                 }
@@ -542,114 +534,114 @@ export function TorrentCard({
           {smartBusy ? (
             <div className="smart-line">
               <span className="smart-badge busy">
-                {smart?.status === "checking" ? "检查中…"
-                  : smart?.stage === "submitting" ? "提交中…"
-                    : smart?.status === "verifying" ? "核验并提交…" : "处理中…"}
+                {smart?.status === "checking" ? "核验候选…" : `${smartStageText(smart?.stage)}…`}
               </span>
               <span className="smart-text">
                 {smart?.status === "checking" ? "正在生成当前筛选范围凭证"
-                  : smart?.status === "in_progress" ? `${smartStageText(smart?.stage)}；这是服务器上同一请求的状态，请稍候，不会重复提交`
-                    : "正在核验候选并实测做种，尚未提交"}
+                  : smart?.status === "in_progress" ? `${smartStageText(smart?.stage)}；服务器上同一请求，请稍候，不会重复提交`
+                    : `${smartStageText(smart?.stage)}，尚未提交`}
               </span>
             </div>
           ) : smartResult ? (
-            <>
-              <div className={`smart-line${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "unknown" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
-                <span className={`smart-badge${smartOk ? " ok" : (smartResult.status === "uncertain" || smartResult.status === "unknown" || smartResult.status === "duplicate_review" || smartResult.status === "scope_changed" || smartResult.status === "unresolved_conflict" || smartResult.status === "target_changed") ? " warn" : " err"}`}>
-                  {smartOk ? "✓" : "!"} {smartOk ? (smartResult.status === "sent" ? "已发送" : "已在 qB")
-                    : (smartResult.status === "uncertain" || smartResult.status === "unknown") ? "未确认"
-                      : smartResult.status === "duplicate_review" ? "需确认"
-                        : smartResult.status === "unresolved_conflict" ? "需核对"
-                          : (smartResult.status === "scope_changed" || smartResult.status === "target_changed") ? "需刷新"
-                            : "未提交"}
-                </span>
-                <span className="smart-text">
-                  {smartOk ? smartResultLine(smartResult) : smartError(smartResult)}
-                </span>
-              </div>
-              {smartResult.candidate_summary && typeof smartResult.candidate_summary.probed === "number" && typeof smartResult.candidate_summary.included === "number" ? (
+            (() => {
+              const status = smartResult.status;
+              const summary = smartResult.candidate_summary;
+              const warn = smartOk ? false : ["uncertain", "unknown", "duplicate_review", "scope_changed", "unresolved_conflict", "target_changed"].includes(String(status));
+              const tone = smartOk ? " ok" : warn ? " warn" : " err";
+              const verified = summary?.verified ?? summary?.probed;
+              const limited = smartLimited(summary);
+              const maxLabel = smartMaxLabel(summary);
+              return (
                 <>
-                  <div className="smart-summary">
-                    已核验 {smartResult.candidate_summary.probed} / 候选 {smartResult.candidate_summary.included}
-                    {smartResult.candidate_summary.unknown > 0 || smartResult.candidate_summary.truncated
-                      ? `（未知 ${smartResult.candidate_summary.unknown}，有限比较）`
-                      : ""}
-                    {smartResult.candidate_summary.reason ? ` · ${smartResult.candidate_summary.reason}` : ""}
+                  <div className={`smart-line${tone}`}>
+                    <span className={`smart-badge${tone}`}>
+                      {smartOk ? "✓" : "!"} {smartBadgeText(smartResult)}
+                    </span>
+                    <span className="smart-text smart-text-compact">
+                      {smartCompactLine(smartResult, false)}
+                    </span>
                   </div>
-                  <details className="smart-funnel">
-                    <summary className="muted small">查看候选漏斗与未入选原因（服务端实测）</summary>
-                    <div className="smart-summary muted small">
-                      {smartResult.candidate_summary.unique_hashes !== undefined
-                        ? `唯一 hash ${smartResult.candidate_summary.unique_hashes} · `
+                  <details className="smart-details">
+                    <summary className="muted small">
+                      详情
+                      {summary && typeof summary.probed === "number" && typeof summary.included === "number"
+                        ? ` · 已核验 ${verified ?? summary.probed} / 候选 ${summary.included}`
                         : ""}
-                      符合条件 {smartResult.candidate_summary.included} · 未入选 {smartResult.candidate_summary.excluded} · 进入实测{" "}
-                      {smartResult.candidate_summary.probed} · 已核验{" "}
-                      {smartResult.candidate_summary.verified ?? smartResult.candidate_summary.probed} · 实测达标{" "}
-                      {smartResult.candidate_summary.available}
-                      {smartResult.candidate_summary.below !== undefined
-                        ? ` · 实测不足 ${smartResult.candidate_summary.below}`
-                        : ""}
-                      {smartResult.candidate_summary.unknown > 0 ? ` · 未知 ${smartResult.candidate_summary.unknown}` : ""}
-                      {smartResult.candidate_summary.unprobed !== undefined
-                        ? ` · 符合但未入池 ${smartResult.candidate_summary.unprobed}`
-                        : ""}
-                      {smartResult.candidate_summary.truncated || smartResult.candidate_summary.scope_truncated
-                        ? " · 有限比较，不声称全局最优"
-                        : ""}
-                    </div>
-                    {smartResult.candidate_summary.primary_reasons && Object.keys(smartResult.candidate_summary.primary_reasons).length ? (
-                      <div className="smart-summary muted small">
-                        主要未入选原因：
-                        {Object.entries(smartResult.candidate_summary.primary_reasons)
-                          .map(([code, n]) => `${code} ×${n}`)
-                          .join("；")}
+                      {maxLabel ? ` · ${maxLabel}` : ""}
+                    </summary>
+                    {smartResult.selected ? (
+                      <div className="smart-summary">
+                        来源 {smartResult.selected.source_name || "未知"}（#{smartResult.selected.source_id ?? "?"}）
+                        {" · "}实测时间 {compactDateTime(smartResult.selected.checked_at)}
+                        {" · "}hash <span className="mono">{smartResult.selected.infohash}</span>
+                        {" · "}清晰度 {smartResult.selected.quality_label || "未知"}（不影响发送）
+                        {" · "}证据 {smartResult.selected.evidence_rev}
                       </div>
                     ) : null}
+                    {summary && typeof summary.probed === "number" && typeof summary.included === "number" ? (
+                      <>
+                        <div className="smart-summary">
+                          {summary.unique_hashes !== undefined ? `唯一 hash ${summary.unique_hashes} · ` : ""}
+                          符合 {summary.included} · 未入选 {summary.excluded} · 进入核验 {summary.probed} · 成功实测{" "}
+                          {verified ?? summary.probed} · 实测达标 {summary.available}
+                          {summary.below !== undefined ? ` · 实测不足 ${summary.below}` : ""}
+                          {summary.unknown > 0 ? ` · 未知 ${summary.unknown}` : ""}
+                          {summary.unprobed !== undefined ? ` · 符合但未核验 ${summary.unprobed}` : ""}
+                        </div>
+                        {limited || maxLabel ? (
+                          <div className="smart-summary">
+                            {maxLabel || "有限比较"}
+                            {summary.unverified_larger || summary.unverified_equal || summary.unprobed_smaller || summary.scope_truncated ? (
+                              <span>
+                                {" · "}未核验更大 {summary.unverified_larger ?? 0} · 未核验同体积 {summary.unverified_equal ?? 0}
+                                {" · "}未核验更小 {summary.unprobed_smaller ?? 0}
+                                {summary.scope_truncated ? " · 候选范围被有界读取截断" : ""}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        {summary.primary_reasons && Object.keys(summary.primary_reasons).length ? (
+                          <div className="smart-summary">
+                            主要未入选原因：
+                            {Object.entries(summary.primary_reasons)
+                              .map(([code, n]) => `${code} ×${n}`)
+                              .join("；")}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : null}
+                    {smartResult.error ? (
+                      <div className="smart-summary muted small">{smartError(smartResult)}</div>
+                    ) : smartResult.selected ? (
+                      <div className="smart-summary muted small">{smartResultLine(smartResult)}</div>
+                    ) : null}
                     <div className="smart-summary muted small">
-                      以上为本次服务端实测结果；卡片「库内最大候选」只是库内静态体积元数据建议，不代表实时可发送；清晰度不影响发送。
+                      以上为服务端实测结果；卡片「库内最大候选」只是库内静态体积元数据建议；清晰度不影响发送。
                     </div>
                   </details>
+                  <div className="smart-actions">
+                    {smartOk && smartSelectedHash && onGoDownloads ? (
+                      <button className="link-btn" onClick={() => onGoDownloads(smartSelectedHash)}>
+                        查看 qB 任务
+                      </button>
+                    ) : null}
+                    {(!smartOk || !smartSelectedHash) && (smartOk || smartMayHaveSubmitted(smartResult) || status === "unresolved_conflict" || status === "duplicate_review") && onGoSendHistory ? (
+                      <button className="link-btn" onClick={() => onGoSendHistory(smartRequestId)}>
+                        查看发送记录
+                      </button>
+                    ) : null}
+                    {onCode && item.code_key ? (
+                      <button className="link-btn" onClick={() => onCode(item)}>
+                        查看所选版本
+                      </button>
+                    ) : null}
+                    {status === "scope_changed" && onRefresh ? (
+                      <button className="link-btn" onClick={onRefresh}>刷新列表</button>
+                    ) : null}
+                  </div>
                 </>
-              ) : null}
-              <div className="smart-actions">
-                {smartOk && smartSelectedHash && onGoDownloads ? (
-                  <button
-                    className="link-btn"
-                    onClick={() => onGoDownloads(smartSelectedHash)}
-                  >
-                    查看 qB 任务
-                  </button>
-                ) : null}
-                {(!smartOk || !smartSelectedHash) && (smartOk || smartResult.status === "uncertain" || smartResult.status === "unknown" || smartResult.status === "unresolved_conflict" || smartResult.status === "duplicate_review") && onGoSendHistory ? (
-                  <button
-                    className="link-btn"
-                    onClick={() => onGoSendHistory(smartRequestId)}
-                  >
-                    查看发送记录
-                  </button>
-                ) : null}
-                {onCode && item.code_key ? (
-                  <button className="link-btn" onClick={() => onCode(item)}>
-                    查看所选版本
-                  </button>
-                ) : null}
-                {smartFail && !smartOk ? (
-                  smartResult.status === "scope_changed" && onRefresh ? (
-                    <button className="link-btn" onClick={onRefresh}>刷新列表</button>
-                  ) : smartResult.status === "duplicate_review" ? (
-                    onCode ? <button className="link-btn" onClick={() => onCode(item)}>查看版本</button> : null
-                  ) : ["failed", "no_live", "no_eligible", "evidence_changed"].includes(String(smartResult.status)) ? (
-                    <button
-                      className="link-btn"
-                      disabled={smartBusy}
-                      onClick={() => onSmart?.(item, target.mode)}
-                    >
-                      重试检查
-                    </button>
-                  ) : null
-                ) : null}
-              </div>
-            </>
+              );
+            })()
           ) : null}
         </div>
       </div>

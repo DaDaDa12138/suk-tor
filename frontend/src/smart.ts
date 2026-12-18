@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { bytes } from "./format";
-import type { SmartOperation, SmartResult, SmartStatus, Torrent } from "./types";
+import type { SmartCandidateSummary, SmartDisposition, SmartOperation, SmartResult, SmartStatus, Torrent } from "./types";
 
 export type SmartPhase = "checking" | "verifying";
 export type SmartState = {
@@ -101,12 +101,15 @@ export function smartStateFromOperation(op: SmartOperation, _user?: string | nul
   if (!key) return null;
   const status = (op.status || "unknown") as SmartState["status"];
   const result: SmartResult = {
+    ...(op.result || {}),
     ok: status === "sent" || status === "already_present",
     request_id: op.request_id,
     status: status as SmartStatus,
-    error: op.error || undefined,
+    error: op.error || op.result?.error || undefined,
     selected: op.selected || op.result?.selected || undefined,
     candidate_summary: op.summary || op.result?.candidate_summary || undefined,
+    submit_disposition: op.submit_disposition || op.result?.submit_disposition || "",
+    policy_version: op.policy_version,
   };
   return {
     key,
@@ -183,14 +186,15 @@ export function isSmartBusy(state: SmartState | undefined): boolean {
   return !!state && (state.status === "checking" || state.status === "verifying" || state.status === "in_progress");
 }
 
+/** 卡片上只展示三段：核验候选 / 检测活跃度 / 提交至 qB */
 export function smartStageText(stage?: string): string {
   switch (stage) {
-    case "preparing": return "准备中";
-    case "probing": return "正在核验并实测做种";
-    case "selecting": return "正在选择版本";
-    case "before_submit": return "提交前复核";
-    case "submitting": return "正在提交到 qBittorrent";
-    default: return "正在处理";
+    case "preparing": return "核验候选";
+    case "probing": return "检测活跃度";
+    case "selecting": return "核验候选";
+    case "before_submit": return "提交至 qB";
+    case "submitting": return "提交至 qB";
+    default: return "核验候选";
   }
 }
 
@@ -233,4 +237,84 @@ export function smartResultLine(result: SmartResult): string {
 export function smartError(result: SmartResult | undefined, fallback?: string): string {
   if (!result) return fallback || "提交失败";
   return result.error || result.detail || SMART_STATUS_TEXT[result.status] || fallback || "提交失败";
+}
+
+const DISPOSITIONS: SmartDisposition[] = ["not_attempted", "confirmed_not_sent", "may_have_submitted", "confirmed_present"];
+
+export function smartDisposition(result?: SmartResult): SmartDisposition {
+  const value = String(result?.submit_disposition || "");
+  return (DISPOSITIONS as string[]).includes(value) ? (value as SmartDisposition) : "";
+}
+
+/** 服务端已证明未进入 qB 添加调用，可安全重新核验；旧记录没有 disposition 时 unknown/uncertain 不算 */
+export function smartProvenNotSent(result?: SmartResult): boolean {
+  if (!result || smartSuccess(result)) return false;
+  const d = smartDisposition(result);
+  if (d === "not_attempted" || d === "confirmed_not_sent") return true;
+  if (d) return false;
+  return result.status !== "unknown" && result.status !== "uncertain" && result.status !== "in_progress";
+}
+
+/** 可能已进入 qB 添加（或旧记录无法证明未提交）：只允许查看发送记录/只读核对，不自动重发 */
+export function smartMayHaveSubmitted(result?: SmartResult): boolean {
+  if (!result || smartSuccess(result)) return false;
+  const d = smartDisposition(result);
+  if (d === "may_have_submitted") return true;
+  if (d) return false;
+  return result.status === "unknown" || result.status === "uncertain" || result.status === "in_progress";
+}
+
+export function smartCanRetry(result?: SmartResult): boolean {
+  if (!result || smartSuccess(result)) return false;
+  const status = result.status;
+  if (["in_progress", "busy", "duplicate_review", "unresolved_conflict", "scope_changed", "target_changed", "uncertain"].includes(status)) return false;
+  if (smartMayHaveSubmitted(result)) return false;
+  if (status === "unknown" && !smartProvenNotSent(result)) return false;
+  return ["failed", "no_live", "no_eligible", "evidence_changed", "not_sent", "unknown"].includes(status);
+}
+
+/** 主按钮文案：可证明未提交时明确是「重新核验/重试发送」，只有显式点击才生成新 request_id */
+export function smartRetryLabel(result?: SmartResult): string {
+  return result?.status === "unknown" ? "重新核验" : "重试发送";
+}
+
+/** 紧凑结果行：状态 + 体积 + 实测做种（最多两行），完整说明放可展开详情 */
+export function smartCompactLine(result: SmartResult, withHead = true): string {
+  const head = result.status === "sent" ? "已发送"
+    : result.status === "already_present" ? "已有"
+      : (result.status === "uncertain" || result.status === "unknown") ? "待确认"
+        : "未提交";
+  const s = result.selected;
+  if (!s) return result.error || result.detail || SMART_STATUS_TEXT[result.status] || head;
+  const body = `${bytes(s.size_bytes)} · 实测 ${s.seeders} 做种`;
+  return withHead ? `${head} · ${body}` : body;
+}
+
+export function smartBadgeText(result: SmartResult): string {
+  switch (result.status) {
+    case "sent": return "已发送";
+    case "already_present": return "已有";
+    case "uncertain":
+    case "unknown": return "待确认";
+    case "duplicate_review": return "需确认";
+    case "unresolved_conflict": return "需核对";
+    case "scope_changed":
+    case "target_changed": return "需刷新";
+    default: return "未提交";
+  }
+}
+
+/** 新后端字段优先；旧记录回退到 truncated */
+export function smartLimited(summary?: SmartCandidateSummary | null): boolean {
+  if (!summary) return false;
+  if (typeof summary.limited_comparison === "boolean") return summary.limited_comparison;
+  return Boolean(summary.truncated || summary.scope_truncated);
+}
+
+export function smartMaxLabel(summary?: SmartCandidateSummary | null): string {
+  if (!summary) return "";
+  if (summary.maximum_confirmed === true) return "已确认最大候选";
+  if (smartLimited(summary)) return "有限比较";
+  if (summary.all_below_threshold === true) return "已核验全部候选，实测均低于阈值";
+  return "";
 }

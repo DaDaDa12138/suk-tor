@@ -317,9 +317,9 @@ export function FeedToolbar(props: FeedToolbarProps) {
               <label>
                 <span>列数</span>
                 <select
-                  value={cols}
+                  value={narrow ? Math.min(cols, 2) : cols}
                   onChange={(event) => setCols(Number(event.target.value))}
-                  title={narrow ? "手机上每行显示几张（1 列 = 封面最大）" : "每行显示几张卡片（自动 = 按窗口宽度）"}
+                  title={narrow ? "窄屏每行最多 2 张（1 列 = 封面最大）；桌面端保存的列数不会被覆盖" : "每行显示几张卡片（自动 = 按窗口宽度）"}
                 >
                   <option value={0}>自动</option>
                   {narrow ? (

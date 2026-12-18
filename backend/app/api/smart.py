@@ -105,7 +105,7 @@ async def smart_download(body: SmartRequest, request: Request) -> Any:
     try:
         client = downloads_api.shared_client()
     except Exception as exc:  # noqa: BLE001
-        return {"request_id": body.request_id, "status": "unknown",
+        return {"request_id": body.request_id, "status": "unknown", "submit_disposition": "not_attempted",
                 "error": f"qBittorrent 配置不可用：{smart.redact.sanitize_error(exc, 160)}"}
     body.code_key = code_key
     body.infohash = infohash
