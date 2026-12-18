@@ -38,7 +38,7 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充；CI：待补充；Release workflow：待补充；GitHub Release：待补充；镜像 digest：待补充。
-- 候选镜像预检：待补充。
-- 生产部署与只读验证：待补充。
-- 截图：待补充。
+- 代码提交：`6d30bed`（`feat(smart): 分层补测同体积候选、持久化提交去向并压缩移动端卡片`）；CI：https://github.com/DaDaDa12138/suk-tor/actions/runs/50281288291（成功）；Release workflow：https://github.com/DaDaDa12138/suk-tor/actions/runs/50281680835（成功）；GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-18c（2026-12-18T11:03:17Z）；镜像 digest（index）：`sha256:c2d42668704189569acf73a1f9cf4546ae33a09609acde989a80f53059d9f183`，linux/amd64 manifest：`sha256:11e0b58c76a4a4bb2a37cffb3b1ec6b2c05b51684795a46ca3775133b3a73eb1`。
+- 候选镜像预检：升级前在生产独立 SQLite 备份副本（`/opt/suk/preflight-18c/suk.db`）上以 `--network none`、`SUK_WORKERS=0` 启动 `nick404/suk:2026-12-18c`；`/api/health` ok=true、db total 40159、with_cover 33328、pending_cover 0；`PRAGMA integrity_check` ok；`smart_operations` 28 列含 `submit_disposition`，40 条旧记录全部保留且去向为空值。预检容器与副本已清理。
+- 生产部署与只读验证：`scripts/upgrade.sh 2026-12-18c` 成功；`.suk-image=2026-12-18c`、`.suk-previous=2026-12-18b`，容器 healthy，镜像 ID `sha256:9bcd96b58590e87de38ecca635fb84d2c4a2bf67f4f793052e36acb9a387b312`。`/api/health` ok=true（db total 40159、with_cover 33328）；未登录访问 `/api/feed`、`/api/sources/health`、`/api/downloads/smart/operations`、`/api/deferred`、`/api/downloads` 均 401。登录后只读接口：feed total 23406；采集源 11 个全部启用且健康、attention 0，coverage 扫描 800 / 尝试 63 / 持久化 63 / 待复检 14；发送记录 total 40（旧记录去向为空）；候补等待 94 / 需复核 94 / 已送入 63 / 已过期 10；下载任务 29 条只读。未执行发送、探测、重试或任何生产写操作；临时会话已清理。
+- 截图：生产 16 张（桌面 1440×900 6 张、移动 393×659 8 张、430/320 宽度各 1 张），对标题、番号、封面、hash、证据等敏感字段使用不透明实心遮罩覆盖（`background:#161616` 覆盖层，非模糊），采集源状态无敏感数据故不遮罩；另含本地合成数据截图 31 张（页面均带「合成数据」标识）。全部收进交付物 `screenshots.zip` 与 `manifest.md`，不保留展开目录。
