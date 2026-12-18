@@ -34,7 +34,7 @@
 
 ## 验证与镜像
 
-- 代码提交：`{{CODE_COMMIT}}`；CI：{{CI_RUN}}；Release workflow：{{RELEASE_RUN}}；GitHub Release：{{RELEASE_URL}}；镜像 digest（index）：`{{DIGEST}}`，linux/amd64 manifest：`{{MANIFEST}}`。
-- 候选镜像预检：{{PREFLIGHT}}
-- 生产部署与只读验证：{{PROD_VERIFY}}
-- 截图：{{SCREENSHOTS}}
+- 代码提交：`4972221`；CI：[50247188714](https://github.com/DaDaDa12138/suk-tor/actions/runs/50247188714)（success）；Release workflow：[50247943679](https://github.com/DaDaDa12138/suk-tor/actions/runs/50247943679)（success）；GitHub Release：[v2026-12-18b](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-18b)；镜像 digest（index）：`sha256:1f253f54fd0471e5f2d966855895cb341ede15cc876f4f737fa845b2fd55015e`，linux/amd64 manifest：`sha256:463c58031ae11d1cd8ef9bdc273d0c42f114125274fb826ef1a50c6b9786166c`。
+- 候选镜像预检：在生产主机的独立 SQLite 备份副本上以 `--network none`、`SUK_WORKERS=0` 启动候选镜像；`/api/health` 返回 `ok=true`（`db.total=39054`、`with_cover=32236`），`PRAGMA integrity_check` 为 ok，原有 28 条 `smart_operations` 保留，预检副本与容器随后删除。
+- 生产部署与只读验证：升级成功，`.suk-image=2026-12-18b`、`.suk-previous=2026-12-18a`，容器 running/healthy；`/api/health` 为 `ok=true`（核验时 `db.total=39055`、`with_cover=32237`、`pending_cover=0`）。未认证访问 feed/health/deferred/downloads 均 401；只读接口全部 200：11 个来源全部启用且健康（`ok=1`、`ok_empty=10`、`attention=0`），发送记录 28 条（生产登录用户名按用户要求更新，原发送记录已迁移到新账号，未记录口令），候补 `waiting=94 / review=94 / sent=63 / expired=10`，qB 只读任务 31 条。未执行生产发送、重试、探测或抓取。升级前恢复点 `suk-pre-2026-12-18b.db` 保留。
+- 截图：生产只读 12 张（桌面 1440×900 与移动 393×659 各 6 张：种子库、版本弹窗、采集源状态、qB 下载、发送记录、候补），敏感字段用 CSS blur(8px) 遮挡；本地合成 21 张（标注「合成数据」），覆盖一键发送已发/有限比较/未提交/无候选/未确认/进行中、发送记录、来源状态、隐私开启、移动端与 320/430/768/1024 宽度。完整清单见交付目录 `screenshots.zip` 内 `manifest.md`。
