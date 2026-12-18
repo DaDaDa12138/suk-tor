@@ -289,8 +289,8 @@ def test_a5_idempotency_replay_mismatch_busy_stale_and_restart(monkeypatch) -> N
     assert mismatch["status"] == "scope_changed"
     assert fake.add_calls == 1
 
-    # Stale in_progress in a safe pre-submit stage (legacy stage NULL) settles as
-    # not_sent (old execution could never reach submitting), and never re-sends.
+    # Stale in_progress with legacy empty stage is NOT proven pre-submit: it must
+    # stay busy/unresolved and never be downgraded to not_sent or re-sent.
     with db.session() as conn:
         conn.execute(
             "INSERT INTO smart_operations(request_id,user,fingerprint,mode,code_key,infohash,status,result_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -307,7 +307,11 @@ def test_a5_idempotency_replay_mismatch_busy_stale_and_restart(monkeypatch) -> N
              "work", "ABC001", "", "in_progress", "{}", 1, 1, "submitting", "dead-owner", 1),
         )
     stale = _smart({"request_id": "req-a5-stale", "mode": "work", "code_key": "ABC001", "scope_token": token}).json()
-    assert stale["status"] == "not_sent"
+    assert stale["status"] == "busy"
+    assert stale.get("submit_disposition", "") == ""
+    with db.session() as conn:
+        row = conn.execute("SELECT status FROM smart_operations WHERE request_id='req-a5-stale'").fetchone()
+    assert row["status"] == "in_progress"
     assert fake.add_calls == 1
     uncertain = _smart({"request_id": "req-a5-submitting", "mode": "work", "code_key": "ABC001", "scope_token": token}).json()
     assert uncertain["status"] == "busy"

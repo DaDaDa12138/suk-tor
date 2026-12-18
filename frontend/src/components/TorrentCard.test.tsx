@@ -43,7 +43,7 @@ describe("TorrentCard 时间与推荐", () => {
         site_release_at: 1_790_000_000,
       }),
     );
-    expect(screen.getByText("种子发布")).toBeTruthy();
+    expect(screen.getByText("发布")).toBeTruthy();
     expect(screen.getByText(dateOnly(ts))).toBeTruthy();
     expect(screen.queryByText("发布时间未知")).toBeNull();
     expect(screen.getByText(`· 作品发售 ${dateOnly(1_790_000_000)}`)).toBeTruthy();
@@ -51,9 +51,9 @@ describe("TorrentCard 时间与推荐", () => {
 
   it("发布时间未知时用首次发现并明确标注代理", () => {
     renderCard(torrent({ time_kind: "first_seen", time_is_proxy: true, torrent_posted_at: null }));
-    expect(screen.getByText("首次发现")).toBeTruthy();
-    expect(screen.getByText("发布时间未知")).toBeTruthy();
-    expect(screen.queryByText("种子发布")).toBeNull();
+    expect(screen.getByText("发现")).toBeTruthy();
+    expect(screen.getByText("发布时间未确认")).toBeTruthy();
+    expect(screen.queryByText("发布")).toBeNull();
   });
 
   it("只有作品发售日期时显示时间未知，不把发售日当种子发布时间", () => {
@@ -67,8 +67,8 @@ describe("TorrentCard 时间与推荐", () => {
         source_published_at: null,
       }),
     );
-    expect(screen.getAllByText("时间未知").length).toBeGreaterThan(0);
-    expect(screen.getByText(`作品发售 ${dateOnly(1_790_000_000)}`)).toBeTruthy();
+    expect(screen.getAllByText("发布时间未确认").length).toBeGreaterThan(0);
+    expect(screen.getByText(new RegExp(`作品发售 ${dateOnly(1_790_000_000)}`))).toBeTruthy();
   });
 
   it("卡片显示静态推荐版本的质量与体积，不触发实测", () => {

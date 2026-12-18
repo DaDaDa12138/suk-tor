@@ -269,7 +269,7 @@ describe("FeedPage", () => {
     const onDownload = vi.fn(async () => true);
     feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1, mode: "work", target: "SSIS-001" });
     smartDownload.mockResolvedValue({
-      ok: false, request_id: "req-2", status: "no_live", error: "实测做种均低于阈值",
+      ok: false, request_id: "req-2", status: "no_live", submit_disposition: "not_attempted", error: "实测做种均低于阈值",
       candidate_summary: { included: 2, excluded: 1, probed: 2, available: 0, unknown: 0, truncated: false },
     });
     render(

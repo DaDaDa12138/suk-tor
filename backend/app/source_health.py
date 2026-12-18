@@ -144,6 +144,7 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "quality_conflict": _stat(stats, "quality_conflict"),
             "size_conflict": _stat(stats, "size_conflict"),
             "time_conflict": _stat(stats, "time_conflict"),
+            "time_trusted": _stat(stats, "time_trusted"),
             "duplicate_conflict": _stat(stats, "duplicate_conflict"),
             "truncated": _stat(stats, "anchors_truncated"),
             "unknown_size": _stat(stats, "unknown_size"),
@@ -362,7 +363,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "pending_known": pending_known,
     }
     ev_fields = ("quality_unknown", "quality_conflict", "size_conflict",
-                 "time_conflict", "duplicate_conflict", "truncated",
+                 "time_conflict", "time_trusted", "duplicate_conflict", "truncated",
                  "unknown_size", "unknown_time")
     evidence_summary: dict[str, dict[str, Any]] = {}
     for field in ev_fields:

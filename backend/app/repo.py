@@ -5,7 +5,9 @@ import json
 import logging
 import re
 import time
+from datetime import datetime
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from . import db, evidence
 from .numbering import normalize_query, parse_code, payload_key as make_payload_key
@@ -154,10 +156,12 @@ def upsert_items(
                           torrent_posted_at, source_published_at, version_tags,
                           size_bytes, magnet, seeders, leechers, completed, work_title,
                           code_key, version_title_raw, quality_evidence,
-                          quality_conflict, time_conflict
+                          quality_conflict, time_conflict, time_raw, size_raw
                      FROM torrents WHERE infohash=?""",
                 (item["infohash"],),
             ).fetchone()
+            if exists is not None:
+                exists = dict(exists)
 
             t_post = item.get("torrent_posted_at")
             s_pub = item.get("source_published_at")
@@ -198,7 +202,7 @@ def upsert_items(
             q_ev = evidence.compute_quality(version_title_raw, version_tags)
             quality_evidence = evidence.dumps(q_ev)
             quality_conflict = 1 if (item.get("quality_conflict") or q_ev.get("conflict")) else 0
-            time_conflict = 1 if item.get("time_conflict") else 0
+            item_conflict = 1 if item.get("time_conflict") else 0
             size_raw = str(item.get("size_raw") or "")[:120]
             time_raw = str(item.get("time_raw") or "")[:120]
 
@@ -223,7 +227,7 @@ def upsert_items(
                         item.get("size_bytes", 0), item.get("seeders", 0), item.get("leechers", 0),
                         item.get("completed", 0), item.get("published_at") or 0,
                         legacy_posted, t_post, s_pub, version_tags,
-                        version_title_raw, quality_evidence, quality_conflict, time_conflict,
+                        version_title_raw, quality_evidence, quality_conflict, item_conflict,
                         size_raw, time_raw,
                         t_kind, t_prec, t_src,
                         1 if item.get("trusted") else 0, 1 if item.get("remake") else 0,
@@ -244,15 +248,27 @@ def upsert_items(
                 # Higher-trust explicit time may replace a first_seen proxy; never
                 # overwrite a verified source_published value with a proxy.
                 old_kind = exists["time_kind"] or ""
+                old_conflict = int(exists["time_conflict"] or 0)
+                new_conflict = 1 if item_conflict else 0
                 adopt_time = False
-                if t_kind == "source_published" and int(t_post or 0) > 0:
-                    if old_kind != "source_published":
-                        adopt_time = True
-                    elif _prec_rank(t_prec) > _prec_rank(exists["time_precision"]):
-                        # Same trusted time may be refined (day -> second), never downgraded.
+                old_trusted = old_kind == "source_published" and int(exists["torrent_posted_at"] or exists["source_published_at"] or 0) > 0
+                old_ts = int(exists["torrent_posted_at"] or exists["source_published_at"] or 0)
+                new_trusted = t_kind == "source_published" and int(t_post or 0) > 0
+                if new_trusted:
+                    if old_trusted:
+                        if time_compatible(old_ts, str(exists["time_precision"] or "unknown"),
+                                           str(exists["time_source"] or "unknown"),
+                                           int(t_post or 0), t_prec, t_src):
+                            if _prec_rank(t_prec) > _prec_rank(exists["time_precision"]):
+                                # Same trusted evidence refined (day -> second), never downgraded.
+                                adopt_time = True
+                        else:
+                            new_conflict = 1
+                    else:
                         adopt_time = True
                 elif not old_kind and t_kind:
                     adopt_time = True
+                final_conflict = 1 if (old_conflict or new_conflict) else 0
                 new_kind = t_kind if adopt_time else old_kind
                 new_prec = t_prec if adopt_time else (exists["time_precision"] or "unknown")
                 new_src = t_src if adopt_time else (exists["time_source"] or "unknown")
@@ -262,6 +278,9 @@ def upsert_items(
                     new_t_post = exists["torrent_posted_at"]
                 if new_s_pub is None and exists["source_published_at"] is not None:
                     new_s_pub = exists["source_published_at"]
+                new_time_raw = time_raw if adopt_time else str(exists.get("time_raw") or "")
+                if new_conflict and time_raw and new_time_raw and time_raw != new_time_raw:
+                    new_time_raw = (new_time_raw + " | " + time_raw)[:120]
 
                 same_title = (exists["title"] or "") == (item["title"] or "")
                 # JavDB detail pages have no per-torrent peer counts; their 0 is
@@ -304,7 +323,7 @@ def upsert_items(
                            quality_evidence=CASE WHEN source_id = ? OR source_id IS NULL
                                                  THEN COALESCE(?, quality_evidence) ELSE quality_evidence END,
                            quality_conflict=CASE WHEN ? = 1 THEN 1 ELSE COALESCE(quality_conflict,0) END,
-                           time_conflict=CASE WHEN ? = 1 THEN 1 ELSE COALESCE(time_conflict,0) END,
+                           time_conflict=?,
                            size_raw=COALESCE(NULLIF(?, ''), size_raw),
                            time_raw=COALESCE(NULLIF(?, ''), time_raw),
                            published_at=CASE WHEN COALESCE(published_at,0)=0 THEN COALESCE(?,0) ELSE published_at END,
@@ -335,7 +354,7 @@ def upsert_items(
                         _samples_blob(item.get("samples")), version_tags,
                         source_id, version_title_raw,
                         source_id, quality_evidence,
-                        quality_conflict, time_conflict, size_raw, time_raw,
+                        quality_conflict, final_conflict, size_raw, new_time_raw,
                         item.get("published_at") or 0, legacy_posted,
                         new_t_post, new_s_pub, new_kind, new_prec, new_src,
                         source_id, item.get("category_id"),
@@ -397,6 +416,18 @@ def upsert_items(
         # Multi-source relation with its own time semantics; per-row source evidence
         # is kept even when the same infohash was first discovered elsewhere.
         with db.session() as conn:
+            existing_time: dict[str, dict[str, Any]] = {}
+            hashes = list(dict.fromkeys(str(it.get("infohash") or "") for it in items if it.get("infohash")))
+            for start in range(0, len(hashes), 400):
+                chunk = hashes[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"""SELECT infohash, posted_at, time_kind, time_precision, time_source,
+                               time_conflict, time_raw
+                          FROM source_items WHERE source_id=? AND infohash IN ({marks})""",
+                    tuple([int(source_id)] + chunk),
+                ).fetchall():
+                    existing_time[str(row["infohash"])] = dict(row)
             rows = []
             for item in items:
                 code_key = item.get("code_key") or (parse_code(item.get("title") or "") or (None, None))[1]
@@ -423,6 +454,10 @@ def upsert_items(
                 si_q_ev_json = evidence.dumps(si_q_ev)
                 si_q_conflict = 1 if (item.get("quality_conflict") or si_q_ev.get("conflict")) else 0
                 si_t_conflict = 1 if item.get("time_conflict") else 0
+                posted, si_kind, si_prec, si_src, si_t_conflict, si_time_raw = reconcile_time(
+                    existing_time.get(str(item["infohash"])),
+                    posted, si_kind, si_prec, si_src, si_t_conflict, str(item.get("time_raw") or ""),
+                )
                 rows.append((
                     source_id, item["infohash"], now, posted,
                     item.get("title"), item.get("view_url"),
@@ -430,7 +465,7 @@ def upsert_items(
                     int(item.get("size_bytes") or 0), item.get("magnet"),
                     si_tags, item.get("work_title"),
                     si_vtitle, si_q_ev_json, si_q_conflict, si_t_conflict,
-                    str(item.get("size_raw") or "")[:120], str(item.get("time_raw") or "")[:120],
+                    str(item.get("size_raw") or "")[:120], si_time_raw,
                 ))
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
@@ -459,40 +494,13 @@ def upsert_items(
                                                   AND source_items.quality_evidence<>excluded.quality_evidence
                                              THEN 1
                                              ELSE COALESCE(source_items.quality_conflict, excluded.quality_conflict, 0) END,
-                     time_conflict = CASE WHEN COALESCE(source_items.time_conflict,0)=1
-                                               OR COALESCE(excluded.time_conflict,0)=1 THEN 1
-                                          WHEN source_items.time_kind='source_published'
-                                               AND excluded.time_kind='source_published'
-                                               AND COALESCE(source_items.posted_at,0)>0
-                                               AND COALESCE(excluded.posted_at,0)>0
-                                               AND source_items.posted_at<>excluded.posted_at THEN 1
-                                          ELSE 0 END,
+                     time_conflict = excluded.time_conflict,
                      size_raw = COALESCE(NULLIF(excluded.size_raw,''), source_items.size_raw),
                      time_raw = COALESCE(NULLIF(excluded.time_raw,''), source_items.time_raw),
-                     posted_at = CASE WHEN excluded.time_kind = 'source_published'
-                                            AND COALESCE(excluded.posted_at,0) > 0
-                                            AND (COALESCE(source_items.time_kind,'') <> 'source_published'
-                                                 OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
-                                                    > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
-                                       THEN excluded.posted_at ELSE source_items.posted_at END,
-                     time_kind = CASE WHEN excluded.time_kind = 'source_published'
-                                            AND COALESCE(excluded.posted_at,0) > 0
-                                            AND (COALESCE(source_items.time_kind,'') <> 'source_published'
-                                                 OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
-                                                    > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
-                                       THEN excluded.time_kind ELSE source_items.time_kind END,
-                     time_precision = CASE WHEN excluded.time_kind = 'source_published'
-                                                 AND COALESCE(excluded.posted_at,0) > 0
-                                                 AND (COALESCE(source_items.time_kind,'') <> 'source_published'
-                                                      OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
-                                                         > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
-                                            THEN excluded.time_precision ELSE source_items.time_precision END,
-                     time_source = CASE WHEN excluded.time_kind = 'source_published'
-                                              AND COALESCE(excluded.posted_at,0) > 0
-                                              AND (COALESCE(source_items.time_kind,'') <> 'source_published'
-                                                   OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
-                                                      > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END))
-                                         THEN excluded.time_source ELSE source_items.time_source END
+                     posted_at = excluded.posted_at,
+                     time_kind = excluded.time_kind,
+                     time_precision = excluded.time_precision,
+                     time_source = excluded.time_source
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
                       OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')
                       OR COALESCE(source_items.size_bytes, 0) <> COALESCE(excluded.size_bytes, source_items.size_bytes, 0)
@@ -502,10 +510,12 @@ def upsert_items(
                       OR COALESCE(source_items.quality_evidence, '') <> COALESCE(excluded.quality_evidence, source_items.quality_evidence, '')
                       OR (COALESCE(source_items.size_bytes,0)>0 AND excluded.size_bytes>0
                           AND source_items.size_bytes<>excluded.size_bytes AND COALESCE(source_items.size_conflict,0)=0)
-                      OR (excluded.time_kind = 'source_published' AND COALESCE(excluded.posted_at,0) > 0
-                          AND (COALESCE(source_items.time_kind,'') <> 'source_published'
-                               OR (CASE excluded.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)
-                                  > (CASE source_items.time_precision WHEN 'second' THEN 3 WHEN 'minute' THEN 2 WHEN 'hour' THEN 2 WHEN 'day' THEN 1 ELSE 0 END)))""",
+                      OR COALESCE(source_items.posted_at,0) <> COALESCE(excluded.posted_at,0)
+                      OR COALESCE(source_items.time_kind,'') <> COALESCE(excluded.time_kind,'')
+                      OR COALESCE(source_items.time_precision,'') <> COALESCE(excluded.time_precision,'')
+                      OR COALESCE(source_items.time_source,'') <> COALESCE(excluded.time_source,'')
+                      OR COALESCE(source_items.time_conflict,0) <> COALESCE(excluded.time_conflict,0)
+                      OR COALESCE(source_items.time_raw,'') <> COALESCE(excluded.time_raw,'')""",
                 rows,
             )
     if source_id:
@@ -659,6 +669,90 @@ def _prec_rank(value: Any) -> int:
     return {"second": 3, "minute": 2, "hour": 2, "day": 1}.get(str(value or ""), 0)
 
 
+def _time_zone(source: Any):
+    # JavDB publishes in Asia/Shanghai; feed parsers emit absolute UTC instants.
+    return ZoneInfo("Asia/Shanghai") if str(source or "").startswith("javdb") else ZoneInfo("UTC")
+
+
+def _calendar_date(ts: int, source: Any) -> str:
+    return datetime.fromtimestamp(int(ts), tz=_time_zone(source)).date().isoformat()
+
+
+def time_compatible(ts_a: Any, prec_a: Any, src_a: Any, ts_b: Any, prec_b: Any, src_b: Any) -> bool:
+    """Whether two trusted publish-time observations can describe one instant.
+
+    - same calibrated precision (>= second): exact timestamp equality;
+    - day + day: same calendar date, each in its own source timezone;
+    - day + more precise: the precise instant's calendar date in the day
+      evidence's source timezone equals the day string.
+
+    Unknown precision never certificates compatibility.
+    """
+    a, b = int(ts_a or 0), int(ts_b or 0)
+    if a <= 0 or b <= 0:
+        return True
+    pa, pb = str(prec_a or ""), str(prec_b or "")
+    if pa not in ("day", "hour", "minute", "second") or pb not in ("day", "hour", "minute", "second"):
+        return False
+    if pa == "day" and pb == "day":
+        return _calendar_date(a, src_a) == _calendar_date(b, src_b)
+    if pa == "day":
+        return _calendar_date(b, src_a) == _calendar_date(a, src_a)
+    if pb == "day":
+        return _calendar_date(a, src_b) == _calendar_date(b, src_b)
+    return a == b
+
+
+def reconcile_time(old: dict[str, Any] | None, posted: int, kind: str, prec: str, src: str,
+                   conflict: int, raw: str) -> tuple[int, str, str, str, int, str]:
+    """Merge one trusted-time observation into an existing evidence record.
+
+    Conflicting trusted evidence is never adopted over the first observation;
+    only a compatible refinement of precision (day -> exact) is adopted.
+    """
+    posted = int(posted or 0)
+    raw = str(raw or "")[:120]
+    new_trusted = kind == "source_published" and posted > 0
+    if not old:
+        return posted, kind, prec, src, (1 if conflict else 0), raw
+    old_ts = int(old.get("posted_at") or 0)
+    old_kind = str(old.get("time_kind") or "")
+    old_prec = str(old.get("time_precision") or "unknown")
+    old_src = str(old.get("time_source") or "unknown")
+    old_raw = str(old.get("time_raw") or "")[:120]
+    old_conflict = int(old.get("time_conflict") or 0)
+    old_trusted = old_kind == "source_published" and old_ts > 0
+    new_conflict = 1 if conflict else 0
+    adopt = False
+    if new_trusted:
+        if old_trusted:
+            if time_compatible(old_ts, old_prec, old_src, posted, prec, src):
+                if _prec_rank(prec) > _prec_rank(old_prec):
+                    adopt = True
+            else:
+                new_conflict = 1
+        elif not old_kind:
+            adopt = True
+        else:
+            # Existing record is an untrusted proxy (first_seen/unknown): a
+            # trusted source publish time supersedes it.
+            adopt = True
+    elif not old_kind and kind:
+        adopt = True
+    final_conflict = 1 if (old_conflict or new_conflict) else 0
+    if adopt:
+        return posted, kind, prec, src, final_conflict, (raw or old_raw)
+    if final_conflict and raw and old_raw and raw != old_raw:
+        raw = (old_raw + " | " + raw)[:120]
+    elif not raw:
+        raw = old_raw
+    if not old_kind:
+        return (old_ts or posted), (kind or old_kind), prec, src, final_conflict, raw
+    if old_ts <= 0 and posted > 0 and kind == "source_published":
+        return posted, kind, prec, src, final_conflict, raw
+    return old_ts or posted, old_kind, old_prec, old_src, final_conflict, raw
+
+
 def send_evidence_rev(row: dict[str, Any], source_id: int | None = None) -> str:
     """Critical evidence for sending: identity/source/size only.
 
@@ -764,8 +858,14 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
         row["time_raw"] = item.get("time_raw") or ""
         row["magnet"] = item.get("magnet") or ""
         row["view_url"] = item.get("url") or ""
-        # The source's own relation time wins; untrusted/unknown stays unknown.
-        if item.get("time_kind") == "source_published" and int(item.get("posted_at") or 0) > 0:
+        # Conflicting time evidence is not trusted: keep raw evidence only.
+        if int(item.get("time_conflict") or 0):
+            row["torrent_posted_at"] = None
+            row["source_published_at"] = None
+            row["time_kind"] = "unknown"
+            row["time_precision"] = "unknown"
+            row["time_source"] = item.get("time_source") or "unknown"
+        elif item.get("time_kind") == "source_published" and int(item.get("posted_at") or 0) > 0:
             row["torrent_posted_at"] = int(item["posted_at"])
             row["source_published_at"] = int(item["posted_at"])
             row["time_kind"] = "source_published"

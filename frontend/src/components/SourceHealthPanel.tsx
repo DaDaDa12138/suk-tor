@@ -51,14 +51,15 @@ function numText(value: number | null | undefined, suffix = ""): string {
 }
 
 const EVIDENCE_FIELDS: Array<{ key: keyof SourceEvidenceCounters; label: string }> = [
+  { key: "time_trusted", label: "时间可信" },
+  { key: "unknown_time", label: "时间未知" },
+  { key: "time_conflict", label: "时间证据冲突" },
+  { key: "unknown_size", label: "大小未知" },
+  { key: "size_conflict", label: "体积证据冲突" },
   { key: "quality_unknown", label: "清晰度未知" },
   { key: "quality_conflict", label: "清晰度冲突" },
-  { key: "size_conflict", label: "体积证据冲突" },
-  { key: "time_conflict", label: "时间证据冲突" },
   { key: "duplicate_conflict", label: "同 hash 重复冲突" },
   { key: "truncated", label: "磁力行截断/未检查" },
-  { key: "unknown_size", label: "大小未知" },
-  { key: "unknown_time", label: "时间未知" },
 ];
 
 /** 证据质量汇总：缺失字段显示「尚无记录」，不写成 0。 */
@@ -291,40 +292,58 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                 <span className="muted">
                   真实待复检最早等待 {plan.oldest_at ? dateTime(plan.oldest_at) : "尚无记录"}
                 </span>
-                {plan.physical_oldest_at ? (
-                  <span className="muted">
-                    物理积压最早 {dateTime(plan.physical_oldest_at)}
-                    {plan.redundant_oldest_at ? ` · 已覆盖最早 ${dateTime(plan.redundant_oldest_at)}` : ""}
-                  </span>
-                ) : null}
                 {plan.complete === false ? (
                   <span className="src-health-warn">
                     分类不完整：每源最多扫描 5000 行，当前已扫描 {numText(plan.scanned)} / 共 {numText(plan.total_rows)} 行；以上为已扫描前缀计数。
                   </span>
                 ) : null}
-                <span className="muted">
-                  首次 {numText(plan.first)} · 信号变化 {numText(plan.changed)} · 到期 {numText(plan.due)} · 尝试未完成{" "}
-                  {numText(plan.incomplete)} · 未知 {numText(plan.unknown)}
-                </span>
-                <span className="muted">
-                  超过 1 天 {numText(plan.age_1d)} · 超过 3 天 {numText(plan.age_3d)} · 超过 7 天 {numText(plan.age_7d)}（≥1/3/7 天累计）；可排期还受预算与冷却限制。
-                </span>
               </>
             ) : (
               <span>尚无记录（没有 JavDB 计划统计；不代表积压为 0）</span>
             )}
           </div>
-          <div className="src-health-coverage-item" aria-label="版本证据质量汇总">
-            <span className="chip">版本证据质量（最近一轮）</span>
-            {EVIDENCE_FIELDS.map((f) => (
-              <span key={f.key}>
-                {f.label} <b>{evidenceSumText(data?.summary.evidence, f.key)}</b>
+          <details className="src-health-detail-fold">
+            <summary>采集详情：积压分类、版本证据与最近轮次</summary>
+            <div className="src-health-coverage-item">
+              <span className="chip">详情积压分类（实时）</span>
+              {plan ? (
+                <>
+                  {plan.physical_oldest_at ? (
+                    <span className="muted">
+                      物理积压最早 {dateTime(plan.physical_oldest_at)}
+                      {plan.redundant_oldest_at ? ` · 已覆盖最早 ${dateTime(plan.redundant_oldest_at)}` : ""}
+                    </span>
+                  ) : null}
+                  <span className="muted">
+                    首次 {numText(plan.first)} · 信号变化 {numText(plan.changed)} · 到期 {numText(plan.due)} · 尝试未完成{" "}
+                    {numText(plan.incomplete)} · 未知 {numText(plan.unknown)}
+                  </span>
+                  <span className="muted">
+                    超过 1 天 {numText(plan.age_1d)} · 超过 3 天 {numText(plan.age_3d)} · 超过 7 天 {numText(plan.age_7d)}（≥1/3/7 天累计）；可排期还受预算与冷却限制。
+                  </span>
+                </>
+              ) : (
+                <span className="muted">尚无记录；不代表积压为 0。</span>
+              )}
+            </div>
+            <div className="src-health-coverage-item" aria-label="版本证据质量汇总">
+              <span className="chip">版本证据质量（各源最近一轮合计）</span>
+              {EVIDENCE_FIELDS.map((f) => (
+                <span key={f.key}>
+                  {f.label} <b>{evidenceSumText(data?.summary.evidence, f.key)}</b>
+                </span>
+              ))}
+              <span>
+                本轮合法持久化 <b>{numText(cov?.recent?.persisted)}</b>
+                <span className="muted">
+                  （{cov?.recent?.participants?.persisted ?? 0} 个源有计数；各源最近一轮成功写入详情状态的条目合计，缺计数为未知）
+                </span>
               </span>
-            ))}
-            <span className="muted">
-              只统计各源最近一轮抓取里的证据计数；缺失的字段显示「尚无记录」，不代表 0。旧记录缺少版本级证据时，清晰度按未知处理，不沿用作品标题。
-            </span>
-          </div>
+              <span className="muted">
+                口径：各源最近一轮抓取，非同一轮、非全站；缺失字段显示「尚无记录」，不代表 0。时间可信 = 有明确发布时间且无冲突；未知与冲突分开统计。旧记录缺少版本级证据时，清晰度按未知处理，不沿用作品标题。
+              </span>
+            </div>
+          </details>
         </div>
 
         {worker?.error ? (
@@ -522,20 +541,21 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                     </div>
                   ) : null}
 
-                  {item.latest_round ? (
-                    <p className="muted small src-health-round-note">
-                      最近自然轮次：{dateTime(item.latest_round.at)} ·{" "}
-                      {item.latest_round.ok ? "成功" : "失败/部分失败"} · 扫描{" "}
-                      {item.latest_round.stats.works_scanned ?? item.latest_round.stats.works_unique ?? "—"} · 尝试{" "}
-                      {item.latest_round.stats.details_attempted ?? item.latest_round.stats.detail_requests ?? "—"} ·
-                      成功 {item.latest_round.stats.details_success ?? "—"} · 待复检{" "}
-                      {item.latest_round.stats.pending_total ?? "—"}
-                    </p>
-                  ) : null}
-
-                  {item.last_stats ? (
+                  {item.latest_round || item.last_stats ? (
                     <details className="src-health-stats-detail">
-                      <summary>最近一轮版本与详情统计（上次运行）</summary>
+                      <summary>采集详情：版本证据与最近轮次</summary>
+                      {item.latest_round ? (
+                        <p className="muted small src-health-round-note">
+                          最近自然轮次：{dateTime(item.latest_round.at)} ·{" "}
+                          {item.latest_round.ok ? "成功" : "失败/部分失败"} · 扫描{" "}
+                          {item.latest_round.stats.works_scanned ?? item.latest_round.stats.works_unique ?? "—"} · 尝试{" "}
+                          {item.latest_round.stats.details_attempted ?? item.latest_round.stats.detail_requests ?? "—"} ·
+                          成功 {item.latest_round.stats.details_success ?? "—"} · 待复检{" "}
+                          {item.latest_round.stats.pending_total ?? "—"}
+                        </p>
+                      ) : null}
+                      {item.last_stats ? (
+                      <>
                       <div className="src-health-stats-grid">
                         <span>列表扫描 <b>{statText(item.last_stats, "lists_scanned")}</b></span>
                         <span>详情已尝试 <b>{statText(item.last_stats, "details_attempted")}</b></span>
@@ -568,6 +588,7 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                         <span>更新版本 <b>{statText(item.last_stats, "versions_updated")}</b></span>
                         <span>超出 1–10 GiB <b>{statText(item.last_stats, "out_of_range")}</b></span>
                         <span>大小未知 <b>{statText(item.last_stats, "unknown_size")}</b></span>
+                        <span>时间可信 <b>{statText(item.last_stats, "time_trusted")}</b></span>
                         <span>时间未知 <b>{statText(item.last_stats, "unknown_time")}</b></span>
                         <span>清晰度未知 <b>{statText(item.last_stats, "quality_unknown")}</b></span>
                         <span>清晰度冲突 <b>{statText(item.last_stats, "quality_conflict")}</b></span>
@@ -594,12 +615,14 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                         <span>旁路元数据请求 <b>{statText(item.last_stats, "backfill_requests")}</b></span>
                       </div>
                       <p className="muted small">统计来自该源最近一轮抓取；缺少的计数显示「—」，不代表 0。</p>
+                      </>
+                      ) : null}
                     </details>
                   ) : null}
 
                   {item.rounds && item.rounds.length > 0 ? (
                     <details className="src-health-stats-detail">
-                      <summary>最近 {item.rounds.length} 轮抓取</summary>
+                      <summary>采集详情：最近 {item.rounds.length} 轮抓取</summary>
                       <ul className="src-health-rounds">
                         {item.rounds.map((round, index) => (
                           <li key={`${round.at}-${index}`}>

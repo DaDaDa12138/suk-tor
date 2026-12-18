@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { CodeLive, CodeVersions, LiveVersion, SourceOption, Torrent } from "../types";
-import { bytes, compactDateTime, dateOnly, relative } from "../format";
+import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 import { useSmart, smartLimited, smartMaxLabel, smartResultLine, smartSuccess } from "../smart";
 
@@ -68,15 +68,19 @@ function availabilityText(row: VersionRow, threshold: number): string {
 
 function timeOf(row: VersionRow): { label: string; note: string; trusted: boolean } {
   const trusted = row.torrent_posted_at || row.source_published_at;
-  if (trusted) {
-    const label = row.time_precision === "day" ? dateOnly(trusted) : compactDateTime(trusted);
-    const precision = row.time_precision === "day" ? "日期" : "时间";
+  const conflict = Boolean(row.time_conflict);
+  if (trusted && !conflict) {
+    const day = row.time_precision === "day";
+    const label = day ? row.time_date || dateOnly(trusted) : compactDateTime(trusted);
+    const precision = day ? "日期精度" : "秒级";
     return { label, note: `种子发布 ${label}（${precision}）`, trusted: true };
   }
   const first = row.first_seen;
   return {
-    label: first ? compactDateTime(first) : "未知",
-    note: first ? `发布时间未知 · 首次发现 ${compactDateTime(first)}` : "发布时间未知",
+    label: first ? compactDateTime(first) : "未确认",
+    note: conflict
+      ? `时间证据冲突，发布时间未确认${first ? " · 首次发现 " + compactDateTime(first) : ""}`
+      : first ? `发布时间未确认 · 首次发现 ${compactDateTime(first)}` : "发布时间未确认",
     trusted: false,
   };
 }
@@ -421,12 +425,25 @@ export function VersionsModal({
               </div>
               <div>
                 时间依据：
-                {time.trusted
-                  ? item.time_precision === "day"
-                    ? "源站日期（日精度，不伪造时刻）"
-                    : "源站绝对时间（含时区）"
-                  : "首次发现代理（不是种子发布时间）"}
-                {item.time_conflict ? " · 时间证据冲突" : ""}
+                {item.time_conflict
+                  ? "时间证据冲突，按未确认处理（不影响发送）"
+                  : time.trusted
+                    ? item.time_precision === "day"
+                      ? "源站日期（日精度，不伪造时刻）"
+                      : "源站绝对时间（含时区）"
+                    : "首次发现代理（不是种子发布时间）"}
+                {item.time_precision ? ` · 精度 ${item.time_precision === "day" ? "日期" : item.time_precision === "unknown" ? "未知" : "秒级"}` : ""}
+                {item.time_source ? ` · 来源 ${item.time_source}` : ""}
+              </div>
+              <div>
+                原始时间证据：{item.time_raw || "无"}
+                {item.time_date ? ` · 来源地日期 ${item.time_date}（${item.time_tz || "源站时区"}）` : ""}
+              </div>
+              <div>
+                首次发现：{item.first_seen ? dateTime(item.first_seen) : "无记录"}
+                {(item.site_release_at || item.release_date)
+                  ? ` · 作品发售 ${dateOnly(item.site_release_at || item.release_date || 0)}`
+                  : " · 作品发售日期未知"}
               </div>
               <div>
                 来源：{item.selectedOption ? optionLabel(item.selectedOption) : "未选择来源"}

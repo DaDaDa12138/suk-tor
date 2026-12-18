@@ -4,8 +4,10 @@ import asyncio
 import hashlib
 import json
 import time
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -14,6 +16,14 @@ from pydantic import BaseModel
 from .. import covers, detail, feed, gallery, repo, repo_list, settings_store
 
 router = APIRouter()
+
+
+def _calendar_date(ts: Any, precision: Any, source: Any) -> tuple[str | None, str | None]:
+    """Calendar date in the evidence's source timezone for day-precision time."""
+    if not ts or str(precision or "") != "day":
+        return None, None
+    tz = ZoneInfo("Asia/Shanghai") if str(source or "").startswith("javdb") else ZoneInfo("UTC")
+    return datetime.fromtimestamp(int(ts), tz=tz).date().isoformat(), str(tz)
 
 
 def serialize(row: dict[str, Any]) -> dict[str, Any]:
@@ -31,18 +41,47 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
     if source_view:
         t_posted = row.get("site_posted_at") if row.get("site_first_at") is not None else row.get("torrent_posted_at")
         s_published = row.get("site_posted_at") if row.get("site_first_at") is not None else row.get("source_published_at")
-        time_kind = (row.get("site_time_kind") if row.get("site_first_at") is not None else row.get("time_kind")) or ("source_published" if t_posted else "first_seen")
+        time_kind = (row.get("site_time_kind") if row.get("site_first_at") is not None else row.get("time_kind")) or ("source_published" if t_posted else "unknown")
         time_precision = (row.get("site_time_precision") if row.get("site_first_at") is not None else row.get("time_precision")) or ("second" if t_posted else "unknown")
         time_source = (row.get("site_time_source") if row.get("site_first_at") is not None else row.get("time_source")) or ""
         first_seen = int(row.get("site_first_at") if row.get("site_first_at") is not None else (row.get("source_first_seen") or 0))
+        conflict = int((row.get("site_time_conflict") if row.get("site_first_at") is not None else row.get("time_conflict")) or 0)
     else:
         t_posted = row.get("torrent_posted_at")
         s_published = row.get("source_published_at")
-        time_kind = row.get("time_kind") or ("source_published" if t_posted else "first_seen")
+        time_kind = row.get("time_kind") or ("source_published" if t_posted else "unknown")
         time_precision = row.get("time_precision") or ("second" if t_posted else "unknown")
         time_source = row.get("time_source") or ""
         first_seen = int(row.get("first_seen") or 0)
-    time_is_proxy = time_kind in ("first_seen", "unknown") or not t_posted
+        conflict = int(row.get("time_conflict") or 0)
+    # Incompatible trusted publish-time evidence is never exposed as trusted:
+    # keep raw evidence/time_conflict for the UI, but no effective publish time.
+    if conflict or time_kind != "source_published":
+        if conflict:
+            t_posted = None
+            s_published = None
+            time_kind = "unknown"
+            time_precision = "unknown"
+            time_source = time_source or "unknown"
+    elif time_kind != "source_published":
+        t_posted = None
+        s_published = None
+    if not t_posted:
+        t_posted = None
+    if not s_published:
+        s_published = None
+    time_is_proxy = conflict or time_kind in ("first_seen", "unknown") or not t_posted
+    time_date, time_tz = _calendar_date(t_posted, time_precision, time_source) if not time_is_proxy else (None, None)
+    group_time_at = int(row.get("_g_time")) if row.get("_g_time") not in (None, -1) else None
+    group_kind = row.get("_g_kind") if group_time_at is not None else None
+    group_prec = row.get("_g_prec") if group_time_at is not None else None
+    group_date = None
+    group_tz = None
+    if isinstance(group_prec, str) and group_prec.startswith("day@"):
+        group_tz = group_prec[4:]
+        group_prec = "day"
+        if group_time_at is not None and group_kind == "source_published" and group_tz:
+            group_date = datetime.fromtimestamp(group_time_at, tz=ZoneInfo(group_tz)).date().isoformat()
     group_key = f"c:{row['code_key']}" if row.get("code_key") else f"h:{row['infohash']}"
     return {
         "infohash": row["infohash"],
@@ -53,10 +92,12 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         # Folded time-sorted groups expose the exact group time used for ordering,
         # which version supplied it, and its semantic type. -1 is the SQL NULL sort
         # sentinel for "published time unknown" and must not be displayed as a time.
-        "group_time_at": (int(row.get("_g_time")) if row.get("_g_time") not in (None, -1) else None),
-        "group_time_hash": row.get("_g_hash"),
-        "group_time_kind": row.get("_g_kind"),
-        "group_time_precision": row.get("_g_prec"),
+        "group_time_at": group_time_at,
+        "group_time_hash": (row.get("_g_hash") if group_time_at is not None else None),
+        "group_time_kind": group_kind,
+        "group_time_precision": group_prec,
+        "group_time_date": group_date,
+        "group_time_tz": group_tz,
         "title": row.get("title") or row.get("site_title") or "",
         "title_zh": row.get("title_zh"),
         "title_zh_status": row.get("title_zh_status") or "pending",
@@ -74,6 +115,10 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "time_kind": time_kind,
         "time_precision": time_precision,
         "time_source": time_source,
+        "time_conflict": bool(conflict),
+        "time_raw": str(row.get("time_raw") or ""),
+        "time_date": time_date,
+        "time_tz": time_tz,
         # Work release date only; never fall back to torrent upload/first-seen time.
         "release_date": row.get("site_release_at") or row.get("work_release_at") or 0,
         "time_is_proxy": time_is_proxy,

@@ -156,7 +156,7 @@ describe("SourceHealthPanel", () => {
     };
     sourceHealth.mockResolvedValue(snap);
     const { container } = render(<ToastHost><SourceHealthPanel onClose={() => {}} /></ToastHost>);
-    await waitFor(() => expect(screen.getByText("版本证据质量（最近一轮）")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("版本证据质量（各源最近一轮合计）")).toBeTruthy());
     expect(screen.getByText("2（1 个源记录）")).toBeTruthy();
     expect(screen.getByText("1（1 个源记录）")).toBeTruthy();
     expect(screen.getByText(/最近自然轮次/)).toBeTruthy();
@@ -313,7 +313,7 @@ describe("SourceHealthPanel", () => {
       ]),
     );
     renderPanel();
-    const details = await screen.findByText("最近一轮版本与详情统计（上次运行）");
+    const details = await screen.findByText("采集详情：版本证据与最近轮次");
     await userEvent.setup().click(details);
     expect(screen.getByText("计划详情")).toBeInTheDocument();
     expect(screen.getByText("8")).toBeInTheDocument();

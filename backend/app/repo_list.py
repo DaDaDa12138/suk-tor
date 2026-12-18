@@ -152,10 +152,16 @@ def list_torrents(
         # another source's global time; unknown stays NULL and may fall back to this
         # source's first-seen proxy only in the mixed default order.
         if source_id or code_source_id:
-            return "CASE WHEN COALESCE(si.time_kind,'') = 'source_published' THEN si.posted_at ELSE NULL END"
+            return ("CASE WHEN COALESCE(si.time_kind,'') = 'source_published' "
+                    "AND COALESCE(si.time_conflict,0) = 0 AND COALESCE(si.posted_at,0) > 0 "
+                    "THEN si.posted_at ELSE NULL END")
         # Legacy time_kind='source' rows have no trustworthy evidence; keep them
         # historical/unknown rather than presenting an upload time as publish time.
-        return "COALESCE(t.torrent_posted_at, t.source_published_at)"
+        # Conflicting evidence is never sortable as trusted publish time.
+        return ("CASE WHEN COALESCE(t.time_kind,'') = 'source_published' "
+                "AND COALESCE(t.time_conflict,0) = 0 "
+                "AND COALESCE(t.torrent_posted_at, t.source_published_at, 0) > 0 "
+                "THEN COALESCE(t.torrent_posted_at, t.source_published_at) ELSE NULL END")
 
     def _first_expr() -> str:
         return "si.first_at" if (source_id or code_source_id) else "t.first_seen"
@@ -407,19 +413,32 @@ def list_torrents(
         pub = _publish_expr()
         first = _first_expr()
         prec_expr = "si.time_precision" if (source_id or code_source_id) else "t.time_precision"
+        src_expr = "si.time_source" if (source_id or code_source_id) else "t.time_source"
+        # Day-precision evidence needs its source timezone for display. Encode the
+        # timezone into the group precision instead of adding a second window pass
+        # (the feed query is already window-heavy and must stay within its p95 budget).
+        day_tz_expr = ("CASE WHEN COALESCE(" + src_expr + ",'') LIKE 'javdb%' "
+                       "THEN 'day@Asia/Shanghai' ELSE 'day@UTC' END")
         if sort == "published":
             # NULLs (unknown publish time) sort last and participate safely in keyset cursors.
             time_expr = f"COALESCE({pub}, -1)"
-            kind_expr = "'source_published'"
-            kind_prec_expr = f"COALESCE({prec_expr}, 'unknown')"
+            kind_expr = f"CASE WHEN {pub} IS NOT NULL THEN 'source_published' ELSE 'unknown' END"
+            kind_prec_expr = f"CASE WHEN {pub} IS NOT NULL THEN COALESCE({prec_expr}, 'unknown') ELSE 'unknown' END"
+            group_prec_expr = (f"CASE WHEN {pub} IS NULL THEN 'unknown' "
+                               f"WHEN {prec_expr} = 'day' THEN {day_tz_expr} "
+                               f"ELSE COALESCE({prec_expr}, 'unknown') END")
         elif sort == "first_seen":
             time_expr = first
             kind_expr = "'first_seen'"
             kind_prec_expr = "'second'"
+            group_prec_expr = kind_prec_expr
         else:
             time_expr = f"COALESCE({pub}, {first})"
             kind_expr = f"CASE WHEN {pub} IS NOT NULL THEN 'source_published' ELSE 'first_seen' END"
             kind_prec_expr = f"CASE WHEN {pub} IS NOT NULL THEN COALESCE({prec_expr}, 'unknown') ELSE 'second' END"
+            group_prec_expr = (f"CASE WHEN {pub} IS NULL THEN 'second' "
+                               f"WHEN {prec_expr} = 'day' THEN {day_tz_expr} "
+                               f"ELSE COALESCE({prec_expr}, 'unknown') END")
         group_expr = "COALESCE(t.code_key, 'h:' || t.infohash)"
         if all_versions:
             keys = [(time_expr, "desc"), ("t.infohash", "asc"), ("t.rowid", "desc")]
@@ -433,7 +452,7 @@ def list_torrents(
                 f", MAX({time_expr}) OVER (PARTITION BY {group_expr}) AS _g_time"
                 f", FIRST_VALUE(t.infohash) OVER (PARTITION BY {group_expr} ORDER BY {time_expr} DESC, t.infohash ASC) AS _g_hash"
                 f", FIRST_VALUE({kind_expr}) OVER (PARTITION BY {group_expr} ORDER BY {time_expr} DESC, t.infohash ASC) AS _g_kind"
-                f", FIRST_VALUE({kind_prec_expr}) OVER (PARTITION BY {group_expr} ORDER BY {time_expr} DESC, t.infohash ASC) AS _g_prec"
+                f", FIRST_VALUE({group_prec_expr}) OVER (PARTITION BY {group_expr} ORDER BY {time_expr} DESC, t.infohash ASC) AS _g_prec"
             )
     dirs = [d for _e, d in keys]
     while len(keys) < 3:
@@ -450,6 +469,7 @@ def list_torrents(
     # previous query must never be mixed into a new ordering; the API turns this into
     # an explicit cursor_invalid error and the UI reloads the first page.
     cursor_sig = hashlib.sha1(json.dumps({
+        "time_v": 2,
         "sort": sort, "all_versions": bool(all_versions),
         "source_id": source_id, "code_source_id": code_source_id,
         "query": query, "category": category, "scope": scope,
@@ -513,11 +533,12 @@ def list_torrents(
     site_cols = ""
     if source_id or code_source_id:
         site_cols += """,
-                       CASE WHEN COALESCE(si.time_kind,'') = 'source_published' THEN si.posted_at ELSE NULL END AS site_posted_at,
+                       CASE WHEN COALESCE(si.time_kind,'') = 'source_published' AND COALESCE(si.time_conflict,0)=0 AND COALESCE(si.posted_at,0)>0 THEN si.posted_at ELSE NULL END AS site_posted_at,
                        si.first_at AS site_first_at,
                        si.time_kind AS site_time_kind,
                        si.time_precision AS site_time_precision,
-                       si.time_source AS site_time_source"""
+                       si.time_source AS site_time_source,
+                       COALESCE(si.time_conflict,0) AS site_time_conflict"""
     if code_source_id:
         site_cols += """,
                        sc.category_id AS site_category_id,
@@ -618,6 +639,7 @@ def list_torrents(
                     "x.site_time_kind AS site_time_kind",
                     "x.site_time_precision AS site_time_precision",
                     "x.site_time_source AS site_time_source",
+                    "x.site_time_conflict AS site_time_conflict",
                 ]
             if code_source_id:
                 parts += [

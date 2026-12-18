@@ -725,16 +725,23 @@ def _submit_disposition(status: str, stage: str) -> str:
     if status in ("sent", "already_present"):
         return "confirmed_present"
     if status == "not_sent":
-        return "confirmed_not_sent"
+        return "confirmed_not_sent" if stage == "not_sent" else ""
     if status in ("in_progress", "uncertain", "unknown"):
         # An empty stage is the pre-stage-column default: no trustworthy
         # evidence either way, so it is never promoted to "not attempted".
-        if stage and stage in PRE_SUBMIT_STAGES:
+        if stage in PRE_SUBMIT_STAGES:
             return "not_attempted"
         if stage == "submitting" or status == "uncertain":
             return "may_have_submitted"
         return ""
-    return "not_attempted"
+    # These outcomes are produced before the add permit is ever acquired.
+    if status in ("no_eligible", "no_live", "duplicate_review", "unresolved_conflict",
+                  "evidence_changed", "scope_changed", "target_changed"):
+        return "not_attempted"
+    # Other terminal non-sent outcomes are proven pre-submit only when the
+    # persisted stage is one of the trusted pre-submit stages. Legacy rows
+    # whose stage is "done"/"" carry no such proof.
+    return "not_attempted" if stage in PRE_SUBMIT_STAGES else ""
 
 
 def _op_finish(request_id: str, owner: str, result: dict[str, Any], now: int) -> bool:
@@ -773,7 +780,7 @@ def _op_finish(request_id: str, owner: str, result: dict[str, Any], now: int) ->
 # Stages that provably cannot have reached the qB add call.  A stale row in
 # one of these may be settled as "not sent"; "submitting" and any legacy /
 # unknown stage must stay uncertain (it may already have reached qB).
-PRE_SUBMIT_STAGES = ("", "preparing", "probing", "selecting", "before_submit")
+PRE_SUBMIT_STAGES = ("preparing", "probing", "selecting", "before_submit")
 
 
 def _op_settle_stale(request_id: str, owner: str, now: int) -> bool:
@@ -796,7 +803,7 @@ def _op_settle_stale(request_id: str, owner: str, now: int) -> bool:
                           submit_disposition='confirmed_not_sent', resolved_at=?, updated_at=?
                     WHERE request_id=? AND status='in_progress' AND COALESCE(owner_token,'')=?
                       AND COALESCE(heartbeat_at, updated_at) <= ?
-                      AND COALESCE(stage, '') IN ('', 'preparing', 'probing', 'selecting', 'before_submit')""",
+                      AND stage IN ('preparing', 'probing', 'selecting', 'before_submit')""",
                 (json.dumps(result, ensure_ascii=False), error, now, now,
                  request_id, owner, now - OP_STALE_SEC),
             )
@@ -813,7 +820,8 @@ def _ownership_lost(request_id: str, fallback: str) -> dict[str, Any]:
         prior = _op_prior(op)
         if prior:
             return prior
-    return {"request_id": request_id, "status": "not_sent", "error": fallback}
+    # Ownership is uncertain: never claim the seed was not submitted.
+    return {"request_id": request_id, "status": "unknown", "submit_disposition": "", "error": fallback}
 
 
 def _op_prior(op: dict[str, Any]) -> dict[str, Any] | None:
@@ -822,6 +830,10 @@ def _op_prior(op: dict[str, Any]) -> dict[str, Any] | None:
         return None
     data["request_id"] = op["request_id"]
     data["replayed"] = True
+    if not data.get("submit_disposition"):
+        # Legacy rows have no persisted disposition: never infer it from a
+        # historical terminal stage (they stay "去向未记录").
+        data["submit_disposition"] = str(op.get("submit_disposition") or "")
     return data
 
 
@@ -839,6 +851,8 @@ def _op_public(op: dict[str, Any]) -> dict[str, Any]:
     stage = str(op.get("stage") or "")
     disposition = str(op.get("submit_disposition") or "") or str(result.get("submit_disposition") or "")
     if not disposition and status == "in_progress":
+        # Only a live row's current stage is evidence; historical terminal rows
+        # without a persisted disposition remain explicitly unknown.
         disposition = _submit_disposition(status, stage)
     out: dict[str, Any] = {
         "request_id": op.get("request_id"),
@@ -1104,7 +1118,7 @@ def _scope_has_hash(scope: dict[str, Any], code_key: str, infohash: str) -> bool
     return any(str(r.get("infohash") or "").lower() == infohash for r in rows)
 
 
-async def _handle_smart_impl(body: Any, user: str, client: Any) -> dict[str, Any]:
+async def _handle_smart_impl(body: Any, user: str, client: Any, config_error: str = "") -> dict[str, Any]:
     now = int(time.time())
     request_id = str(getattr(body, "request_id", "") or "").strip()
     mode = str(getattr(body, "mode", "") or "")
@@ -1162,6 +1176,12 @@ async def _handle_smart_impl(body: Any, user: str, client: Any) -> dict[str, Any
                 **base_result, "status": "uncertain",
                 "error": "上次处理中断，无法确认是否已发送；请先在 qBittorrent 查看，再决定是否重新发起"}
         return _op_prior(prior) or {**base_result, "status": "failed", "error": "请求记录损坏，请刷新后重试"}
+    if client is None:
+        # No prior ledger row for this request_id: nothing was attempted. Any
+        # existing row was handled above (replay / busy / stale settlement)
+        # before this branch, so a config outage can never mask send history.
+        return {**base_result, "status": "unknown", "submit_disposition": "not_attempted",
+                "error": config_error or "qBittorrent 配置不可用；本次未提交种子"}
     target, config_fp, target_fp, auth_fp = _target_identity(client)
     owner = _new_owner()
     if not _op_start(request_id, user, fingerprint, mode, code_key, infohash, now,
@@ -1209,9 +1229,9 @@ async def _handle_smart_impl(body: Any, user: str, client: Any) -> dict[str, Any
     return result
 
 
-async def handle_smart(body: Any, user: str, client: Any) -> dict[str, Any]:
+async def handle_smart(body: Any, user: str, client: Any, *, config_error: str = "") -> dict[str, Any]:
     """Public entry: always attach a server-authoritative submit disposition."""
-    result = await _handle_smart_impl(body, user, client)
+    result = await _handle_smart_impl(body, user, client, config_error=config_error)
     if isinstance(result, dict) and not result.get("submit_disposition"):
         result = {**result,
                   "submit_disposition": _submit_disposition(str(result.get("status") or ""), "")}
@@ -1240,7 +1260,7 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
         if not any(str(r.get("infohash") or "").lower() == infohash for r in scoped):
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
     if not _op_stage(request_id, owner, "probing", int(time.time())):
-        return _ownership_lost(request_id, "操作状态写入失败或已被其他请求处理，未提交种子；请稍后重试")
+        return _ownership_lost(request_id, "操作状态写入失败或已被其他请求处理，提交结果未确认；请先在发送历史中核对，勿重复提交")
 
     # 2) Candidate matrix: per (hash, source) own evidence; quality is display-only.
     candidates = await asyncio.to_thread(
@@ -1491,9 +1511,9 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
                 "error": "当前 qBittorrent 客户端与最新设置不一致，未提交种子；请刷新后重试"}
     if not _op_before_submit(request_id, owner, selected, summary, scope, cur_target, cur_fp,
                             cur_tf, cur_af, now):
-        return _ownership_lost(request_id, "未能写入发送前记录或已被其他请求处理，未提交种子；请稍后重试")
+        return _ownership_lost(request_id, "未能写入发送前记录或已被其他请求处理，提交结果未确认；请先在发送历史中核对，勿重复提交")
     if not _op_mark_submitting(request_id, owner, now):
-        return _ownership_lost(request_id, "发送前状态更新失败或已被其他请求处理，未提交种子；请稍后重试")
+        return _ownership_lost(request_id, "发送前状态更新失败或已被其他请求处理，提交结果未确认；请先在发送历史中核对，勿重复提交")
     # Last look at the live settings immediately before the single add call.
     _last_target, last_fp, _ltf, _laf = _target_identity(client)
     if not hmac.compare_digest(last_fp, cur_fp) or not _client_current(client):

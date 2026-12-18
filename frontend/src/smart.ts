@@ -246,30 +246,31 @@ export function smartDisposition(result?: SmartResult): SmartDisposition {
   return (DISPOSITIONS as string[]).includes(value) ? (value as SmartDisposition) : "";
 }
 
-/** 服务端已证明未进入 qB 添加调用，可安全重新核验；旧记录没有 disposition 时 unknown/uncertain 不算 */
+/** 只有服务端持久化的 disposition 才能证明未进入 qB 添加调用；状态文本本身不算证据 */
 export function smartProvenNotSent(result?: SmartResult): boolean {
   if (!result || smartSuccess(result)) return false;
   const d = smartDisposition(result);
-  if (d === "not_attempted" || d === "confirmed_not_sent") return true;
-  if (d) return false;
-  return result.status !== "unknown" && result.status !== "uncertain" && result.status !== "in_progress";
+  return d === "not_attempted" || d === "confirmed_not_sent";
 }
 
-/** 可能已进入 qB 添加（或旧记录无法证明未提交）：只允许查看发送记录/只读核对，不自动重发 */
+/** 可能已进入 qB 添加（旧记录缺少去向也按可能已提交处理）：只允许查看发送记录/只读核对 */
 export function smartMayHaveSubmitted(result?: SmartResult): boolean {
   if (!result || smartSuccess(result)) return false;
   const d = smartDisposition(result);
-  if (d === "may_have_submitted") return true;
-  if (d) return false;
-  return result.status === "unknown" || result.status === "uncertain" || result.status === "in_progress";
+  if (d) return d === "may_have_submitted";
+  return true;
+}
+
+/** 是否缺少持久化的提交去向（历史记录）：界面显示「提交去向未记录」并禁止重发 */
+export function smartDispositionUnknown(result?: SmartResult): boolean {
+  return !!result && !smartSuccess(result) && !smartDisposition(result);
 }
 
 export function smartCanRetry(result?: SmartResult): boolean {
   if (!result || smartSuccess(result)) return false;
   const status = result.status;
   if (["in_progress", "busy", "duplicate_review", "unresolved_conflict", "scope_changed", "target_changed", "uncertain"].includes(status)) return false;
-  if (smartMayHaveSubmitted(result)) return false;
-  if (status === "unknown" && !smartProvenNotSent(result)) return false;
+  if (!smartProvenNotSent(result)) return false;
   return ["failed", "no_live", "no_eligible", "evidence_changed", "not_sent", "unknown"].includes(status);
 }
 
@@ -282,8 +283,8 @@ export function smartRetryLabel(result?: SmartResult): string {
 export function smartCompactLine(result: SmartResult, withHead = true): string {
   const head = result.status === "sent" ? "已发送"
     : result.status === "already_present" ? "已有"
-      : (result.status === "uncertain" || result.status === "unknown") ? "待确认"
-        : "未提交";
+      : smartProvenNotSent(result) ? "未提交"
+        : "待确认";
   const s = result.selected;
   if (!s) return result.error || result.detail || SMART_STATUS_TEXT[result.status] || head;
   const body = `${bytes(s.size_bytes)} · 实测 ${s.seeders} 做种`;
@@ -294,13 +295,13 @@ export function smartBadgeText(result: SmartResult): string {
   switch (result.status) {
     case "sent": return "已发送";
     case "already_present": return "已有";
-    case "uncertain":
-    case "unknown": return "待确认";
     case "duplicate_review": return "需确认";
     case "unresolved_conflict": return "需核对";
     case "scope_changed":
     case "target_changed": return "需刷新";
-    default: return "未提交";
+    default:
+      if (smartProvenNotSent(result)) return "未提交";
+      return "待确认";
   }
 }
 

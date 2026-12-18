@@ -78,6 +78,7 @@ export type SourceEvidenceCounters = {
   quality_conflict: number | null;
   size_conflict: number | null;
   time_conflict: number | null;
+  time_trusted: number | null;
   duplicate_conflict: number | null;
   truncated: number | null;
   unknown_size: number | null;
@@ -275,6 +276,9 @@ export type Torrent = {
   group_time_kind?: string | null;
   /** second / day / unknown */
   group_time_precision?: string | null;
+  /** 日期精度时的来源地日历日期（YYYY-MM-DD）与时区 */
+  group_time_date?: string | null;
+  group_time_tz?: string | null;
   /** 卡片静态推荐版本（只依据存储的元数据，不做实时探测） */
   recommended_version?: RecommendedVersion | null;
   /** 每条独立 infohash 的启用来源关系与各自证据；发送/等待必须显式选择一个 */
@@ -304,6 +308,11 @@ export type Torrent = {
   /** second / day / unknown */
   time_precision?: string | null;
   time_source?: string | null;
+  /** 日期精度时的来源地日历日期（YYYY-MM-DD）与时区 */
+  time_date?: string | null;
+  time_tz?: string | null;
+  /** 原始时间证据（已截断，仅供核对） */
+  time_raw?: string | null;
   /** posted_at 只是首次发现代理，不是真实发布时间 */
   time_is_proxy?: boolean;
   /** 当前行是否来自指定来源视图（来源视图只使用该来源自己的时间） */

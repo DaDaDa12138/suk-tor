@@ -233,7 +233,7 @@ describe("VersionsModal", () => {
       ]),
     );
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
-    await waitFor(() => expect(screen.getByText(/发布时间未知 · 首次发现/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/发布时间未确认 · 首次发现/)).toBeTruthy());
     expect(screen.queryByText(/种子发布 /)).toBeNull();
   });
 
@@ -251,8 +251,8 @@ describe("VersionsModal", () => {
       ]),
     );
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
-    await waitFor(() => expect(screen.getByText(/发布时间未知 · 首次发现/)).toBeTruthy());
-    expect(screen.getByText(/种子发布 .*（日期）/)).toBeTruthy();
+    await waitFor(() => expect(screen.getByText(/发布时间未确认 · 首次发现/)).toBeTruthy());
+    expect(screen.getByText(/种子发布 .*（日期精度）/)).toBeTruthy();
   });
 
   it("展示智能下载的版本决定并预选命中版本，但不自动发送", async () => {

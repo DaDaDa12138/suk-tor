@@ -74,6 +74,7 @@ export function DetailModal({
   const viewedCb = useRef(onViewed);
   viewedCb.current = onViewed;
 
+  const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
   const titleZh = detail?.title_zh ?? item.title_zh ?? null;
   const titleSrc = detail?.title ?? item.title;
   const detailItem = detail ?? item;
@@ -403,31 +404,31 @@ export function DetailModal({
               </dd>
             </div>
             <div>
-              <dt>{item.site_release_at ? "发售" : "发布"}</dt>
-              <dd title={item.site_release_at ? "站点列表上写的发售日（只有日期）" : "种子发布时间"}>
-                {item.site_release_at ? dateOnly(item.site_release_at) : dateTime(item.published_at)}
+              <dt>{item.site_release_at ? "发售" : trustedTime ? "种子发布" : "发布时间"}</dt>
+              <dd title={item.site_release_at ? "站点列表上写的发售日（只有日期）" : item.time_conflict ? "来源时间证据冲突，按未确认处理" : "可信的种子发布时间；未确认时不使用首次发现代理冒充"}>
+                {item.site_release_at
+                  ? dateOnly(item.site_release_at)
+                  : trustedTime
+                    ? (item.time_precision === "day"
+                        ? item.time_date || dateOnly(trustedTime)
+                        : dateTime(trustedTime))
+                    : "发布时间未确认"}
               </dd>
             </div>
-            {item.posted_at && Math.abs(item.posted_at - item.published_at) > 3600 ? (
-              <div>
-                <dt>源站上架</dt>
-                <dd title="默认列表按这个时间排序：nyaa 是发布时刻；番号站没有精确发帖时间，用首次看到的时刻">
-                  {dateTime(item.posted_at)}
-                </dd>
-              </div>
-            ) : null}
-            {item.site_release_at && Math.abs(item.site_release_at - item.published_at) > 3600 ? (
+            {item.site_release_at && trustedTime ? (
               <div>
                 <dt>种子发布</dt>
-                <dd title="这条种子（nyaa 等）实际上传的时间，跟站点写的发售日不是一回事">
-                  {dateTime(item.published_at)}
+                <dd title="这条种子实际上传的时间，跟站点写的发售日不是一回事">
+                  {item.time_precision === "day"
+                    ? item.time_date || dateOnly(trustedTime)
+                    : dateTime(trustedTime)}
                 </dd>
               </div>
             ) : null}
-            {(detail?.first_seen ?? item.first_seen ?? 0) - (detail?.published_at ?? item.published_at) > 86400 ? (
+            {item.first_seen ? (
               <div>
-                <dt>收录</dt>
-                <dd>{dateTime(detail?.first_seen ?? item.first_seen ?? 0)}</dd>
+                <dt>首次发现</dt>
+                <dd title="我们第一次见到这条种子的时间，不是种子发布时间">{dateTime(item.first_seen)}</dd>
               </div>
             ) : null}
             {item.site_rank_at ? (

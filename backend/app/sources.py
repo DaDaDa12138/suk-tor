@@ -140,7 +140,7 @@ _STAT_KEYS = {
     "plan_fresh", "plan_pending", "plan_due", "detail_committed",
     "detail_outqueued", "detail_missing",
     "quality_unknown", "quality_conflict", "size_conflict", "time_conflict",
-    "duplicate_conflict",
+    "time_trusted", "duplicate_conflict",
 }
 
 

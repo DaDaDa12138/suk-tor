@@ -652,6 +652,7 @@ export function DownloadsPage({
           onRefresh={() => void loadDeferred()}
           onRetry={(item) => void retryDeferred(item)}
           onCancel={(item) => void cancelDeferred(item)}
+          onGoFeed={onGoFeed}
         />
       ) : (
         <SendHistory

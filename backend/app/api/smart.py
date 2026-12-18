@@ -102,13 +102,17 @@ async def smart_download(body: SmartRequest, request: Request) -> Any:
     if body.mode == "work" and not code_key:
         return JSONResponse(status_code=400, content={
             "request_id": body.request_id, "status": "failed", "error": "智能下载需要番号"})
+    body.code_key = code_key
+    body.infohash = infohash
     try:
         client = downloads_api.shared_client()
     except Exception as exc:  # noqa: BLE001
-        return {"request_id": body.request_id, "status": "unknown", "submit_disposition": "not_attempted",
-                "error": f"qBittorrent 配置不可用：{smart.redact.sanitize_error(exc, 160)}"}
-    body.code_key = code_key
-    body.infohash = infohash
+        # Ledger history for this request_id is checked inside handle_smart
+        # before the config-unavailable result is returned.
+        return await smart.handle_smart(
+            body, _user(request), None,
+            config_error=f"qBittorrent 配置不可用：{smart.redact.sanitize_error(exc, 160)}",
+        )
     return await smart.handle_smart(body, _user(request), client)
 
 

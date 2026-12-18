@@ -505,6 +505,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("quality_conflict", 0)
     stats.setdefault("size_conflict", 0)
     stats.setdefault("time_conflict", 0)
+    stats.setdefault("time_trusted", 0)
     stats.setdefault("duplicate_conflict", 0)
     stats.setdefault("stopped_early", 0)
     stats.setdefault("details_attempted", 0)
@@ -1032,7 +1033,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         counts = {"parsed": 0, "out_of_range": 0, "unknown_size": 0, "unknown_time": 0,
                   "invalid_hash": 0, "anchors_total": len(anchors), "duplicate": 0,
                   "quality_unknown": 0, "quality_conflict": 0, "size_conflict": 0,
-                  "time_conflict": 0, "duplicate_conflict": 0,
+                  "time_conflict": 0, "time_trusted": 0, "duplicate_conflict": 0,
                   "truncated": max(0, len(anchors) - _JD_MAX_ANCHORS)}
         items: list[dict[str, Any]] = []
         by_hash: dict[str, int] = {}
@@ -1153,12 +1154,28 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     elif not old_raw:
                         ex["version_title_raw"] = anchor_label[:300]
                 if t_post is not None:
-                    old_t = int(ex.get("torrent_posted_at") or 0)
-                    if old_t > 0 and old_t != t_post:
-                        ex["time_conflict"] = 1
-                        counts["time_conflict"] += 1
-                        merged_conflict = True
-                    elif old_t <= 0 or ex.get("time_kind") != "source_published":
+                    old_t = int(ex.get("torrent_posted_at") or ex.get("source_published_at") or 0)
+                    old_trusted = old_t > 0 and str(ex.get("time_kind") or "") == "source_published"
+                    ranked = {"day": 1, "hour": 2, "minute": 2, "second": 3}
+                    if old_trusted:
+                        if repo.time_compatible(
+                            old_t, str(ex.get("time_precision") or "unknown"),
+                            str(ex.get("time_source") or "unknown"), t_post, t_prec, t_source,
+                        ):
+                            if ranked.get(t_prec, 0) > ranked.get(str(ex.get("time_precision") or ""), 0):
+                                ex["torrent_posted_at"] = t_post
+                                ex["source_published_at"] = t_post
+                                ex["time_precision"] = t_prec
+                                ex["time_source"] = t_source
+                                ex["time_raw"] = time_raw[:120]
+                        else:
+                            ex["time_conflict"] = 1
+                            counts["time_conflict"] += 1
+                            merged_conflict = True
+                            old_raw = str(ex.get("time_raw") or "")
+                            if time_raw and old_raw and time_raw != old_raw:
+                                ex["time_raw"] = (old_raw + " | " + time_raw)[:120]
+                    else:
                         ex["torrent_posted_at"] = t_post
                         ex["source_published_at"] = t_post
                         ex["time_kind"] = "source_published"
@@ -1243,6 +1260,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             items = sorted(items, key=_submit_rank, reverse=True)[:_JD_MAX_SUBMIT]
             counts["truncated"] += dropped
         counts["submitted"] = len(items)
+        # 可信发布时间：明确给出且无冲突的版本；与未知/冲突分开统计。
+        counts["time_trusted"] = sum(
+            1 for it in items
+            if str(it.get("time_kind") or "") == "source_published"
+            and not int(it.get("time_conflict") or 0)
+            and int(it.get("torrent_posted_at") or it.get("source_published_at") or 0) > 0
+        )
         result = "stored" if items else ("all_out_of_range" if counts["parsed"] else "no_valid_versions")
         return items, result, counts
 
@@ -1303,6 +1327,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         stats["quality_conflict"] += counts.get("quality_conflict", 0)
         stats["size_conflict"] += counts.get("size_conflict", 0)
         stats["time_conflict"] += counts.get("time_conflict", 0)
+        stats["time_trusted"] += counts.get("time_trusted", 0)
         stats["duplicate_conflict"] += counts.get("duplicate_conflict", 0)
         if result in ("rate_limited", "timeout", "auth_fail", "network_error", "parse_error"):
             fail_count += 1

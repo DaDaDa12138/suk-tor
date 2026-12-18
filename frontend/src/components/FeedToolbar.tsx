@@ -26,8 +26,8 @@ const SIZES = [
 ];
 
 const SORTS = [
-  { value: "date", label: "最新种子 / 最近发现" },
-  { value: "published", label: "源站发布时间（仅已知）" },
+  { value: "date", label: "最新 / 发现" },
+  { value: "published", label: "发布时间（已知）" },
   { value: "first_seen", label: "首次发现" },
   { value: "source_order", label: "源站顺序（仅当前来源已确认位次）" },
   { value: "added", label: "最近收录" },
@@ -289,8 +289,12 @@ export function FeedToolbar(props: FeedToolbarProps) {
               </label>
 
               <label>
-                <span>发布时间</span>
-                <select value={days} onChange={(event) => setDays(Number(event.target.value))}>
+                <span>时间范围</span>
+                <select
+                  value={days}
+                  onChange={(event) => setDays(Number(event.target.value))}
+                  title="按有效时间筛选：可信发布时间优先，未确认时回退首次发现；时间证据冲突的条目不按发布时间匹配"
+                >
                   {DAYS.map((item) => (
                     <option key={item.value} value={item.value}>
                       {item.label}

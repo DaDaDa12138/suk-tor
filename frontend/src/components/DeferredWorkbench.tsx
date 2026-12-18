@@ -26,6 +26,7 @@ type Props = {
   onRefresh: () => void;
   onRetry: (item: DeferredItem) => void;
   onCancel: (item: DeferredItem) => void;
+  onGoFeed?: () => void;
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -92,6 +93,7 @@ export function DeferredWorkbench({
   onRefresh,
   onRetry,
   onCancel,
+  onGoFeed,
 }: Props) {
   const counts = stats
     ? {
@@ -102,6 +104,8 @@ export function DeferredWorkbench({
         expired: stats.expired,
       }
     : null;
+  const reviewCount = stats?.review ?? 0;
+  const authorizedWaiting = stats ? Math.max(0, stats.waiting - reviewCount) : null;
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + items.length, total);
   const [narrow, setNarrow] = useState(() =>
@@ -174,9 +178,9 @@ export function DeferredWorkbench({
           <span className="muted small">本地候补不占 qB；只有明确授权的记录会在复检达标后自动提交。</span>
         </div>
         <div className="deferred-summary" aria-label="候补全局统计">
-          <span>等待 <b>{stats?.waiting ?? "…"}</b></span>
-          <span>需复核 <b>{stats?.review ?? 0}</b></span>
-          <span>到期待复检 <b>{stats?.due ?? "…"}</b></span>
+          <span>已授权等待 <b>{authorizedWaiting ?? "…"}</b></span>
+          <span>需复核 <b>{stats?.review ?? "…"}</b></span>
+          <span>到期可检查 <b>{stats?.due ?? "…"}</b></span>
         </div>
       </header>
 
@@ -191,11 +195,9 @@ export function DeferredWorkbench({
         </p>
       </details>
 
-      {!narrow ? (
-        <div className="deferred-review-note" role="note">
-          需复核 <b>{stats?.review ?? 0}</b> 条不会自动发送；需在种子库重新选择来源并明确授权。
-        </div>
-      ) : null}
+      <div className="deferred-review-note" role="note">
+        需复核 <b>{stats?.review ?? 0}</b> 条不会自动发送；需在种子库查看版本、重新选择来源并明确授权。
+      </div>
 
       {stats && !stats.enabled ? (
         <div className="deferred-banner warn" role="status">
@@ -285,6 +287,7 @@ export function DeferredWorkbench({
                   ? "重新选择来源"
                   : "安排复检";
               const showCancel = item.status === "waiting";
+              const needsReview = item.status === "waiting" && Boolean(item.policy_state && item.policy_state !== "authorized");
               return (
                 <article className="deferred-row" key={item.infohash}>
                   <div className="deferred-main">
@@ -301,11 +304,20 @@ export function DeferredWorkbench({
                       {item.code ? `${item.code} · ` : ""}
                       {bytes(item.size_bytes ?? 0)} · {seedersText(item)}
                       {item.attempts ? ` · 已复检 ${item.attempts} 次` : " · 尚未复检"}
-                      {item.status === "waiting" ? ` · 下次复检 ${nextText(item)}` : ""}
+                      {item.status === "waiting"
+                        ? needsReview
+                          ? " · 需复核，不会自动发送"
+                          : ` · 下次复检 ${nextText(item)}`
+                        : ""}
                     </div>
-                    {item.status_hint ? <div className="deferred-hint small">{item.status_hint}</div> : null}
+                    {needsReview ? (
+                      <div className="deferred-reason small">
+                        需复核：不会自动发送，也没有自动复检倒计时；请在种子库核对版本并选择来源。
+                      </div>
+                    ) : null}
+                    {item.status_hint && !needsReview ? <div className="deferred-hint small">{item.status_hint}</div> : null}
                     <details className="deferred-facts-wrap">
-                      <summary>复检时间 · 次数 · 自动执行</summary>
+                      <summary>{needsReview ? "复检时间 · 次数 · 授权状态" : "复检时间 · 次数 · 自动执行"}</summary>
                       <dl className="deferred-facts">
                       <div>
                         <dt>首次登记</dt>
@@ -325,7 +337,7 @@ export function DeferredWorkbench({
                       </div>
                       <div>
                         <dt>自动执行</dt>
-                        <dd>{item.auto_execute ? "已开启" : "未运行"}</dd>
+                        <dd>{needsReview ? "未授权（需复核）" : item.auto_execute ? "已开启" : "未运行"}</dd>
                       </div>
                       </dl>
                     </details>
@@ -348,6 +360,11 @@ export function DeferredWorkbench({
                       <span className="muted small">已确认存在于 qB（不等于下载完成），不能重试或取消；下载进度请在只读任务页或 qB 中查看。</span>
                     ) : (
                       <>
+                        {needsReview && onGoFeed ? (
+                          <button className="ghost-btn" onClick={onGoFeed}>
+                            在种子库查看版本
+                          </button>
+                        ) : null}
                         {item.status === "waiting" || item.status === "cancelled" || item.status === "expired" ? (
                           <button
                             className="ghost-btn"

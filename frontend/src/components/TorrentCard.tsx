@@ -178,17 +178,25 @@ export function TorrentCard({
   const dayPrecision = groupTime
     ? groupPrecision === "day"
     : (item.time_precision || (trustedTime ? "second" : "unknown")) === "day";
-  const timeText = (ts: number, day: boolean) => (day ? dateOnly(ts) : compactDateTime(ts));
+  // 日期精度：优先使用后端按来源时区算好的日历日期，客户端时区不同也不会偏移一天。
+  const dayText = groupTime
+    ? (groupPrecision === "day" ? item.group_time_date || dateOnly(groupTime) : compactDateTime(groupTime))
+    : trustedTime
+      ? ((item.time_precision === "day" ? item.time_date || dateOnly(trustedTime) : compactDateTime(trustedTime)))
+      : firstSeen ? compactDateTime(firstSeen) : "";
   const timeLabel = groupTime
-    ? shownKind === "source_published" ? "最新种子发布" : "最近发现"
-    : shownKind === "source_published" ? "种子发布" : "首次发现";
+    ? (shownKind === "source_published" ? "最新发布" : "最近发现")
+    : shownKind === "source_published" ? "发布" : firstSeen ? "发现" : "未确认";
+  const timeConflict = Boolean(item.time_conflict);
   const timeTitle = [
     groupTime
-      ? `分组排序时间：${dateTime(groupTime)}（${groupKind === "source_published" ? "种子发布" : "首次发现"}${item.group_time_hash ? "，" + item.group_time_hash.slice(0, 8) : ""}）`
+      ? `分组排序时间：${dayPrecision ? dayText : dateTime(groupTime)}（${groupKind === "source_published" ? "种子发布" : "首次发现"}${item.group_time_hash ? "，" + item.group_time_hash.slice(0, 8) : ""}${groupTime && shownKind === "source_published" && dayPrecision ? "，" + (item.group_time_tz || "源站时区") : ""}）`
       : "",
-    trustedTime
-      ? "种子发布：" + dateTime(trustedTime) + "（" + (item.time_precision === "day" ? "日期精度" : "秒级") + "，" + (item.time_source || "源站") + "）"
-      : "种子发布时间未知",
+    timeConflict
+      ? "种子发布时间：证据冲突，已按未确认处理（不参与发布时间排序与筛选）"
+      : trustedTime
+        ? "种子发布：" + dateTime(trustedTime) + "（" + (item.time_precision === "day" ? "日期精度，" + (item.time_date || dateOnly(trustedTime)) + " " + (item.time_tz || "源站时区") : "秒级") + "，" + (item.time_source || "源站") + "）"
+        : "种子发布时间未确认",
     firstSeen ? "首次发现：" + dateTime(firstSeen) : "",
     workRelease ? "作品发售：" + dateOnly(workRelease) : "",
   ].filter(Boolean).join(" · ");
@@ -353,20 +361,22 @@ export function TorrentCard({
             <span className={"card-time-kind" + (isProxy ? " proxy" : "")}>
               {timeLabel}
             </span>
-            <span className="card-pub">{timeText(shownTime, shownKind === "source_published" ? dayPrecision : false)}</span>
-            {isProxy ? <span className="card-time-note">发布时间未知</span> : null}
+            <span className="card-pub">{dayText}</span>
+            {isProxy ? <span className="card-time-note">{timeConflict ? "时间冲突 · 发布时间未确认" : "发布时间未确认"}</span> : null}
             {workRelease ? (
               <span className="card-meta-release">· 作品发售 {dateOnly(workRelease)}</span>
             ) : null}
           </div>
         ) : workRelease ? (
           <div className="card-meta card-time-row" title={timeTitle}>
-            <span className="card-time-kind proxy">时间未知</span>
-            <span className="card-meta-release">作品发售 {dateOnly(workRelease)}</span>
+            <span className="card-time-kind proxy">未确认</span>
+            <span className="card-time-note">发布时间未确认</span>
+            <span className="card-meta-release">· 作品发售 {dateOnly(workRelease)}</span>
           </div>
         ) : (
           <div className="card-meta card-time-row" title={timeTitle}>
-            <span className="card-time-kind proxy">时间未知</span>
+            <span className="card-time-kind proxy">未确认</span>
+            <span className="card-time-note">发布时间未确认</span>
           </div>
         )}
 
@@ -400,7 +410,7 @@ export function TorrentCard({
               ? "站点第 " + ((item.site_rank ?? 0) + 1) + " 位 · 更新 " + relative(item.site_rank_at)
               : shownTime
                 ? timeLabel + " " + relative(shownTime)
-                : "时间未知"}
+                : "发布时间未确认"}
           </span>
           <div className="card-btns">
             {item.code_key ? (
