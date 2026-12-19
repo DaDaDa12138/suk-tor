@@ -51,8 +51,11 @@
 
 - 后端：`pytest` 619 passed；前端：`vitest` 20 文件 / 129 passed；`tsc --noEmit` 通过；`pnpm build` 通过。
 - 本地合成截图 27 张（标签「合成数据 / SYNTHETIC PREVIEW」），qBittorrent 模拟 add 调用 0 次；覆盖桌面、平板横竖屏与 320/393/430/768 宽度，均无横向溢出。
-- 生产验证：待部署。
-- CI：待补充
-- Release workflow：待补充
-- 镜像 digest：待补充
+- CI：代码提交 149105d 的 CI [50523816567](https://github.com/DaDaDa12138/suk-tor/actions/runs/50523816567) 通过（后端测试与前端构建）。
+- Release workflow：[50524077184](https://github.com/DaDaDa12138/suk-tor/actions/runs/50524077184) 成功，生成唯一标签 v2026-12-19d 并推送镜像；GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-19d （2026-12-18T18:32:55Z 发布）。
+- 镜像 digest：索引 sha256:d0936a830b785aa7ccf98882de1bbb1ee8b9760996f87865818dd060227eb83a；linux/amd64 manifest sha256:64179cb58b76c778ca709b09196a27fdc2c1b97a18fcbf1cfcaaf9175c92e419。
+- 生产预检：在生产 SQLite 备份副本上以 --network none、SUK_WORKERS=0 启动候选镜像；integrity_check ok，torrents 43937，smart_operations 110，code_ratings 15642，/api/health ok=true。
+- 生产部署：scripts/upgrade.sh 2026-12-19d 成功，.suk-image=2026-12-19d、.suk-previous=2026-12-19c；升级前 restore point 为 /opt/suk/restore-points/suk-pre-2026-12-19d.db（260M，integrity ok）。容器健康，/api/health ok=true（db total 43947 / with_cover 36999 / pending_cover 0），未授权 /api/feed 与 /api/sources/health 均 401。
+- 生产只读验证：/api/feed total 23904；discover=all&days=7 total 4392（窗口 14020 hash，分类 new_work 9622 / new_version 3571 / new_relation 827 / downloaded_new 1490）；/api/sources/health 11 个来源全部启用，9 正常 / 2 需关注，result_counts new_versions 3 / new_relation 3 / no_new 1；/api/downloads/smart/operations total 110；/api/deferred waiting 94 / review 94 / sent 63 / expired 10；/api/downloads 只读 65 条。未执行线上发送、重试或探测。
+- 生产截图 26 张（桌面 1440×900、平板 1024×768 与 834×1194、手机 393×659、320/430 宽），敏感字段使用不透明遮罩；本地合成截图 27 张，均标注合成数据。
 - 已知限制：新发现按服务端锚点与本地事件时间计算，锚点变化后同一窗口边界可能轻微移动；翻译服务未配置时保持原文；并排对比上限 3 个版本，仅展示已加载数据。
