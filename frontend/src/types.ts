@@ -51,6 +51,19 @@ export type SourceHealthItem = {
   coverage?: SourceCoverage;
   latest_round?: SourceRound | null;
   rounds?: SourceRound[];
+  translation?: {
+    preference: "zh" | "original";
+    preference_label: string;
+    counts: {
+      total: number;
+      ok: number;
+      pending: number;
+      stale: number;
+      failed: number;
+      giveup: number;
+      skip: number;
+    } | null;
+  };
 };
 
 export type SourcePlan = {
@@ -85,6 +98,11 @@ export type SourceEvidenceCounters = {
   truncated: number | null;
   unknown_size: number | null;
   unknown_time: number | null;
+  detail_structure_unknown?: number | null;
+  detail_permission_denied?: number | null;
+  rating_saved?: number | null;
+  rating_schema_changed?: number | null;
+  rating_unknown_votes?: number | null;
 };
 
 export type SourceCoverage = {
@@ -291,6 +309,18 @@ export type Torrent = {
   version_count?: number;
   /** 当前筛选范围内参与推荐的版本数 */
   scoped_version_count?: number;
+  /** 新发现视图中本作品的窗口统计（仅 discover 请求返回） */
+  discover_summary?: {
+    window_count: number;
+    new_version_count: number;
+    new_relation_count: number;
+    all_count: number;
+    latest_event_at: number;
+  };
+  /** 显式发现范围下该版本满足的发现分类（/api/codes/{code}?discover=） */
+  discovery_categories?: string[];
+  /** 该版本在发现窗口内的事件时间（入库或新增来源，不是发布时间） */
+  discovered_at?: number;
   title: string;
   /** 机器翻译的中文标题；null = 还没翻或不需要翻 */
   title_zh?: string | null;
@@ -443,6 +473,7 @@ export type CodeVersions = {
   recommended_hash?: string | null;
   threshold?: number;
   probed?: boolean;
+  discover?: { category: string; days: number; anchor: number; since: number } | null;
 };
 
 export type LiveVersion = {
@@ -478,15 +509,25 @@ export type CodeLive = {
   threshold?: number;
 };
 
+export type DiscoverLayerCounts = {
+  hashes: number;
+  categories: Record<string, number>;
+  groups?: number;
+  category?: string;
+  category_filter_ignored?: boolean;
+};
 export type DiscoverCounts = {
   anchor: number;
   since: number;
   days: number;
-  hashes: number;
-  categories: Record<string, number>;
+  /** 窗口内全部新收录 hash（不受当前筛选影响） */
+  window: DiscoverLayerCounts;
+  /** 当前筛选命中：hash / 作品组 / 各分类 facet（facet 保留其它筛选） */
+  filtered: DiscoverLayerCounts;
 };
 export type DiscoverInfo = {
   category: string;
+  label?: string;
   counts: DiscoverCounts;
 };
 export type FeedResponse = {

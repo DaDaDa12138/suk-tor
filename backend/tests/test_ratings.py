@@ -92,7 +92,16 @@ def test_parse_rating_chinese_and_english():
 
 def test_parse_rating_without_score_is_none():
     tree = sites.HTMLParser("<div class='panel-block'><strong>評分:</strong></div>")
-    assert sites._parse_rating(tree) == (None, 0)
+    assert sites._parse_rating(tree) == (None, None)
+    assert sites._parse_rating_info(tree)["status"] == "schema_changed"
+
+
+def test_parse_rating_unknown_votes_and_thousands_separator():
+    missing = sites.HTMLParser(_detail_html("MIGD-625", "4.4分"))
+    info = sites._parse_rating_info(missing)
+    assert info == {"score": 4.4, "votes": None, "status": "ok"}
+    thousands = sites.HTMLParser(_detail_html("MIGD-625", "4.4分, 由1,234人評價"))
+    assert sites._parse_rating_info(thousands)["votes"] == 1234
 
 
 # ---------------------------------------------------------------- 落库

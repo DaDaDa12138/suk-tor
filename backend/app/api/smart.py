@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import auth, numbering, repo, smart
+from .. import auth, discovery, numbering, repo, smart
 
 router = APIRouter()
 
@@ -45,6 +45,11 @@ async def mint_feed_scope(
     re-evaluates membership before any write.
     """
     params = {key: request.query_params.get(key) for key in smart.SCOPE_KEYS}
+    if params.get("discover") is not None:
+        try:
+            discovery.normalize_discover(params.get("discover"))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="discover 参数无效")
     scope = smart.normalize_scope(params)
     if scope.get("history") == "in_qb":
         from . import downloads as downloads_api

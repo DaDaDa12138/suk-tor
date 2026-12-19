@@ -17,7 +17,7 @@ import time
 import weakref
 from typing import Any, Iterable
 
-from . import auth, db, deferred, redact, repo, repo_list, selector, settings_store, sources
+from . import auth, db, deferred, discovery, redact, repo, repo_list, selector, settings_store, sources
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ PROBE_TOTAL_MAX = 48
 CANDIDATE_READ_MAX = 2000
 PROBE_TIMEOUT = 8.0
 SCOPE_TTL = 600
-SCOPE_VERSION = 2
+SCOPE_VERSION = 3
 PROBE_CACHE_MAX = 256
 OP_STALE_SEC = 120
 OP_RETENTION_DAYS = 30
@@ -41,14 +41,14 @@ OP_STATUSES = (
     "evidence_changed", "scope_changed", "target_changed", "failed",
 )
 SUBMIT_DISPOSITIONS = ("", "not_attempted", "confirmed_not_sent", "may_have_submitted", "confirmed_present")
-SCOPE_SORTS = ("date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size")
+SCOPE_SORTS = ("date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size", "discovered")
 
 SCOPE_KEYS = (
     "q", "category", "scope", "min_seeders", "cover", "min_size", "max_size",
     "source_id", "filter", "days", "tag", "maker", "min_rating", "max_rating",
     "unrated", "lang", "hide_downloaded", "hide_viewed", "include_downloaded",
     "min_year", "preferred", "all_versions", "sort", "hide_before",
-    "window_anchor", "history",
+    "window_anchor", "history", "discover",
 )
 
 _probe_cache: dict[str, dict[str, int]] = {}
@@ -97,7 +97,14 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
     qb_sig = str(params.get("qb_sig") or "")
     sort = str(params.get("sort") or "date")
     source_id = _int("source_id")
+    try:
+        discover = discovery.normalize_discover(params.get("discover"))
+    except ValueError:
+        discover = ""
     days = min(365, max(0, _int("days")))
+    if discover:
+        days = max(1, min(30, days or 7))
+        sort = "discovered" if "discovered" in SCOPE_SORTS else sort
     # source_order is a JavDB site-list order only; every other view uses date.
     if sort == "source_order":
         src = sources.get_source(source_id) if source_id > 0 else None
@@ -135,6 +142,7 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
         "hide_before": max(0, _int("hide_before")),
         "window_anchor": window_anchor,
         "history": history,
+        "discover": discover,
         "qb_sig": qb_sig if history == "in_qb" and len(qb_sig) == 16 else "",
     }
 
@@ -218,6 +226,7 @@ def _scope_list_kwargs(scope: dict[str, Any], code_key: str, infohash: str) -> d
         preferred=str(scope.get("preferred") or ""),
         window_anchor=int(scope.get("window_anchor") or 0),
         history=str(scope.get("history") or ""),
+        discover=str(scope.get("discover") or ""),
         qb_hashes=scope.get("qb_hashes") if isinstance(scope.get("qb_hashes"), list) else None,
     )
 

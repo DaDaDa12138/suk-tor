@@ -285,7 +285,7 @@ def test_scope_binds_sort_and_hide_before_with_version_2() -> None:
     t1 = smart.mint_scope_token("u", "work", "ABC001", s1)[0]
     t2 = smart.mint_scope_token("u", "work", "ABC001", s2)[0]
     p1 = smart.verify_scope_token(t1, "u")
-    assert p1 and p1["v"] == smart.SCOPE_VERSION == 2 and p1["scope"]["sort"] == "seeders"
+    assert p1 and p1["v"] == smart.SCOPE_VERSION == 3 and p1["scope"]["sort"] == "seeders"
     assert smart._fingerprint("work", "ABC001", "", None, s1) != smart._fingerprint("work", "ABC001", "", None, s2)
     assert smart.verify_scope_token(t2, "u")["scope"]["hide_before"] == 0
     assert smart.verify_scope_token(t1, "other") is None

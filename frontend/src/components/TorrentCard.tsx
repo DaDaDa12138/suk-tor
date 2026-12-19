@@ -380,6 +380,22 @@ export function TorrentCard({
           </div>
         )}
 
+        {item.discover_summary ? (
+          <div className="card-discover" title="按本库收录事件统计：首次入库或新增启用来源；不是来源发布时间。只统计当前筛选范围内的版本。">
+            <span>窗口 {item.discover_summary.window_count} 个版本</span>
+            {item.discover_summary.new_version_count ? (
+              <span>新增 {item.discover_summary.new_version_count} 版本</span>
+            ) : null}
+            {item.discover_summary.new_relation_count ? (
+              <span>新来源 {item.discover_summary.new_relation_count}</span>
+            ) : null}
+            <span>全部 {item.discover_summary.all_count} 版本</span>
+            {item.discover_summary.latest_event_at ? (
+              <span>最近 {relative(item.discover_summary.latest_event_at)}</span>
+            ) : null}
+          </div>
+        ) : null}
+
         {recText ? (
           <div className={"card-reco" + (rec ? "" : " empty")} title="库内最大候选只依据已存储的可信体积（1–10 GiB）与来源关系，不代表实时做种可发送；是否可发送由一键发送实时核验">
             <span className="card-reco-label">库内最大候选</span>

@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import covers, detail, feed, gallery, repo, repo_list, settings_store
+from .. import covers, detail, discovery, feed, gallery, repo, repo_list, settings_store
 
 router = APIRouter()
 
@@ -83,6 +83,11 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         if group_time_at is not None and group_kind == "source_published" and group_tz:
             group_date = datetime.fromtimestamp(group_time_at, tz=ZoneInfo(group_tz)).date().isoformat()
     group_key = f"c:{row['code_key']}" if row.get("code_key") else f"h:{row['infohash']}"
+    rating_votes_raw = row.get("rating_votes")
+    try:
+        rating_votes = None if rating_votes_raw is None or int(rating_votes_raw) < 0 else int(rating_votes_raw)
+    except (TypeError, ValueError):
+        rating_votes = None
     return {
         "infohash": row["infohash"],
         # Stable group identity used by the frontend's silent-refresh merge: a
@@ -159,7 +164,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "variants": int(row.get("variants") or 0),
         # JavDB 观众评分（按番号存一份，同一番号的所有版本共享）；没抓到就是 None
         "rating": row.get("rating"),
-        "rating_votes": row.get("rating_votes"),
+        "rating_votes": rating_votes,
         "rating_at": row.get("rating_at"),
         "rating_status": row.get("rating_status"),
         "rating_attempt_status": row.get("rating_attempt_status"),
@@ -278,17 +283,16 @@ async def get_feed(
 ) -> Response:
     history = history if history in ("no_history", "same_code_new", "in_qb") else ""
     # Library-discovery mode: discovery time is torrents.first_seen / source_items.first_at,
-    # never a source upload time. "1"/"true"/"all" mean all newly persisted hashes.
-    discover = discover.strip().lower()
-    if discover in ("1", "true", "all"):
-        discover = "all"
-    if discover == "":
-        discover = ""
-    if discover and discover not in ("all", "new_work", "new_version", "new_relation", "downloaded_new"):
-        discover = ""
+    # never a source upload time. Invalid values fail loudly instead of silently widening.
+    try:
+        discover = discovery.normalize_discover(discover)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "code": "discover_invalid", "error": str(exc), "detail": str(exc),
+        })
     discover_days = 0
     if discover:
-        discover_days = max(1, min(int(days or 1), 30))
+        discover_days = max(1, min(int(days or 7), 30))
     query_days = discover_days if discover else int(days)
     qb_hashes: list[str] | None = None
     if history == "in_qb":
@@ -316,7 +320,7 @@ async def get_feed(
         sort_fallback = eff_sort != sort
         eff_anchor = 0
         if discover:
-            eff_sort = "first_seen"
+            eff_sort = "discovered"
             sort_fallback = False
         days = query_days
         if days > 0:
@@ -406,9 +410,29 @@ async def get_feed(
                     window_anchor=eff_anchor,
                     history=history,
                     qb_hashes=qb_hashes,
+                    discover=discover,
                 )
                 data["recommended_version"] = selector.static_best(scoped) if scoped else None
                 data["scoped_version_count"] = len(scoped)
+                if discover:
+                    d_days, d_anchor, d_start = discovery.window(days, eff_anchor)
+                    def _cnt(cat: str) -> int:
+                        return sum(1 for v in versions if discovery.membership(
+                            v, cat, d_start, d_anchor, source_view=bool(source_id),
+                            source_enabled=bool(v.get("source_enabled")) if source_id else None,
+                        ))
+                    window_rows = [v for v in versions if discovery.membership(
+                        v, "all", d_start, d_anchor, source_view=bool(source_id),
+                        source_enabled=bool(v.get("source_enabled")) if source_id else None,
+                    )]
+                    events = [discovery.event_at(v, "all", d_start, d_anchor, source_view=bool(source_id)) for v in window_rows]
+                    data["discover_summary"] = {
+                        "window_count": len(window_rows),
+                        "new_version_count": _cnt("new_version"),
+                        "new_relation_count": _cnt("new_relation"),
+                        "all_count": len(versions),
+                        "latest_event_at": max(events) if events else 0,
+                    }
             else:
                 data["recommended_version"] = None
                 data["scoped_version_count"] = 0
@@ -425,9 +449,22 @@ async def get_feed(
             "history": history,
         }
         if discover:
+            counts = repo_list.discover_facets(
+                days=days, anchor=eff_anchor, source_id=source_id, discover=discover,
+                query=q.strip(), category=category, scope=scope,
+                min_seeders=min_seeders, cover=cover, min_size=min_size, max_size=max_size,
+                code=code.strip(), filter_id=filter if filter in ("0", "1", "2") else "",
+                tag=tag.strip()[:40], maker=maker.strip()[:80], min_rating=min_rating,
+                max_rating=max_rating, unrated=unrated, lang=lang if lang in ("zh", "src") else "",
+                hide_downloaded=hide_downloaded, hide_viewed=hide_viewed,
+                include_downloaded=include_downloaded, min_year=min_year,
+                hide_before=hide_before, preferred=preferred if preferred in ("preferred", "excluded") else "",
+                history=history, qb_hashes=qb_hashes, code_source_id=code_source_id,
+            )
             payload["discover"] = {
                 "category": discover,
-                "counts": repo_list.discover_counts(days=days, anchor=eff_anchor, source_id=source_id),
+                "label": discovery.DISCOVER_LABELS.get(discover, ""),
+                "counts": counts,
             }
             payload["discover_anchor"] = eff_anchor
             payload["discover_days"] = days
@@ -446,8 +483,24 @@ async def get_feed(
 
 
 @router.get("/api/codes/{code_key}")
-async def get_code(code_key: str, source_id: int = 0) -> dict[str, Any]:
-    """同一番号的所有版本（按体积从大到小）。"""
+async def get_code(
+    code_key: str,
+    source_id: int = 0,
+    discover: str = "",
+    days: int = 7,
+    window_anchor: int = 0,
+) -> dict[str, Any]:
+    """同一番号的所有版本（按体积从大到小）。
+
+    With an explicit discovery scope each row carries the categories whose
+    membership it satisfies under the same canonical server-anchored window
+    used by the feed, so the modal's "window" view cannot drift from the list.
+    """
+    try:
+        disc = discovery.normalize_discover(discover)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     def _work() -> dict[str, Any]:
         from ..numbering import normalize_query
 
@@ -457,6 +510,8 @@ async def get_code(code_key: str, source_id: int = 0) -> dict[str, Any]:
         rows = repo.versions(key, source_id=source_id or None)
         if not rows:
             raise HTTPException(status_code=404, detail="code not found")
+        d_days, d_anchor, d_start = discovery.window(days, window_anchor or int(time.time()))
+        source_view = bool(source_id)
         # Static metadata + last cached peers only; no network probe here. The version
         # modal calls /live explicitly and shows unprobed/expired states in the meantime.
         rec = selector.recommend(rows, {}, now=int(time.time()))
@@ -471,8 +526,21 @@ async def get_code(code_key: str, source_id: int = 0) -> dict[str, Any]:
                 "recommended", "wait_candidate",
             ):
                 data[field] = row.get(field)
+            if disc:
+                src_enabled = row.get("source_enabled") if source_view else None
+                data["discovery_categories"] = [
+                    cat for cat in discovery.DISCOVER_CATEGORIES if cat
+                    if discovery.membership(
+                        row, cat, d_start, d_anchor,
+                        source_view=source_view,
+                        source_enabled=bool(src_enabled) if source_view else None,
+                    )
+                ]
+                data["discovered_at"] = discovery.event_at(
+                    row, "all", d_start, d_anchor, source_view=source_view
+                )
             items.append(data)
-        return {
+        payload: dict[str, Any] = {
             "code": rows[0].get("code") or key,
             "code_key": key,
             "source_id": source_id or None,
@@ -481,6 +549,14 @@ async def get_code(code_key: str, source_id: int = 0) -> dict[str, Any]:
             "threshold": rec.get("threshold"),
             "probed": False,
         }
+        if disc:
+            payload["discover"] = {
+                "category": disc,
+                "days": d_days,
+                "anchor": d_anchor,
+                "since": d_start,
+            }
+        return payload
 
     return await asyncio.to_thread(_work)
 

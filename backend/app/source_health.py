@@ -10,7 +10,7 @@ import json
 import time
 from typing import Any
 
-from . import db, feed, redact, repo_list, sites, sources
+from . import db, feed, redact, repo, repo_list, sites, sources
 
 STATUS_LABELS = {
     "disabled": "已禁用",
@@ -180,6 +180,11 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "truncated": _stat(stats, "anchors_truncated"),
             "unknown_size": _stat(stats, "unknown_size"),
             "unknown_time": _stat(stats, "unknown_time"),
+            "detail_structure_unknown": _stat(stats, "detail_structure_unknown"),
+            "detail_permission_denied": _stat(stats, "detail_permission_denied"),
+            "rating_saved": _stat(stats, "rating_saved"),
+            "rating_schema_changed": _stat(stats, "rating_schema_changed"),
+            "rating_unknown_votes": _stat(stats, "rating_unknown_votes"),
         },
     }
 
@@ -284,6 +289,18 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         raw_name = source.get("name") or f"源 #{sid}"
         safe_name = redact.sanitize_error(raw_name, limit=80)
         rounds = _recent_rounds(sid)
+        src_params = source.get("params") if isinstance(source.get("params"), dict) else {}
+        title_language = str(src_params.get("title_language") or "original").lower()
+        translation: dict[str, Any] = {
+            "preference": "zh" if title_language == "zh" else "original",
+            "preference_label": "中文优先" if title_language == "zh" else "原文",
+            "counts": None,
+        }
+        if title_language == "zh":
+            try:
+                translation["counts"] = repo.source_translation_stats(sid)
+            except Exception:  # noqa: BLE001 - old DB/read failure stays unknown
+                translation["counts"] = None
         items.append(
             {
                 "id": sid,
@@ -312,6 +329,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "coverage": coverage,
                 "rounds": rounds,
                 "latest_round": rounds[0] if rounds else None,
+                "translation": translation,
             }
         )
         counts[status] += 1
@@ -402,7 +420,9 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     }
     ev_fields = ("quality_unknown", "quality_conflict", "size_conflict",
                  "time_conflict", "time_trusted", "duplicate_conflict", "truncated",
-                 "unknown_size", "unknown_time")
+                 "unknown_size", "unknown_time", "detail_structure_unknown",
+                 "detail_permission_denied", "rating_saved", "rating_schema_changed",
+                 "rating_unknown_votes")
     evidence_summary: dict[str, dict[str, Any]] = {}
     for field in ev_fields:
         vals = [

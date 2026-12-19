@@ -12,7 +12,7 @@ import re
 import time
 from typing import Any, Iterable
 
-from . import db, evidence, peers, redact, repo
+from . import db, discovery, evidence, peers, redact, repo
 from .numbering import normalize_query
 
 logger = logging.getLogger(__name__)
@@ -464,6 +464,7 @@ def scope_versions(
     window_anchor: int = 0,
     history: str = "",
     qb_hashes: list[str] | None = None,
+    discover: str = "",
 ) -> list[dict[str, Any]]:
     """Return the versions that belong to the CURRENT feed filter scope.
 
@@ -477,8 +478,10 @@ def scope_versions(
     q = (query or "").strip()
     needle = q.lower()
     norm = (normalize_query(q) or "").lower() if q else ""
+    discover = discovery.normalize_discover(discover)
     anchor = int(window_anchor or 0) or int(now if now is not None else time.time())
     cutoff = anchor - max(0, int(days or 0)) * 86400
+    d_days, d_anchor, d_start = discovery.window(days or 7, anchor)
     hide_before_eff = int(hide_before or 0) or 2**31 - 1
     source_is_javdb = bool(source_id and str(evaluated[0].get("source_kind") or "") == "javdb") if evaluated else False
 
@@ -602,6 +605,11 @@ def scope_versions(
                            or (bool(norm) and norm in code_key.lower()))
             if not matched:
                 continue
+        if discover and not discovery.membership(
+            r, discover, d_start, d_anchor, source_view=bool(source_id),
+            source_enabled=bool(r.get("source_enabled")) if source_id else None,
+        ):
+            continue
         if days > 0:
             if source_id:
                 first = int(r.get("source_first_seen") or 0) if "source_first_seen" in r else int(r.get("first_seen") or 0)
@@ -613,6 +621,10 @@ def scope_versions(
                 stamp = first
             elif sort == "published":
                 stamp = pub
+            elif sort == "discovered":
+                stamp = discovery.event_at(
+                    r, discover or "all", d_start, d_anchor, source_view=bool(source_id)
+                )
             else:
                 # Same mixed default semantics as repo_list: COALESCE(pub, first).
                 stamp = pub or first

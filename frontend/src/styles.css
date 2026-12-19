@@ -5243,3 +5243,41 @@ section.panel {
   .src-health-actions { width: 100%; }
   .src-health-actions .ghost-btn { flex: 1 1 auto; }
 }
+
+/* v2026-12-19d — 发现工作台、版本并排对比、平板弹窗底栏 */
+.card-discover{display:flex;flex-wrap:wrap;gap:4px 8px;font-size:11px;line-height:1.5;color:var(--muted)}
+.card-discover span{white-space:nowrap}
+.discover-cat-count{font-size:11px;opacity:.8;white-space:nowrap}
+.version-scope-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:8px 0 4px}
+.version-scope-row .muted{flex:1 1 260px;min-width:0}
+.version-pick{display:flex;flex-direction:column;gap:6px}
+.version-compare-btn{min-height:32px;font-size:12px;padding:4px 8px}
+.version-compare{margin:10px 0;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.version-compare-head{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;margin-bottom:6px}
+.compare-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.compare-table{width:100%;border-collapse:collapse;font-size:12px}
+.compare-table th,.compare-table td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.compare-table thead th{white-space:nowrap;color:var(--text)}
+.compare-table tbody th{white-space:nowrap;color:var(--muted);font-weight:500}
+.compare-table td{min-width:110px;overflow-wrap:anywhere}
+/* 弹窗固定高度内，内容区必须能收缩，底部操作条才能真正吸底而不是被裁掉 */
+.modal-fixed{min-height:0}
+.modal-fixed .modal-body{min-height:0}
+.version-action-bar{position:sticky;bottom:0}
+@media (min-width:761px) and (max-width:1024px){
+  .modal-fixed{height:calc(100dvh - 80px);max-height:calc(100dvh - 80px)}
+}
+@media (max-width:760px){
+  .version-compare{padding:8px}
+  .version-action-bar{padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+  .version-action-buttons>button{min-height:44px}
+  .version-pick .primary-btn,.version-pick .ghost-btn{min-height:44px}
+}
+
+
+/* 版本弹窗底栏：放进 Modal 独立 footer，不再用 sticky 覆盖滚动内容 */
+.modal-foot:has(> .version-action-bar){display:block;padding-top:10px;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+.modal-foot > .version-action-bar{position:static;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;width:100%}
+@media (max-width:760px){
+  .modal-foot > .version-action-bar{padding:0}
+}

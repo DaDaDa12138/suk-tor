@@ -60,6 +60,11 @@ const EVIDENCE_FIELDS: Array<{ key: keyof SourceEvidenceCounters; label: string 
   { key: "quality_conflict", label: "清晰度冲突" },
   { key: "duplicate_conflict", label: "同 hash 重复冲突" },
   { key: "truncated", label: "磁力行截断/未检查" },
+  { key: "detail_structure_unknown", label: "详情结构未知" },
+  { key: "detail_permission_denied", label: "权限页/不可读" },
+  { key: "rating_saved", label: "评分已保存" },
+  { key: "rating_schema_changed", label: "评分结构变化（保留旧值）" },
+  { key: "rating_unknown_votes", label: "评分人数未知" },
 ];
 
 /** 证据质量汇总：缺失字段显示「尚无记录」，不写成 0。 */
@@ -695,6 +700,29 @@ export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => 
                         ))}
                       </ul>
                     </details>
+                  ) : null}
+
+                  {item.translation ? (
+                    <div className="src-health-coverage-item">
+                      <span className="chip">来源标题翻译</span>
+                      <span>偏好 <b>{item.translation.preference_label}</b></span>
+                      {item.translation.preference === "zh" ? (
+                        item.translation.counts ? (
+                          <>
+                            <span>已完成 <b>{item.translation.counts.ok}</b></span>
+                            <span>等待 <b>{item.translation.counts.pending}</b></span>
+                            <span>原文更新待重译 <b>{item.translation.counts.stale}</b></span>
+                            <span>失败 <b>{item.translation.counts.failed}</b></span>
+                            <span>已放弃 <b>{item.translation.counts.giveup}</b></span>
+                            <span>无需翻译 <b>{item.translation.counts.skip}</b></span>
+                          </>
+                        ) : (
+                          <span className="muted">翻译状态尚无记录</span>
+                        )
+                      ) : (
+                        <span className="muted">此来源使用原文标题，不请求翻译</span>
+                      )}
+                    </div>
                   ) : null}
 
                   {item.last_error ? (

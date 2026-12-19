@@ -150,3 +150,14 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **采集分类**：`source_health` 使用实际轮次结果区分 `new_versions/new_relation/no_new/legal_empty/metadata_only/partial/identity_pending/unknown`；近 24 小时发现计数来自 `repo_list.discover_counts`，按本库首次收录时间与精确 hash 去重，不使用发布时间。
 - **发现 API**：`GET /api/feed?discover=<category>&days=N` 返回服务端锚点与分类计数，类别 `all/new_work/new_version/new_relation/downloaded_new`；分页游标绑定锚点，来源视图按 `source_items.first_at` 窗口。
 - **迁移**：新增 `source_translations` 表为幂等 `CREATE TABLE IF NOT EXISTS`，不改旧表结构与历史记录；升级前仍需 SQLite 恢复点与隔离副本预检。
+
+
+## 6. v2026-12-19d 发现作用域、翻译修订与版本工作台
+
+- **统一发现判定**：新增 `backend/app/discovery.py`，集中实现 `normalize_discover`、`window`、`predicate_sql/membership` 与 `event_at`。新收录作品/新增版本/有下载历史新版本要求全局 `torrents.first_seen` 落在 [start, anchor] 且番号在窗口前无记录；新来源关系允许旧 hash 的启用来源 `source_items.first_at` 落在窗口；来源视图只使用所选来源自己的关系时间，禁用来源不参与。分类是事件定义，不是发布时间；同 hash 多来源全局只算一次。
+- **查询与游标**：`repo_list.list_torrents(discover=...)` 强制 `sort=discovered`，按事件时间倒序、hash/rowid 稳定排序；游标签名加入 discover（v4），窗口锚点由服务端返回。`discover_facets` 返回窗口原始计数与当前筛选命中计数/分组数，分类计数保留其它筛选。`/api/feed` 对非法 discover 返回 400 `discover_invalid`。
+- **推荐与发送同作用域**：`selector.scope_versions` 接受 discover/days/anchor；按 discovered 排序时 days 过滤使用事件时间而非发布时间。`/api/feed` 的卡片推荐、`scoped_version_count`、版本弹窗与智能发送的 scope token 使用同一组参数；`smart.SCOPE_VERSION=3`，旧 token 安全失效。
+- **逐来源翻译修订**：`source_translations` 的目标与状态只读 `source_items.title`，计算该来源自己的 `src_hash`；`set_source_translation` 允许新修订覆盖旧译文并重置失败计数，失败按修订计数，5 次后放弃；worker 在调用翻译服务前与写入前两次校验来源启用、中文偏好与当前修订，迟到的旧响应丢弃。设置/健康面板显示偏好与 ok/pending/stale/failed/giveup/skip 计数。
+- **JavDB 详情证据**：`sites_javdb` 区分显式空磁力容器（合法空）与结构未知/权限页不可读；后者保持失败与退避，不刷新成功时间、不写评分。评分解析保留未知票数为 `None`（库内 -1 哨兵），支持千分位；结构变化记 `rating_schema_changed` 并保留旧有效评分；`source_health` 暴露对应计数。
+- **版本工作台与底栏**：版本弹窗支持「本窗口/全部已知」显式切换、2–3 版本并排对比（只读已加载数据）与来源选择；操作栏移到 `Modal` 的独立 `footer`，不再 sticky 覆盖滚动内容。表格/手机断点下按钮触控高度 ≥44px。
+- **迁移**：无新表、无破坏性结构变更；仅沿用 v2026-12-19c 的幂等 `source_translations` 表与旧表数据。旧 scope token 与旧游标因版本号升级自然失效。

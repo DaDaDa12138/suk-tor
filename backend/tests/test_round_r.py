@@ -60,7 +60,8 @@ def test_discover_counts_library_time_not_publish_time() -> None:
     assert counts["categories"]["new_relation"] == 1
     body = call("GET", "/api/feed?discover=all&days=1&limit=50").json()
     assert body["discover"]["category"] == "all"
-    assert body["discover"]["counts"]["hashes"] == 3
+    assert body["discover"]["counts"]["window"]["hashes"] == 3
+    assert body["discover"]["counts"]["filtered"]["hashes"] == 3
     hashes = {row["infohash"] for row in body["items"]}
     assert old not in hashes and {new, work, src} <= hashes
 

@@ -75,11 +75,12 @@ def _service_configured() -> bool:
     return bool(cfg.get("enabled")) and cfg.get("provider") != "off"
 
 
-def _source_pref_zh(source_id: int) -> bool:
+def _source_eligible(source_id: int) -> bool:
+    """Enabled AND opted into 中文优先 at this exact moment."""
     from . import sources
 
     src = sources.get_source(int(source_id))
-    if not src:
+    if not src or not src.get("enabled"):
         return False
     params = src.get("params") if isinstance(src.get("params"), dict) else {}
     return str(params.get("title_language") or "original").lower() == "zh"
@@ -88,7 +89,7 @@ def _source_pref_zh(source_id: int) -> bool:
 def _push_source(source_id: int, infohash: str, title: str, published_at: int) -> None:
     global _source_seq
     key = (int(source_id), str(infohash))
-    if not infohash or key in _source_queued or not _source_pref_zh(source_id):
+    if not infohash or key in _source_queued or not _source_eligible(source_id):
         return
     _source_seq += 1
     _source_queued.add(key)
@@ -183,45 +184,102 @@ async def _take_source(batch: int) -> list[tuple[int, str, str]]:
     return out
 
 
+def _current_source_titles(pairs: list[tuple[int, str, str]]) -> dict[tuple[int, str], dict[str, Any]]:
+    out: dict[tuple[int, str], dict[str, Any]] = {}
+    by_source: dict[int, list[str]] = {}
+    for sid, infohash, _title in pairs:
+        by_source.setdefault(int(sid), []).append(str(infohash))
+    for sid, hashes in by_source.items():
+        for infohash, row in repo.source_item_revisions(sid, hashes).items():
+            out[(sid, infohash)] = row
+    return out
+
+
 async def _translate_source_pairs(pairs: list[tuple[int, str, str]]) -> None:
-    """Translate one source's titles into its own map. Never crosses sources."""
+    """Translate one source's titles into its own map. Never crosses sources.
+
+    Every batch is re-gated before the provider call and re-checked on return:
+    the source must still be enabled with 中文优先, and the source item's own
+    title revision must still equal the revision that was sent. A late answer
+    for an older title is dropped instead of overwriting the current row.
+    """
     global RUNS, DONE, FAILED, SKIPPED, LAST_ERROR, PAUSED_UNTIL
 
     if not _service_configured():
         return
-    pairs = [(sid, h, t) for sid, h, t in pairs if _source_pref_zh(sid) and translator.worth_translating(t)]
+    pairs = [(sid, h, t) for sid, h, t in pairs
+             if _source_eligible(sid) and translator.worth_translating(t)]
     if not pairs:
         return
+    current = _current_source_titles(pairs)
+    fresh: list[tuple[int, str, str, str]] = []
+    for sid, infohash, title in pairs:
+        row = current.get((sid, infohash))
+        if not row:
+            continue
+        cur_hash = str(row.get("src_hash") or "")
+        if cur_hash != repo.title_hash(title):
+            # The queue entry is stale; enqueue the current title instead.
+            if row.get("title") and translator.worth_translating(str(row["title"])):
+                _push_source(sid, infohash, str(row["title"]), int(row.get("published_at") or 0))
+            continue
+        fresh.append((sid, infohash, title, cur_hash))
+    if not fresh:
+        return
     RUNS += 1
-    titles = [t for _sid, _h, t in pairs]
+    titles = [t for _sid, _h, t, _hash in fresh]
     try:
         results = await translator.translate_batch(titles)
     except translator.TranslateError as exc:
         LAST_ERROR = str(exc)
         translator.note_failure(str(exc), status=exc.status)
         PAUSED_UNTIL = translator.PAUSED_UNTIL
+        current_after = _current_source_titles([(s, h, t) for s, h, t, _ in fresh])
         if exc.status == 429:
-            for sid, infohash, title in pairs:
-                _push_source(sid, infohash, title, 0)
+            for sid, infohash, title, sent_hash in fresh:
+                if not _source_eligible(sid):
+                    continue
+                row = current_after.get((sid, infohash))
+                if not row:
+                    continue
+                cur_hash = str(row.get("src_hash") or "")
+                if cur_hash == sent_hash:
+                    _push_source(sid, infohash, title, 0)
+                elif row.get("title"):
+                    _push_source(sid, infohash, str(row["title"]), int(row.get("published_at") or 0))
             return
-        for sid, infohash, title in pairs:
-            attempts = repo.mark_source_translation_failed(sid, infohash, status="failed")
+        for sid, infohash, title, sent_hash in fresh:
+            row = current_after.get((sid, infohash))
+            if not row or str(row.get("src_hash") or "") != sent_hash:
+                continue
+            attempts = repo.mark_source_translation_failed(
+                sid, infohash, status="failed", src_hash=sent_hash
+            )
             if attempts >= 5:
                 repo.set_source_translation(sid, infohash, None, status="giveup",
-                                            src_hash=repo.title_hash(title))
+                                            src_hash=sent_hash)
             FAILED += 1
         return
     translator.note_success()
     PAUSED_UNTIL = 0.0
-    for (sid, infohash, title), out in zip(pairs, results):
+    current_after = _current_source_titles([(s, h, t) for s, h, t, _ in fresh])
+    for (sid, infohash, title, sent_hash), out in zip(fresh, results):
+        if not _source_eligible(sid):
+            continue
+        row = current_after.get((sid, infohash))
+        if not row or str(row.get("src_hash") or "") != sent_hash:
+            # Stale late response for an older revision: reject it.
+            if row and row.get("title") and translator.worth_translating(str(row["title"])):
+                _push_source(sid, infohash, str(row["title"]), int(row.get("published_at") or 0))
+            continue
         out = (out or "").strip()
         if not out or translator.looks_untranslated(title, out):
             repo.set_source_translation(sid, infohash, None, status="skip",
-                                        src_hash=repo.title_hash(title))
+                                        src_hash=sent_hash)
             SKIPPED += 1
             continue
         repo.set_source_translation(sid, infohash, out, status="ok",
-                                    src_hash=repo.title_hash(title))
+                                    src_hash=sent_hash)
         DONE += 1
 
 async def _translate_pairs(pairs: list[tuple[str, str]]) -> None:

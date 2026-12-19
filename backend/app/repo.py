@@ -962,7 +962,14 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
                        (SELECT MAX(dc.last_at) FROM downloaded_codes dc
                          WHERE dc.code_key=t.code_key AND dc.blocked=1) AS _dc_blocked_last_at,
                        EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=t.infohash
-                                 AND d.status IN {_STATUS_SQL}) AS _dl_done
+                                 AND d.status IN {_STATUS_SQL}) AS _dl_done,
+                       (SELECT MAX(sx.first_at) FROM source_items sx
+                          JOIN sources s ON s.id=sx.source_id
+                         WHERE sx.infohash=t.infohash AND s.enabled=1) AS _rel_max_at,
+                       (SELECT MIN(p.first_seen) FROM torrents p
+                         WHERE p.code_key IS NOT NULL AND p.code_key=t.code_key) AS _code_first_seen,
+                       EXISTS(SELECT 1 FROM downloaded_codes dc
+                               WHERE dc.code_key=t.code_key) AS _code_downloaded
                        {select_extra}
                     FROM torrents t
                     LEFT JOIN code_ratings cr ON cr.code_key=t.code_key
@@ -1003,7 +1010,14 @@ def versions(code_key: str, source_id: int | None = None) -> list[dict[str, Any]
                        EXISTS(SELECT 1 FROM torrents v JOIN download_log d
                                 ON d.infohash = v.infohash
                                WHERE v.code_key IS NOT NULL AND v.code_key = t.code_key
-                                 AND d.status IN {_STATUS_SQL}) AS code_downloaded
+                                 AND d.status IN {_STATUS_SQL}) AS code_downloaded,
+                       (SELECT MAX(sx.first_at) FROM source_items sx
+                          JOIN sources s ON s.id=sx.source_id
+                         WHERE sx.infohash=t.infohash AND s.enabled=1) AS _rel_max_at,
+                       (SELECT MIN(p.first_seen) FROM torrents p
+                         WHERE p.code_key IS NOT NULL AND p.code_key=t.code_key) AS _code_first_seen,
+                       EXISTS(SELECT 1 FROM downloaded_codes dc
+                               WHERE dc.code_key=t.code_key) AS _code_downloaded
                 FROM torrents t WHERE t.code_key = ?{src_sql} ORDER BY t.size_bytes DESC""",
             params,
         ).fetchall()
@@ -2138,8 +2152,55 @@ def stats() -> dict[str, Any]:
     }
 
 
+def _source_title_hash(title: Any) -> str:
+    text = str(title or "").strip()
+    return title_hash(text) if text else ""
+
+
+def _source_translation_row(row: Any) -> dict[str, Any] | None:
+    """Classify one source_items row against its own current title revision.
+
+    The global torrents.title/title_src_hash is deliberately ignored: another
+    source may carry a different title for the same infohash.
+    """
+    title = str(row["title"] or "")
+    current = _source_title_hash(title)
+    if not current:
+        return None
+    status = str(row["st_status"] or "") if row["st_status"] is not None else ""
+    src_hash = str(row["st_src_hash"] or "")
+    attempts = int(row["st_attempts"] or 0)
+    if not status:
+        return {
+            "infohash": row["infohash"], "title": title,
+            "published_at": row["published_at"], "title_src_hash": current,
+            "needs_translation": True,
+        }
+    if src_hash != current:
+        return {
+            "infohash": row["infohash"], "title": title,
+            "published_at": row["published_at"], "title_src_hash": current,
+            "needs_translation": True,
+        }
+    if status in ("pending", "failed") and attempts < 5:
+        return {
+            "infohash": row["infohash"], "title": title,
+            "published_at": row["published_at"], "title_src_hash": current,
+            "needs_translation": True,
+        }
+    return None
+
+
+_SOURCE_TRANSLATION_SELECT = """SELECT si.infohash, si.title, si.first_at AS published_at,
+       st.title_zh, st.status AS st_status, st.src_hash AS st_src_hash,
+       COALESCE(st.attempts,0) AS st_attempts
+  FROM source_items si
+  LEFT JOIN source_translations st
+    ON st.source_id = si.source_id AND st.infohash = si.infohash"""
+
+
 def source_translation_targets(source_id: int, hashes: Iterable[str]) -> list[dict[str, Any]]:
-    """Rows of one source that still need a source-scoped translation."""
+    """Rows of one source that still need a translation for its own title revision."""
     hashes = [h for h in hashes if h]
     if not hashes:
         return []
@@ -2149,62 +2210,125 @@ def source_translation_targets(source_id: int, hashes: Iterable[str]) -> list[di
             chunk = hashes[i : i + 400]
             marks = ",".join("?" * len(chunk))
             rows = conn.execute(
-                f"""SELECT t.infohash, t.title, t.published_at, t.title_src_hash
-                      FROM torrents t
-                      LEFT JOIN source_translations st
-                        ON st.source_id = ? AND st.infohash = t.infohash
-                     WHERE t.infohash IN ({marks})
-                       AND st.infohash IS NULL""",
+                f"""{_SOURCE_TRANSLATION_SELECT}
+                     WHERE si.source_id = ? AND si.infohash IN ({marks})""",
                 [source_id, *chunk],
             ).fetchall()
-            out.extend(dict(row) for row in rows)
+            for row in rows:
+                target = _source_translation_row(row)
+                if target:
+                    out.append(target)
     return out
 
 
 def rows_missing_source_translation(source_id: int, limit: int = 200) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if limit <= 0:
+        return out
     with db.session() as conn:
         rows = conn.execute(
-            """SELECT t.infohash, t.title, t.published_at, t.title_src_hash
-                 FROM torrents t
-                 LEFT JOIN source_translations st
-                   ON st.source_id = ? AND st.infohash = t.infohash
-                WHERE (st.infohash IS NULL
-                       OR (st.title_zh IS NULL AND COALESCE(st.status,'pending') IN ('pending','failed')
-                           AND COALESCE(st.attempts,0) < 5)
-                       OR (st.src_hash IS NOT NULL AND st.src_hash <> COALESCE(t.title_src_hash,'')))
-                ORDER BY t.published_at DESC LIMIT ?""",
-            (source_id, limit),
+            f"""{_SOURCE_TRANSLATION_SELECT}
+                 WHERE si.source_id = ?
+                 ORDER BY si.first_at DESC, si.infohash ASC""",
+            (source_id,),
+        )
+        for row in rows:
+            target = _source_translation_row(row)
+            if target:
+                out.append(target)
+                if len(out) >= limit:
+                    break
+    return out
+
+
+def source_item_revisions(source_id: int, hashes: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """Current source-item title and its revision hash (no global fallback)."""
+    hashes = [h for h in hashes if h]
+    out: dict[str, dict[str, Any]] = {}
+    if not hashes:
+        return out
+    with db.session() as conn:
+        for i in range(0, len(hashes), 400):
+            chunk = hashes[i : i + 400]
+            marks = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"""SELECT infohash, title, first_at FROM source_items
+                     WHERE source_id = ? AND infohash IN ({marks})""",
+                [source_id, *chunk],
+            ).fetchall()
+            for row in rows:
+                title = str(row["title"] or "")
+                out[str(row["infohash"])] = {
+                    "title": title, "src_hash": _source_title_hash(title),
+                    "published_at": int(row["first_at"] or 0),
+                }
+    return out
+
+
+def source_translation_stats(source_id: int) -> dict[str, Any]:
+    """Counts by display state for one source; used by source health."""
+    counts = {"total": 0, "ok": 0, "pending": 0, "stale": 0, "failed": 0,
+              "giveup": 0, "skip": 0}
+    with db.session() as conn:
+        rows = conn.execute(
+            f"""{_SOURCE_TRANSLATION_SELECT}
+                 WHERE si.source_id = ?""",
+            (source_id,),
         ).fetchall()
-    return [dict(row) for row in rows]
+    for row in rows:
+        current = _source_title_hash(row["title"])
+        if not current:
+            continue
+        counts["total"] += 1
+        status = str(row["st_status"] or "")
+        if not status:
+            counts["pending"] += 1
+        elif str(row["st_src_hash"] or "") != current:
+            counts["stale"] += 1
+        elif status in counts:
+            counts[status] += 1
+        else:
+            counts["pending"] += 1
+    return counts
 
 
 def set_source_translation(source_id: int, infohash: str, title_zh: str | None, *, status: str = "ok",
                            src_hash: str = "") -> bool:
+    """Write a translation for the revision it was produced from.
+
+    A newer revision is allowed to replace an older row; stale late responses
+    are rejected by the worker's revision check before this call.
+    """
     with db.session() as conn:
         cur = conn.execute(
             """INSERT INTO source_translations(source_id, infohash, title_zh, status, src_hash, attempts, updated_at)
                VALUES(?,?,?,?,?,0,?)
                ON CONFLICT(source_id, infohash) DO UPDATE SET
                    title_zh=excluded.title_zh, status=excluded.status, src_hash=excluded.src_hash,
-                   updated_at=excluded.updated_at
-               WHERE source_translations.src_hash IS NULL
-                  OR source_translations.src_hash = ''
-                  OR ? = ''
-                  OR source_translations.src_hash = ?""",
-            (source_id, infohash, title_zh, status, src_hash or None, int(time.time()), src_hash, src_hash),
+                   attempts=0, updated_at=excluded.updated_at""",
+            (source_id, infohash, title_zh, status, src_hash or None, int(time.time())),
         )
         return bool(cur.rowcount)
 
 
-def mark_source_translation_failed(source_id: int, infohash: str, *, status: str = "failed") -> int:
+def mark_source_translation_failed(source_id: int, infohash: str, *, status: str = "failed",
+                                   src_hash: str = "") -> int:
+    """Failure counter reset whenever the source title revision changes."""
     with db.session() as conn:
         conn.execute(
-            """INSERT INTO source_translations(source_id, infohash, status, attempts, updated_at)
-               VALUES(?,?,?,1,?)
+            """INSERT INTO source_translations(source_id, infohash, status, src_hash, attempts, updated_at)
+               VALUES(?,?,?,?,1,?)
                ON CONFLICT(source_id, infohash) DO UPDATE SET
-                   status=excluded.status, attempts=COALESCE(source_translations.attempts,0)+1,
+                   status=excluded.status,
+                   title_zh=CASE
+                       WHEN COALESCE(source_translations.src_hash,'') <> COALESCE(excluded.src_hash,'')
+                       THEN NULL ELSE source_translations.title_zh END,
+                   src_hash=COALESCE(NULLIF(excluded.src_hash,''), source_translations.src_hash),
+                   attempts=CASE
+                       WHEN COALESCE(source_translations.src_hash,'') <> COALESCE(excluded.src_hash,'')
+                       THEN 1 ELSE COALESCE(source_translations.attempts,0)+1 END,
                    updated_at=excluded.updated_at""",
-            (source_id, infohash, status, int(time.time())),
+            (source_id, infohash, status, src_hash or None, int(time.time())),
         )
         row = conn.execute(
             "SELECT attempts FROM source_translations WHERE source_id=? AND infohash=?",
@@ -2221,17 +2345,28 @@ def source_title_overrides(pairs: list[tuple[int, str]]) -> dict[tuple[int, str]
     with db.session() as conn:
         for source_id, infohash in pairs:
             row = conn.execute(
-                """SELECT st.title_zh, st.status, st.src_hash, t.title_src_hash
-                     FROM source_translations st JOIN torrents t ON t.infohash = st.infohash
-                    WHERE st.source_id=? AND st.infohash=?""",
+                """SELECT si.title AS item_title, st.title_zh, st.status, st.src_hash
+                     FROM source_items si
+                     LEFT JOIN source_translations st
+                       ON st.source_id = si.source_id AND st.infohash = si.infohash
+                    WHERE si.source_id=? AND si.infohash=?""",
                 (source_id, infohash),
             ).fetchone()
             if not row:
+                continue
+            current = _source_title_hash(row["item_title"])
+            if not current:
+                continue
+            status = str(row["status"] or "")
+            if not status:
                 out[(source_id, infohash)] = {"title_zh": None, "title_zh_status": "pending"}
                 continue
-            stale = bool(row["src_hash"] and row["src_hash"] != (row["title_src_hash"] or ""))
-            if stale or row["status"] != "ok":
-                out[(source_id, infohash)] = {"title_zh": None, "title_zh_status": "stale" if stale else (row["status"] or "pending")}
+            stale = str(row["src_hash"] or "") != current
+            if stale or status != "ok":
+                out[(source_id, infohash)] = {
+                    "title_zh": None,
+                    "title_zh_status": "stale" if stale else (status or "pending"),
+                }
             else:
                 out[(source_id, infohash)] = {"title_zh": row["title_zh"], "title_zh_status": "ok"}
     return out

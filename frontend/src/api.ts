@@ -362,9 +362,20 @@ export const api = {
       body: JSON.stringify({ nodes }),
     });
   },
-  codeVersions(codeKey: string, sourceId?: number) {
-    const q = sourceId ? `?source_id=${sourceId}` : "";
-    return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}${q}`);
+  codeVersions(
+    codeKey: string,
+    sourceId?: number,
+    discover?: { category: string; days: number; anchor: number },
+  ) {
+    const params = new URLSearchParams();
+    if (sourceId) params.set("source_id", String(sourceId));
+    if (discover) {
+      params.set("discover", discover.category);
+      params.set("days", String(discover.days));
+      params.set("window_anchor", String(discover.anchor));
+    }
+    const q = params.toString();
+    return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}${q ? `?${q}` : ""}`);
   },
   codeLive(codeKey: string, refresh = false, sourceId?: number) {
     const params = new URLSearchParams();

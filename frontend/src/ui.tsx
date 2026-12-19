@@ -22,13 +22,21 @@ export function useToast() {
 
 export function ToastHost({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const timers = useRef(new Set<number>());
+
+  useEffect(() => () => {
+    for (const timer of timers.current) window.clearTimeout(timer);
+    timers.current.clear();
+  }, []);
 
   const push = useCallback((kind: Kind, text: string) => {
     const id = Date.now() + Math.random();
     setToasts((list) => [...list, { id, kind, text }]);
-    window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      timers.current.delete(timer);
       setToasts((list) => list.filter((item) => item.id !== id));
     }, 4600);
+    timers.current.add(timer);
   }, []);
 
   return (

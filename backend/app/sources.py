@@ -170,6 +170,8 @@ _STAT_KEYS = {
     "feed_http_requests", "list_layout", "list_empty", "identity_mismatch",
     "ingest_new_hashes", "ingest_new_relations", "ingest_existing_relations",
     "ingest_updated", "ingest_unchanged",
+    "detail_structure_unknown", "detail_permission_denied",
+    "rating_saved", "rating_schema_changed", "rating_unknown_votes",
 }
 
 

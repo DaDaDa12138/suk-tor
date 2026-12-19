@@ -26,7 +26,7 @@ def _valid_score(score: float | None) -> float | None:
     return round(value, 2)
 
 
-def set_rating(code_key: str, score: float | None, votes: int = 0, *,
+def set_rating(code_key: str, score: float | None, votes: int | None = 0, *,
                url: str | None = None, status: str = "ok",
                error: str | None = None, retry_after: int | None = None,
                detail_id: str | None = None) -> None:
@@ -42,7 +42,8 @@ def set_rating(code_key: str, score: float | None, votes: int = 0, *,
                 error = error or "评分超出 0–5 范围或无效"
             else:
                 score = valid
-    votes = max(0, int(votes or 0))
+    # Unknown vote counts are stored as -1 (never coerced to a fabricated 0).
+    votes = -1 if votes is None else max(0, int(votes))
     if status not in ("ok", "missing", "error", "login"):
         status = "error"
     now = int(time.time())

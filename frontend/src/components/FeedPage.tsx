@@ -404,7 +404,7 @@ export function FeedPage({
         toast("err", shown);
       }
     },
-    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast, user, windowAnchor],
+    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
   );
 
   // 刷新/重新登录后只读恢复最近请求的结果；不重发、不存 token。
@@ -635,16 +635,24 @@ export function FeedPage({
           <>
             <div className="seg discover-cats" role="group" aria-label="新发现分类">
               {[["all", "全部发现"], ["new_work", "新收录作品"], ["new_version", "已有作品新增"],
-                ["new_relation", "已有 hash 新来源"], ["downloaded_new", "同番号有下载历史新版本"]].map(([key, label]) => (
-                <button key={key} type="button" className={discCat === key ? "on" : ""}
-                  onClick={() => changeDiscover(key, discDays)}>
-                  {label} {discoverInfo ? (key === "all" ? discoverInfo.counts.hashes : discoverInfo.counts.categories[key] ?? 0) : ""}
-                </button>
-              ))}
+                ["new_relation", "已有 hash 新来源"], ["downloaded_new", "同番号有下载历史新版本"]].map(([key, label]) => {
+                const counts = discoverInfo?.counts;
+                const win = counts ? (key === "all" ? counts.window.hashes : counts.window.categories[key] ?? 0) : null;
+                const hit = counts ? (key === "all" ? counts.filtered.hashes : counts.filtered.categories[key] ?? 0) : null;
+                return (
+                  <button key={key} type="button" className={discCat === key ? "on" : ""}
+                    aria-pressed={discCat === key}
+                    title={counts ? `窗口内全部新收录 ${win} 个 hash；当前筛选命中 ${hit} 个 hash（保留其它筛选）` : undefined}
+                    onClick={() => changeDiscover(key, discDays)}>
+                    {label}{" "}
+                    {counts ? <span className="discover-cat-count">窗口 {win} · 当前 {hit}</span> : null}
+                  </button>
+                );
+              })}
             </div>
             <p className="muted discover-summary">
               {discoverInfo
-                ? "窗口内新收录版本 " + discoverInfo.counts.hashes + " 个 · 同 hash 多来源已合并；当前列表按作品分组，共 " + total + " 组。"
+                ? `窗口内 ${discoverInfo.counts.window.hashes} 个新收录 hash（同 hash 多来源合并）· 当前筛选命中 ${discoverInfo.counts.filtered.hashes} 个 hash / ${discoverInfo.counts.filtered.groups ?? total} 组 · 统计本库入库或新增启用来源事件，不是发布时间`
                 : "正在读取窗口计数…"}
             </p>
           </>
@@ -804,6 +812,7 @@ export function FeedPage({
           onDownload={onDownload}
           busy={busy}
           sourceId={sourceId || undefined}
+          discover={discOpen ? { category: discCat, days: discDays, anchor: discAnchor } : undefined}
         />
       ) : null}
 

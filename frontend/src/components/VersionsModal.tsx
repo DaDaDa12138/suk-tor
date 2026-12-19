@@ -18,6 +18,8 @@ type VersionRow = Torrent & Partial<LiveVersion> & {
   staticBest?: boolean;
   liveRecommended?: boolean;
   liveFresh?: boolean;
+  /** 库内记录的做种数；live 探测后 item.seeders 被实测值覆盖，原值保留用于并排对比 */
+  collectedSeeders?: number;
 };
 
 const REASON_LABELS: Record<string, string> = {
@@ -103,6 +105,7 @@ function buildRow(
     staticBest: Boolean(item.recommended),
     liveRecommended: false,
     liveFresh: false,
+    collectedSeeders: item.seeders,
   };
   if (selectedOption) {
     row.source_id = selectedOption.source_id;
@@ -176,6 +179,7 @@ export function VersionsModal({
   onDownload,
   busy,
   sourceId,
+  discover,
 }: {
   codeKey: string;
   current: string;
@@ -184,6 +188,8 @@ export function VersionsModal({
   busy: Set<string>;
   /** 当前来源视图：只参与该来源见过的版本与推荐 */
   sourceId?: number;
+  /** 从新发现视图打开时带入的窗口范围；只影响“本窗口版本”查看，不静默放宽 */
+  discover?: { category: string; days: number; anchor: number };
 }) {
   const toast = useToast();
   const liveSeq = useRef(0);
@@ -200,6 +206,9 @@ export function VersionsModal({
   const [filter, setFilter] = useState<"eligible" | "all" | "excluded">("eligible");
   const [sentKey, setSentKey] = useState<string>("");
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [scopeView, setScopeView] = useState<"window" | "all">("all");
+  const [compare, setCompare] = useState<string[]>([]);
+  const discKey = discover ? `${discover.category}:${discover.days}:${discover.anchor}` : "";
 
   useEffect(() => {
     let alive = true;
@@ -212,12 +221,21 @@ export function VersionsModal({
     setFilter("eligible");
     setSentKey("");
     setWaiting(new Set());
+    setCompare([]);
+    setScopeView("all");
     api
-      .codeVersions(codeKey, sourceId)
+      .codeVersions(codeKey, sourceId, discover)
       .then((result) => {
         if (alive) {
           setData(result);
           setThreshold(result.threshold);
+          // 从发现视图打开且当前条目在窗口内时，默认只看本窗口版本；
+          // 否则明确回到全部已知版本，避免显示一个空列表。
+          if (discover && result.discover) {
+            const currentRow = result.items.find((item) => item.infohash === current);
+            const inWindow = currentRow?.discovery_categories?.includes("all");
+            setScopeView(inWindow ? "window" : "all");
+          }
         }
       })
       .catch((err: Error) => {
@@ -227,7 +245,9 @@ export function VersionsModal({
       alive = false;
       liveSeq.current += 1;
     };
-  }, [codeKey, sourceId]);
+    // discKey captures discover category/days/anchor; discover object identity is not stable
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [codeKey, sourceId, discKey, current]);
 
   useEffect(() => {
     if (!data) return;
@@ -299,15 +319,30 @@ export function VersionsModal({
     return data.items.map((item) => buildRow(item, choice, live, liveExpired, sourceId));
   }, [data, choice, live, liveExpired, sourceId]);
 
-  const eligible = rows.filter((item) => item.eligible);
-  const excluded = rows.filter((item) => !item.eligible);
+  const windowScoped = Boolean(discover && data?.discover);
+  const inWindow = (item: VersionRow) => (item.discovery_categories ?? []).includes("all");
+  const windowRows = windowScoped ? rows.filter(inWindow) : rows;
+  const scopedRows = windowScoped && scopeView === "window" ? windowRows : rows;
+  const eligible = scopedRows.filter((item) => item.eligible);
+  const excluded = scopedRows.filter((item) => !item.eligible);
   const selectedRow = rows.find((r) => r.infohash === selected) ?? null;
   const selectedOption = selectedRow?.selectedOption ?? null;
   const workTitle = rows.find((r) => r.work_title)?.work_title || "";
-  const staticPick = rows.find((r) => r.staticBest && r.eligible) ?? null;
-  const liveVerified = rows.filter((r) => r.liveFresh).length;
-  const liveAvailable = rows.filter((r) => r.sendable).length;
+  const staticPick = scopedRows.find((r) => r.staticBest && r.eligible) ?? null;
+  const liveVerified = scopedRows.filter((r) => r.liveFresh).length;
+  const liveAvailable = scopedRows.filter((r) => r.sendable).length;
   const shownRows = filter === "excluded" ? excluded : filter === "all" ? [...eligible, ...excluded] : eligible;
+  const compareRows = rows.filter((r) => compare.includes(r.infohash));
+  const toggleCompare = (hash: string) => {
+    setCompare((prev) => {
+      if (prev.includes(hash)) return prev.filter((h) => h !== hash);
+      if (prev.length >= 3) {
+        toast("info", "最多并排对比 3 个版本，请先移出一个");
+        return prev;
+      }
+      return [...prev, hash];
+    });
+  };
 
   const approximate = useMemo(() => {
     const marked = new Set<string>();
@@ -388,6 +423,15 @@ export function VersionsModal({
             aria-label={`选择版本 ${item.infohash.slice(0, 8)}`}
           >
             {isSelected ? "已选" : "选择"}
+          </button>
+          <button
+            type="button"
+            className="ghost-btn version-compare-btn"
+            onClick={() => toggleCompare(item.infohash)}
+            aria-pressed={compare.includes(item.infohash)}
+            aria-label={`${compare.includes(item.infohash) ? "移出" : "加入"}对比 ${item.infohash.slice(0, 8)}`}
+          >
+            {compare.includes(item.infohash) ? "移出对比" : "对比"}
           </button>
         </div>
         <div className="version-main">
@@ -519,13 +563,63 @@ export function VersionsModal({
   const canWait = Boolean(selectedRow && selectedOption && selectedOption.enabled && selectedRow.eligible);
   const selReason = selectedRow?.reason_text || (selectedRow?.reasons?.length ? selectedRow.reasons.map(reasonLabel).join("；") : "") || "";
 
+  const actionBar = data ? (
+    <div className="version-action-bar" role="region" aria-label="已选版本操作">
+      {!selectedRow ? (
+        <span className="muted small">先选择一个版本；发送与等待都不会默认使用推荐版本。</span>
+      ) : (
+        <>
+        <div className="version-action-info">
+          <strong>
+            {selectedRow.quality_label ?? "清晰度未知"} · {bytes(selectedRow.size_bytes)}
+          </strong>
+          <span className="muted small">
+            {selectedOption
+              ? `来源 ${selectedOption.name}（#${selectedOption.source_id}） · 证据 ${selectedOption.evidence_rev}`
+              : "尚未选择来源"}
+            {selectedRow.availability === "available" ? " · 实测可发送" : selectedRow.eligible ? " · 可登记等待" : " · 未入选"}
+          </span>
+          {!selectedOption && (selectedRow.availableOptions?.filter((o) => o.enabled).length ?? 0) > 1 ? (
+            <span className="deferred-reason">此 hash 有多个启用来源，请在上方选择来源后再操作。</span>
+          ) : null}
+          {selectedOption && !selectedRow.eligible ? (
+            <span className="deferred-reason">不可发送：{selReason || "不满足发送政策"}</span>
+          ) : null}
+          {selectedOption && selectedRow.eligible && !selectedRow.sendable && selReason && selectedRow.availability !== "unprobed" ? (
+            <span className="deferred-reason">{selReason}</span>
+          ) : null}
+          <span className="muted small">
+            等待只登记此版本的未来单次提交授权，不会创建 qB 任务；立即发送被拒绝也不会自动登记。
+          </span>
+        </div>
+        <div className="version-action-buttons">
+          {canSend ? (
+            <button className="primary-btn" onClick={send} disabled={busy.has(selectedRow.infohash) || sent}>
+              {sent ? "已发送至 qB" : busy.has(selectedRow.infohash) ? "发送中…" : "发送此版本至 qB"}
+            </button>
+          ) : canWait ? (
+            <button className="ghost-btn" onClick={waitFor} disabled={isWaiting || waitBusy}>
+              {isWaiting ? "已登记等待" : waitBusy ? "登记中…" : "等待此版本可用并发送"}
+            </button>
+          ) : (
+            <button className="primary-btn" disabled>
+              不可发送
+            </button>
+          )}
+        </div>
+        </>
+      )}
+    </div>
+  ) : null;
+
   return (
     <Modal
       title={data?.code ?? codeKey}
-      subtitle={`${eligible.length} 个符合 1–10 GiB · 共 ${rows.length} 个独立 infohash${sourceId ? " · 仅当前来源" : " · 多来源需先选择"} · 做种阈值 ${threshold ?? "—"}`}
+      subtitle={`${eligible.length} 个符合 1–10 GiB · 共 ${scopedRows.length} 个独立 infohash${windowScoped ? (scopeView === "window" ? " · 本窗口" : " · 全部已知") : ""}${sourceId ? " · 仅当前来源" : " · 多来源需先选择"} · 做种阈值 ${threshold ?? "—"}`}
       onClose={onClose}
       wide
       fixed
+      footer={actionBar}
     >
       {error ? <p className="error">{error}</p> : null}
       {!data && !error ? <Spinner label="加载版本列表…" /> : null}
@@ -554,7 +648,8 @@ export function VersionsModal({
               {workTitle ? <span className="muted small"> {workTitle}</span> : null}
             </div>
             <div className="muted small">
-              符合 {eligible.length} · 未入选 {excluded.length} · 共 {rows.length} 个独立 infohash
+              符合 {eligible.length} · 未入选 {excluded.length} · 共 {scopedRows.length} 个独立 infohash
+              {windowScoped ? (scopeView === "window" ? "（本窗口）" : "（全部已知）") : ""}
             </div>
             <div className="versions-work-status muted small">
               <span className="chip">静态：库内元数据，不是实测</span>
@@ -580,6 +675,124 @@ export function VersionsModal({
               ) : null}
             </div>
           </div>
+          {windowScoped ? (
+            <div className="version-scope-row">
+              <div className="view-seg version-scope" role="group" aria-label="版本范围">
+                <button
+                  type="button"
+                  className={scopeView === "window" ? "view-seg-btn active" : "view-seg-btn"}
+                  aria-pressed={scopeView === "window"}
+                  onClick={() => setScopeView("window")}
+                >
+                  本窗口版本 {windowRows.length}
+                </button>
+                <button
+                  type="button"
+                  className={scopeView === "all" ? "view-seg-btn active" : "view-seg-btn"}
+                  aria-pressed={scopeView === "all"}
+                  onClick={() => setScopeView("all")}
+                >
+                  全部已知版本 {rows.length}
+                </button>
+              </div>
+              <span className="muted small">
+                {scopeView === "window"
+                  ? "只显示与当前新发现窗口一致的版本；切到全部已知版本仅扩大查看范围，不会放宽列表或一键发送的范围。"
+                  : "当前查看全部已知版本；列表与一键发送仍按打开弹窗时的新发现范围，需要放宽请返回列表切换。"}
+              </span>
+            </div>
+          ) : null}
+
+          {compareRows.length >= 2 ? (
+            <div className="version-compare" role="region" aria-label="版本并排对比">
+              <div className="version-compare-head">
+                <strong>并排对比（{compareRows.length}/3）</strong>
+                <span className="muted small">只比较已加载的数据，不发起网络探测；与发送选择互不影响。</span>
+              </div>
+              <div className="compare-scroll">
+                <table className="compare-table">
+                  <thead>
+                    <tr>
+                      <th>项目</th>
+                      {compareRows.map((item) => (
+                        <th key={item.infohash}>
+                          {item.infohash.slice(0, 8)}
+                          {item.infohash === current ? " · 当前" : ""}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th>体积</th>
+                      {compareRows.map((item) => (
+                        <td key={item.infohash}>
+                          {bytes(item.size_bytes)}
+                          {item.size_bytes === Math.max(...compareRows.map((x) => x.size_bytes)) ? " · 最大" : ""}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th>实测做种</th>
+                      {compareRows.map((item) => (
+                        <td key={item.infohash}>{item.liveFresh ? item.seeders ?? 0 : "未实测"}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th>收录做种</th>
+                      {compareRows.map((item) => (
+                        <td key={item.infohash}>{item.collectedSeeders ?? "—"}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th>时间</th>
+                      {compareRows.map((item) => {
+                        const t = timeOf(item);
+                        return <td key={item.infohash}>{t.trusted ? t.label : "未确认"}</td>;
+                      })}
+                    </tr>
+                    <tr>
+                      <th>来源</th>
+                      {compareRows.map((item) => (
+                        <td key={item.infohash}>
+                          {item.selectedOption
+                            ? optionLabel(item.selectedOption)
+                            : (item.availableOptions ?? []).filter((o) => o.enabled).length
+                              ? `${(item.availableOptions ?? []).filter((o) => o.enabled).length} 个可用，未选择`
+                              : "无启用来源"}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th>下载历史</th>
+                      {compareRows.map((item) => (
+                        <td key={item.infohash}>{item.downloaded || item.code_downloaded ? "已下载过" : "无记录"}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th>推荐/可发送</th>
+                      {compareRows.map((item) => (
+                        <td key={item.infohash}>
+                          {item.sendable
+                            ? "实测可发送"
+                            : item.liveRecommended
+                              ? "实测推荐"
+                              : item.staticBest
+                                ? "库内最大候选"
+                                : "—"}
+                        </td>
+                      ))}
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p className="muted small">
+                体积差（最大−最小）：{bytes(Math.max(...compareRows.map((x) => x.size_bytes)) - Math.min(...compareRows.map((x) => x.size_bytes)))}
+                {" "}· 对比中的版本保持各自来源与证据，发送时仍需在下方明确选择一个版本。
+              </p>
+            </div>
+          ) : null}
+
           <div className="view-seg versions-filter" role="group" aria-label="版本筛选">
             <button
               type="button"
@@ -611,9 +824,11 @@ export function VersionsModal({
               shownRows.map((item) => row(item, !item.eligible))
             ) : (
               <p className="muted">
-                {filter === "eligible"
-                  ? "没有符合 1–10 GiB、来源与番号有效的版本；未入选记录保留在下方。"
-                  : "当前筛选下没有版本。"}
+                {windowScoped && scopeView === "window"
+                  ? "本窗口内没有符合条件的版本；可切到「全部已知版本」查看，或返回列表扩大时间范围。"
+                  : filter === "eligible"
+                    ? "没有符合 1–10 GiB、来源与番号有效的版本；未入选记录保留在下方。"
+                    : "当前筛选下没有版本。"}
               </p>
             )}
           </div>
@@ -692,54 +907,6 @@ export function VersionsModal({
         </p>
       ) : null}
 
-      {data ? (
-        <div className="version-action-bar" role="region" aria-label="已选版本操作">
-          {!selectedRow ? (
-            <span className="muted small">先选择一个版本；发送与等待都不会默认使用推荐版本。</span>
-          ) : (
-            <>
-            <div className="version-action-info">
-              <strong>
-                {selectedRow.quality_label ?? "清晰度未知"} · {bytes(selectedRow.size_bytes)}
-              </strong>
-              <span className="muted small">
-                {selectedOption
-                  ? `来源 ${selectedOption.name}（#${selectedOption.source_id}） · 证据 ${selectedOption.evidence_rev}`
-                  : "尚未选择来源"}
-                {selectedRow.availability === "available" ? " · 实测可发送" : selectedRow.eligible ? " · 可登记等待" : " · 未入选"}
-              </span>
-              {!selectedOption && (selectedRow.availableOptions?.filter((o) => o.enabled).length ?? 0) > 1 ? (
-                <span className="deferred-reason">此 hash 有多个启用来源，请在上方选择来源后再操作。</span>
-              ) : null}
-              {selectedOption && !selectedRow.eligible ? (
-                <span className="deferred-reason">不可发送：{selReason || "不满足发送政策"}</span>
-              ) : null}
-              {selectedOption && selectedRow.eligible && !selectedRow.sendable && selReason && selectedRow.availability !== "unprobed" ? (
-                <span className="deferred-reason">{selReason}</span>
-              ) : null}
-              <span className="muted small">
-                等待只登记此版本的未来单次提交授权，不会创建 qB 任务；立即发送被拒绝也不会自动登记。
-              </span>
-            </div>
-            <div className="version-action-buttons">
-              {canSend ? (
-                <button className="primary-btn" onClick={send} disabled={busy.has(selectedRow.infohash) || sent}>
-                  {sent ? "已发送至 qB" : busy.has(selectedRow.infohash) ? "发送中…" : "发送此版本至 qB"}
-                </button>
-              ) : canWait ? (
-                <button className="ghost-btn" onClick={waitFor} disabled={isWaiting || waitBusy}>
-                  {isWaiting ? "已登记等待" : waitBusy ? "登记中…" : "等待此版本可用并发送"}
-                </button>
-              ) : (
-                <button className="primary-btn" disabled>
-                  不可发送
-                </button>
-              )}
-            </div>
-            </>
-          )}
-        </div>
-      ) : null}
     </Modal>
   );
 }

@@ -309,6 +309,7 @@ from .sites_javdb import (  # noqa: E402
     _date_to_ts,
     _fetch_javdb,
     _parse_rating,
+    _parse_rating_info,
     _parse_samples,
     _pick,
     backfill_meta,

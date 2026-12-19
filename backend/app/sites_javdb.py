@@ -73,24 +73,28 @@ def _detail_identity(view_url: str, code_key: str) -> str:
     return f"code:{code_key}" if code_key else ""
 
 
-def _parse_rating(detail: Any) -> tuple[float | None, int]:
-    """详情页「評分:」那一行的分数与人次。
+def _parse_rating_info(detail: Any) -> dict[str, Any]:
+    """Parse the rating line with explicit unknown/schema evidence.
 
-    结构（中英两种文案，同一节点）：:
-
-        <div class="panel-block"><strong>評分:</strong>
-          <span class="value"><span class="score-stars"><i class="icon-star"></i>…</span>
-            &nbsp;4.53分, 由620人評價</span></div>
-
-    英文界面同样的位置是 ``4.4, by 143 users``。所以文本取 ``span.score-stars`` 的
-    父节点整段，分数取第一个浮点，人次取「由 N 人」或「by N users」。
-
-    「0分, 由0人評價」等于还没有人评分，返回 ``(None, 0)`` —— 写成 0.0 会让
-    「按评分排序」把没人看的片顶到最前面。
+    Returns {"score": float|None, "votes": int|None, "status": "ok"|"empty"|"schema_changed"}.
+    Votes missing from a readable rating line stay None (never a fabricated 0).
     """
     node = detail.css_first("span.score-stars")
     if node is None or node.parent is None:
-        return None, 0
+        # A rating panel without the expected score node means the page layout
+        # changed; no rating panel at all is a legal absence.
+        rating_panel = False
+        try:
+            for block in detail.css("div.panel-block"):
+                label = block.css_first("strong")
+                if label and ("評分" in label.text(strip=True) or "评分" in label.text(strip=True)
+                              or "rating" in label.text(strip=True).lower()):
+                    rating_panel = True
+                    break
+        except Exception:  # noqa: BLE001
+            rating_panel = False
+        return {"score": None, "votes": None,
+                "status": "schema_changed" if rating_panel else "empty"}
     text = node.parent.text(strip=True)
     # 星星本身也带文字（「×4」），粘在分数前面会变成 44.53：按它的原文前缀切掉
     stars_text = node.text(strip=True) or ""
@@ -100,16 +104,26 @@ def _parse_rating(detail: Any) -> tuple[float | None, int]:
         text = text.replace(stars_text, " ", 1)
     match = re.search(r"(\d+(?:\.\d+)?)", text)
     if not match:
-        return None, 0
+        return {"score": None, "votes": None, "status": "schema_changed"}
     try:
         score = float(match.group(1))
     except ValueError:
-        return None, 0
-    votes = re.search(r"(?:由|by)\s*(\d+)\s*(?:人|users?)", text, re.I)
-    count = int(votes.group(1)) if votes else 0
+        return {"score": None, "votes": None, "status": "schema_changed"}
+    votes_m = re.search(r"(?:由|by)\s*([^人u]*?)\s*(?:人|users?)", text, re.I)
+    count: int | None = None
+    if votes_m:
+        digits = re.sub(r"[^0-9]", "", votes_m.group(1))
+        if digits:
+            count = int(digits)
     if score <= 0 or score > 5.0 or not math.isfinite(score):
-        return None, 0 if score <= 0 else count
-    return round(score, 2), count
+        return {"score": None, "votes": count, "status": "empty"}
+    return {"score": round(score, 2), "votes": count, "status": "ok"}
+
+
+def _parse_rating(detail: Any) -> tuple[float | None, int | None]:
+    """Backward-compatible pair; unknown votes are None, never a fabricated 0."""
+    info = _parse_rating_info(detail)
+    return info["score"], info["votes"]
 
 
 _TITLE_CODE_RE = re.compile(
@@ -306,7 +320,47 @@ _JD_SCOPE_LABEL = JD_SCOPE_LABEL
 DETAIL_FAILURE_RESULTS = frozenset({
     "attempt", "rate_limited", "timeout", "auth_fail", "network_error",
     "parse_error", "persist_failed", "identity_mismatch", "list_layout", "unknown_result",
+    "detail_structure_unknown", "detail_permission_denied",
 })
+
+
+_PERMISSION_HINTS = (
+    "權限不足", "权限不足", "請先登入", "请先登录", "請登入", "请登录",
+    "登入後", "登录后", "access denied", "permission denied", "forbidden",
+    "you must be logged in", "login to continue", "captcha", "驗證碼", "验证码",
+    "訪問受限", "访问受限", "存取被拒",
+)
+
+
+def _detail_permission_hint(detail: Any) -> bool:
+    """True only for an explicit permission/login placeholder page."""
+    try:
+        if detail.css_first('form[action*="/login"], input[type=password]') is not None:
+            return True
+        text = detail.text(separator=" ", strip=True).lower()
+    except Exception:  # noqa: BLE001
+        return False
+    return any(hint in text for hint in _PERMISSION_HINTS)
+
+
+def _detail_magnet_structure(detail: Any, anchors: list[Any]) -> str:
+    """Return anchors|empty|unknown without guessing a renamed layout as empty."""
+    if anchors:
+        return "anchors"
+    try:
+        if detail.css_first(
+            "#magnets-content, #magnets, .magnets, .magnet-list, .magnet-name, "
+            ".movie-magnets, table.magnet-table"
+        ) is not None:
+            return "empty"
+        text = detail.text(separator=" ", strip=True)
+    except Exception:  # noqa: BLE001
+        text = ""
+    empty_markers = (
+        "暫無磁力", "暂无磁力", "沒有磁力", "没有磁力", "無磁力鏈接", "无磁力链接",
+        "No magnets", "no magnet links",
+    )
+    return "empty" if any(marker in text for marker in empty_markers) else "unknown"
 DETAIL_SUCCESS_RESULTS = frozenset({
     "stored", "all_out_of_range", "no_valid_versions", "no_magnet",
 })
@@ -564,6 +618,11 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("duplicate_conflict", 0)
     stats.setdefault("stopped_early", 0)
     stats.setdefault("details_attempted", 0)
+    stats.setdefault("detail_structure_unknown", 0)
+    stats.setdefault("detail_permission_denied", 0)
+    stats.setdefault("rating_saved", 0)
+    stats.setdefault("rating_schema_changed", 0)
+    stats.setdefault("rating_unknown_votes", 0)
     stats.setdefault("works_new", 0)
     stats.setdefault("works_signal_changed", 0)
     stats.setdefault("works_due", 0)
@@ -1047,13 +1106,26 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         detail = HTMLParser(detail_raw.decode("utf-8", errors="replace"))
         anchors = detail.css("div.magnet-name a[href^=magnet]")
         has_page = detail.css_first("h2.title") is not None or detail.css_first("div.panel-block") is not None
-        verified = bool(has_page and _detail_identity_ok(detail, cand.get("code_key") or ""))
-        if not has_page or not verified:
-            reason = "identity_mismatch" if has_page else "parse_error"
+        permission_hint = _detail_permission_hint(detail)
+        if not has_page:
+            reason = "detail_permission_denied" if permission_hint else "parse_error"
             return [], reason, {
-                "empty": 1, "fail": 1, "identity_mismatch": 1 if reason == "identity_mismatch" else 0}
+                "empty": 1, "fail": 1, "identity_mismatch": 0,
+                "detail_permission_denied": 1 if reason == "detail_permission_denied" else 0}
+        verified = bool(_detail_identity_ok(detail, cand.get("code_key") or ""))
+        if not verified:
+            reason = "detail_permission_denied" if permission_hint else "identity_mismatch"
+            return [], reason, {
+                "empty": 1, "fail": 1, "identity_mismatch": 1 if reason == "identity_mismatch" else 0,
+                "detail_permission_denied": 1 if reason == "detail_permission_denied" else 0}
         detail_id = _detail_identity(cand.get("view_url", ""), cand.get("code_key", ""))
-        rating_probe, rating_votes = _parse_rating(detail)
+        rating_info = _parse_rating_info(detail)
+        rating_probe, rating_votes = rating_info.get("score"), rating_info.get("votes")
+        rating_counts = {
+            "rating_saved": 1 if rating_probe is not None else 0,
+            "rating_schema_changed": 1 if rating_info.get("status") == "schema_changed" else 0,
+            "rating_unknown_votes": 1 if (rating_probe is not None and rating_votes is None) else 0,
+        }
         if rating_probe is not None:
             try:
                 key = cand.get("code_key")
@@ -1063,7 +1135,11 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             except Exception as exc:  # noqa: BLE001
                 logger.warning("save rating failed: %s", exc)
         if not anchors:
-            counts = {"empty": 1, "fail": 0, "rating_saved": 1 if rating_probe is not None else 0}
+            structure = _detail_magnet_structure(detail, anchors)
+            if structure == "unknown":
+                return [], "detail_structure_unknown", {
+                    "empty": 0, "fail": 1, "detail_structure_unknown": 1, **rating_counts}
+            counts = {"empty": 1, "fail": 0, **rating_counts}
             return [], "no_magnet", counts
 
         detail_title = detail.css_first("h2.title")
@@ -1399,6 +1475,11 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         stats["time_conflict"] += counts.get("time_conflict", 0)
         stats["time_trusted"] += counts.get("time_trusted", 0)
         stats["duplicate_conflict"] += counts.get("duplicate_conflict", 0)
+        stats["detail_structure_unknown"] += counts.get("detail_structure_unknown", 0)
+        stats["detail_permission_denied"] += counts.get("detail_permission_denied", 0)
+        stats["rating_saved"] += counts.get("rating_saved", 0)
+        stats["rating_schema_changed"] += counts.get("rating_schema_changed", 0)
+        stats["rating_unknown_votes"] += counts.get("rating_unknown_votes", 0)
         if result not in DETAIL_SUCCESS_RESULTS:
             fail_count += 1
             backoff = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6)))
