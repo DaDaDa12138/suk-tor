@@ -1,5 +1,5 @@
 // 订阅源管理：我的来源优先，单条展开编辑，独立添加向导与只读预检。
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import { dateTime, relative } from "../../format";
 import type {
@@ -45,6 +45,7 @@ type Draft = {
   freshOnly: boolean;
   cookie: string;
   path: string;
+  translate: string;
 };
 
 const draftCache: {
@@ -62,6 +63,7 @@ function draftFrom(source: Source): Draft {
     scope: String((source.params as { scope?: string } | undefined)?.scope ?? "censored"),
     freshOnly: Boolean((source.params as { fresh_only?: boolean } | undefined)?.fresh_only),
     cookie: "",
+    translate: String((source.params as { title_language?: string } | undefined)?.title_language ?? "original"),
     path: String((source.params as { path?: string } | undefined)?.path ?? ""),
   };
 }
@@ -162,8 +164,18 @@ export function SourcesPanel({
   const [jdFresh, setJdFresh] = useState(false);
   const [keyword, setKeyword] = useState("");
   const [preflight, setPreflight] = useState<SourcePreflight | null>(null);
+  const [preflightKey, setPreflightKey] = useState("");
+  const preflightReq = useRef(0);
   const [preflightBusy, setPreflightBusy] = useState(false);
+  const deepLinkRef = useRef(false);
   const [authOk, setAuthOk] = useState(false);
+
+  // Any URL/kind/scope/translation change invalidates the previous preflight.
+  useEffect(() => {
+    setPreflight(null);
+    setPreflightKey("");
+    preflightReq.current += 1;
+  }, [fresh.url, fresh.translate, kind, knScope, jdScope, jdFresh, keyword]);
 
   useEffect(() => {
     draftCache.drafts = drafts;
@@ -187,6 +199,11 @@ export function SourcesPanel({
     try {
       const { items: list } = await api.sources();
       setItems(list);
+      if (!deepLinkRef.current) {
+        deepLinkRef.current = true;
+        const wanted = Number(new URLSearchParams(window.location.search).get("source") || 0);
+        if (wanted && list.some((row) => row.id === wanted)) setActiveId(wanted);
+      }
       setDrafts((prev) => {
         const next: Record<number, Draft> = {};
         for (const s of list) next[s.id] = prev[s.id] ?? draftFrom(s);
@@ -233,6 +250,7 @@ export function SourcesPanel({
     setBusy(source.id);
     try {
       const params: Record<string, unknown> = { ...(source.params ?? {}) };
+      params.title_language = draft.translate === "zh" ? "zh" : "original";
       if (source.kind === "javdb") {
         params.scope = draft.scope;
         if (draft.path.trim()) params.path = draft.path.trim();
@@ -350,14 +368,21 @@ export function SourcesPanel({
       toast("err", "请先确认已获得该订阅的访问授权");
       return;
     }
+    const key = JSON.stringify({ url: payload.url, kind: payload.kind, params: payload.params });
+    const seq = ++preflightReq.current;
     setPreflightBusy(true);
     setPreflight(null);
+    setPreflightKey("");
     try {
-      setPreflight(await api.preflightSource({ url: payload.url, kind: payload.kind }));
+      const result = await api.preflightSource({ url: payload.url, kind: payload.kind, params: payload.params });
+      if (seq !== preflightReq.current) return; // stale response after edit
+      setPreflight(result);
+      setPreflightKey(result.config_revision ? key : "");
     } catch (err) {
+      if (seq !== preflightReq.current) return;
       setPreflight({ ok: false, status: "failed", error: (err as Error).message });
     } finally {
-      setPreflightBusy(false);
+      if (seq === preflightReq.current) setPreflightBusy(false);
     }
   };
 
@@ -371,8 +396,9 @@ export function SourcesPanel({
       toast("err", "请先确认已获得该订阅的访问授权");
       return;
     }
-    if (!preflight) {
-      toast("err", "先执行只读预检，查看能力报告后再保存");
+    const currentKey = JSON.stringify({ url: payload.url, kind: payload.kind, params: payload.params });
+    if (!preflight || !preflightKey || preflightKey !== currentKey) {
+      toast("err", "配置已变更，请先重新执行只读预检再保存");
       return;
     }
     const generic = kind === "rss" || kind === "nyaa";
@@ -393,6 +419,7 @@ export function SourcesPanel({
       setFresh({ name: "", url: "", category: "", translate: "original" });
       setKeyword("");
       setPreflight(null);
+      setPreflightKey("");
       setWizard(false);
       await load();
       toast("ok", "订阅源已添加，默认停用；确认无误后再手动启用");
@@ -519,6 +546,14 @@ export function SourcesPanel({
                     <label>
                       <span>qBittorrent 分类</span>
                       <input value={draft.category} onChange={(e) => patchDraft(source.id, "category", e.target.value)} placeholder="可选" spellCheck={false} />
+                    </label>
+                    <label>
+                      <span>标题翻译偏好</span>
+                      <select value={draft.translate} onChange={(e) => patchDraft(source.id, "translate", e.target.value)}>
+                        <option value="original">保持原文（默认）</option>
+                        <option value="zh">希望中文标题（未配置翻译服务时保持原文）</option>
+                      </select>
+                      <em>只影响本来源；未配置翻译服务时不发送标题。</em>
                     </label>
                     {source.kind === "javdb" ? (
                       <>

@@ -139,3 +139,14 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 ```
 
 升级脚本会检查容器实际运行的镜像 ID；如果 compose 里写死了旧 tag，会判 `stale-image` 并回滚，而不是把「旧容器还 healthy」当成功。
+
+
+## 5. v2026-12-19c 采集可信度与发现查询
+
+- **JavDB 详情身份**：`identity_mismatch` 与 `list_layout`/`unknown_result` 归入失败集合（`DETAIL_FAILURE_RESULTS`）；只有身份确认的结果才可提交、写评分或清除 pending。列表 0 条不再匿名重试或自动重登；429/401/403 直接停止本轮。详情请求按 `key|scope|auth_ctx` 缓存并单飞，scope 只做投影，错误不缓存。
+- **安全传输**：后台 RSS 与预检共用 `safefetch`，逐跳校验协议/主机/端口与全部解析 IP，连接固定到已校验 IP 并携带正确 Host/SNI，重定向先校验后访问，大小/时间/重定向有界，拒绝私网/回环/链路本地/元数据地址；代理按出口策略处理，不跨源转发凭据。
+- **同一条目证据与预检绑定**：预检候选必须由同一条目提供合法 40 位 hash、BTIH 一致的 magnet、可信 1–10 GiB 体积与可识别番号；`metadata_only`/`partial`/`empty` 分开，预检结果带 `config_revision`，URL/类型/范围变更后旧结果失效。
+- **逐来源翻译**：新增 `source_translations(source_id, infohash, ...)`，按来源偏好 `title_language`（original/zh）入队；未配置翻译服务或未授权时零外发，不跨源复用译文，旧记录缺失状态为原文/待处理。
+- **采集分类**：`source_health` 使用实际轮次结果区分 `new_versions/new_relation/no_new/legal_empty/metadata_only/partial/identity_pending/unknown`；近 24 小时发现计数来自 `repo_list.discover_counts`，按本库首次收录时间与精确 hash 去重，不使用发布时间。
+- **发现 API**：`GET /api/feed?discover=<category>&days=N` 返回服务端锚点与分类计数，类别 `all/new_work/new_version/new_relation/downloaded_new`；分页游标绑定锚点，来源视图按 `source_items.first_at` 窗口。
+- **迁移**：新增 `source_translations` 表为幂等 `CREATE TABLE IF NOT EXISTS`，不改旧表结构与历史记录；升级前仍需 SQLite 恢复点与隔离副本预检。

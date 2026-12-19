@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 _queue: asyncio.PriorityQueue[tuple[int, int, str, str]] | None = None
 _queued: set[str] = set()
 _seq = 0
+_source_queue: asyncio.PriorityQueue[tuple[int, int, int, str, str]] | None = None
+_source_queued: set[tuple[int, str]] = set()
+_source_seq = 0
 
 LAST_TICK = 0.0
 RUNS = 0
@@ -59,8 +62,75 @@ def enqueue_all(limit: int = 20000) -> int:
     return len(rows)
 
 
+
+def _sq() -> asyncio.PriorityQueue[tuple[int, int, int, str, str]]:
+    global _source_queue
+    if _source_queue is None:
+        _source_queue = asyncio.PriorityQueue()
+    return _source_queue
+
+
+def _service_configured() -> bool:
+    cfg = translator.settings()
+    return bool(cfg.get("enabled")) and cfg.get("provider") != "off"
+
+
+def _source_pref_zh(source_id: int) -> bool:
+    from . import sources
+
+    src = sources.get_source(int(source_id))
+    if not src:
+        return False
+    params = src.get("params") if isinstance(src.get("params"), dict) else {}
+    return str(params.get("title_language") or "original").lower() == "zh"
+
+
+def _push_source(source_id: int, infohash: str, title: str, published_at: int) -> None:
+    global _source_seq
+    key = (int(source_id), str(infohash))
+    if not infohash or key in _source_queued or not _source_pref_zh(source_id):
+        return
+    _source_seq += 1
+    _source_queued.add(key)
+    _sq().put_nowait((-int(published_at or 0), _source_seq, int(source_id), str(infohash), title))
+
+
+def enqueue_source_hashes(source_id: int | None, hashes: list[str] | set[str] | tuple[str, ...]) -> int:
+    """Queue source-scoped translations only for sources opted into 中文优先."""
+    if not source_id or not _service_configured():
+        return 0
+    rows = repo.source_translation_targets(int(source_id), list(hashes))
+    for row in rows:
+        _push_source(int(source_id), row["infohash"], row["title"], row.get("published_at") or 0)
+    return len(rows)
+
+
+def enqueue_sources(limit: int = 200) -> int:
+    """Bounded rescan over zh-enabled sources; never a whole-library backfill."""
+    if not _service_configured():
+        return 0
+    from . import sources
+
+    added = 0
+    for src in sources.list_sources():
+        if added >= limit:
+            break
+        params = src.get("params") if isinstance(src.get("params"), dict) else {}
+        if str(params.get("title_language") or "original").lower() != "zh":
+            continue
+        rows = repo.rows_missing_source_translation(int(src["id"]), limit - added)
+        for row in rows:
+            _push_source(int(src["id"]), row["infohash"], row["title"], row.get("published_at") or 0)
+        added += len(rows)
+    return added
+
+
+def source_queue_size() -> int:
+    return _sq().qsize()
+
+
 def queue_size() -> int:
-    return _q().qsize()
+    return _q().qsize() + _sq().qsize()
 
 
 def status() -> dict[str, Any]:
@@ -69,6 +139,7 @@ def status() -> dict[str, Any]:
         "alive": bool(LAST_TICK and time.time() - LAST_TICK < 180),
         "tick_age": tick_age,
         "queued": queue_size(),
+        "queued_sources": source_queue_size(),
         "runs": RUNS,
         "done": DONE,
         "failed": FAILED,
@@ -94,6 +165,64 @@ async def _take(batch: int) -> list[tuple[str, str]]:
         out.append((infohash, title))
     return out
 
+
+
+async def _take_source(batch: int) -> list[tuple[int, str, str]]:
+    q = _sq()
+    first = await q.get()
+    items = [first]
+    while len(items) < batch:
+        try:
+            items.append(q.get_nowait())
+        except asyncio.QueueEmpty:
+            break
+    out: list[tuple[int, str, str]] = []
+    for _prio, _seqno, source_id, infohash, title in items:
+        _source_queued.discard((source_id, infohash))
+        out.append((source_id, infohash, title))
+    return out
+
+
+async def _translate_source_pairs(pairs: list[tuple[int, str, str]]) -> None:
+    """Translate one source's titles into its own map. Never crosses sources."""
+    global RUNS, DONE, FAILED, SKIPPED, LAST_ERROR, PAUSED_UNTIL
+
+    if not _service_configured():
+        return
+    pairs = [(sid, h, t) for sid, h, t in pairs if _source_pref_zh(sid) and translator.worth_translating(t)]
+    if not pairs:
+        return
+    RUNS += 1
+    titles = [t for _sid, _h, t in pairs]
+    try:
+        results = await translator.translate_batch(titles)
+    except translator.TranslateError as exc:
+        LAST_ERROR = str(exc)
+        translator.note_failure(str(exc), status=exc.status)
+        PAUSED_UNTIL = translator.PAUSED_UNTIL
+        if exc.status == 429:
+            for sid, infohash, title in pairs:
+                _push_source(sid, infohash, title, 0)
+            return
+        for sid, infohash, title in pairs:
+            attempts = repo.mark_source_translation_failed(sid, infohash, status="failed")
+            if attempts >= 5:
+                repo.set_source_translation(sid, infohash, None, status="giveup",
+                                            src_hash=repo.title_hash(title))
+            FAILED += 1
+        return
+    translator.note_success()
+    PAUSED_UNTIL = 0.0
+    for (sid, infohash, title), out in zip(pairs, results):
+        out = (out or "").strip()
+        if not out or translator.looks_untranslated(title, out):
+            repo.set_source_translation(sid, infohash, None, status="skip",
+                                        src_hash=repo.title_hash(title))
+            SKIPPED += 1
+            continue
+        repo.set_source_translation(sid, infohash, out, status="ok",
+                                    src_hash=repo.title_hash(title))
+        DONE += 1
 
 async def _translate_pairs(pairs: list[tuple[str, str]]) -> None:
     """翻一批：成功写 ok，上游原样返回的标 skip，失败记 attempts。"""
@@ -183,15 +312,22 @@ async def _worker() -> None:
             LAST_TICK = time.time()
             await asyncio.sleep(min(60.0, max(1.0, translator.PAUSED_UNTIL - time.time())))
             continue
+        is_source = _sq().qsize() > 0
         try:
-            # 队列空的时候也要保持心跳，否则 status() 会误报 worker 死了
-            pairs = await asyncio.wait_for(_take(batch), timeout=15.0)
+            if is_source:
+                source_pairs = await asyncio.wait_for(_take_source(batch), timeout=15.0)
+            else:
+                # 队列空的时候也要保持心跳，否则 status() 会误报 worker 死了
+                pairs = await asyncio.wait_for(_take(batch), timeout=15.0)
         except asyncio.TimeoutError:
             LAST_TICK = time.time()
             continue
         LAST_TICK = time.time()
         try:
-            await _translate_pairs(pairs)
+            if is_source:
+                await _translate_source_pairs(source_pairs)
+            else:
+                await _translate_pairs(pairs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -207,8 +343,8 @@ async def _rescan() -> None:
     while True:
         await asyncio.sleep(60.0)
         try:
-            if translator.settings()["enabled"] and translator.settings()["provider"] != "off":
-                added = enqueue_all(200)
+            if _service_configured():
+                added = enqueue_sources(200)
                 if added:
                     logger.info("translate rescan: +%d item(s)", added)
         except asyncio.CancelledError:

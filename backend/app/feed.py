@@ -312,7 +312,7 @@ async def backfill(source: dict[str, Any], target: int | None = None) -> dict[st
 
         covers.enqueue_many(new_hashes)
         try:
-            translate_worker.enqueue_many(new_hashes)
+            translate_worker.enqueue_source_hashes(source.get("id"), new_hashes)
         except Exception as exc:  # noqa: BLE001
             logger.warning("translate enqueue failed: %s", exc)
     logger.info("backfill %s: %d pages, %d new, total %d/%d",
@@ -418,44 +418,20 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             else:
                 def _known(code: str) -> bool:
                     return False
-            try:
-                items = await asyncio.wait_for(
-                    sites.fetch(
-                        kind, source, limit=200,
-                        cookie=javdb_auth.stored_cookie() if kind == "javdb" else "",
-                        skip_codes=blocked, min_year=min_year,
-                        has_code=_known, stats_out=stats,
-                        rank_cb=(
-                            lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
-                                pairs, at, sid, cat_id, cat_name
-                            )
-                        ) if kind == "javdb" else None,
-                    ),
-                    timeout=budget,
-                )
-            except RuntimeError as exc:
-                # 列表页 0 条基本就是登录态失效：重登一次再试，成功就不用等 6 小时的后台巡检
-                if kind != "javdb" or "一条都没解析到" not in str(exc):
-                    raise
-                if javdb_auth.is_banned():
-                    raise RuntimeError(
-                        "JavDB 帳號已被禁用，抓取暂停（设置页可换账号；24 小时内不再自动登录）"
-                    ) from exc
-                logger.warning("javdb list looked empty, forcing relogin: %s", exc)
-                out = await javdb_auth.ensure(force=True)
-                if not out.get("ok"):
-                    raise
-                items = await asyncio.wait_for(
-                    sites.fetch(
-                        kind, source, limit=200,
-                        cookie=javdb_auth.stored_cookie(), skip_codes=blocked, min_year=min_year,
-                        has_code=_known, stats_out=stats,
-                        rank_cb=lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
+            items = await asyncio.wait_for(
+                sites.fetch(
+                    kind, source, limit=200,
+                    cookie=javdb_auth.stored_cookie() if kind == "javdb" else "",
+                    skip_codes=blocked, min_year=min_year,
+                    has_code=_known, stats_out=stats,
+                    rank_cb=(
+                        lambda pairs, at=None, sid=source.get("id"): repo.touch_site_ranks(
                             pairs, at, sid, cat_id, cat_name
-                        ),
-                    ),
-                    timeout=budget,
-                )
+                        )
+                    ) if kind == "javdb" else None,
+                ),
+                timeout=budget,
+            )
         skipped = 0
         # Downloaded-code skip is a DISPLAY/notification filter, never an ingestion
         # filter: newer versions or differently sized releases of a downloaded work
@@ -485,6 +461,11 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             stats.setdefault("versions_updated", 0)
             stats.setdefault("versions_unchanged", 0)
             stats["items_returned"] = len(items)
+            stats["ingest_new_hashes"] = len(new_hashes)
+            stats.setdefault("ingest_updated", int(stats.get("versions_updated") or 0))
+            stats.setdefault("ingest_unchanged", int(stats.get("versions_unchanged") or 0))
+            if not stats.get("feed_entries") and kind != "javdb":
+                stats["feed_entries"] = len(items)
             if kind == "javdb":
                 commit_details: dict[str, int] = {}
                 stats["detail_state_committed"] = sites.javdb_commit_success(
@@ -533,7 +514,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 if blank:
                     repo.skip_covers(blank)
             try:
-                translate_worker.enqueue_many(new_hashes)
+                translate_worker.enqueue_source_hashes(source.get("id"), new_hashes)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("translate enqueue failed: %s", exc)
         partial_error = None
@@ -647,10 +628,11 @@ async def refresh_all() -> dict[str, Any]:
             from . import covers, rules, translate_worker
 
             covers.enqueue_many(new_hashes)
-            try:
-                translate_worker.enqueue_many(new_hashes)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("translate enqueue failed: %s", exc)
+            for result in results:
+                try:
+                    translate_worker.enqueue_source_hashes(result.get("source_id"), result.get("hashes") or [])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("translate enqueue failed: %s", exc)
             # 规则失败不能影响轮询本身，单独兜住
             try:
                 await rules.apply_new(new_hashes)

@@ -50,6 +50,7 @@ def _submit_rank_key(it: dict[str, Any]) -> tuple[int, int]:
 _DETAIL_CACHE: dict[str, tuple[float, list[dict[str, Any]], str, dict[str, Any]]] = {}
 _DETAIL_CACHE_TTL = 600
 _DETAIL_CACHE_MAX = 64
+_DETAIL_LOCKS: dict[str, asyncio.Lock] = {}
 #: JavDB 会按 UA 切中英文界面（中文的日期是 `2026-10-06`，英文是 `10/06/2026`，
 #: 「含磁鏈」也会变成「DL」）。这里固定用浏览器 UA，拿中文界面省掉一堆格式分支。
 _JD_HEADERS = {
@@ -304,7 +305,10 @@ _JD_SCOPE_LABEL = JD_SCOPE_LABEL
 
 DETAIL_FAILURE_RESULTS = frozenset({
     "attempt", "rate_limited", "timeout", "auth_fail", "network_error",
-    "parse_error", "persist_failed",
+    "parse_error", "persist_failed", "identity_mismatch", "list_layout", "unknown_result",
+})
+DETAIL_SUCCESS_RESULTS = frozenset({
+    "stored", "all_out_of_range", "no_valid_versions", "no_magnet",
 })
 
 
@@ -473,7 +477,7 @@ def _schedulable_pending_rows(conn: Any, source_id: int, now: int, limit: int = 
               AND NOT (
                   COALESCE(s.last_attempt_at, 0) > s.last_success_at
                   AND COALESCE(s.last_result, '') IN
-                      ('attempt','rate_limited','timeout','auth_fail','network_error','parse_error','persist_failed')
+                      ('attempt','rate_limited','timeout','auth_fail','network_error','parse_error','persist_failed','identity_mismatch','list_layout','unknown_result')
               )
               AND NOT (
                   COALESCE(NULLIF(p.signal_key, ''), NULLIF(s.attempted_signal_key, ''),
@@ -488,6 +492,10 @@ def _schedulable_pending_rows(conn: Any, source_id: int, now: int, limit: int = 
         """,
         (source_id, now, now, int(limit)),
     ).fetchall()
+
+class JavDBListError(RuntimeError):
+    """List page produced no parseable boxes; classified, never force-relogin."""
+
 
 async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, cookie: str = "",
                        skip_codes: set[str] | None = None, rank_cb=None,
@@ -588,10 +596,18 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             sep = "&" if "?" in path else "?"
             url = f"{_JD_BASE}{path}{sep}page={page}"
             list_proxy, list_slot = _pick(url)
-            raw, _ctype, _final = await net.get(
-                url, delay=_JD_LIST_DELAY, headers=use_headers, timeout=config.HTTP_TIMEOUT,
-                proxy=list_proxy, slot=list_slot,
-            )
+            try:
+                raw, _ctype, _final = await net.get(
+                    url, delay=_JD_LIST_DELAY, headers=use_headers, timeout=config.HTTP_TIMEOUT,
+                    proxy=list_proxy, slot=list_slot,
+                )
+            except Exception as exc:  # noqa: BLE001
+                code = getattr(getattr(exc, "response", None), "status_code", 0) or 0
+                if code == 429:
+                    raise RuntimeError("javdb 列表被限流（429），停止本轮，不绕过限制") from exc
+                if code in (401, 403):
+                    raise RuntimeError("javdb 列表拒绝访问（401/403），停止本轮，不自动重登") from exc
+                raise
             stats["lists_scanned"] += 1
             stats["http_requests"] += 1
             tree = HTMLParser(raw.decode("utf-8", errors="replace"))
@@ -642,12 +658,12 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         return found, boxes, ranks
 
     candidates, boxes, ranks = await collect(headers)
-    if boxes == 0 and cookie:
-        candidates, boxes, ranks = await collect(dict(_JD_HEADERS))
     if boxes == 0:
-        raise RuntimeError(
-            "JavDB 列表页一条都没解析到：登录态可能已失效，或列表路径/分类不可用（检查设置页的账号与列表路径）"
-        )
+        # An empty list box is a classified state, never proof of an expired
+        # login and never a trigger for an anonymous retry or forced relogin.
+        stats["list_layout"] = 1
+        stats["list_empty"] = 1
+        raise JavDBListError("javdb 列表未解析到条目（layout_or_empty），未重试匿名/自动登录")
     if rank_cb is not None and ranks:
         try:
             rank_cb(ranks, rank_at)
@@ -1030,23 +1046,12 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             return [], "network_error", {"fail": 1}
         detail = HTMLParser(detail_raw.decode("utf-8", errors="replace"))
         anchors = detail.css("div.magnet-name a[href^=magnet]")
-        if not anchors and headers.get("Cookie"):
-            try:
-                stats["detail_requests"] += 1
-                stats["http_requests"] += 1
-                detail_raw, _c, _f = await net.get(
-                    cand["view_url"], delay=_JD_DETAIL_DELAY, headers=_JD_HEADERS,
-                    timeout=config.HTTP_TIMEOUT,
-                )
-                detail = HTMLParser(detail_raw.decode("utf-8", errors="replace"))
-                anchors = detail.css("div.magnet-name a[href^=magnet]")
-            except Exception:  # noqa: BLE001
-                pass
         has_page = detail.css_first("h2.title") is not None or detail.css_first("div.panel-block") is not None
         verified = bool(has_page and _detail_identity_ok(detail, cand.get("code_key") or ""))
         if not has_page or not verified:
-            return [], ("parse_error" if not has_page else "identity_mismatch"), {
-                "empty": 1, "fail": 1, "identity_mismatch": 1 if has_page else 0}
+            reason = "identity_mismatch" if has_page else "parse_error"
+            return [], reason, {
+                "empty": 1, "fail": 1, "identity_mismatch": 1 if reason == "identity_mismatch" else 0}
         detail_id = _detail_identity(cand.get("view_url", ""), cand.get("code_key", ""))
         rating_probe, rating_votes = _parse_rating(detail)
         if rating_probe is not None:
@@ -1335,7 +1340,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         cache_key = f"{key}|{scope}|{auth_ctx}"
         cached = _DETAIL_CACHE.get(cache_key)
         cache_hit = bool(cached and now - cached[0] <= _DETAIL_CACHE_TTL)
-        if cache_hit and cached is not None:
+        if cache_hit and cached is not None and cached[2] in DETAIL_SUCCESS_RESULTS:
             _ts, cached_items, result, cached_counts = cached
             items = [{**it, "site_rank": cand.get("site_rank"),
                       "site_rank_at": cand.get("site_rank_at")} for it in cached_items]
@@ -1358,8 +1363,21 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                         )
                 except Exception:  # noqa: BLE001
                     pass
-            items, result, counts = await _detail(cand)
-            if result in ("stored", "all_out_of_range", "no_valid_versions"):
+            # Single-flight per source/auth/detail: a concurrent caller waits for
+            # the first fetch instead of issuing a duplicate site request.
+            lock = _DETAIL_LOCKS.setdefault(cache_key, asyncio.Lock())
+            async with lock:
+                cached2 = _DETAIL_CACHE.get(cache_key)
+                if cached2 and now - cached2[0] <= _DETAIL_CACHE_TTL and cached2[2] in DETAIL_SUCCESS_RESULTS:
+                    _ts, cached_items, result, cached_counts = cached2
+                    items = [{**it, "site_rank": cand.get("site_rank"),
+                              "site_rank_at": cand.get("site_rank_at")} for it in cached_items]
+                    counts = dict(cached_counts)
+                    cache_hit = True
+                    stats["detail_cache_hits"] = stats.get("detail_cache_hits", 0) + 1
+                else:
+                    items, result, counts = await _detail(cand)
+            if result in DETAIL_SUCCESS_RESULTS:
                 _DETAIL_CACHE[cache_key] = (now, [dict(it) for it in items], result, dict(counts))
                 if len(_DETAIL_CACHE) > _DETAIL_CACHE_MAX:
                     oldest = sorted(_DETAIL_CACHE.items(), key=lambda kv: kv[1][0])[:len(_DETAIL_CACHE) - _DETAIL_CACHE_MAX]
@@ -1381,7 +1399,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         stats["time_conflict"] += counts.get("time_conflict", 0)
         stats["time_trusted"] += counts.get("time_trusted", 0)
         stats["duplicate_conflict"] += counts.get("duplicate_conflict", 0)
-        if result in ("rate_limited", "timeout", "auth_fail", "network_error", "parse_error"):
+        if result not in DETAIL_SUCCESS_RESULTS:
             fail_count += 1
             backoff = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6)))
             stats["details_failed"] += 1
@@ -1402,6 +1420,8 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             stats["known_recheck_success"] += 1
         # Success is only committed after the items are persisted (feed calls
         # javdb_commit_success). A failed DB commit must not look like a fresh scrape.
+        if result not in DETAIL_SUCCESS_RESULTS:
+            continue
         stats["_detail_success"].append({
             "detail_key": key, "code_key": cand["code_key"], "result": result, "ttl": ttl,
             "signal": str(cand.get("signal") or ""), "signal_at": now,
@@ -1437,7 +1457,11 @@ def javdb_commit_success(source_id: int | None, entries: list[dict[str, Any]],
             if not key:
                 continue
             ttl = int(e.get("ttl") or 86400)
-            result = e.get("result") or "stored"
+            result = str(e.get("result") or "")
+            # Fail closed: an unknown/mismatched result must never delete pending
+            # or advance last_success_at.
+            if result not in DETAIL_SUCCESS_RESULTS:
+                continue
             sig = str(e.get("signal") or "")[:240]
             sig_at = int(e.get("signal_at") or at)
             attempted_at = int(e.get("attempted_at") or at)

@@ -163,6 +163,8 @@ export type FeedQuery = {
   preferred?: string;
   /** 时间窗口锚点：同一视图的翻页与智能发送范围用同一个 cutoff */
   window_anchor?: number;
+  /** 新发现视图分类：all/new_work/new_version/new_relation/downloaded_new */
+  discover?: string;
 };
 
 export function feedParams(query: FeedQuery): URLSearchParams {
@@ -191,6 +193,7 @@ export function feedParams(query: FeedQuery): URLSearchParams {
     if (query.hide_viewed) params.set("hide_viewed", "1");
     if (query.preferred) params.set("preferred", query.preferred);
     if (query.window_anchor) params.set("window_anchor", String(query.window_anchor));
+    if (query.discover) params.set("discover", query.discover);
     if (query.cover && query.cover !== "any") params.set("cover", query.cover);
     if (query.source_id) params.set("source_id", String(query.source_id));
     if (query.category) params.set("category", query.category);
@@ -544,7 +547,7 @@ export const api = {
   sources() {
     return req<{ items: Source[]; count: number }>("/api/sources");
   },
-  preflightSource(payload: { id?: number; url?: string; kind?: string }) {
+  preflightSource(payload: { id?: number; url?: string; kind?: string; params?: Record<string, unknown> }) {
     return req<SourcePreflight>("/api/sources/preflight", {
       method: "POST",
       body: JSON.stringify(payload),

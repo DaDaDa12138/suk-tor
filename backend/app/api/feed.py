@@ -274,8 +274,22 @@ async def get_feed(
     preferred: str = "",
     window_anchor: int = Query(0, ge=0),
     history: str = "",
+    discover: str = "",
 ) -> Response:
     history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    # Library-discovery mode: discovery time is torrents.first_seen / source_items.first_at,
+    # never a source upload time. "1"/"true"/"all" mean all newly persisted hashes.
+    discover = discover.strip().lower()
+    if discover in ("1", "true", "all"):
+        discover = "all"
+    if discover == "":
+        discover = ""
+    if discover and discover not in ("all", "new_work", "new_version", "new_relation", "downloaded_new"):
+        discover = ""
+    discover_days = 0
+    if discover:
+        discover_days = max(1, min(int(days or 1), 30))
+    query_days = discover_days if discover else int(days)
     qb_hashes: list[str] | None = None
     if history == "in_qb":
         from . import downloads as downloads_api
@@ -301,6 +315,10 @@ async def get_feed(
         eff_sort = repo_list.normalize_sort(sort, code_source_id=code_source_id)
         sort_fallback = eff_sort != sort
         eff_anchor = 0
+        if discover:
+            eff_sort = "first_seen"
+            sort_fallback = False
+        days = query_days
         if days > 0:
             eff_anchor = repo_list.cursor_anchor(cursor) or int(window_anchor or 0) or int(time.time())
         try:
@@ -328,6 +346,7 @@ async def get_feed(
                 window_anchor=eff_anchor,
                 history=history,
                 qb_hashes=qb_hashes,
+                discover=discover,
             )
         except repo_list.CursorInvalid as exc:
             return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
@@ -405,6 +424,13 @@ async def get_feed(
             "window_anchor": eff_anchor,
             "history": history,
         }
+        if discover:
+            payload["discover"] = {
+                "category": discover,
+                "counts": repo_list.discover_counts(days=days, anchor=eff_anchor, source_id=source_id),
+            }
+            payload["discover_anchor"] = eff_anchor
+            payload["discover_days"] = days
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         etag = _etag_for(body)
         headers = {

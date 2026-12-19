@@ -127,6 +127,14 @@ export function FeedPage({
     query, setQuery, debounced, allVersions, cols, density, sourceId, setSourceId,
     catFilter, setCatFilter, cat, setCat, setTag, lang, feedFilters, applyFilterPatch,
   } = feedApi;
+  // 「新发现」是种子库上的一个服务端窗口视图：只读本库收录时间，不改动用户原有筛选，
+  // 关闭后原筛选和滚动位置原样回来。锚点在打开/切换窗口/分类时固定，分页不漂移。
+  const [discOpen, setDiscOpen] = useState(false);
+  const [discCat, setDiscCat] = useState("all");
+  const [discDays, setDiscDays] = useState(1);
+  const [discAnchor, setDiscAnchor] = useState(() => Math.floor(Date.now() / 1000));
+  const discScrollRef = useRef(0);
+  const restoreScrollRef = useRef<number | null>(null);
 
   const [sources, setSources] = useState<Source[]>([]);
   // JavDB 的「分类」：榜单 / 标签页各是一条源，这里只做切换，不重抓
@@ -192,35 +200,35 @@ export function FeedPage({
       feedQuerySignature(
         { ...feedFilters, q: debounced },
         { limit: pageSize, scopeIsCat: isJavdb },
-      ),
-    [feedFilters, debounced, pageSize, isJavdb],
+      ) + (discOpen ? "|discover:" + discCat + ":" + discDays + ":" + discAnchor : ""),
+    [feedFilters, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor],
   );
   // One time-window anchor per filter signature: feed pages, scope token and
   // smart validation all share the exact same cutoff.
   const windowAnchor = useMemo(() => Math.floor(Date.now() / 1000), [filterSig]);
   const fetchPage = useCallback(
     (page: number, cursor = "") =>
-      api.feed(
-        feedQueryFrom(
+      api.feed({
+        ...feedQueryFrom(
           { ...feedFilters, q: debounced },
           {
             page,
             limit: pageSize,
             cursor,
             hideBefore: hideBeforeRef.current,
-            windowAnchor: feedFilters.days > 0 ? windowAnchor : undefined,
-            // JavDB 视图的「分类」是站点口径（有碼/無碼/歐美…），走 scope；
-            // 其它视图还是 nyaa 的分类（`2_2` 这种），走 category
+            windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
             scopeIsCat: isJavdb,
           },
         ),
-      ),
-    [pageSize, debounced, feedFilters, isJavdb, windowAnchor],
+        discover: discOpen ? discCat : undefined,
+        days: discOpen ? discDays : feedFilters.days,
+      }),
+    [pageSize, debounced, feedFilters, isJavdb, windowAnchor, discOpen, discCat, discDays, discAnchor],
   );
 
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
-    loading, loadingMore, error, moreError,
+    loading, loadingMore, error, moreError, discoverInfo,
     loadFirst, loadMore, mergeTop, applyPending,
   } = useFeedPagination({
     fetchPage,
@@ -323,14 +331,18 @@ export function FeedPage({
         infohash: String(item.infohash || "").toLowerCase(),
         created_at: startedAt,
       });
-      const query = feedQueryFrom(
-        { ...feedFilters, q: debounced },
-        {
-          page: 1, limit: pageSize, hideBefore: hideBeforeRef.current,
-          windowAnchor: feedFilters.days > 0 ? windowAnchor : undefined,
-          scopeIsCat: isJavdb,
-        },
-      );
+      const query = {
+        ...feedQueryFrom(
+          { ...feedFilters, q: debounced },
+          {
+            page: 1, limit: pageSize, hideBefore: hideBeforeRef.current,
+            windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
+            scopeIsCat: isJavdb,
+          },
+        ),
+        // One-click must use the same explicit discovery scope as the list.
+        ...(discOpen ? { discover: discCat, days: discDays } : {}),
+      };
       // 本地阶段：拿到范围令牌之前可证明未提交；POST 已发出后只能以服务端账本为准。
       let postAttempted = false;
       try {
@@ -579,8 +591,65 @@ export function FeedPage({
     if (id && known && known.count === 0) void fetchCategory(id);
   };
 
+  const openDiscover = () => {
+    discScrollRef.current = window.scrollY;
+    setDiscCat("all"); setDiscDays(1); setDiscAnchor(Math.floor(Date.now() / 1000));
+    setDiscOpen(true);
+  };
+  const closeDiscover = () => {
+    restoreScrollRef.current = discScrollRef.current;
+    setDiscOpen(false);
+  };
+  const changeDiscover = (nextCat: string, nextDays: number) => {
+    setDiscCat(nextCat); setDiscDays(nextDays); setDiscAnchor(Math.floor(Date.now() / 1000));
+  };
+  useEffect(() => {
+    if (discOpen || restoreScrollRef.current == null) return;
+    const y = restoreScrollRef.current;
+    restoreScrollRef.current = null;
+    const timer = window.setTimeout(() => window.scrollTo({ top: y }), 60);
+    return () => window.clearTimeout(timer);
+  }, [discOpen]);
+
   return (
     <div className="page">
+      <div className="discover-bar" role="region" aria-label="新发现">
+        <div className="discover-head">
+          <button type="button" className={discOpen ? "primary-btn" : "ghost-btn"}
+            onClick={() => (discOpen ? closeDiscover() : openDiscover())} aria-pressed={discOpen}>
+            {discOpen ? "返回种子库" : "新发现"}
+          </button>
+          {discOpen ? (
+            <>
+              <span className="discover-note">按本库收录时间统计，不是来源发布时间；当前来源筛选会一起生效。</span>
+              <span className="seg" role="group" aria-label="新发现时间窗口">
+                {[1, 7].map((d) => (
+                  <button key={d} type="button" className={discDays === d ? "on" : ""}
+                    onClick={() => changeDiscover(discCat, d)}>近 {d * 24} 小时</button>
+                ))}
+              </span>
+            </>
+          ) : null}
+        </div>
+        {discOpen ? (
+          <>
+            <div className="seg discover-cats" role="group" aria-label="新发现分类">
+              {[["all", "全部发现"], ["new_work", "新收录作品"], ["new_version", "已有作品新增"],
+                ["new_relation", "已有 hash 新来源"], ["downloaded_new", "同番号有下载历史新版本"]].map(([key, label]) => (
+                <button key={key} type="button" className={discCat === key ? "on" : ""}
+                  onClick={() => changeDiscover(key, discDays)}>
+                  {label} {discoverInfo ? (key === "all" ? discoverInfo.counts.hashes : discoverInfo.counts.categories[key] ?? 0) : ""}
+                </button>
+              ))}
+            </div>
+            <p className="muted discover-summary">
+              {discoverInfo
+                ? "窗口内新收录版本 " + discoverInfo.counts.hashes + " 个 · 同 hash 多来源已合并；当前列表按作品分组，共 " + total + " 组。"
+                : "正在读取窗口计数…"}
+            </p>
+          </>
+        ) : null}
+      </div>
       <FeedToolbar
         filters={feedApi}
         searchRef={searchRef}
@@ -675,7 +744,11 @@ export function FeedPage({
         ) : null}
         {!loading && !error && items.length === 0 ? (
           <div className="empty-state">
-            <p>{cat ? `「${cats.find((item) => item.id === cat)?.label ?? cat}」还没有入库的种子` : "没有匹配的种子"}</p>
+            {discOpen ? (
+              <p>此窗口没有新增，可扩大范围到近 7 天，或返回种子库。</p>
+            ) : (
+              <p>{cat ? `「${cats.find((item) => item.id === cat)?.label ?? cat}」还没有入库的种子` : "没有匹配的种子"}</p>
+            )}
             {chips.length ? (
               <button className="ghost-btn" onClick={() => applyFilterPatch({
                 sort: "date", seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
@@ -734,7 +807,19 @@ export function FeedPage({
         />
       ) : null}
 
-      {healthOpen ? <SourceHealthPanel onClose={() => setHealthOpen(false)} /> : null}
+      {healthOpen ? (
+        <SourceHealthPanel
+          onClose={() => setHealthOpen(false)}
+          onViewDiscover={(sid) => {
+            setHealthOpen(false);
+            setSourceId(sid);
+            setDiscCat("all");
+            setDiscDays(1);
+            setDiscAnchor(Math.floor(Date.now() / 1000));
+            setDiscOpen(true);
+          }}
+        />
+      ) : null}
 
       {showTop ? (
         <button

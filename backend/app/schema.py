@@ -418,6 +418,17 @@ CREATE TABLE IF NOT EXISTS proxy_node (
     blocked_at     INTEGER NOT NULL DEFAULT 0,
     blocked_reason TEXT
 );
+
+CREATE TABLE IF NOT EXISTS source_translations (
+    source_id INTEGER NOT NULL,
+    infohash TEXT NOT NULL,
+    title_zh TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    src_hash TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_id, infohash)
+);
 """
 
 # v2：标题与中文译名一起进索引，搜「巨乳」和搜 SSIS-858 都能命中。
@@ -439,4 +450,3 @@ CREATE TRIGGER IF NOT EXISTS torrents_fts_au AFTER UPDATE OF title, title_zh ON 
     INSERT INTO torrents_fts(rowid, title, title_zh) VALUES (new.rowid, new.title, new.title_zh);
 END;
 """
-

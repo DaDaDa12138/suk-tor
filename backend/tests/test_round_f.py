@@ -396,7 +396,9 @@ def test_javdb_pending_plan_shares_budget_and_hard_cooldown_blocks_signal(monkey
     sites.javdb_commit_success(sid, stats.get("_detail_success") or [])
     from app import sites_javdb
     after = sites_javdb.javdb_pending_stats(sid)
-    assert after["pending_total"] == 2 and after["pending_oldest_at"] == 200
+    # OLD1's fixture detail page is identity_mismatch and must stay pending
+    # for verification instead of being counted as success.
+    assert after["pending_total"] == 3 and after["pending_oldest_at"] == 100
     assert after["pending_redundant"] == 0
 
     # Hard cooldown must beat a list signal change for an existing detail.

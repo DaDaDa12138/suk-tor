@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { mergeTopItems, shouldDeferMerge, torrentGroupKey } from "../feedList";
-import type { FeedResponse, Torrent } from "../types";
+import type { DiscoverInfo, FeedResponse, Torrent } from "../types";
 
 export type DownloadPatch = {
   infohash: string;
@@ -49,6 +49,7 @@ export function useFeedPagination({
   // 加载更多失败单独记：已经加载出来的内容不能被一条错误顶掉
   const [moreError, setMoreError] = useState("");
   const [done, setDone] = useState(false);
+  const [discoverInfo, setDiscoverInfo] = useState<DiscoverInfo | null>(null);
 
   // 游标：无限滚动不再用 page/offset（抓取插入新条目会让后面的页重复）
   const cursorRef = useRef("");
@@ -78,6 +79,7 @@ export function useFeedPagination({
         const result = await fetchRef.current(1);
         if (id !== seq.current) return;
         cursorRef.current = result.next_cursor || "";
+        setDiscoverInfo(result.discover ?? null);
         setItems(result.items);
         setTotal(result.total);
         setPages(result.pages);
@@ -218,7 +220,7 @@ export function useFeedPagination({
   return {
     items, setItems, itemsRef, pendingNew, total, pages, loaded,
     loading, loadingMore, error, moreError, done,
-    cursorRef, hideBeforeRef,
+    cursorRef, hideBeforeRef, discoverInfo,
     loadFirst, loadMore, mergeTop, applyPending,
   };
 }

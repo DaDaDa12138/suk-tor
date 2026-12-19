@@ -316,7 +316,7 @@ def test_javdb_raises_when_list_page_has_no_boxes(monkeypatch):
     try:
         asyncio.run(sites.fetch("javdb", {"kind": "javdb", "params": {"scope": "censored", "pages": 1}}))
     except RuntimeError as exc:
-        assert "0" in str(exc) or "一条" in str(exc)
+        assert "layout_or_empty" in str(exc) or "未重试匿名" in str(exc)
     else:  # pragma: no cover
         raise AssertionError("0 条时必须报错，否则源状态里只会看到 items 0、没有任何线索")
 

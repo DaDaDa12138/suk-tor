@@ -319,39 +319,38 @@ from .sites_javdb import (  # noqa: E402
     search_cover,
 )
 
-async def _fetch_rss(source: dict[str, Any], limit: int) -> list[dict[str, Any]]:
-    from .feedparse import MAX_BYTES, FeedFetchError, parse_feed, validate_feed_url
-    import httpx
+async def _fetch_rss(source: dict[str, Any], limit: int, stats_out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    from . import safefetch, settings_store
+    from .feedparse import MAX_BYTES, FeedFetchError, parse_feed
 
-    params = source.get("params") or {}
     url = str(source.get("url") or "")
-    allow = params.get("allow_private_hosts") if isinstance(params, dict) else None
-    ok, reason = await validate_feed_url(url, allow if isinstance(allow, list) else None)
-    if not ok:
-        raise FeedFetchError("network_error", f"订阅地址被拒绝：{reason}")
+    stats = stats_out if stats_out is not None else {}
     try:
-        raw, ctype, final_url = await net.get(
-            url, delay=1.5, timeout=config.HTTP_TIMEOUT, max_bytes=MAX_BYTES,
+        raw, ctype, final_url = await safefetch.fetch(
+            url, settings_getter=settings_store.get, max_bytes=MAX_BYTES,
+            timeout=config.HTTP_TIMEOUT, user_agent=config.USER_AGENT,
         )
-    except httpx.HTTPStatusError as exc:
-        code = exc.response.status_code if exc.response is not None else 0
-        if code in (401,):
-            raise FeedFetchError("auth_required", "订阅需要认证（401）") from exc
-        if code in (403, 451):
-            raise FeedFetchError("access_denied", f"订阅访问被拒绝（HTTP {code}），保持未接入/不绕过") from exc
-        if code == 429:
-            raise FeedFetchError("rate_limited", "订阅被限流（HTTP 429），稍后再试") from exc
-        raise FeedFetchError("network_error", f"订阅请求失败（HTTP {code}）") from exc
-    except (httpx.TransportError, OSError, ValueError) as exc:
-        raise FeedFetchError("network_error", "订阅请求失败或响应超过大小上限") from exc
-    ok2, reason2 = await validate_feed_url(final_url or url, allow if isinstance(allow, list) else None)
-    if not ok2:
-        raise FeedFetchError("access_denied", f"重定向目标被拒绝：{reason2}")
+    except safefetch.SafeFetchError as exc:
+        kind = {"access_restricted": "access_denied", "rate_limited": "rate_limited"}.get(exc.code, "network_error")
+        raise FeedFetchError(kind, exc.message) from exc
     result = parse_feed(raw, ctype)
+    # Typed parser capabilities + counters travel with the result into health.
+    stats["feed_entries"] = int(result.entries)
+    stats["feed_versions"] = int(result.versions)
+    stats["feed_truncated"] = 1 if result.truncated else 0
+    stats["feed_missing_fields"] = sum(int(v) for v in (result.missing_fields or {}).values())
+    stats["feed_conflicts"] = sum(int(v) for v in (result.conflicts or {}).values())
+    stats["feed_root_rss"] = 1 if result.capabilities.has_rss else 0
+    stats["feed_root_atom"] = 1 if result.capabilities.has_atom else 0
+    stats["feed_torznab"] = 1 if result.capabilities.has_torznab else 0
+    stats["feed_ok_empty"] = 1 if result.kind == "ok_empty" else 0
+    stats["feed_metadata_only"] = 1 if result.kind == "metadata_only" else 0
+    stats["feed_partial"] = 1 if result.kind == "partial" else 0
+    stats["feed_parse_ok"] = 1 if result.ok else 0
+    stats["feed_http_requests"] = 1
     if not result.ok:
         raise FeedFetchError(result.kind, result.message or "订阅解析失败")
     return result.items[:limit]
-
 
 # --------------------------------------------------------------------------- #
 # 入口
@@ -380,7 +379,7 @@ async def fetch(
             skip_codes=skip_codes, rank_cb=rank_cb, min_year=min_year, stats_out=stats_out,
         )
     if kind == "rss":
-        return await _fetch_rss(source, limit)
+        return await _fetch_rss(source, limit, stats_out=stats_out)
     raise ValueError(f"unsupported source kind: {kind}")
 
 

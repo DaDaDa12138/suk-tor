@@ -32,6 +32,8 @@ export type SourceHealthItem = {
   enabled: boolean;
   status: SourceHealthStatus;
   status_label: string;
+  result_kind?: string;
+  result_kind_label?: string;
   last_attempt_at: number | null;
   last_ok_at: number | null;
   last_result: "ok" | "failed" | "partial" | null;
@@ -177,7 +179,9 @@ export type SourceHealthSnapshot = {
     plan_complete?: boolean;
     counts: Record<string, number>;
     evidence?: Partial<Record<keyof SourceEvidenceCounters, { sum: number; participants: number }>>;
+    identity_pending?: number;
   };
+  discovery?: { new_versions: number | null; categories: Record<string, number> | null; since: number | null; anchor: number | null };
   coverage?: SourceCoverageSummary;
   worker: {
     alive: boolean;
@@ -474,6 +478,17 @@ export type CodeLive = {
   threshold?: number;
 };
 
+export type DiscoverCounts = {
+  anchor: number;
+  since: number;
+  days: number;
+  hashes: number;
+  categories: Record<string, number>;
+};
+export type DiscoverInfo = {
+  category: string;
+  counts: DiscoverCounts;
+};
 export type FeedResponse = {
   items: Torrent[];
   total: number;
@@ -481,6 +496,10 @@ export type FeedResponse = {
   pages: number;
   /** 下一页的游标（无限滚动用）；空串表示到底了 */
   next_cursor?: string;
+  /** 新发现视图的固定锚点、窗口计数（仅 discover 请求返回） */
+  discover?: DiscoverInfo;
+  discover_anchor?: number;
+  discover_days?: number;
 };
 
 export type DownloadItem = {
@@ -724,6 +743,7 @@ export type AuthStatus = {
 
 export type SourcePreflight = {
   ok: boolean;
+  config_revision?: string;
   status: string;
   readable?: boolean;
   has_candidates?: boolean;

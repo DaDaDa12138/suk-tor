@@ -115,7 +115,7 @@ async def lifespan(app: FastAPI):
         covers.enqueue_many(repo.pending_covers(500))
         # 重启后把待翻译的条目重新排一遍：队列是内存里的，重启就空了
         try:
-            translate_worker.enqueue_all(5000)
+            translate_worker.enqueue_sources(5000)
         except Exception as exc:  # noqa: BLE001
             logger.warning("translate enqueue skipped: %s", exc)
         tasks = [

@@ -10,7 +10,7 @@ import json
 import time
 from typing import Any
 
-from . import db, feed, redact, sites, sources
+from . import db, feed, redact, repo_list, sites, sources
 
 STATUS_LABELS = {
     "disabled": "已禁用",
@@ -23,7 +23,38 @@ STATUS_LABELS = {
     "unknown": "尚无记录",
     "ok_empty": "正常但无新结果",
     "ok": "正常",
+    "metadata_only": "仅文章元数据",
 }
+
+RESULT_KIND_LABELS = {
+    "new_versions": "有新版本",
+    "new_relation": "只有新来源关系",
+    "no_new": "合法但无新增",
+    "legal_empty": "内容合法空",
+    "metadata_only": "仅文章元数据",
+    "partial": "字段不完整或冲突",
+    "identity_pending": "身份待核实",
+    "unknown": "尚无记录",
+}
+
+
+def _result_kind(stats: dict[str, int], *, last_error: str | None, last_new: int | None,
+                 last_count: int | None) -> str:
+    if int(stats.get("feed_metadata_only") or 0):
+        return "metadata_only"
+    if int(stats.get("feed_partial") or 0) or (last_error and stats.get("partial_error")):
+        return "partial"
+    if int(stats.get("feed_ok_empty") or 0):
+        return "legal_empty"
+    if int(stats.get("identity_mismatch") or 0):
+        return "identity_pending"
+    if int(stats.get("ingest_new_hashes") or 0) > 0:
+        return "new_versions"
+    if int(stats.get("ingest_new_relations") or 0) > 0 and int(stats.get("ingest_new_hashes") or 0) == 0:
+        return "new_relation"
+    if last_new is not None and last_new == 0 and (last_count or 0) > 0:
+        return "no_new"
+    return "unknown"
 
 
 def _last_result(last_error: str | None, last_ok: int | None, partial_error: bool = False) -> str | None:
@@ -197,6 +228,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     javdb_interval = feed._javdb_interval()
     items: list[dict[str, Any]] = []
     counts = {key: 0 for key in STATUS_LABELS}
+    result_counts = {key: 0 for key in RESULT_KIND_LABELS}
     pending_by_source, pending_known = _pending_by_source()
 
     for source in sources.list_sources():
@@ -228,6 +260,9 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         running = running_id is not None and int(running_id) == sid
         jd_remaining = feed._javdb_rate_limit_remaining(source, now)
         rate_limit_wait = _recent_rate_limit_wait(raw_error, last_run, now)
+        result_kind = _result_kind(
+            safe_stats, last_error=raw_error, last_new=last_new, last_count=last_count
+        )
         status = _status_for(
             enabled=enabled,
             running=running,
@@ -237,7 +272,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             last_ok=last_ok,
             last_new=last_new,
             rate_limit_wait=rate_limit_wait,
-            partial_error=bool(safe_stats.get("partial_error")),
+            partial_error=bool(safe_stats.get("partial_error")) or bool(safe_stats.get("feed_partial")),
         )
         block = feed.retry_block_reason(source, now)
         next_run_at = None
@@ -258,6 +293,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "enabled": enabled,
                 "status": status,
                 "status_label": STATUS_LABELS[status],
+                "result_kind": result_kind,
+                "result_kind_label": RESULT_KIND_LABELS.get(result_kind, result_kind),
                 "last_attempt_at": last_run,
                 "last_ok_at": last_ok,
                 "last_result": _last_result(raw_error, last_ok, bool(safe_stats.get("partial_error"))),
@@ -278,6 +315,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             }
         )
         counts[status] += 1
+        result_counts[result_kind] = result_counts.get(result_kind, 0) + 1
 
     cov_items = [item["coverage"] for item in items]
 
@@ -387,12 +425,33 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "plan_known": plan_known,
         "plan_complete": plan_complete,
         "counts": counts,
+        "result_counts": result_counts,
         "evidence": evidence_summary,
     }
+    try:
+        disc = repo_list.discover_counts(days=1)
+        discovery = {
+            "new_versions": disc["hashes"],
+            "categories": disc["categories"],
+            "since": disc["since"],
+            "anchor": disc["anchor"],
+        }
+    except Exception:
+        discovery = None
+    discovery = discovery or {
+        "new_versions": None,
+        "categories": None,
+        "since": None,
+        "anchor": None,
+    }
+    summary["identity_pending"] = sum(
+        1 for item in items if item.get("result_kind") == "identity_pending"
+    )
     return {
         "generated_at": int(now),
         "items": items,
         "summary": summary,
+        "discovery": discovery,
         "coverage": coverage_summary,
         "worker": {
             "alive": bool(worker.get("alive")),

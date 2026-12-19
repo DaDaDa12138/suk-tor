@@ -138,6 +138,7 @@ def upsert_items(
     now = int(time.time())
     new_hashes: list[str] = []
     updated_count = 0
+    relations_before = 0
     with db.session() as conn:
         kind = ""
         if source_id:
@@ -431,6 +432,7 @@ def upsert_items(
                     tuple([int(source_id)] + chunk),
                 ).fetchall():
                     existing_time[str(row["infohash"])] = dict(row)
+            relations_before = len(existing_time)
             rows = []
             for item in items:
                 code_key = item.get("code_key") or (parse_code(item.get("title") or "") or (None, None))[1]
@@ -545,6 +547,13 @@ def upsert_items(
     if stats_out is not None:
         stats_out["versions_updated"] = updated_count
         stats_out["versions_unchanged"] = max(0, len(items) - len(new_hashes) - updated_count)
+        stats_out["ingest_new_hashes"] = len(new_hashes)
+        if source_id:
+            relation_total = len({str(it.get("infohash") or "") for it in items if it.get("infohash")})
+            stats_out["ingest_new_relations"] = max(0, relation_total - relations_before)
+            stats_out["ingest_existing_relations"] = max(0, min(relation_total, relations_before))
+        stats_out["ingest_updated"] = updated_count
+        stats_out["ingest_unchanged"] = max(0, len(items) - len(new_hashes) - updated_count)
     return new_hashes
 
 def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
@@ -629,8 +638,24 @@ def list_torrents(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]
             elapsed_ms, kwargs.get("query", ""), kwargs.get("sort", "date"),
             kwargs.get("page", 1), kwargs.get("limit", 48),
         )
+    sid = int(kwargs.get("source_id") or kwargs.get("code_source_id") or 0)
+    pairs: list[tuple[int, str]] = []
+    for r in rows:
+        rid = sid or int(r.get("source_id") or 0)
+        if rid and r.get("infohash"):
+            pairs.append((rid, str(r.get("infohash"))))
+    overrides = source_title_overrides(pairs) if pairs else {}
+    for r in rows:
+        rid = sid or int(r.get("source_id") or 0)
+        ov = overrides.get((rid, str(r.get("infohash") or "")))
+        if ov:
+            r["title_zh"] = ov["title_zh"]
+            r["title_zh_status"] = ov["title_zh_status"]
+        else:
+            # 无来源上下文时绝不泄露另一个来源的译文。
+            r["title_zh"] = None
+            r["title_zh_status"] = "original"
     return rows, total
-
 
 
 def source_item_count(source_id: int) -> int:
@@ -2111,3 +2136,102 @@ def stats() -> dict[str, Any]:
         "pending_cover": int(pending),
         "newest": int(newest or 0),
     }
+
+
+def source_translation_targets(source_id: int, hashes: Iterable[str]) -> list[dict[str, Any]]:
+    """Rows of one source that still need a source-scoped translation."""
+    hashes = [h for h in hashes if h]
+    if not hashes:
+        return []
+    out: list[dict[str, Any]] = []
+    with db.session() as conn:
+        for i in range(0, len(hashes), 400):
+            chunk = hashes[i : i + 400]
+            marks = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"""SELECT t.infohash, t.title, t.published_at, t.title_src_hash
+                      FROM torrents t
+                      LEFT JOIN source_translations st
+                        ON st.source_id = ? AND st.infohash = t.infohash
+                     WHERE t.infohash IN ({marks})
+                       AND st.infohash IS NULL""",
+                [source_id, *chunk],
+            ).fetchall()
+            out.extend(dict(row) for row in rows)
+    return out
+
+
+def rows_missing_source_translation(source_id: int, limit: int = 200) -> list[dict[str, Any]]:
+    with db.session() as conn:
+        rows = conn.execute(
+            """SELECT t.infohash, t.title, t.published_at, t.title_src_hash
+                 FROM torrents t
+                 LEFT JOIN source_translations st
+                   ON st.source_id = ? AND st.infohash = t.infohash
+                WHERE (st.infohash IS NULL
+                       OR (st.title_zh IS NULL AND COALESCE(st.status,'pending') IN ('pending','failed')
+                           AND COALESCE(st.attempts,0) < 5)
+                       OR (st.src_hash IS NOT NULL AND st.src_hash <> COALESCE(t.title_src_hash,'')))
+                ORDER BY t.published_at DESC LIMIT ?""",
+            (source_id, limit),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def set_source_translation(source_id: int, infohash: str, title_zh: str | None, *, status: str = "ok",
+                           src_hash: str = "") -> bool:
+    with db.session() as conn:
+        cur = conn.execute(
+            """INSERT INTO source_translations(source_id, infohash, title_zh, status, src_hash, attempts, updated_at)
+               VALUES(?,?,?,?,?,0,?)
+               ON CONFLICT(source_id, infohash) DO UPDATE SET
+                   title_zh=excluded.title_zh, status=excluded.status, src_hash=excluded.src_hash,
+                   updated_at=excluded.updated_at
+               WHERE source_translations.src_hash IS NULL
+                  OR source_translations.src_hash = ''
+                  OR ? = ''
+                  OR source_translations.src_hash = ?""",
+            (source_id, infohash, title_zh, status, src_hash or None, int(time.time()), src_hash, src_hash),
+        )
+        return bool(cur.rowcount)
+
+
+def mark_source_translation_failed(source_id: int, infohash: str, *, status: str = "failed") -> int:
+    with db.session() as conn:
+        conn.execute(
+            """INSERT INTO source_translations(source_id, infohash, status, attempts, updated_at)
+               VALUES(?,?,?,1,?)
+               ON CONFLICT(source_id, infohash) DO UPDATE SET
+                   status=excluded.status, attempts=COALESCE(source_translations.attempts,0)+1,
+                   updated_at=excluded.updated_at""",
+            (source_id, infohash, status, int(time.time())),
+        )
+        row = conn.execute(
+            "SELECT attempts FROM source_translations WHERE source_id=? AND infohash=?",
+            (source_id, infohash),
+        ).fetchone()
+    return int(row["attempts"]) if row else 0
+
+
+def source_title_overrides(pairs: list[tuple[int, str]]) -> dict[tuple[int, str], dict[str, Any]]:
+    """Return per-source translations only (never the global cross-source value)."""
+    out: dict[tuple[int, str], dict[str, Any]] = {}
+    if not pairs:
+        return out
+    with db.session() as conn:
+        for source_id, infohash in pairs:
+            row = conn.execute(
+                """SELECT st.title_zh, st.status, st.src_hash, t.title_src_hash
+                     FROM source_translations st JOIN torrents t ON t.infohash = st.infohash
+                    WHERE st.source_id=? AND st.infohash=?""",
+                (source_id, infohash),
+            ).fetchone()
+            if not row:
+                out[(source_id, infohash)] = {"title_zh": None, "title_zh_status": "pending"}
+                continue
+            stale = bool(row["src_hash"] and row["src_hash"] != (row["title_src_hash"] or ""))
+            if stale or row["status"] != "ok":
+                out[(source_id, infohash)] = {"title_zh": None, "title_zh_status": "stale" if stale else (row["status"] or "pending")}
+            else:
+                out[(source_id, infohash)] = {"title_zh": row["title_zh"], "title_zh_status": "ok"}
+    return out

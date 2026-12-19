@@ -65,6 +65,67 @@ def cursor_anchor(cursor: str) -> int:
     return 0
 
 
+DISCOVER_CATEGORIES = ("", "all", "new_work", "new_version", "new_relation", "downloaded_new")
+
+
+def _discover_pred(category: str, start: int, anchor: int, source_id: int = 0) -> tuple[str, list[Any]]:
+    """SQL predicates for the library-discovery window (never source publish time)."""
+    if category == "new_work":
+        return ("(t.code_key IS NULL OR t.code_key = '' OR NOT EXISTS ("
+                "SELECT 1 FROM torrents p WHERE p.code_key = t.code_key AND p.first_seen < ?))", [start])
+    if category == "new_version":
+        return ("(t.code_key IS NOT NULL AND t.code_key <> '' AND t.first_seen >= ? AND t.first_seen <= ? AND EXISTS ("
+                "SELECT 1 FROM torrents p WHERE p.code_key = t.code_key AND p.infohash <> t.infohash AND p.first_seen < ?))",
+                [start, anchor, start])
+    if category == "new_relation":
+        if source_id:
+            # The JOIN already selects this source's relation in the window; this
+            # category is "old global hash, first relation in this source now".
+            return ("(t.first_seen < ?)", [start])
+        return ("(t.first_seen < ? AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.infohash = t.infohash"
+                " AND sx.first_at >= ? AND sx.first_at <= ?))", [start, start, anchor])
+    if category == "downloaded_new":
+        return ("(t.code_key IS NOT NULL AND EXISTS (SELECT 1 FROM downloaded_codes dc WHERE dc.code_key = t.code_key))", [])
+    return ("", [])
+
+
+def discover_counts(*, days: int = 7, anchor: int = 0, source_id: int = 0) -> dict[str, Any]:
+    """Distinct-hash counts for the server-anchored discovery window."""
+    import time as _time
+
+    anchor = int(anchor or 0) or int(_time.time())
+    days = max(1, min(int(days or 7), 30))
+    start = anchor - days * 86400
+    rel = "si.first_at" if source_id else "t.first_seen"
+    join = " JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?" if source_id else ""
+    base_where = f"{rel} >= ? AND {rel} <= ? AND length(t.infohash) = 40"
+    base_params: list[Any] = ([source_id] if source_id else []) + [start, anchor]
+    out: dict[str, Any] = {"anchor": anchor, "since": start, "days": days, "hashes": 0, "categories": {}}
+    with db.session() as conn:
+        def count(extra: str, extra_params: list[Any], where_base: str = "", params_base: list[Any] | None = None) -> int:
+            wb = where_base or base_where
+            bp = params_base if params_base is not None else base_params
+            sql = f"SELECT COUNT(DISTINCT t.infohash) AS c FROM torrents t{join} WHERE {wb}"
+            if extra:
+                sql += " AND " + extra
+            return int(conn.execute(sql, bp + extra_params).fetchone()["c"])
+        rel_window = "EXISTS (SELECT 1 FROM source_items sx WHERE sx.infohash = t.infohash AND sx.first_at >= ? AND sx.first_at <= ?)"
+        if source_id:
+            out["hashes"] = count("", [])
+        else:
+            out["hashes"] = count("", [], f"({rel_window}) OR (t.first_seen >= ? AND t.first_seen <= ?)",
+                                  [start, anchor, start, anchor])
+        for cat in ("new_work", "new_version", "new_relation", "downloaded_new"):
+            pred, p = _discover_pred(cat, start, anchor, source_id)
+            if not source_id and cat == "new_relation":
+                wb = "t.first_seen < ? AND " + rel_window
+                bp: list[Any] = [start, start, anchor]
+                out["categories"][cat] = count("", [], wb, bp)
+            else:
+                out["categories"][cat] = count(pred, p) if pred else out["hashes"]
+    return out
+
+
 def list_torrents(
     *,
     page: int = 1,
@@ -101,6 +162,7 @@ def list_torrents(
     candidate_mode: bool = False,
     history: str = "",
     qb_hashes: list[str] | None = None,
+    discover: str = "",
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
 
@@ -282,7 +344,8 @@ def list_torrents(
         anchor = cursor_anchor(cursor) or int(time.time())
     if days <= 0:
         anchor = 0
-    if days > 0:
+    discover = discover if discover in DISCOVER_CATEGORIES else ""
+    if days > 0 and not discover:
         # 最近 N 天 must use the selected time dimension, never a hidden mix.
         pub = _publish_expr()
         first = _first_expr()
@@ -293,6 +356,25 @@ def list_torrents(
         else:
             where.append(f"COALESCE({pub}, {first}) >= ?")
         params.append(anchor - days * 86400)
+    if discover:
+        dart = anchor or int(time.time())
+        dstart = dart - max(1, days or 7) * 86400
+        rel = _first_expr()
+        rel_window = "EXISTS (SELECT 1 FROM source_items sx WHERE sx.infohash = t.infohash AND sx.first_at >= ? AND sx.first_at <= ?)"
+        if not source_id and discover in ("new_relation", "all"):
+            if discover == "new_relation":
+                where.append("(t.first_seen < ? AND " + rel_window + ")")
+                params += [dstart, dstart, dart]
+            else:
+                where.append("((t.first_seen >= ? AND t.first_seen <= ?) OR " + rel_window + ")")
+                params += [dstart, dart, dstart, dart]
+        else:
+            where.append(f"{rel} >= ? AND {rel} <= ?")
+            params += [dstart, dart]
+        pred, p = _discover_pred(discover, dstart, dart, source_id)
+        if pred:
+            where.append(pred)
+            params += p
     if lang == "zh":
         where.append("t.title_zh IS NOT NULL AND t.title_zh != ''")
     if hide_viewed:
@@ -601,7 +683,7 @@ def list_torrents(
         or lang or days or min_year or filter_id or preferred
         or source_id or code_source_id
         or (cover and cover != "any") or hide_viewed or hide_downloaded
-        or history
+        or history or discover
         or sort in ("date", "published", "first_seen")
     )
     fast = not all_versions and not row_level

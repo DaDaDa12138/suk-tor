@@ -164,6 +164,12 @@ _STAT_KEYS = {
     "detail_outqueued", "detail_missing",
     "quality_unknown", "quality_conflict", "size_conflict", "time_conflict",
     "time_trusted", "duplicate_conflict",
+    "feed_entries", "feed_versions", "feed_truncated", "feed_missing_fields",
+    "feed_conflicts", "feed_root_rss", "feed_root_atom", "feed_torznab",
+    "feed_ok_empty", "feed_metadata_only", "feed_partial", "feed_parse_ok",
+    "feed_http_requests", "list_layout", "list_empty", "identity_mismatch",
+    "ingest_new_hashes", "ingest_new_relations", "ingest_existing_relations",
+    "ingest_updated", "ingest_unchanged",
 }
 
 

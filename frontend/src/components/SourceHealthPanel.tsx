@@ -72,14 +72,14 @@ function evidenceSumText(
   return `${row.sum}（${row.participants} 个源记录）`;
 }
 
-export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
+export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => void; onViewDiscover?: (sourceId: number) => void }) {
   const toast = useToast();
   const [data, setData] = useState<SourceHealthSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastGoodAt, setLastGoodAt] = useState<number | null>(null);
-  const [listFilter, setListFilter] = useState<"all" | "backlog" | "attention">("all");
+  const [listFilter, setListFilter] = useState<"all" | "new" | "no_new" | "restricted" | "backlog" | "attention">("all");
   // id -> 点击「立即检查」前看到的 last_attempt_at；等后端写入新的尝试时间后清掉并提示结果。
   const [checking, setChecking] = useState<Record<number, number | null>>({});
   const [pending, setPending] = useState<number[]>([]);
@@ -200,17 +200,26 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
   const currentPending = cov?.current;
   const plan = currentPending?.plan_known ? currentPending.plan ?? null : null;
   const ATTENTION = new Set(["failed", "partial", "auth", "rate_limited", "unknown"]);
+  const RESTRICTED = new Set(["partial", "auth", "rate_limited", "failed", "unknown"]);
+  const itemNew = (item: SourceHealthItem): boolean => item.result_kind === "new_versions" || item.result_kind === "new_relation";
   const itemBacklog = (item: SourceHealthItem): number => {
     const p = item.coverage?.plan;
     return p && typeof p.pending_total === "number" ? p.pending_total : 0;
   };
   const filteredItems = (data?.items ?? []).filter((item) => {
+    if (listFilter === "new") return itemNew(item);
+    if (listFilter === "no_new") return item.result_kind === "no_new" || item.result_kind === "legal_empty";
+    if (listFilter === "restricted") return RESTRICTED.has(item.status) || item.result_kind === "partial" || item.result_kind === "identity_pending";
     if (listFilter === "backlog") return itemBacklog(item) > 0;
     if (listFilter === "attention") return ATTENTION.has(item.status);
     return true;
   });
   const backlogCount = (data?.items ?? []).filter((item) => itemBacklog(item) > 0).length;
   const attentionCount = (data?.items ?? []).filter((item) => ATTENTION.has(item.status)).length;
+  const newCount = (data?.items ?? []).filter(itemNew).length;
+  const noNewCount = (data?.items ?? []).filter((item) => item.result_kind === "no_new" || item.result_kind === "legal_empty").length;
+  const restrictedCount = (data?.items ?? []).filter((item) => RESTRICTED.has(item.status) || item.result_kind === "partial" || item.result_kind === "identity_pending").length;
+  const disc = data?.discovery;
 
   return (
     <Modal
@@ -267,6 +276,19 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
               <span className="src-worker-backoff">全局退避剩余 {remaining(worker.backoff_remaining)}</span>
             ) : null}
             {worker.retrying ? <span className="muted">手动检查进行中</span> : null}
+          </div>
+        ) : null}
+
+        {data ? (
+          <div className="src-health-coverage" aria-label="近 24 小时新增与质量中心">
+            <div className="src-health-coverage-item">
+              <span className="chip">近 24 小时（本库收录时间）</span>
+              <span>新增不同版本 <b>{disc?.new_versions == null ? "未知" : disc.new_versions}</b></span>
+              <span>新来源关系 <b>{disc?.categories ? (disc.categories.new_relation ?? 0) : "未知"}</b></span>
+              <span>身份待核实源 <b>{numText(data.summary.identity_pending)}</b></span>
+              <span>独立新作品 <b>{disc?.categories ? (disc.categories.new_work ?? 0) : "未知"}</b></span>
+              <span className="muted">按本库首次收录时间统计，不是来源发布时间；同 hash 多来源全局只算一次。</span>
+            </div>
           </div>
         ) : null}
 
@@ -390,6 +412,18 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
               >
                 全部 {data.items.length}
               </button>
+              <button type="button" className={`ghost-btn${listFilter === "new" ? " is-active" : ""}`}
+                aria-pressed={listFilter === "new"} onClick={() => setListFilter("new")}>
+                有新发现版本/来源 {newCount}
+              </button>
+              <button type="button" className={`ghost-btn${listFilter === "no_new" ? " is-active" : ""}`}
+                aria-pressed={listFilter === "no_new"} onClick={() => setListFilter("no_new")}>
+                正常无新增 {noNewCount}
+              </button>
+              <button type="button" className={`ghost-btn${listFilter === "restricted" ? " is-active" : ""}`}
+                aria-pressed={listFilter === "restricted"} onClick={() => setListFilter("restricted")}>
+                受限/待核实 {restrictedCount}
+              </button>
               <button
                 type="button"
                 className={`ghost-btn${listFilter === "backlog" ? " is-active" : ""}`}
@@ -432,15 +466,36 @@ export function SourceHealthPanel({ onClose }: { onClose: () => void }) {
                       <span className={`src-health-badge src-health-badge-${item.status}`}>
                         {item.status_label}
                       </span>
+                      {item.result_kind_label && item.result_kind !== "unknown" ? (
+                        <span className="chip" title="最近一轮实际结果分类">
+                          {item.result_kind_label}
+                        </span>
+                      ) : null}
                     </div>
-                    <button
-                      className="ghost-btn"
-                      onClick={() => void retry(item)}
-                      disabled={!canRetry}
-                      title={canRetry ? "只检查这个源，不绕过退避与刷新间隔" : item.retry_reason ?? item.status_label}
-                    >
-                      {label}
-                    </button>
+                    <div className="src-health-actions">
+                      {onViewDiscover ? (
+                        <button className="ghost-btn" onClick={() => onViewDiscover(item.id)} title="打开近 24 小时新发现并带上该来源筛选">
+                          查看新增
+                        </button>
+                      ) : null}
+                      <button
+                        className="ghost-btn"
+                        onClick={() => {
+                          window.location.assign(`/?tab=settings&group=sources&source=${item.id}`);
+                        }}
+                        title="进入该来源的配置（保存前需重新只读预检）"
+                      >
+                        编辑来源
+                      </button>
+                      <button
+                        className="ghost-btn"
+                        onClick={() => void retry(item)}
+                        disabled={!canRetry}
+                        title={canRetry ? "只检查这个源，不绕过退避与刷新间隔" : item.retry_reason ?? item.status_label}
+                      >
+                        {label}
+                      </button>
+                    </div>
                   </header>
 
                   <dl className="src-health-facts">

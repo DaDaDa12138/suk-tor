@@ -400,7 +400,7 @@ async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
         if any(key.startswith("translate.") for key in updates):
             translator.reset_pause()
             if settings_store.get("translate.enabled") and translator.settings()["provider"] != "off":
-                translate_worker.enqueue_all(5000)
+                translate_worker.enqueue_sources(5000)
     return {"ok": True, "settings": settings_store.public_settings(), "limits": None}
 
 
