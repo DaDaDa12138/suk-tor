@@ -34,8 +34,8 @@
 
 ## 验证与镜像
 
-- 代码提交：`待补充`；CI `待补充`；Release workflow `待补充`；GitHub Release `待补充`。
-- 镜像 digest（index）：`待补充`；linux/amd64 manifest：`待补充`。
-- 候选镜像预检：`待补充`。
-- 生产部署与只读验证：`待补充`。
-- 截图与合成场景：`待补充`。
+- 代码提交：`6c212ddc83b857e6855974e23c5325d1cabd73e4`（37 个文件，+1792/-695）；CI [50468356729](https://github.com/DaDaDa12138/suk-tor/actions/runs/50468356729) 通过；Release workflow [50468556275](https://github.com/DaDaDa12138/suk-tor/actions/runs/50468556275) 通过；GitHub Release [v2026-12-19b](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-19b) 于 2026-12-19T09:05:38Z 发布。
+- 镜像 digest（index）：`sha256:f1808fbe7b06a609da6cd358cfd365491e7b702df7413848d0b16203f09d718b`；linux/amd64 manifest：`sha256:e60480e3194112e67087b2a8259a66396a5519d34c4845726c1892b8ca162668`。
+- 候选镜像预检：在生产独立 SQLite 备份副本 `/tmp/suk-preflight-19b` 上以 `--network none`、`SUK_WORKERS=0` 启动 `nick404/suk:2026-12-19b`；启动日志显示后台 worker 已禁用，`PRAGMA integrity_check` 为 ok，torrents 42133、`smart_operations` 49 条、`code_ratings` 15513 条；`/api/health` 返回 ok=true（db total 42133，with_cover 35217，pending_cover 0）。预检容器与目录已删除。
+- 生产部署与只读验证：升级前创建 SQLite 恢复点 `/opt/suk/restore-points/suk-pre-2026-12-19b.db`（250M）；`scripts/upgrade.sh 2026-12-19b` 完成，`.suk-image=2026-12-19b`、`.suk-previous=2026-12-19a`，容器 healthy（运行镜像 ID `sha256:2bec111ac5d41b3243aff98a2ddacc7dd4b285c482e2a226a3c5d78040d1c645`）。`/api/health` ok=true（db total 42137，with_cover 35221，pending_cover 0，feed 75）；未认证访问 `/api/feed`、`/api/sources/health`、`/api/downloads`、`/api/deferred` 均为 401。临时只读会话验证：登录身份 nick；feed total 23766；采集源 11 个全部启用（运行中 1、ok 1、ok_empty 9，healthy 10，attention 0）；发送记录 total 49；候补 waiting 94、review 94、sent 63、expired 10、due 0；qB 下载列表只读 17 条。未在生产执行发送、重试、探测、预检或设置写入。
+- 截图与合成场景：生产只读截图 23 张，覆盖 1440×900、1024×768、834×1194、393×659，包含种子库、详情底栏、采集源状态、设置·采集源（手机含列表滚动）、下载任务、发送记录与候补；敏感标题/番号/封面/版本/来源/发送记录使用模糊遮罩，采集源状态不含敏感数据保持未遮罩。本地合成预览截图 38 张（统一标注「合成数据 / SYNTHETIC PREVIEW」），覆盖 320/393/430/768/834/1024/1180/1440 宽度与桌面/手机关键路径；假 qB 的 add 调用最终构建场景共 1 次（GHI-003 版本 E），重复点击由按钮禁用阻止，未在生产调用 qB 写入。交付物 `/opt/projects/suk-deliverables/audit-2026-12-19b`。
