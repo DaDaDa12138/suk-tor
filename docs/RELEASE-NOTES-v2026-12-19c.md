@@ -36,7 +36,11 @@
 
 ## 验证与镜像
 
-- 代码提交与 CI/Release：待补充。
-- 镜像 digest：待补充。
-- 生产部署与只读验证：待补充。
-- 截图证据：待补充。
+- 代码提交：`52734dd`（feat(sources): 加固采集身份与安全传输并新增发现视图）。CI [50497620536](https://github.com/DaDaDa12138/suk-tor/actions/runs/50497620536) 通过；Release workflow [50497931321](https://github.com/DaDaDa12138/suk-tor/actions/runs/50497931321) 通过；[GitHub Release v2026-12-19c](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-19c) 于 2026-12-19T14:19:12Z 发布（标签指向 `52734dde84b05fce4a1320fa5aa07b7b42bae022`）。
+- 镜像 digest（多架构索引）：`sha256:fb2b366c6a0f7aea64269d47af9c84b2eed948b2c75aaa605e6a919b70544a12`；linux/amd64 manifest `sha256:b14687557f562e39e4757a2ca1d856e3fd6598ee945bf6183a2d704575cfd107`。
+- 升级前门禁：在独立生产备份副本（`/opt/suk/preflight-19c`）上以候选镜像 `--network none`、`SUK_WORKERS=0` 启动，日志确认后台 worker 已禁用；`/api/health` 为 `ok=true`，数据库 total 42687 / with_cover 35741 / pending_cover 0；`PRAGMA integrity_check` = ok；表 `source_translations` 已创建，既有 `torrents` 42687、`sources` 11、`smart_operations` 110、`downloaded_codes` 2121 完整保留，`source_translations` 0 行。预检容器与目录检查后删除。
+- 正式部署：先创建恢复点 `/opt/suk/restore-points/suk-pre-2026-12-19c.db`（254M），再执行 `scripts/upgrade.sh 2026-12-19c`；完成后 `.suk-image=2026-12-19c`、`.suk-previous=2026-12-19b`，容器健康，运行镜像 ID `sha256:d0966d2aa209e4269cc753c670b6befc80c507c1be780238b37363266425f780`，`/api/health` `ok=true`（total 42687 / with_cover 35741）。
+- 只读验证（临时会话，验证后删除）：未认证 `/api/feed`、`/api/sources/health`、`/api/downloads`、`/api/deferred` 均 401；已认证 `/api/feed` total 23812，近 24 小时发现 hashes 2572（新作品 1504 / 新版本 738 / 新来源 330 / 有下载历史新版本 306）；`/api/sources/health` 11 个来源全部 `ok_empty`，结果分类 no_new 4 / unknown 7（其余 0）；`/api/downloads/smart/operations` total 110；`/api/deferred` waiting 94 / review 94 / sent 63 / expired 10 / due 0；`/api/downloads` 只读 true、76 条。未在生产触发发送、抓取、重试、预检或配置写入。
+- 清理：删除旧镜像 `nick404/suk:2026-12-19a` 与旧恢复点 `suk-pre-2026-12-19b.db`；保留 `2026-12-19c`/`latest`、`2026-12-19b`（上一版）、`2026-12-17c`（最小安全回退）及唯一恢复点 `suk-pre-2026-12-19c.db`。未执行 docker prune、未删除数据。清理前后 `/` 已用 55595896 KB（58%）→ 55335604 KB（57%），restore-points 504M → 254M（清理前数值为部署后、清理前记录）。
+- 截图证据：生产 24 张（桌面 1440×900 8 张：种子库、发现、发现分类、版本弹窗、采集源状态、状态详情、来源设置、来源翻译偏好；平板 1024×768 与 834×1194 各 5 张：种子库/发现/版本/状态/来源；手机 393×659 6 张：种子库、发现、版本、状态、状态列表、来源）。生产标题/番号/封面/磁力等敏感字段用不透明 #161616 遮挡（非模糊）；来源状态不含标题与 hash，未遮挡。
+- 合成预览截图 22 张，全部带「合成数据」标识，覆盖桌面、平板横竖屏、手机与发现/状态/来源翻译偏好；预览使用 `SUK_WORKERS=0` 与 FakeQbit，本轮 qB add 调用 0 次。
