@@ -26,8 +26,8 @@ const SIZES = [
 ];
 
 const SORTS = [
-  { value: "date", label: "最新 / 发现" },
-  { value: "published", label: "发布时间（已知）" },
+  { value: "date", label: "最新发现（发现时间或可信发布时间）" },
+  { value: "published", label: "可信发布时间（仅已确认）" },
   { value: "first_seen", label: "首次发现" },
   { value: "source_order", label: "源站顺序（仅当前来源已确认位次）" },
   { value: "added", label: "最近收录" },
@@ -121,7 +121,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
   const {
     query, setQuery, sort, setSort, minSeeders, setMinSeeders, coverOnly, setCoverOnly,
-    showDownloaded, setShowDownloaded, allVersions, setAllVersions, minYear, setMinYear,
+    history, setHistory, density, setDensity, allVersions, setAllVersions, minYear, setMinYear,
     hideViewed, setHideViewed, cols, setCols, minSize, setMinSize, days, setDays,
     sourceId, catFilter, cat, setCat, tag, setTag, minRating, setMinRating,
     lang, setLang, feedFilters, applyFilterPatch, pref, setPref,
@@ -319,6 +319,14 @@ export function FeedToolbar(props: FeedToolbarProps) {
               </label>
 
               <label>
+                <span>密度</span>
+                <select value={density} onChange={(event) => setDensity(event.target.value as typeof density)}>
+                  <option value="comfortable">舒适</option>
+                  <option value="compact">紧凑</option>
+                </select>
+              </label>
+
+              <label>
                 <span>列数</span>
                 <select
                   value={narrow ? Math.min(cols, 2) : cols}
@@ -348,13 +356,18 @@ export function FeedToolbar(props: FeedToolbarProps) {
                 只看有封面
               </label>
 
-              <label className="check" title="默认不显示下过的番号（含同番号其它版本）；勾上就全部显示">
-                <input
-                  type="checkbox"
-                  checked={showDownloaded}
-                  onChange={(event) => setShowDownloaded(event.target.checked)}
-                />
-                显示已下载
+              <label>
+                <span>历史</span>
+                <select
+                  value={history}
+                  onChange={(event) => setHistory(event.target.value as typeof history)}
+                  title="历史基于已下载番号台账和精确 hash；qB 当前任务只读，读取失败时不会当作没有任务"
+                >
+                  <option value="">全部</option>
+                  <option value="no_history">未有该番号历史</option>
+                  <option value="same_code_new">同番号新版本</option>
+                  <option value="in_qb">当前 qB 中（只读）</option>
+                </select>
               </label>
 
               <label
@@ -446,6 +459,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
                 tag: "",
                 allVer: false,
                 showDl: true,
+                history: "",
                 viewed: false,
                 pref: "preferred",
               })

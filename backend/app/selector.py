@@ -462,6 +462,8 @@ def scope_versions(
     min_year: int = 0,
     code: str = "",
     window_anchor: int = 0,
+    history: str = "",
+    qb_hashes: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return the versions that belong to the CURRENT feed filter scope.
 
@@ -564,6 +566,18 @@ def scope_versions(
                 continue
         elif hide_downloaded and bool(r.get("_dl_done")):
             continue
+        if history == "no_history":
+            if (code_key and bool(r.get("code_downloaded"))) or bool(r.get("_dl_done")):
+                continue
+        elif history == "same_code_new":
+            if not code_key or code_key.startswith("h:") or not bool(r.get("code_downloaded")):
+                continue
+            if bool(r.get("_dl_done")):
+                continue
+        elif history == "in_qb":
+            qb_set = {str(h).lower() for h in (qb_hashes or [])}
+            if str(r.get("infohash") or "").lower() not in qb_set:
+                continue
         if min_year:
             release_at = int(r.get("work_release_at") or 0)
             if release_at < int(time.mktime((int(min_year), 1, 1, 0, 0, 0, 0, 0, -1))):

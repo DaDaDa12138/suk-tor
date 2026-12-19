@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
-from .. import config, feed, net, redact, sites, source_health, sources
+from .. import config, feed, net, preflight as preflight_mod, redact, sites, source_health, sources
 
 router = APIRouter()
 
@@ -25,7 +25,7 @@ async def create_from_preset(key: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="preset not found")
     for row in sources.list_sources():
         if row["name"] == preset["name"]:
-            return {"source": row, "created": False}
+            return {"source": sources.public_row(row), "created": False}
     created = sources.save_source(
         {
             "name": preset["name"],
@@ -34,7 +34,7 @@ async def create_from_preset(key: str) -> dict[str, Any]:
             "params": dict(preset.get("params") or {}),
         }
     )
-    return {"source": created, "created": True}
+    return {"source": sources.public_row(created), "created": True}
 
 
 @router.get("/api/sources/health")
@@ -45,18 +45,32 @@ async def get_source_health() -> dict[str, Any]:
 
 @router.get("/api/sources")
 async def list_sources() -> dict[str, Any]:
-    items = sources.list_sources()
+    items = [sources.public_row(row) for row in sources.list_sources()]
     return {"items": items, "count": len(items)}
 
 
 @router.post("/api/sources")
 async def create_source(payload: dict[str, Any]) -> dict[str, Any]:
-    return {"source": sources.save_source(payload)}
+    return {"source": sources.public_row(sources.save_source(payload))}
 
 
 @router.put("/api/sources/{source_id}")
 async def update_source(source_id: int, payload: dict[str, Any]) -> dict[str, Any]:
-    return {"source": sources.save_source(payload, source_id)}
+    # PUT is used both for full edits and for single-toggle actions. Merge omitted
+    # keys from the stored row so toggling enabled never wipes scope/query/category.
+    existing = sources.get_source(source_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="source not found")
+    merged: dict[str, Any] = {
+        "name": existing.get("name"),
+        "url": existing.get("url"),
+        "kind": existing.get("kind"),
+        "enabled": existing.get("enabled"),
+        "default_category": existing.get("default_category"),
+        "params": existing.get("params") or {},
+    }
+    merged.update(payload)
+    return {"source": sources.public_row(sources.save_source(merged, source_id))}
 
 
 @router.delete("/api/sources/{source_id}")
@@ -84,32 +98,34 @@ async def retry_source(source_id: int) -> JSONResponse:
     )
 
 
+@router.post("/api/sources/preflight")
+async def preflight_source(payload: dict[str, Any]) -> dict[str, Any]:
+    """Read-only preflight for an unsaved or existing generic feed source.
+
+    No database writes, no business fetch, no qBittorrent call; response
+    contains only aggregate capability counts, never titles or URLs.
+    """
+    source_id = payload.get("id")
+    data = dict(payload)
+    if source_id not in (None, ""):
+        try:
+            sid = int(source_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="source id invalid")
+        source = sources.get_source(sid)
+        if not source:
+            raise HTTPException(status_code=404, detail="source not found")
+        data.setdefault("url", source.get("url") or "")
+        data.setdefault("kind", source.get("kind") or "rss")
+    return await preflight_mod.preflight(data)
+
+
 @router.post("/api/sources/{source_id}/test")
 async def test_source(source_id: int) -> dict[str, Any]:
-    """抓一次并解析，不落库（不改种子、不动封面队列）。"""
+    """Read-only generic feed test. Never writes DB, covers, qB or JavDB state."""
     source = sources.get_source(source_id)
     if not source:
         raise HTTPException(status_code=404, detail="source not found")
-    try:
-        if (source.get("kind") or "nyaa") == "nyaa":
-            body, _ctype, _final = await asyncio.wait_for(
-                net.get(source["url"], delay=1.0), timeout=config.HTTP_TIMEOUT * 2 + 10
-            )
-            items = feed.parse_rss(body.decode("utf-8", errors="replace"))
-        else:
-            items = await asyncio.wait_for(
-                sites.fetch(source.get("kind") or "rss", source, limit=20),
-                timeout=config.HTTP_TIMEOUT * 2 + 20,
-            )
-    except Exception as exc:  # noqa: BLE001
-        detail = str(exc) or type(exc).__name__
-        return {
-            "ok": False,
-            "error": redact.sanitize_error(detail),
-            "advice": redact.advice_for_error(detail),
-        }
-    sample = [
-        {"title": i["title"][:70], "size": i.get("size_bytes", 0), "seeders": i.get("seeders", 0)}
-        for i in items[:3]
-    ]
-    return {"ok": True, "count": len(items), "sample": sample}
+    return await preflight_mod.preflight({"url": source.get("url") or "",
+                                          "kind": source.get("kind") or "rss"},
+                                         source_id=source_id)

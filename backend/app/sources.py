@@ -32,6 +32,17 @@ def _row(row: Any) -> dict[str, Any]:
     return data
 
 
+def public_row(row: dict[str, Any]) -> dict[str, Any]:
+    """API-facing source row: never echo stored cookies back to clients."""
+    data = dict(row)
+    params = dict(data.get("params") or {})
+    if "cookie" in params:
+        data["cookie_set"] = bool(params.get("cookie"))
+        params.pop("cookie", None)
+    data["params"] = params
+    return data
+
+
 def list_sources(only_enabled: bool = False) -> list[dict[str, Any]]:
     sql = "SELECT * FROM sources"
     if only_enabled:
@@ -58,7 +69,7 @@ def _clean_url(url: str) -> str:
     return value
 
 
-def save_source(payload: dict[str, Any], source_id: int | None = None) -> dict[str, Any]:
+def save_source(payload: dict[str, Any], source_id: int | None = None, *, preserve_blank_cookie: bool = True) -> dict[str, Any]:
     kind = str(payload.get("kind") or "nyaa").strip()
     if kind not in sites.KINDS:
         raise HTTPException(status_code=400, detail=f"不支持的源类型：{kind}")
@@ -78,9 +89,21 @@ def save_source(payload: dict[str, Any], source_id: int | None = None) -> dict[s
     parsed = categories.parse_rss_url(url) or {}
     site_category = parsed.get("category")
     site_filter = parsed.get("filter")
-    params_json = json.dumps(params, ensure_ascii=False, sort_keys=True)
-
     with db.session() as conn:
+        if source_id is not None:
+            old_row = conn.execute("SELECT params FROM sources WHERE id=?", (source_id,)).fetchone()
+            if old_row is not None:
+                try:
+                    old_params = json.loads(old_row["params"] or "{}")
+                except (TypeError, ValueError):
+                    old_params = {}
+                # Blank cookie input from the settings UI means "keep the stored
+                # secret unchanged". Internal callers that intentionally clear a
+                # legacy cookie pass preserve_blank_cookie=False.
+                if preserve_blank_cookie and old_params.get("cookie") and not str(params.get("cookie") or "").strip():
+                    params = dict(params)
+                    params["cookie"] = old_params["cookie"]
+        params_json = json.dumps(params, ensure_ascii=False, sort_keys=True)
         # 同一个接口可以挂多条源（Knaben 一条「素人」、一条「無修正」），
         # 所以去重要连 params 一起比；RSS 这类 params 恒为空的仍然按地址去重。
         clash = None

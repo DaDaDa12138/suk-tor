@@ -38,6 +38,28 @@ def shared_client() -> qbit.QbitClient:
     return _shared
 
 
+async def qb_readonly_snapshot() -> tuple[list[str] | None, str]:
+    """Read-only qBittorrent task hashes for feed history filters.
+
+    Uses the same shared client but never writes the download ledger. Returns
+    (None, sanitized reason) when qB is not configured or unreachable, so the
+    caller can present "unknown" instead of an empty "not in qB" result.
+    """
+    try:
+        client = shared_client()
+        rows = await client.info()
+    except Exception as exc:  # noqa: BLE001 - report as unknown, never as empty
+        from .. import redact
+
+        return None, redact.sanitize_error(exc, 160) or "qBittorrent 当前不可用"
+    hashes: list[str] = []
+    for row in rows or []:
+        h = str(row.get("hash") or "").strip().lower()
+        if len(h) == 40 and all(c in "0123456789abcdef" for c in h):
+            hashes.append(h)
+    return sorted(set(hashes)), ""
+
+
 def reset_shared() -> None:
     global _shared, _shared_key
     if _shared is not None:

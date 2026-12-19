@@ -15,7 +15,8 @@ export type ActiveFilter = {
 };
 
 const SORT_LABELS: Record<string, string> = {
-  date: "最新发布",
+  date: "最新发现",
+  published: "可信发布时间",
   added: "最近收录",
   rating: "评分最高",
   seeders: "做种最多",
@@ -94,6 +95,14 @@ export function activeFilters(
     });
   }
   // showDl / viewed 是「反向开关」：默认展示、默认不隐藏，关闭/开启才算筛选
+  if (state.history) {
+    const labels: Record<string, string> = {
+      no_history: "未有该番号历史",
+      same_code_new: "同番号新版本",
+      in_qb: "当前 qB 中",
+    };
+    out.push({ key: "history", label: labels[state.history] ?? state.history, patch: { history: "" } });
+  }
   if (!state.showDl) {
     out.push({ key: "showDl", label: "隐藏已下载", patch: { showDl: true } });
   }

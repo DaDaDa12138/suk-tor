@@ -94,6 +94,7 @@ def test_generic_rss_reads_base32_magnet_and_size():
     assert len(items) == 1
     item = items[0]
     assert item["infohash"] == "6162636465666768696a6b6c6d6e6f7071727374"
+    # <size> 字段是可信体积；enclosure length 只是附件字节数，不能当视频体积
     assert item["size_bytes"] == 123456
     assert item["seeders"] == 7
     assert item["category_name"] == "Hentai"

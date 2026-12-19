@@ -15,7 +15,7 @@ import logging
 import secrets
 import time
 import weakref
-from typing import Any
+from typing import Any, Iterable
 
 from . import auth, db, deferred, redact, repo, repo_list, selector, settings_store, sources
 
@@ -48,7 +48,7 @@ SCOPE_KEYS = (
     "source_id", "filter", "days", "tag", "maker", "min_rating", "max_rating",
     "unrated", "lang", "hide_downloaded", "hide_viewed", "include_downloaded",
     "min_year", "preferred", "all_versions", "sort", "hide_before",
-    "window_anchor",
+    "window_anchor", "history",
 )
 
 _probe_cache: dict[str, dict[str, int]] = {}
@@ -91,6 +91,10 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
     filter_id = str(params.get("filter") or "")
     lang = str(params.get("lang") or "")
     preferred = str(params.get("preferred") or "")
+    history = str(params.get("history") or "")
+    if history not in ("no_history", "same_code_new", "in_qb"):
+        history = ""
+    qb_sig = str(params.get("qb_sig") or "")
     sort = str(params.get("sort") or "date")
     source_id = _int("source_id")
     days = min(365, max(0, _int("days")))
@@ -130,6 +134,8 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
         "sort": sort,
         "hide_before": max(0, _int("hide_before")),
         "window_anchor": window_anchor,
+        "history": history,
+        "qb_sig": qb_sig if history == "in_qb" and len(qb_sig) == 16 else "",
     }
 
 
@@ -211,6 +217,8 @@ def _scope_list_kwargs(scope: dict[str, Any], code_key: str, infohash: str) -> d
         lang=str(scope.get("lang") or ""),
         preferred=str(scope.get("preferred") or ""),
         window_anchor=int(scope.get("window_anchor") or 0),
+        history=str(scope.get("history") or ""),
+        qb_hashes=scope.get("qb_hashes") if isinstance(scope.get("qb_hashes"), list) else None,
     )
 
 
@@ -1112,6 +1120,12 @@ def _summary(eligible: set[str], all_hashes: set[str], probed: set[str], availab
     }
 
 
+def qb_sig_from_hashes(hashes: Iterable[str]) -> str:
+    """Snapshot signature of qBittorrent task hashes, used to bind in_qb scopes."""
+    clean = sorted({str(h).lower() for h in hashes if str(h or "").strip()})
+    return hashlib.sha1("\n".join(clean).encode("ascii")).hexdigest()[:16]
+
+
 def _scope_has_hash(scope: dict[str, Any], code_key: str, infohash: str) -> bool:
     """Single-hash membership probe under the exact scope filters."""
     rows, _total, _truncated = scope_rows_meta(scope, code_key, limit=2, infohash=infohash)
@@ -1131,6 +1145,21 @@ async def _handle_smart_impl(body: Any, user: str, client: Any, config_error: st
     if not payload:
         return {**base_result, "status": "scope_changed", "error": "筛选范围已失效，请刷新列表后重试"}
     scope = normalize_scope(payload.get("scope") or {})
+    if scope.get("history") == "in_qb":
+        if client is None:
+            return {**base_result, "status": "unknown", "submit_disposition": "not_attempted",
+                    "error": "qBittorrent 配置不可用，无法确认「当前 qB 中」范围；本次未提交种子"}
+        try:
+            info_rows = await client.info()
+        except Exception as exc:  # noqa: BLE001 - unknown snapshot, never empty
+            return {**base_result, "status": "unknown", "submit_disposition": "not_attempted",
+                    "error": "无法读取 qBittorrent 当前任务，无法确认筛选范围；本次未提交种子：" + redact.sanitize_error(exc, 120)}
+        hashes = sorted({str(r.get("hash") or "").strip().lower() for r in (info_rows or [])
+                         if len(str(r.get("hash") or "").strip()) == 40})
+        if qb_sig_from_hashes(hashes) != str(scope.get("qb_sig") or ""):
+            return {**base_result, "status": "scope_changed",
+                    "error": "qBittorrent 当前任务已变化，请刷新列表后再操作"}
+        scope["qb_hashes"] = hashes
     token_mode = str(payload.get("mode") or "")
     token_target = str(payload.get("target") or "")
     if token_mode != mode or mode not in ("work", "exact"):

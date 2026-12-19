@@ -19,8 +19,12 @@ export type FeedState = {
   flt: string;
   days: number;
   tag: string;
-  /** 隐藏已下载（含同番号下过）的种子 */
+  /** 隐藏已下载（含同番号下过）的种子；v19b 起历史筛选优先，默认保留 true */
   showDl: boolean;
+  /** 历史筛选：空 = 全部；no_history = 未有该番号历史；same_code_new = 同番号新版本；in_qb = 当前 qB 中 */
+  history: "" | "no_history" | "same_code_new" | "in_qb";
+  /** 卡片密度 */
+  density: "comfortable" | "compact";
   /** 隐藏点开过详情页的种子 */
   viewed: boolean;
   /** 桌面列数：0 = 自适应，4/5/6 = 固定列 */
@@ -53,6 +57,8 @@ export const FEED_DEFAULTS: FeedState = {
   // v3：v2 时期布尔默认值写错（Boolean(undefined)=false），已把 showDl=false
   // 持久化进老用户的 localStorage；换 key 让这批人回到「显示已下载」的默认。
   showDl: true,
+  history: "",
+  density: "comfortable",
   viewed: false,
   cols: 0,
   lang: "zh",
@@ -93,6 +99,11 @@ export function readFeedState(): FeedState {
 
   const params = new URLSearchParams(window.location.search);
   const sort = params.get("sort") ?? stored.sort ?? FEED_DEFAULTS.sort;
+  const histRaw = params.get("history") ?? stored.history ?? "";
+  const history = (["no_history", "same_code_new", "in_qb"].includes(histRaw) ? histRaw : "") as FeedState["history"];
+  // v3 老用户存过 showdl=0：等价语义迁移为「未有该番号历史」，不再靠后端隐藏。
+  const legacyHidden = (params.has("showdl") ? params.get("showdl") === "0" : stored.showDl === false);
+  const migratedHistory = history || (legacyHidden ? "no_history" : "");
   const seeders = num(params.get("seeders"), stored.seeders ?? 0);
   const size = num(params.get("size"), stored.size ?? 0);
 
@@ -107,7 +118,9 @@ export function readFeedState(): FeedState {
     tag: params.get("tag") ?? stored.tag ?? FEED_DEFAULTS.tag,
     flt: params.get("flt") ?? stored.flt ?? FEED_DEFAULTS.flt,
     days: Math.floor(num(params.get("days"), stored.days ?? 0)),
-    showDl: params.has("showdl") ? params.get("showdl") === "1" : stored.showDl ?? FEED_DEFAULTS.showDl,
+    showDl: true,
+    history: migratedHistory,
+    density: params.get("density") === "compact" || (!params.has("density") && stored.density === "compact") ? "compact" : "comfortable",
     allVer: params.has("allver") ? params.get("allver") === "1" : stored.allVer ?? FEED_DEFAULTS.allVer,
     minYear: params.has("year") ? Number(params.get("year")) || 0 : Number(stored.minYear) || 0,
     minRating: params.has("minr") ? Number(params.get("minr")) || 0 : Number(stored.minRating) || 0,
@@ -131,7 +144,7 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
 
   const params = new URLSearchParams(window.location.search);
   // 清掉旧参数再按需写回，避免 URL 里残留默认值
-  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "hideviewed", "cols", "lang", "allver", "year", "minr", "pref"]) params.delete(key);
+  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "history", "density", "hideviewed", "cols", "lang", "allver", "year", "minr", "pref"]) params.delete(key);
   if (state.q.trim()) params.set("q", state.q.trim());
   if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
   if (state.seeders > 0) params.set("seeders", String(state.seeders));
@@ -142,7 +155,8 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
   if (state.flt && state.flt !== "0") params.set("flt", state.flt);
   if (state.days > 0) params.set("days", String(state.days));
   if (state.tag) params.set("tag", state.tag);
-  if (state.showDl) params.set("showdl", "1");
+  if (state.history) params.set("history", state.history);
+  if (state.density === "compact") params.set("density", "compact");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));
   if (state.minRating) params.set("minr", String(state.minRating));
@@ -172,7 +186,8 @@ export function feedShareUrl(state: FeedState): string {
   if (state.flt && state.flt !== "0") params.set("flt", state.flt);
   if (state.days > 0) params.set("days", String(state.days));
   if (state.tag) params.set("tag", state.tag);
-  if (state.showDl) params.set("showdl", "1");
+  if (state.history) params.set("history", state.history);
+  if (state.density === "compact") params.set("density", "compact");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));
   if (state.minRating) params.set("minr", String(state.minRating));

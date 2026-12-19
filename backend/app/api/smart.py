@@ -46,6 +46,17 @@ async def mint_feed_scope(
     """
     params = {key: request.query_params.get(key) for key in smart.SCOPE_KEYS}
     scope = smart.normalize_scope(params)
+    if scope.get("history") == "in_qb":
+        from . import downloads as downloads_api
+
+        qb_hashes, qb_error = await downloads_api.qb_readonly_snapshot()
+        if qb_hashes is None:
+            return JSONResponse(status_code=503, content={
+                "ok": False, "code": "qb_unavailable",
+                "error": "无法读取 qBittorrent 当前任务，不能确认「当前 qB 中」范围；请稍后重试。",
+                "detail": qb_error,
+            })
+        scope["qb_sig"] = smart.qb_sig_from_hashes(qb_hashes)
     h = str(infohash or "").strip().lower()
     if mode == "work":
         if h:

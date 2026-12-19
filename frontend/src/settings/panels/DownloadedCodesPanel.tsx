@@ -1,9 +1,11 @@
-// 已下载番号面板：台账增删/搜索/导出 CSV，最近跳过的抓取，以及跳过设置。
+// 已下载番号台账：真实分页、搜索、导出与解除；抓取跳过设置已弃用。
 import { useCallback, useEffect, useState } from "react";
 import { api, downloadCodesCsv } from "../../api";
 import { clock, dateTime } from "../../format";
 import type { DownloadedCodeList, IngestSkip } from "../../types";
 import type { ToastFn } from "../types";
+
+const PAGE_SIZE = 20;
 
 export function DownloadedCodesPanel({
   toast,
@@ -14,25 +16,20 @@ export function DownloadedCodesPanel({
   const [skips, setSkips] = useState<IngestSkip[]>([]);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
+  const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [skipOn, setSkipOn] = useState(true);
-  const [skipDays, setSkipDays] = useState(30);
 
-  const load = useCallback(async (q: string) => {
+  const load = useCallback(async (q: string, p: number) => {
     try {
-      setList(await api.downloadedCodes(q));
+      setList(await api.downloadedCodes(q, p, PAGE_SIZE));
     } catch (err) {
       toast("err", (err as Error).message);
     }
   }, [toast]);
 
   useEffect(() => {
-    void load("");
+    void load("", 1);
     void api.downloadedSkips(10).then((r) => setSkips(r.items)).catch(() => undefined);
-    void api.settings().then((r) => {
-      setSkipOn(r.settings["feed.skip_downloaded"] !== false);
-      setSkipDays(Number(r.settings["feed.skip_log_days"] ?? 30));
-    }).catch(() => undefined);
   }, [load]);
 
   const reconcile = async () => {
@@ -48,7 +45,7 @@ export function DownloadedCodesPanel({
             + `补记移除 ${result.removed ?? 0} 条（台账跟着改了 ${result.restored_keys ?? 0} 个番号）`,
         );
       }
-      await load(draft);
+      await load(query, page);
     } catch (err) {
       toast("err", (err as Error).message);
     } finally {
@@ -73,30 +70,35 @@ export function DownloadedCodesPanel({
     const res = await api.addDownloadedCode(code);
     setDraft("");
     toast("ok", `已加入台账：${res.code}`);
-    await load(query);
+    await load(query, page);
   });
 
-  const unblock = (key: string, code: string) => run(async () => {
-    await api.removeDownloadedCode(key);
-    toast("ok", `${code} 已解除，下次抓取会重新收录`);
-    await load(query);
-  });
+  const unblock = (key: string, code: string) => {
+    if (!window.confirm(`解除 ${code} 的台账拦截？` + "\n" + "历史下载记录和 qBittorrent 任务都不会被改动，解除后该番号会重新出现在种子库历史筛选中。")) return;
+    void run(async () => {
+      await api.removeDownloadedCode(key);
+      toast("ok", `${code} 已解除（历史记录与 qB 任务未改动）`);
+      await load(query, page);
+    });
+  };
 
-  const unblockAll = () => run(async () => {
-    const res = await api.unblockAllCodes();
-    toast("ok", `已解除 ${res.unblocked} 个番号`);
-    await load(query);
-  });
+  const unblockAll = () => {
+    if (!window.confirm("解除全部番号的拦截？历史记录和 qBittorrent 任务不会被改动，此操作不能撤销。")) return;
+    void run(async () => {
+      const res = await api.unblockAllCodes();
+      toast("ok", `已解除 ${res.unblocked} 个番号`);
+      await load(query, page);
+    });
+  };
 
   const exportCsv = () => run(async () => {
     await downloadCodesCsv();
     toast("ok", "CSV 已导出");
   });
 
-  const saveSkip = () => run(async () => {
-    await api.saveSettings({ "feed.skip_downloaded": skipOn, "feed.skip_log_days": skipDays });
-    toast("ok", "已保存");
-  });
+  const total = list?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const items = list?.items ?? [];
 
   return (
     <section className="panel">
@@ -104,18 +106,19 @@ export function DownloadedCodesPanel({
         <div>
           <h2>已下载番号</h2>
           <p className="muted small">
-            只记番号（如 SSIS-858）。抓取时遇到台账里的番号，连详情页都不请求，也不会入库、不会显示。
+            记录下过的番号（如 SSIS-858）和精确 hash。它是历史筛选和同番号版本判断的依据，不再阻止新抓取入库；
+            在种子库的「历史」筛选中可切换只看未下载、同番号新版本或当前 qB 中。
           </p>
         </div>
       </header>
 
       <div className="row-between">
         <div className="muted small">
-          台账 {list?.total ?? 0} 条 · 正在挡 {list?.blocked ?? 0} 个番号
+          台账 {total} 条 · 当前拦截 {list?.blocked ?? 0} 个番号
         </div>
         <div className="row-btns">
           <button className="ghost-btn" onClick={() => void exportCsv()} disabled={busy}>导出 CSV</button>
-          <button className="ghost-btn" onClick={() => void unblockAll()} disabled={busy || !list?.blocked}>全部解除</button>
+          <button className="ghost-btn" onClick={unblockAll} disabled={busy || !list?.blocked}>全部解除</button>
           <button className="ghost-btn" onClick={() => void reconcile()} disabled={busy}>对账下载日志</button>
         </div>
       </div>
@@ -130,7 +133,7 @@ export function DownloadedCodesPanel({
           <input
             value={query}
             placeholder="番号关键词"
-            onChange={(e) => { setQuery(e.target.value); void load(e.target.value); }}
+            onChange={(e) => { setQuery(e.target.value); setPage(1); void load(e.target.value, 1); }}
           />
         </label>
       </div>
@@ -138,9 +141,9 @@ export function DownloadedCodesPanel({
         <button className="primary-btn" onClick={() => void add()} disabled={busy || !draft.trim()}>加入台账</button>
       </div>
 
-      {list && list.items.length > 0 ? (
+      {items.length > 0 ? (
         <div className="rules">
-          {list.items.slice(0, 12).map((row) => (
+          {items.map((row) => (
             <div className="rule" key={row.code_key}>
               <div className="rule-head">
                 <strong>{row.code}</strong>
@@ -151,7 +154,7 @@ export function DownloadedCodesPanel({
                 <span className="muted small">
                   {row.last_at ? dateTime(row.last_at) : ""}
                 </span>
-                <button className="ghost-btn small" onClick={() => void unblock(row.code_key, row.code)} disabled={busy || !row.blocked}>
+                <button className="ghost-btn small" onClick={() => unblock(row.code_key, row.code)} disabled={busy || !row.blocked}>
                   解除
                 </button>
               </div>
@@ -160,13 +163,22 @@ export function DownloadedCodesPanel({
           ))}
         </div>
       ) : (
-        <p className="muted small">台账里还没有番号。下载任意种子后会自动记一条。</p>
+        <p className="muted small">{query.trim() ? "没有匹配的台账记录。" : "台账里还没有番号。下载任意种子后会自动记一条。"}</p>
       )}
-      {list && list.items.length > 12 ? (
-        <p className="muted small">只显示前 12 条（共 {list.total} 条）——用上面的搜索框筛选，或导出 CSV 看全部。</p>
+
+      {total > PAGE_SIZE ? (
+        <div className="pager" aria-label="台账分页">
+          <button className="ghost-btn small" onClick={() => { const p = page - 1; setPage(p); void load(query, p); }} disabled={busy || page <= 1}>上一页</button>
+          <span className="muted small">第 {page} / {pages} 页 · 每页 {PAGE_SIZE} 条 · 共 {total} 条</span>
+          <button className="ghost-btn small" onClick={() => { const p = page + 1; setPage(p); void load(query, p); }} disabled={busy || page >= pages}>下一页</button>
+        </div>
       ) : null}
 
-      <h4>最近跳过的抓取</h4>
+      <h4>旧版抓取跳过记录</h4>
+      <p className="muted small">
+        「抓取时跳过已下载番号」设置已弃用：新的抓取不会再跳过任何番号入库，历史跳过设置不再生效。
+        下面只保留旧版本留下的最近记录供核对。
+      </p>
       {skips.length > 0 ? (
         <div className="hits">
           {skips.map((row, index) => (
@@ -180,29 +192,6 @@ export function DownloadedCodesPanel({
       ) : (
         <p className="muted small">还没有跳过记录。</p>
       )}
-
-      <div className="form-grid">
-        <label className="span-2">
-          抓取时跳过已下载番号
-          <span className="check tight">
-            <input type="checkbox" checked={skipOn} onChange={(e) => setSkipOn(e.target.checked)} />
-            开启（关掉后会把下过的番号重新抓回来）
-          </span>
-        </label>
-        <label>
-          跳过记录保留天数
-          <input
-            type="number"
-            min={0}
-            max={3650}
-            value={skipDays}
-            onChange={(e) => setSkipDays(Number(e.target.value))}
-          />
-        </label>
-      </div>
-      <div className="row-btns">
-        <button className="ghost-btn" onClick={() => void saveSkip()} disabled={busy}>保存跳过设置</button>
-      </div>
     </section>
   );
 }

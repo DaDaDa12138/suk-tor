@@ -20,11 +20,18 @@ function band(score: number): string {
   return BAND.find((row) => score >= row.min)?.label ?? "";
 }
 
+// 切换设置分组会卸载面板；未保存的评分参数草稿保留在模块内存中。
+let ratingDraftCache: Partial<RatingSummary> = {};
+
 export function RatingPanel({ toast }: { toast: ToastFn }) {
   const [data, setData] = useState<RatingList | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
-  const [draft, setDraft] = useState<Partial<RatingSummary>>({});
+  const [draft, setDraft] = useState<Partial<RatingSummary>>(() => ({ ...ratingDraftCache }));
+
+  useEffect(() => {
+    ratingDraftCache = draft;
+  }, [draft]);
 
   const load = useCallback(() => {
     api
@@ -32,7 +39,6 @@ export function RatingPanel({ toast }: { toast: ToastFn }) {
       .then((res) => {
         setData(res);
         setError("");
-        setDraft({});
       })
       .catch((err: Error) => setError(err.message));
   }, []);
@@ -46,6 +52,7 @@ export function RatingPanel({ toast }: { toast: ToastFn }) {
   const save = async (patch: Record<string, number | boolean>) => {
     try {
       await api.saveSettings(patch);
+      setDraft({});
       toast("ok", "评分设置已保存");
       load();
     } catch (err) {

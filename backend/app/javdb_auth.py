@@ -253,6 +253,7 @@ def apply_to_sources(cookie: str) -> int:
                 "enabled": bool(row.get("enabled", 1)),
             },
             int(row["id"]),
+            preserve_blank_cookie=False,
         )
         changed += 1
     return changed

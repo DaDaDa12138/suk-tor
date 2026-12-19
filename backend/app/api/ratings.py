@@ -51,7 +51,10 @@ async def post_one(code_key: str, url: str | None = Query(None, description="已
     try:
         one: dict[str, Any] = await ratings.fetch_one(key, url)
     except ratings.Blocked as exc:
-        raise HTTPException(status_code=429, detail="JavDB 正在限流，稍后再试") from exc
+        wait = max(1, ratings._backoff_until() - int(__import__("time").time()))
+        raise HTTPException(status_code=429, detail=f"JavDB 正在限流，{wait} 秒后再试") from exc
+    except ratings.BudgetExhausted as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"取分失败：{exc}") from exc
     if one["status"] == "missing" and not one.get("url"):

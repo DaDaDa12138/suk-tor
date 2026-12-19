@@ -30,7 +30,9 @@ def test_rss_structured_fields_and_magnet():
     assert item["infohash"] == "a" * 40
     assert item["size_bytes"] == 2**30
     assert item["seeders"] == 12
-    assert item["published_at"] > 0 and item["time_precision"] == "second"
+    # RSS pubDate is the article date, not proof of torrent upload time.
+    assert item["published_at"] == 0 and item["time_kind"] == "unknown"
+    assert item["feed_published_at"] > 0 and item["feed_time_precision"] == "second"
     assert item["magnet"].startswith("magnet:")
 
 
@@ -39,7 +41,8 @@ def test_atom_entry_and_namespace_link():
     assert r.ok and r.capabilities.has_atom
     item = r.items[0]
     assert item["infohash"] == "b" * 40
-    assert item["size_bytes"] == 2 * 2**30
+    # Atom enclosure length is attachment bytes, never inferred as video size.
+    assert item["size_bytes"] == 0
 
 
 def test_no_fabricated_magnet_when_feed_omits_it():
@@ -103,3 +106,28 @@ def test_torznab_duplicate_attrs_do_not_crash():
     assert it["infohash"] == "e" * 40
     assert it["seeders"] in (5, 9)
     assert "SECRET" not in r.message
+
+
+def test_hash_magnet_conflict_is_quarantined():
+    xml = """<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+    <title>Conflict</title>
+    <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111111" length="1073741824"/>
+    <torznab:attr name="infohash" value="2222222222222222222222222222222222222222"/>
+    <torznab:attr name="size" value="1073741824"/>
+    </item></channel></rss>"""
+    r = feedparse.parse_feed(xml)
+    assert r.kind == "metadata_only" and not r.items
+    assert r.conflicts["hash_magnet"] == 1
+
+
+def test_torznab_pubdate_is_seed_publish_evidence():
+    xml = """<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+    <title>Seed time</title>
+    <enclosure url="magnet:?xt=urn:btih:3333333333333333333333333333333333333333" length="1073741824"/>
+    <torznab:attr name="pubdate" value="2026-12-18T12:34:56Z"/>
+    <torznab:attr name="size" value="1073741824"/>
+    </item></channel></rss>"""
+    r = feedparse.parse_feed(xml)
+    assert r.ok and r.items
+    assert r.items[0]["time_kind"] == "source_published"
+    assert r.items[0]["published_at"] > 0

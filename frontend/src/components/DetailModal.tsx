@@ -130,6 +130,9 @@ export function DetailModal({
 
   useEffect(() => {
     let alive = true;
+    setDetail(null);
+    setError("");
+    setSourceChoice(null);
     setLoading(true);
     api
       .torrent(item.infohash)
@@ -296,8 +299,12 @@ export function DetailModal({
             ) : (
               <div className="deferred-reason">没有可用来源关系，不能发送到 qB；可继续查看详情。</div>
             )}
+            <div className="detail-action-row">
+            <button className="ghost-btn wide detail-copy-btn" onClick={copy} disabled={!magnet}>
+              复制磁力链接
+            </button>
             <button
-              className={`primary-btn wide${item.downloaded ? " is-done" : ""}${outcome?.kind === "uncertain" ? " is-uncertain" : ""}`}
+              className={`primary-btn wide detail-send-btn${item.downloaded ? " is-done" : ""}${outcome?.kind === "uncertain" ? " is-uncertain" : ""}`}
               disabled={busy || !selectedSource || !selectedSource.enabled}
               title={!selectedSource ? "请先选择启用来源" : undefined}
               onClick={async () => {
@@ -306,7 +313,7 @@ export function DetailModal({
                 const infohash = item.infohash;
                 setOutcome(null);
                 try {
-                  const out = await Promise.resolve(onDownload(detail ?? item, {
+                  const out = await Promise.resolve(onDownload(item, {
                     source_id: selectedSource.source_id,
                     evidence_rev: selectedSource.evidence_rev,
                   }));
@@ -347,9 +354,7 @@ export function DetailModal({
                                 ? "仍要发送（同番号已下过）"
                                 : "发送到 qBittorrent"}
             </button>
-            <button className="ghost-btn wide" onClick={copy} disabled={!magnet}>
-              复制磁力链接
-            </button>
+            </div>
 
       <p className="muted small detail-hash">精确 infohash：<code>{item.infohash}</code></p>
     </div>
@@ -435,11 +440,17 @@ export function DetailModal({
                   <>
                     <b className="rating-score">★ {rating.toFixed(2)}</b>
                     <span className="rating-votes">{votes ? `${votes} 人` : ""}</span>
+                    <span className="rating-attempt">
+                      {ratingAttemptText(item)}
+                    </span>
                   </>
                 ) : item.code_key ? (
-                  <button className="link-btn" disabled={taking} onClick={takeRating}>
-                    {taking ? "取分中…" : "现在取分"}
-                  </button>
+                  <>
+                    <span className="rating-attempt">{ratingAttemptText(item)}</span>
+                    <button className="link-btn" disabled={taking} onClick={takeRating}>
+                      {taking ? "取分中…" : "现在取分"}
+                    </button>
+                  </>
                 ) : (
                   "—"
                 )}
@@ -659,4 +670,19 @@ export function DetailModal({
       ) : null}
     </Modal>
   );
+}
+
+function ratingAttemptText(item: Torrent): string {
+  const parts: string[] = [];
+  const state = item.rating_state || "";
+  if (state === "rate_limited") parts.push("刷新被限流，稍后自动重试");
+  else if (state === "login") parts.push("刷新需要站点登录，旧分保留");
+  else if (state === "error") parts.push("最近刷新失败，旧分保留");
+  else if (state === "unfetched") parts.push("尚未取分");
+  else if (state === "none") parts.push("站点暂无评分");
+  if (item.rating_at) parts.push(`有效分时间 ${dateTime(item.rating_at)}`);
+  if (item.rating_attempted_at) parts.push(`最近尝试 ${dateTime(item.rating_attempted_at)}`);
+  if (item.rating_retry_after) parts.push(`等待至 ${dateTime(item.rating_retry_after)}`);
+  if (item.rating_error) parts.push(item.rating_error);
+  return parts.join(" · ");
 }

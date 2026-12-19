@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { feedQueryFrom, feedQuerySignature, feedStateToInputs } from "./feedQuery";
 import { FEED_DEFAULTS, type FeedState } from "./urlState";
+import { feedParams } from "./api";
 
 const base: FeedState = { ...FEED_DEFAULTS };
 
@@ -68,5 +69,14 @@ describe("feedQuerySignature", () => {
     const asSource = feedQuerySignature({ ...base, cat: "2_2" }, { limit: 48, scopeIsCat: false });
     const asCat = feedQuerySignature({ ...base, cat: "2_2" }, { limit: 48, scopeIsCat: true });
     expect(asSource).not.toBe(asCat);
+  });
+});
+
+
+describe("feedParams", () => {
+  it("把历史筛选真正放进接口参数", () => {
+    const q = feedQueryFrom({ ...base, history: "no_history" }, { page: 1, limit: 48 });
+    expect(feedParams(q).get("history")).toBe("no_history");
+    expect(feedParams(feedQueryFrom(base, { page: 1, limit: 48 })).has("history")).toBe(false);
   });
 });

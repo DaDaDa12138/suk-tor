@@ -402,6 +402,11 @@ export function TorrentCard({
               <i>/</i>▼ {displayLeechers}
             </span>
           </span>
+          {!item.rating ? (
+            <span className="chip chip-rating-state" title={ratingStateTitle(item)}>
+              {ratingStateLabel(item)}
+            </span>
+          ) : null}
         </div>
 
         <div className="card-actions">
@@ -657,4 +662,22 @@ export function TorrentCard({
       </div>
     </article>
   );
+}
+
+function ratingStateLabel(item: Torrent): string {
+  const state = item.rating_state || "";
+  if (state === "rate_limited") return "评分刷新限流";
+  if (state === "login") return "评分需登录";
+  if (state === "error") return "评分刷新失败";
+  if (state === "unfetched") return "尚未取分";
+  if (state === "none") return "暂无评分";
+  return item.code_key ? "尚未取分" : "无番号";
+}
+
+function ratingStateTitle(item: Torrent): string {
+  const parts = ["没有有效评分，不会显示为 0 分"];
+  if (item.rating_attempted_at) parts.push(`最近尝试：${dateTime(item.rating_attempted_at)}`);
+  if (item.rating_error) parts.push(`原因：${item.rating_error}`);
+  if (item.rating_retry_after) parts.push(`重试等待至：${dateTime(item.rating_retry_after)}`);
+  return parts.join("；");
 }

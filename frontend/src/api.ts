@@ -17,6 +17,7 @@ import type {
   MaintenanceStats,
   SettingsMap,
   Source,
+  SourcePreflight,
   SourceHealthSnapshot,
   SourceRetryResponse,
   TorrentDetail,
@@ -145,6 +146,7 @@ export type FeedQuery = {
   filter?: string;
   lang?: string;
   include_downloaded?: boolean;
+  history?: "no_history" | "same_code_new" | "in_qb";
   all_versions?: boolean;
   min_year?: number;
   /** 只要 JavDB 评分 ≥ 这个值（0/缺省 = 不限） */
@@ -163,7 +165,7 @@ export type FeedQuery = {
   window_anchor?: number;
 };
 
-function feedParams(query: FeedQuery): URLSearchParams {
+export function feedParams(query: FeedQuery): URLSearchParams {
 
     const params = new URLSearchParams();
     params.set("page", String(query.page));
@@ -179,6 +181,7 @@ function feedParams(query: FeedQuery): URLSearchParams {
     if (query.days) params.set("days", String(query.days));
     if (query.tag) params.set("tag", query.tag);
     if (query.include_downloaded) params.set("include_downloaded", "1");
+    if (query.history) params.set("history", query.history);
     if (query.all_versions) params.set("all_versions", "1");
     if (query.min_year) params.set("min_year", String(query.min_year));
     if (query.min_rating) params.set("min_rating", String(query.min_rating));
@@ -541,6 +544,12 @@ export const api = {
   sources() {
     return req<{ items: Source[]; count: number }>("/api/sources");
   },
+  preflightSource(payload: { id?: number; url?: string; kind?: string }) {
+    return req<SourcePreflight>("/api/sources/preflight", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
   sourcePresets() {
     return req<SourcePresets>("/api/sources/presets");
   },
@@ -562,12 +571,7 @@ export const api = {
     return req<{ ok: boolean }>(`/api/sources/${id}`, { method: "DELETE" });
   },
   testSource(id: number) {
-    return req<{
-      ok: boolean;
-      count?: number;
-      error?: string;
-      sample?: { title: string; size: number; seeders: number }[];
-    }>(`/api/sources/${id}/test`, { method: "POST" });
+    return req<SourcePreflight>(`/api/sources/${id}/test`, { method: "POST" });
   },
   sourceHealth() {
     return req<SourceHealthSnapshot>("/api/sources/health");

@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
 import re
 import time
 from typing import Any
@@ -56,6 +57,13 @@ class Blocked(Exception):
         self.search = search
 
 
+class BudgetExhausted(RuntimeError):
+    """今日评分请求预算已用完（手动与批量共用同一预算）。"""
+
+
+_BUDGET_LOCK = threading.Lock()
+
+
 def _setting(key: str, default: Any = None) -> Any:
     value = settings_store.get(key, default)
     return default if value is None else value
@@ -79,10 +87,21 @@ def _budget_left() -> int:
     return max(0, budget - used)
 
 
-def _spend(count: int = 1) -> None:
-    day = _today()
-    used = int(_setting("rating.used_today", 0) or 0) if int(_setting("rating.used_day", 0) or 0) == day else 0
-    settings_store.set_many({"rating.used_day": day, "rating.used_today": used + count})
+def _reserve_budget(count: int = 1) -> None:
+    """Atomically reserve request budget BEFORE sending the HTTP request.
+
+    Manual single-code fetches and background batches share this same counter,
+    so concurrent lanes can never overspend or race past the daily cap.
+    """
+    with _BUDGET_LOCK:
+        budget = int(_setting("rating.daily_budget", 600) or 0)
+        if budget <= 0:
+            raise BudgetExhausted("今日评分请求预算为 0")
+        day = _today()
+        used = int(_setting("rating.used_today", 0) or 0) if int(_setting("rating.used_day", 0) or 0) == day else 0
+        if used >= budget:
+            raise BudgetExhausted("今日评分预算已用完")
+        settings_store.set_many({"rating.used_day": day, "rating.used_today": used + count})
 
 
 def _backoff_until() -> int:
@@ -120,6 +139,7 @@ async def _get(url: str, *, proxy: str | None = None, slot: str | None = None) -
 
     ``proxy`` 非空就走代理槽位（同一条链路上的列表页请求不受影响）。
     """
+    _reserve_budget(1)
     try:
         raw, _ctype, _final = await net.get(
             url, delay=_delay(), headers=dict(_JD_HEADERS), timeout=TIMEOUT,
@@ -128,11 +148,13 @@ async def _get(url: str, *, proxy: str | None = None, slot: str | None = None) -
             direct_fallback=False,
         )
     except httpx.HTTPStatusError as exc:
-        if exc.response is not None and exc.response.status_code in (403, 429):
-            raise Blocked(str(exc.response.status_code)) from exc
+        status = exc.response.status_code if exc.response is not None else 0
+        if status in (403, 429, 451):
+            # Any explicit block stops the whole queue and starts a cooldown.
+            # Do not rotate exit IPs to evade the site's rate limit.
+            _set_backoff(int(_setting("rating.backoff_hits", 0) or 0) + 1)
+            raise Blocked(str(status)) from exc
         raise
-    finally:
-        _spend(1)
     return raw.decode("utf-8", errors="replace")
 
 
@@ -192,6 +214,8 @@ async def fetch_one(code_key: str, url: str | None = None, *,
     搜索被限流时**尤其**要换节点：javdb 的搜索一个 IP 打一两次就 403，但
     `on_block` 换的是组里的节点（端口不变、出口 IP 变），换完就能继续搜。
     """
+    if _backoff_until() > int(time.time()):
+        raise Blocked("backoff")
     last: Exception | None = None
     for attempt in range(max(1, retries)):
         try:
@@ -336,6 +360,8 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
             return ("ok", data, code_key)
         except Blocked as exc:
             return ("blocked", exc, code_key)
+        except BudgetExhausted as exc:
+            return ("budget", exc, code_key)
         except Exception as exc:  # noqa: BLE001
             return ("error", exc, code_key)
 
@@ -349,22 +375,17 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
         outcomes = await asyncio.gather(*(one(item) for item in chunk))
         for kind, payload, code_key in outcomes:
             if kind == "blocked":
-                exc = payload
-                if exc.search:
-                    # 搜索被限流：一条被挡不代表整个站都打不动，跳过它接着抓下一条。
-                    # 连续 N 条都搜不动才认账、写全局退避。
-                    search_fails += 1
-                    result["search_blocked"] = True
-                    if search_fails < SEARCH_FAIL_LIMIT:
-                        continue
-                    result["blocked"] = True
-                    result["reason"] = "搜索连续被限流"
-                    _set_backoff(hits + 1)
-                    stop = True
-                    break
                 result["blocked"] = True
-                result["reason"] = "被限流"
-                _set_backoff(hits + 1)
+                result["search_blocked"] = bool(getattr(payload, "search", False))
+                result["reason"] = "评分来源限流或访问受限，已停止本轮"
+                # _get already sets cooldown for real HTTP 403/429/451; keep the
+                # invariant for injected/test clients that raise Blocked directly.
+                if _backoff_until() <= int(time.time()):
+                    _set_backoff(hits + 1)
+                stop = True
+                break
+            if kind == "budget":
+                result["reason"] = "今日预算已用完"
                 stop = True
                 break
             if kind == "error":

@@ -184,4 +184,16 @@ describe("TorrentCard 时间与推荐", () => {
     fireEvent.click(screen.getByRole("button", { name: "立即检查：ABC-001 测试标题" }));
     expect(onDownload).toHaveBeenCalledTimes(1);
   });
+
+  it("没有有效评分时显示刷新状态，不把 0 当评分", () => {
+    renderCard(torrent({ code: "ABC-001", rating: null, rating_state: "error", rating_error: "站点超时", rating_attempted_at: 1_800_000_000 }));
+    expect(screen.getByText("评分刷新失败")).toBeTruthy();
+    expect(screen.queryByText("0.0")).toBeNull();
+  });
+
+  it("旧有效评分与限流状态可以同时显示", () => {
+    renderCard(torrent({ code: "ABC-001", rating: 4.3, rating_votes: 20, rating_state: "rate_limited" }));
+    expect(screen.getByText("4.3")).toBeTruthy();
+    expect(screen.queryByText("评分刷新限流")).toBeNull();
+  });
 });

@@ -351,6 +351,15 @@ export type Torrent = {
   rating_at?: number | null;
   /** ok / missing（站点没给分）/ error（抓失败） / null（没抓过） */
   rating_status?: string | null;
+  /** 最近一次评分尝试：ok / missing / error / login / null（未尝试） */
+  rating_attempt_status?: string | null;
+  rating_attempted_at?: number | null;
+  /** 已脱敏的失败原因（已截断） */
+  rating_error?: string | null;
+  /** 限流/登录退避截止时间 */
+  rating_retry_after?: number | null;
+  /** rated / rate_limited / login / error / none / unfetched：卡片和详情统一口径 */
+  rating_state?: "rated" | "rate_limited" | "login" | "error" | "none" | "unfetched" | string | null;
   trusted: boolean;
   /** 规则判定的重制/合集标记 */
   remake?: boolean;
@@ -710,6 +719,25 @@ export type AuthStatus = {
   has_password: boolean;
   /** 首次登录必须先设置新用户名和密码 */
   setup_required: boolean;
+};
+
+
+export type SourcePreflight = {
+  ok: boolean;
+  status: string;
+  readable?: boolean;
+  has_candidates?: boolean;
+  code?: string;
+  error?: string;
+  retry_after?: number;
+  root?: string | null;
+  version?: string | null;
+  encoding?: string | null;
+  truncated?: boolean;
+  counts?: Record<string, number>;
+  missing_fields?: Record<string, number>;
+  conflicts?: Record<string, number>;
+  message?: string;
 };
 
 export type SourcePreset = {

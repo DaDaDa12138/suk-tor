@@ -124,7 +124,7 @@ export function FeedPage({
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
   const feedApi = useFeedFilters(undefined, tagJump);
   const {
-    query, setQuery, debounced, allVersions, cols, sourceId, setSourceId,
+    query, setQuery, debounced, allVersions, cols, density, sourceId, setSourceId,
     catFilter, setCatFilter, cat, setCat, setTag, lang, feedFilters, applyFilterPatch,
   } = feedApi;
 
@@ -641,7 +641,7 @@ export function FeedPage({
             initialHeight={blockHeights.current.get(block.id) ?? 900}
             onHeight={rememberHeight}
           >
-            <div className={`grid${cols ? ` density-${cols}` : ""}`}>
+            <div className={`grid${cols ? ` density-${cols}` : ""}${density === "compact" ? " compact-cards" : ""}`}>
               {block.rows.map((item, i) => (
                 <TorrentCard
                   key={item.infohash}
@@ -679,7 +679,7 @@ export function FeedPage({
             {chips.length ? (
               <button className="ghost-btn" onClick={() => applyFilterPatch({
                 sort: "date", seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
-                cover: false, src: 0, cat: "", tag: "", allVer: false, showDl: true, viewed: false,
+                cover: false, src: 0, cat: "", tag: "", allVer: false, showDl: true, history: "", viewed: false,
                 pref: "preferred",
               })}>
                 清空筛选

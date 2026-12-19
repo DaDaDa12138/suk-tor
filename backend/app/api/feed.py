@@ -162,6 +162,11 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "rating_votes": row.get("rating_votes"),
         "rating_at": row.get("rating_at"),
         "rating_status": row.get("rating_status"),
+        "rating_attempt_status": row.get("rating_attempt_status"),
+        "rating_attempted_at": row.get("rating_attempted_at"),
+        "rating_error": row.get("rating_error"),
+        "rating_retry_after": row.get("rating_retry_after"),
+        "rating_state": _rating_state(row),
         "downloaded": bool(row.get("downloaded")),
         # added / exists = 在 qBittorrent 里；completed = 下完了；removed = 加过但后来删了
         "download_status": row.get("download_status"),
@@ -185,6 +190,34 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "version_tags": row.get("version_tags") or "",
         "work_title": row.get("work_title") or "",
     }
+
+
+def _rating_state(row: dict[str, Any]) -> str:
+    """Derive one display state without conflating last valid score and last attempt.
+
+    rated: a valid >0 score exists (even when the latest refresh failed).
+    none: fetched and confirmed no score. unfetched: never attempted.
+    rate_limited: latest attempt failed and a retry cooldown is still active.
+    error/login: latest attempt failed without a valid score; never shown as 0.
+    """
+    try:
+        score = float(row.get("rating") or 0)
+    except (TypeError, ValueError):
+        score = 0.0
+    if score > 0:
+        return "rated"
+    attempt = str(row.get("rating_attempt_status") or "")
+    try:
+        retry_after = int(row.get("rating_retry_after") or 0)
+    except (TypeError, ValueError):
+        retry_after = 0
+    if attempt in ("error", "login"):
+        if retry_after > int(time.time()):
+            return "rate_limited"
+        return "login" if attempt == "login" else "error"
+    if attempt == "missing" or str(row.get("rating_status") or "") == "missing":
+        return "none"
+    return "unfetched"
 
 
 def _etag_for(body: bytes) -> str:
@@ -240,7 +273,21 @@ async def get_feed(
     hide_before: int = Query(0, ge=0),
     preferred: str = "",
     window_anchor: int = Query(0, ge=0),
+    history: str = "",
 ) -> Response:
+    history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    qb_hashes: list[str] | None = None
+    if history == "in_qb":
+        from . import downloads as downloads_api
+
+        qb_hashes, qb_error = await downloads_api.qb_readonly_snapshot()
+        if qb_hashes is None:
+            return JSONResponse(status_code=503, content={
+                "ok": False, "code": "qb_unavailable",
+                "error": "无法读取 qBittorrent 当前任务，不能确认「当前 qB 中」；列表保留上次结果，请稍后重试。",
+                "detail": qb_error,
+            })
+
     def _work() -> Response:
         # 番号站的源按「站点视图」（site_codes）筛：番号先被别的源收录，也要能在这里看到，
         # 否则首页永远缺一块，看起来就像「没有更新」。
@@ -279,6 +326,8 @@ async def get_feed(
                 lang=lang if lang in ("zh", "src") else "",
                 preferred=preferred if preferred in ("preferred", "excluded") else "",
                 window_anchor=eff_anchor,
+                history=history,
+                qb_hashes=qb_hashes,
             )
         except repo_list.CursorInvalid as exc:
             return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
@@ -336,6 +385,8 @@ async def get_feed(
                     min_year=min_year,
                     code=code.strip(),
                     window_anchor=eff_anchor,
+                    history=history,
+                    qb_hashes=qb_hashes,
                 )
                 data["recommended_version"] = selector.static_best(scoped) if scoped else None
                 data["scoped_version_count"] = len(scoped)
@@ -352,6 +403,7 @@ async def get_feed(
             "sort_applied": eff_sort,
             "sort_fallback": sort_fallback,
             "window_anchor": eff_anchor,
+            "history": history,
         }
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         etag = _etag_for(body)

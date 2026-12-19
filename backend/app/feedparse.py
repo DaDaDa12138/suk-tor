@@ -57,7 +57,9 @@ class ParseResult:
     encoding: str = ""
     entries: int = 0
     versions: int = 0
+    truncated: bool = False
     missing_fields: dict[str, int] = field(default_factory=dict)
+    conflicts: dict[str, int] = field(default_factory=dict)
     capabilities: FeedCapability = field(default_factory=FeedCapability)
 
     @property
@@ -199,10 +201,12 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
         nodes = [n for n in nodes if _local(n.tag) == "entry"]
     else:
         nodes = [n for n in nodes if _local(n.tag) == "item"]
-    if len(nodes) > MAX_ENTRIES:
+    truncated = len(nodes) > MAX_ENTRIES
+    if truncated:
         nodes = nodes[:MAX_ENTRIES]
     items: list[dict[str, Any]] = []
     missing = {"title": 0, "hash": 0, "magnet": 0, "size": 0, "published": 0, "seeders": 0}
+    conflicts = {"hash_magnet": 0, "hash_fields": 0, "invalid_magnet": 0}
     seen_entries = 0
     for node in nodes:
         seen_entries += 1
@@ -264,43 +268,58 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
             if href and (".torrent" in href.lower() or "bittorrent" in typ):
                 torrent_url = href
                 break
-        infohash = _norm_hash(attrs.get("infohash") or attrs.get("info_hash") or attrs.get("btih"))
-        if not infohash:
-            infohash = _hash_from_magnet(magnet)
-        if not infohash:
-            for key in ("infohash", "magneturi", "magnet"):
-                if fields.get(key):
-                    infohash = _hash_from_magnet(fields[key]) if fields[key].lower().startswith("magnet:") else _norm_hash(fields[key])
-                    if infohash:
-                        break
+        # Independent identity evidence: explicit hash attrs/fields must agree with
+        # each other and with the magnet's BTIH. A conflict is quarantined, never
+        # silently resolved by preferring one of the two values.
+        explicit_hashes: list[str] = []
+        for key in ("infohash", "info_hash", "btih"):
+            h = _norm_hash(attrs.get(key))
+            if h:
+                explicit_hashes.append(h)
+        for key in ("infohash", "magneturi", "magnet"):
+            raw_value = fields.get(key) or ""
+            h = _hash_from_magnet(raw_value) if raw_value.lower().startswith("magnet:") else _norm_hash(raw_value)
+            if h:
+                explicit_hashes.append(h)
+        magnet_hash = _hash_from_magnet(magnet) if magnet else ""
+        if magnet and not magnet_hash:
+            conflicts["invalid_magnet"] += 1
+            magnet = ""
+        unique_explicit = set(explicit_hashes)
+        if len(unique_explicit) > 1:
+            conflicts["hash_fields"] += 1
+            missing["hash"] += 1
+            continue
+        explicit_hash = next(iter(unique_explicit), "")
+        if explicit_hash and magnet_hash and explicit_hash != magnet_hash:
+            conflicts["hash_magnet"] += 1
+            missing["hash"] += 1
+            continue
+        infohash = explicit_hash or magnet_hash
         if not infohash and blob:
             infohash = _hash_from_magnet(blob)
         if not infohash:
             missing["hash"] += 1
             continue
+        if magnet_hash and infohash != magnet_hash:
+            conflicts["hash_magnet"] += 1
+            missing["hash"] += 1
+            continue
         if not magnet:
             missing["magnet"] += 1
+        # Enclosure length is attachment bytes, not video payload size. Only
+        # explicit feed fields (Torznab size attr / <size> element) are evidence.
         size = 0
-        for key in ("size", "length"):
-            if attrs.get(key):
-                size = _parse_size(attrs[key])
-                if size:
-                    break
-        if not size:
-            for href, _typ, length in enclosures:
-                if length and _parse_size(length):
-                    size = _parse_size(length)
-                    break
+        if attrs.get("size"):
+            size = _parse_size(attrs["size"])
         if not size and fields.get("size"):
             size = _parse_size(fields["size"])
-        if not size and blob:
-            m = re.search(r"<(?:torrent:)?size>\s*(\d+)\s*<", blob, re.I)
+        if not size:
+            # Explicit <size>…</size> field in an HTML description is still a
+            # declared payload size; enclosure length and free-text blobs are not.
+            m = re.search(r"<size>\s*([\d.]+)\s*([KMGT]?i?B)?\s*</size>", blob, re.I)
             if m:
-                size = int(m.group(1))
-        if not size and blob:
-            m = _SIZE_RE.search(blob)
-            if m:
-                size = _parse_size(m.group(0))
+                size = _parse_size(m.group(0).replace("<size>", "").replace("</size>", ""))
         if not size:
             missing["size"] += 1
         seeders = 0
@@ -310,14 +329,24 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
                 break
         if not seeders and fields.get("seeders", "").isdigit():
             seeders = int(fields["seeders"])
-        if not seeders and blob:
-            m = re.search(r"<(?:torrent:)?(?:seeders|seeds)>\s*(\d+)\s*<", blob, re.I)
+        if not seeders:
+            m = re.search(r"<(?:torrent:)?seeders>\s*(\d+)\s*</(?:torrent:)?seeders>", blob, re.I)
             if m:
                 seeders = int(m.group(1))
         if not seeders:
             missing["seeders"] += 1
-        ts, precision, time_source = _parse_time(fields.get("published"))
-        if ts is None:
+        # RSS/Atom <pubDate> is the subscription article date. It is not proof
+        # that the torrent was uploaded at that time. Only an explicit Torznab
+        # pubdate attr is treated as source publish time.
+        article_ts, article_precision, article_source = _parse_time(fields.get("published"))
+        seed_ts, seed_precision, seed_source = _parse_time(attrs.get("pubdate") or attrs.get("publishdate"))
+        if seed_ts:
+            ts, precision, time_source = seed_ts, seed_precision, "torznab_pubdate"
+            time_kind = "source_published"
+        else:
+            ts, precision, time_source = None, "unknown", ""
+            time_kind = "unknown"
+        if not seed_ts and article_ts is None:
             missing["published"] += 1
         guid = fields.get("guid", "")
         view_url = fields.get("link") or (guid if guid.startswith(("http://", "https://")) else "")
@@ -342,20 +371,23 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
             "published_at": ts or 0,
             "torrent_posted_at": ts,
             "source_published_at": ts,
-            "time_kind": "source_published" if ts else "unknown",
+            "time_kind": time_kind,
             "time_precision": precision,
             "time_source": time_source,
+            "feed_published_at": article_ts or 0,
+            "feed_time_precision": article_precision,
+            "feed_time_source": article_source,
             "trusted": False,
             "remake": False,
         })
     if not items:
         if seen_entries and any(missing.values()):
-            return ParseResult(kind="metadata_only", message="条目存在但缺少可验证 hash/身份字段", root=root_name, version=version, encoding=encoding, entries=seen_entries, missing_fields=missing, capabilities=cap)
-        return ParseResult(kind="ok_empty", message="feed 有效但暂无条目", root=root_name, version=version, encoding=encoding, entries=seen_entries, missing_fields=missing, capabilities=cap)
+            return ParseResult(kind="metadata_only", message="条目存在但缺少可验证 hash/身份字段", root=root_name, version=version, encoding=encoding, entries=seen_entries, truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap)
+        return ParseResult(kind="ok_empty", message="feed 有效但暂无条目", root=root_name, version=version, encoding=encoding, entries=seen_entries, truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap)
     kind = "ok"
     if len(items) > 0 and sum(1 for it in items if not it.get("magnet")):
         kind = "partial" if all(it.get("magnet") is None for it in items) else "ok"
-    return ParseResult(kind=kind, items=items, root=root_name, version=version, encoding=encoding, entries=seen_entries, versions=len(items), missing_fields=missing, capabilities=cap)
+    return ParseResult(kind=kind, items=items, root=root_name, version=version, encoding=encoding, entries=seen_entries, versions=len(items), truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap)
 
 
 async def validate_feed_url(url: str, allow_hosts: list[str] | None = None) -> tuple[bool, str]:

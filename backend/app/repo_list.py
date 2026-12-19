@@ -99,12 +99,16 @@ def list_torrents(
     preferred: str = "",
     window_anchor: int = 0,
     candidate_mode: bool = False,
+    history: str = "",
+    qb_hashes: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
 
     sort = normalize_sort(sort, code_source_id=code_source_id)
     if preferred not in ("", "preferred", "excluded"):
         preferred = ""
+    if history not in ("", "no_history", "same_code_new", "in_qb"):
+        history = ""
     source_view = bool(source_id or code_source_id)
     eff_size = "si.size_bytes" if source_view else "t.size_bytes"
     eff_conflict = (
@@ -316,6 +320,32 @@ def list_torrents(
             f"""NOT EXISTS (SELECT 1 FROM download_log d
                             WHERE d.infohash = t.infohash AND d.status IN {_STATUS_SQL})"""
         )
+    # History is an exact ledger/qB snapshot filter. "no_history" means neither
+    # a same-code ledger row nor a download_log row for this exact hash. The
+    # "same_code_new" branch requires the work's code and excludes this exact
+    # hash's own ledger rows; old history without an exact hash never binds.
+    if history == "no_history":
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM downloaded_codes dc"
+            " WHERE dc.code_key IS NOT NULL AND dc.code_key = t.code_key)"
+            " AND NOT EXISTS (SELECT 1 FROM download_log d"
+            " WHERE d.infohash = t.infohash AND d.status IN " + _STATUS_SQL + ")"
+        )
+    elif history == "same_code_new":
+        where.append(
+            "(" + _code_ok + " AND EXISTS (SELECT 1 FROM downloaded_codes dc"
+            " WHERE dc.code_key IS NOT NULL AND dc.code_key = t.code_key)"
+            " AND NOT EXISTS (SELECT 1 FROM download_log d"
+            " WHERE d.infohash = t.infohash AND d.status IN " + _STATUS_SQL + "))"
+        )
+    elif history == "in_qb":
+        clean_qb = sorted({str(h).lower() for h in (qb_hashes or [])
+                           if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{40}", h.lower())})
+        if clean_qb:
+            where.append("t.infohash IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(clean_qb))
+        else:
+            where.append("0 = 1")
     if cover == "yes":
         where.append("t.cover_status = 'ok'")
     elif cover == "no":
@@ -480,6 +510,9 @@ def list_torrents(
         "hide_downloaded": bool(hide_downloaded), "hide_viewed": bool(hide_viewed),
         "include_downloaded": bool(include_downloaded), "min_year": min_year,
         "hide_before": hide_before,
+        "history": history,
+        "qb_sig": hashlib.sha1(("\n".join(sorted({str(h).lower() for h in (qb_hashes or []) if h})))
+                                .encode("ascii")).hexdigest()[:16] if history == "in_qb" else "",
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     cursor_where = ""
     cursor_params: list[Any] = []
@@ -568,6 +601,7 @@ def list_torrents(
         or lang or days or min_year or filter_id or preferred
         or source_id or code_source_id
         or (cover and cover != "any") or hide_viewed or hide_downloaded
+        or history
         or sort in ("date", "published", "first_seen")
     )
     fast = not all_versions and not row_level
@@ -578,7 +612,9 @@ def list_torrents(
                        PARTITION BY COALESCE(t.code_key, 'h:' || t.infohash)
                        ORDER BY t.seeders DESC, t.size_bytes DESC, t.rowid ASC) AS _rn"""
     rating_cols = """,
-                      cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status"""
+                      cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status,
+                      cr.attempt_status AS rating_attempt_status, cr.attempted_at AS rating_attempted_at,
+                      cr.error AS rating_error, cr.retry_after AS rating_retry_after"""
     # 站点视图的慢路径要把 4 千多行按番号折叠，窗口函数会先物化整行；torrents 一行
     # 带 payload/desc 等大字段，排序时白搬几百 MB。这里只让窗口带 rowid、排序键和
     # 站点/评分列，折完再 JOIN 回 torrents 取展示字段——同一份数据从 50ms 降到 26ms。
@@ -631,6 +667,10 @@ def list_torrents(
                 "x.work_release_at AS work_release_at",
                 "x.rating AS rating", "x.rating_votes AS rating_votes",
                 "x.rating_at AS rating_at", "x.rating_status AS rating_status",
+                "x.rating_attempt_status AS rating_attempt_status",
+                "x.rating_attempted_at AS rating_attempted_at",
+                "x.rating_error AS rating_error",
+                "x.rating_retry_after AS rating_retry_after",
             ]
             if source_view:
                 parts += [

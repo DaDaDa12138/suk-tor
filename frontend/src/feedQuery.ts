@@ -34,7 +34,8 @@ export function feedQueryFrom(
     min_size: state.size,
     days: state.days,
     cover: state.cover ? "yes" : "any",
-    include_downloaded: state.showDl,
+    include_downloaded: true,
+    history: state.history || undefined,
     all_versions: state.allVer,
     min_year: state.minYear,
     // -1 是一个约定值：只看还没评分的（列表里「评分」一栏是空的那些）
@@ -59,6 +60,8 @@ export function feedStateToInputs(state: FeedState) {
     minSize: state.size,
     coverOnly: state.cover,
     showDownloaded: state.showDl,
+    history: state.history,
+    density: state.density,
     allVersions: state.allVer,
     minYear: state.minYear,
     minRating: state.minRating,

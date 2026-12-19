@@ -66,7 +66,7 @@ async def bootstrap(request: Request) -> dict[str, Any]:
 
 @router.get("/api/bootstrap/meta")
 async def meta() -> dict[str, Any]:
-    rows = sources.list_sources()
+    rows = [sources.public_row(row) for row in sources.list_sources()]
     return {
         "sources": {"items": rows, "count": len(rows)},
         "presets": _presets_payload(),

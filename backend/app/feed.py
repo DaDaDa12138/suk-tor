@@ -384,14 +384,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     RUNNING_SOURCE_ID = source.get("id")
     RUNNING_SOURCE_NAME = name
     RUNNING_SINCE = time.time()
-    # 已下载番号：抓取前一次性取出（约 2k 行），命中的直接不抓、不入库
-    # Downloaded-code filtering must not hide new versions on JavDB; it only applies to
-    # plain feeds where the code is the sole discovery key.
-    blocked = (
-        repo.code_blocked_set()
-        if settings_store.get("feed.skip_downloaded") and kind != "javdb"
-        else set()
-    )
+    # feed.skip_downloaded is deprecated: history visibility is now a browse
+    # filter on the feed, never an ingest skip. New versions of same code must
+    # still be stored; old values are ignored and left untouched.
+    blocked: set[str] = set()
     stats: dict = {}
     pending_success: list[dict[str, Any]] = []
     try:

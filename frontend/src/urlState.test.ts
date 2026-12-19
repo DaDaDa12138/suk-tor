@@ -24,4 +24,18 @@ describe("优选视图默认值", () => {
     window.history.replaceState({}, "", "/?pref=all");
     expect(readFeedState().pref).toBe("all");
   });
+
+  it("旧版隐藏已下载迁移为未有该番号历史，不再伪装成显示开关", () => {
+    window.localStorage.setItem("suk.feed.filters.v3", JSON.stringify({ showDl: false }));
+    const state = readFeedState();
+    expect(state.history).toBe("no_history");
+    expect(state.showDl).toBe(true);
+  });
+
+  it("历史筛选与密度写入 URL 并可还原", () => {
+    window.history.replaceState({}, "", "/?history=same_code_new&density=compact");
+    const state = readFeedState();
+    expect(state.history).toBe("same_code_new");
+    expect(state.density).toBe("compact");
+  });
 });
