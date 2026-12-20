@@ -102,19 +102,22 @@ def _parse_rating_info(detail: Any) -> dict[str, Any]:
         text = text[len(stars_text):].lstrip()
     elif stars_text:
         text = text.replace(stars_text, " ", 1)
-    match = re.search(r"(\d+(?:\.\d+)?)", text)
+    # Score must be the leading token of the rating line (after the star text):
+    # an arbitrary number such as "12/34" or a vote count is not a score.
+    match = re.match(
+        r"\s*(\d+(?:\.\d+)?)(?:\s*/\s*5(?:\.0)?)?(?=\s|,|，|、|分|由|by|$)", text, re.I)
     if not match:
         return {"score": None, "votes": None, "status": "schema_changed"}
     try:
         score = float(match.group(1))
     except ValueError:
         return {"score": None, "votes": None, "status": "schema_changed"}
-    votes_m = re.search(r"(?:由|by)\s*([^人u]*?)\s*(?:人|users?)", text, re.I)
+    votes_m = re.search(r"(?:由|by)\s*([0-9][0-9,\s]*?)\s*(?:人|users?)", text, re.I)
     count: int | None = None
     if votes_m:
-        digits = re.sub(r"[^0-9]", "", votes_m.group(1))
-        if digits:
-            count = int(digits)
+        raw_votes = votes_m.group(1).strip()
+        if re.fullmatch(r"\d+", raw_votes) or re.fullmatch(r"\d{1,3}(?:[, ]\d{3})+", raw_votes):
+            count = int(re.sub(r"[, ]", "", raw_votes))
     if score <= 0 or score > 5.0 or not math.isfinite(score):
         return {"score": None, "votes": count, "status": "empty"}
     return {"score": round(score, 2), "votes": count, "status": "ok"}
@@ -343,16 +346,20 @@ def _detail_permission_hint(detail: Any) -> bool:
     return any(hint in text for hint in _PERMISSION_HINTS)
 
 
-def _detail_magnet_structure(detail: Any, anchors: list[Any]) -> str:
-    """Return anchors|empty|unknown without guessing a renamed layout as empty."""
+def _detail_magnet_structure(detail: Any, anchors: list[Any],
+                             permission_hint: bool = False) -> str:
+    """Return anchors|permission|empty|unknown.
+
+    A magnet container alone is not proof of an empty list: renamed anchors,
+    lazy loading and permission placeholders all keep the container.  Only an
+    explicit empty marker is a legal empty result; anything else is unknown and
+    must not advance the success cursor.
+    """
     if anchors:
         return "anchors"
+    if permission_hint:
+        return "permission"
     try:
-        if detail.css_first(
-            "#magnets-content, #magnets, .magnets, .magnet-list, .magnet-name, "
-            ".movie-magnets, table.magnet-table"
-        ) is not None:
-            return "empty"
         text = detail.text(separator=" ", strip=True)
     except Exception:  # noqa: BLE001
         text = ""
@@ -1119,26 +1126,32 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 "empty": 1, "fail": 1, "identity_mismatch": 1 if reason == "identity_mismatch" else 0,
                 "detail_permission_denied": 1 if reason == "detail_permission_denied" else 0}
         detail_id = _detail_identity(cand.get("view_url", ""), cand.get("code_key", ""))
+        structure = _detail_magnet_structure(detail, anchors, permission_hint)
+        if structure == "permission":
+            return [], "detail_permission_denied", {
+                "empty": 0, "fail": 1, "detail_permission_denied": 1}
+        if structure == "unknown":
+            return [], "detail_structure_unknown", {
+                "empty": 0, "fail": 1, "detail_structure_unknown": 1}
         rating_info = _parse_rating_info(detail)
         rating_probe, rating_votes = rating_info.get("score"), rating_info.get("votes")
         rating_counts = {
-            "rating_saved": 1 if rating_probe is not None else 0,
+            "rating_saved": 0,
             "rating_schema_changed": 1 if rating_info.get("status") == "schema_changed" else 0,
             "rating_unknown_votes": 1 if (rating_probe is not None and rating_votes is None) else 0,
         }
-        if rating_probe is not None:
+        # A verified, readable detail page may contribute a rating; permission
+        # hints and unknown structure never write, even if a number was parsed.
+        if rating_probe is not None and not permission_hint:
             try:
                 key = cand.get("code_key")
                 if key:
                     repo.set_rating(key, rating_probe, rating_votes, url=cand["view_url"],
                                     detail_id=detail_id)
+                    rating_counts["rating_saved"] = 1
             except Exception as exc:  # noqa: BLE001
                 logger.warning("save rating failed: %s", exc)
         if not anchors:
-            structure = _detail_magnet_structure(detail, anchors)
-            if structure == "unknown":
-                return [], "detail_structure_unknown", {
-                    "empty": 0, "fail": 1, "detail_structure_unknown": 1, **rating_counts}
             counts = {"empty": 1, "fail": 0, **rating_counts}
             return [], "no_magnet", counts
 

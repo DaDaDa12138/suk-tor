@@ -210,6 +210,59 @@ def _pending_by_source() -> tuple[dict[int, dict[str, Any]], bool]:
     }, True
 
 
+DIAGNOSIS_LABELS = {
+    "normal_empty": "正常但无新结果",
+    "reachable_no_parsable": "可达但未解析出可入库条目",
+    "permission_rate_limit": "权限或限流受限",
+    "structure_adaptation": "来源结构需适配",
+    "insufficient_data": "证据不足",
+    "new_results": "有新结果",
+    "running": "正在抓取",
+    "disabled": "已禁用",
+}
+
+
+def _diagnosis_group(status: str, result_kind: str, raw_error: str | None, advice: str | None) -> tuple[str, str]:
+    if status == "disabled":
+        return "disabled", "在「设置 → 来源配置」启用后再检查；已禁用的来源不参与调度。"
+    if status == "running":
+        return "running", "本轮尚未结束，等结果出来再判断。"
+    if status in ("rate_limited", "auth"):
+        return "permission_rate_limit", advice or "等退避结束后再试；不要连续手动检查。"
+    if status == "failed":
+        text = (raw_error or "").lower()
+        structure_hints = ("parse", "structure", "schema", "解析", "结构", "unsupported", "布局")
+        if any(hint in text for hint in structure_hints):
+            return "structure_adaptation", "来源页面结构可能已变化：检查来源配置与解析结果，先不要反复重试。"
+        if "403" in text or "401" in text or "permission" in text or "权限" in text:
+            return "permission_rate_limit", advice or "检查来源权限或登录态，不要连续手动重试。"
+        return "insufficient_data", advice or "查看最近一次失败原因，确认来源可用后再重试。"
+    if status == "never" or status == "unknown":
+        return "insufficient_data", "尚无可用证据；可执行一次立即检查，或等待下一轮调度。"
+    if status == "partial":
+        return "structure_adaptation", "本轮只有部分条目入库：检查字段完整性或来源结构。"
+    if result_kind in ("metadata_only", "identity_pending", "partial"):
+        return "reachable_no_parsable", "来源可达但未产生可入库版本：检查内容过滤、标题语言或来源结构。"
+    if result_kind in ("new_versions", "new_relation"):
+        return "new_results", "有新增入库；到「新发现」查看具体版本或来源关系。"
+    if result_kind in ("no_new", "legal_empty") or status == "ok_empty":
+        return "normal_empty", "来源正常，本轮没有新增；无需操作。"
+    if status == "ok":
+        return "new_results", "来源正常。"
+    return "insufficient_data", "证据不足，暂不做判断。"
+
+
+def _consecutive_failures(rounds: list[dict[str, Any]]) -> int | None:
+    if not rounds:
+        return None
+    count = 0
+    for item in rounds:
+        if item.get("ok"):
+            break
+        count += 1
+    return count
+
+
 def _recent_rounds(source_id: int, limit: int = 5) -> list[dict[str, Any]]:
     try:
         with db.session() as conn:
@@ -301,6 +354,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 translation["counts"] = repo.source_translation_stats(sid)
             except Exception:  # noqa: BLE001 - old DB/read failure stays unknown
                 translation["counts"] = None
+        diagnosis_group, diagnosis_advice = _diagnosis_group(status, result_kind, raw_error, redact.advice_for_error(raw_error) if raw_error else None)
         items.append(
             {
                 "id": sid,
@@ -329,6 +383,10 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "coverage": coverage,
                 "rounds": rounds,
                 "latest_round": rounds[0] if rounds else None,
+                "consecutive_failures": _consecutive_failures(rounds),
+                "diagnosis_group": diagnosis_group,
+                "diagnosis_label": DIAGNOSIS_LABELS.get(diagnosis_group, diagnosis_group),
+                "diagnosis_advice": diagnosis_advice,
                 "translation": translation,
             }
         )

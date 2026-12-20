@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import covers, detail, discovery, feed, gallery, repo, repo_list, settings_store
+from .. import auth, covers, detail, discovery, feed, gallery, repo, repo_list, settings_store, watchlist
 
 router = APIRouter()
 
@@ -280,8 +280,11 @@ async def get_feed(
     window_anchor: int = Query(0, ge=0),
     history: str = "",
     discover: str = "",
+    watch: bool = False,
 ) -> Response:
     history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    watch_user = (auth.current_user(request) or "local") if watch else ""
+    watch_keys = watchlist.watch_codes(watch_user) if watch else None
     # Library-discovery mode: discovery time is torrents.first_seen / source_items.first_at,
     # never a source upload time. Invalid values fail loudly instead of silently widening.
     try:
@@ -351,6 +354,7 @@ async def get_feed(
                 history=history,
                 qb_hashes=qb_hashes,
                 discover=discover,
+                watch_user=watch_user,
             )
         except repo_list.CursorInvalid as exc:
             return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
@@ -366,7 +370,13 @@ async def get_feed(
             rows = repo.apply_source_evidence(rows, source_id)
         opts_by_hash = selector.source_options(rows)
         code_keys = [r["code_key"] for r in rows if r.get("code_key")]
-        versions_by_code = repo.versions_for_codes(code_keys, source_id=source_id or None) if code_keys else {}
+        if discover:
+            _dd, _da, _ds = discovery.window(days, eff_anchor)
+            versions_by_code = repo.versions_for_codes(
+                code_keys, source_id=source_id or None, rel_start=_ds, rel_anchor=_da
+            ) if code_keys else {}
+        else:
+            versions_by_code = repo.versions_for_codes(code_keys, source_id=source_id or None) if code_keys else {}
         items = []
         pref_view = preferred if preferred in ("preferred", "excluded") else ""
         for r in rows:
@@ -411,6 +421,7 @@ async def get_feed(
                     history=history,
                     qb_hashes=qb_hashes,
                     discover=discover,
+                    watch_keys=watch_keys,
                 )
                 data["recommended_version"] = selector.static_best(scoped) if scoped else None
                 data["scoped_version_count"] = len(scoped)
@@ -460,6 +471,7 @@ async def get_feed(
                 include_downloaded=include_downloaded, min_year=min_year,
                 hide_before=hide_before, preferred=preferred if preferred in ("preferred", "excluded") else "",
                 history=history, qb_hashes=qb_hashes, code_source_id=code_source_id,
+                watch_user=watch_user,
             )
             payload["discover"] = {
                 "category": discover,
@@ -485,21 +497,57 @@ async def get_feed(
 @router.get("/api/codes/{code_key}")
 async def get_code(
     code_key: str,
+    request: Request,
     source_id: int = 0,
     discover: str = "",
     days: int = 7,
     window_anchor: int = 0,
+    q: str = "",
+    category: str = "",
+    scope: str = "",
+    min_seeders: int = 0,
+    cover: str = "any",
+    min_size: int = Query(0, ge=0),
+    max_size: int = Query(0, ge=0),
+    filter: str = "",
+    tag: str = "",
+    maker: str = "",
+    min_rating: float = Query(0, ge=0, le=5),
+    max_rating: float = Query(0, ge=0, le=5),
+    unrated: bool = False,
+    lang: str = "",
+    hide_downloaded: bool = False,
+    hide_viewed: bool = False,
+    include_downloaded: bool = False,
+    min_year: int = Query(0, ge=0, le=2100),
+    hide_before: int = Query(0, ge=0),
+    preferred: str = "",
+    history: str = "",
+    watch: bool = False,
 ) -> dict[str, Any]:
-    """同一番号的所有版本（按体积从大到小）。
-
-    With an explicit discovery scope each row carries the categories whose
-    membership it satisfies under the same canonical server-anchored window
-    used by the feed, so the modal's "window" view cannot drift from the list.
-    """
+    """版本工作台的三层明确范围：命中 / 发现窗口 / 全部已知。"""
     try:
         disc = discovery.normalize_discover(discover)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    pref_view = preferred if preferred in ("preferred", "excluded") else ""
+    lang_view = lang if lang in ("zh", "src") else ""
+    filter_view = filter if filter in ("0", "1", "2") else ""
+    watch_user = (auth.current_user(request) or "local") if watch else ""
+    watch_keys = watchlist.watch_codes(watch_user) if watch else None
+
+    qb_hashes: list[str] | None = None
+    if history == "in_qb":
+        from . import downloads as downloads_api
+
+        qb_hashes, qb_error = await downloads_api.qb_readonly_snapshot()
+        if qb_hashes is None:
+            return JSONResponse(status_code=503, content={
+                "ok": False, "code": "qb_unavailable",
+                "error": "无法读取 qBittorrent 当前任务，不能确认「当前 qB 中」；版本范围保留上次结果，请稍后重试。",
+                "detail": qb_error,
+            })
 
     def _work() -> dict[str, Any]:
         from ..numbering import normalize_query
@@ -507,17 +555,45 @@ async def get_code(
         key = normalize_query(code_key) or code_key.strip().upper()
         from .. import selector
 
-        rows = repo.versions(key, source_id=source_id or None)
-        if not rows:
-            raise HTTPException(status_code=404, detail="code not found")
         d_days, d_anchor, d_start = discovery.window(days, window_anchor or int(time.time()))
         source_view = bool(source_id)
-        # Static metadata + last cached peers only; no network probe here. The version
-        # modal calls /live explicitly and shows unprobed/expired states in the meantime.
-        rec = selector.recommend(rows, {}, now=int(time.time()))
-        opts_by_hash = selector.source_options(rec["items"])
-        items = []
-        for row in rec["items"]:
+        rows = repo.versions(
+            key, source_id=source_id or None,
+            rel_start=d_start if disc else None,
+            rel_anchor=d_anchor if disc else None,
+        )
+        if not rows:
+            raise HTTPException(status_code=404, detail="code not found")
+        now = int(time.time())
+        evaluated_all = selector.evaluate(rows, {}, now=now)
+        opts_by_hash = selector.source_options(evaluated_all)
+        scope_kwargs = dict(
+            preferred=pref_view, min_size=min_size, max_size=max_size,
+            min_seeders=min_seeders, category=category, scope=scope,
+            tag=tag.strip()[:40], maker=maker.strip()[:80], query=q.strip(),
+            filter_id=filter_view, days=days if disc else 0, lang=lang_view,
+            sort="discovered" if disc else "date", source_id=source_id or None,
+            now=now, cover=cover, min_rating=min_rating, max_rating=max_rating,
+            unrated=unrated, hide_downloaded=hide_downloaded, hide_viewed=hide_viewed,
+            include_downloaded=include_downloaded, hide_before=hide_before,
+            min_year=min_year, code=key, window_anchor=d_anchor if disc else 0,
+            history=history, qb_hashes=qb_hashes, discover=disc,
+            watch_keys=watch_keys,
+        )
+        hit_rows = selector.scope_versions(evaluated_all, **scope_kwargs)
+        if disc:
+            window_rows = [
+                row for row in evaluated_all
+                if discovery.membership(
+                    row, "all", d_start, d_anchor, source_view=source_view,
+                    source_enabled=bool(row.get("source_enabled")) if source_view else None,
+                )
+            ]
+        else:
+            window_rows = []
+        rec = selector.recommend(hit_rows, {}, now=now) if hit_rows else {}
+
+        def _ser(row: dict[str, Any]) -> dict[str, Any]:
             row["source_options"] = opts_by_hash.get(str(row.get("infohash") or "").lower(), [])
             data = serialize(row)
             for field in (
@@ -539,22 +615,45 @@ async def get_code(
                 data["discovered_at"] = discovery.event_at(
                     row, "all", d_start, d_anchor, source_view=source_view
                 )
-            items.append(data)
+            return data
+
+        items = [_ser(row) for row in hit_rows]
+        all_items = [_ser(row) for row in evaluated_all]
+        window_items = [_ser(row) for row in window_rows]
         payload: dict[str, Any] = {
             "code": rows[0].get("code") or key,
             "code_key": key,
             "source_id": source_id or None,
             "items": items,
+            "hit_items": items,
+            "window_items": window_items,
+            "all_items": all_items,
+            "hit_count": len(items),
+            "window_count": len(window_items),
+            "all_count": len(all_items),
             "recommended_hash": rec.get("recommended_hash"),
             "threshold": rec.get("threshold"),
             "probed": False,
+            "scope": {
+                "source_id": source_id or None,
+                "discover": disc or None,
+                "days": d_days if disc else None,
+                "anchor": d_anchor if disc else None,
+                "q": q.strip(), "category": category, "scope": scope,
+                "min_seeders": min_seeders, "cover": cover,
+                "min_size": min_size, "max_size": max_size,
+                "filter": filter_view, "tag": tag.strip()[:40], "maker": maker.strip()[:80],
+                "min_rating": min_rating, "max_rating": max_rating, "unrated": unrated,
+                "lang": lang_view, "preferred": pref_view, "history": history,
+                "watch": bool(watch), "watch_user": watch_user or None,
+                "hide_downloaded": hide_downloaded, "hide_viewed": hide_viewed,
+                "include_downloaded": include_downloaded,
+                "min_year": min_year, "hide_before": hide_before,
+            },
         }
         if disc:
             payload["discover"] = {
-                "category": disc,
-                "days": d_days,
-                "anchor": d_anchor,
-                "since": d_start,
+                "category": disc, "days": d_days, "anchor": d_anchor, "since": d_start,
             }
         return payload
 

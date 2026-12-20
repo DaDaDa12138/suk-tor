@@ -429,6 +429,17 @@ CREATE TABLE IF NOT EXISTS source_translations (
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (source_id, infohash)
 );
+
+CREATE TABLE IF NOT EXISTS work_watchlist (
+    user TEXT NOT NULL,
+    code_key TEXT NOT NULL,
+    followed_at INTEGER NOT NULL,
+    read_through INTEGER NOT NULL DEFAULT 0,
+    read_keys TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user, code_key)
+);
+CREATE INDEX IF NOT EXISTS idx_watch_code ON work_watchlist(code_key);
 """
 
 # v2：标题与中文译名一起进索引，搜「巨乳」和搜 SSIS-858 都能命中。

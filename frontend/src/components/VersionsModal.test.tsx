@@ -220,7 +220,7 @@ describe("VersionsModal", () => {
     codeVersions.mockResolvedValue(payload([version(HASH_A)]));
     codeLive.mockResolvedValue({ code: "ABC-001", code_key: "ABC001", threshold: 2, checked_at: 1_800_000_100, cached: true, items: [] });
     render(<ToastHost><VersionsModal codeKey="ABC001" sourceId={7} current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
-    await waitFor(() => expect(codeVersions).toHaveBeenCalledWith("ABC001", 7, undefined));
+    await waitFor(() => expect(codeVersions).toHaveBeenCalledWith("ABC001", 7, undefined, undefined));
     fireEvent.click(screen.getByRole("button", { name: "检测活跃度" }));
     await waitFor(() => expect(codeLive).toHaveBeenCalledWith("ABC001", false, 7));
     expect(screen.getByText(/仅当前来源/)).toBeTruthy();
@@ -255,30 +255,34 @@ describe("VersionsModal", () => {
     expect(screen.getByText(/种子发布 .*（日期精度）/)).toBeTruthy();
   });
 
-  it("从新发现打开时默认只看本窗口版本，切到全部已知只放宽查看", async () => {
+  it("从新发现打开时默认只看当前筛选命中，窗口/全部只放宽查看", async () => {
     const discover = { category: "all", days: 1, anchor: 1_800_000_100 };
+    const a = version(HASH_A, { discovery_categories: ["all", "new_version"], discovered_at: 1_800_000_050 });
+    const b = version(HASH_B, { size_bytes: 8 * 1024 ** 3 });
     codeVersions.mockResolvedValue(
-      payload(
-        [
-          version(HASH_A, { discovery_categories: ["all", "new_version"], discovered_at: 1_800_000_050 }),
-          version(HASH_B, { size_bytes: 8 * 1024 ** 3 }),
-        ],
-        { discover: { ...discover, since: 1_800_000_100 - 86400 } } as Partial<CodeVersions>,
-      ),
+      payload([a, b], {
+        hit_items: [a],
+        window_items: [a, b],
+        all_items: [a, b],
+        hit_count: 1,
+        window_count: 2,
+        all_count: 2,
+        discover: { ...discover, since: 1_800_000_100 - 86400 },
+      }),
     );
     render(
       <ToastHost>
         <VersionsModal codeKey="ABC001" current={HASH_A} discover={discover} onClose={() => {}} onDownload={async () => true} busy={new Set()} />
       </ToastHost>,
     );
-    await waitFor(() => expect(screen.getByText("本窗口版本 1")).toBeTruthy());
-    expect(screen.getByText("全部已知版本 2")).toBeTruthy();
-    expect(codeVersions).toHaveBeenCalledWith("ABC001", undefined, discover);
+    await waitFor(() => expect(screen.getByRole("button", { name: "当前筛选命中 1" })).toBeTruthy());
+    expect(screen.getByRole("button", { name: "本窗口全部事件 2" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "全部已知版本 2" })).toBeTruthy();
+    expect(codeVersions).toHaveBeenCalledWith("ABC001", undefined, discover, undefined);
     expect(screen.queryByRole("button", { name: "选择版本 bbbbbbbb" })).toBeNull();
-    expect(screen.getByText(/不会放宽列表或一键发送的范围/)).toBeTruthy();
-    fireEvent.click(screen.getByText("全部已知版本 2"));
-    await waitFor(() => expect(screen.getByRole("button", { name: "选择版本 bbbbbbbb" })).toBeTruthy());
-    expect(screen.getByText(/列表与一键发送仍按打开弹窗时的新发现范围/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "全部已知版本 2" }));
+    await waitFor(() => expect(screen.getByText(/浏览只读/)).toBeTruthy());
+    expect(screen.getByRole("button", { name: "选择版本 bbbbbbbb" })).toBeTruthy();
   });
 
   it("并排对比只比较已加载数据，最多 3 个", async () => {

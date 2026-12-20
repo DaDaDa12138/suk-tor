@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -13,9 +14,16 @@ from .defaults import DEFAULTS
 from .schema import FTS_SCHEMA, SCHEMA
 
 
+def _sql_title_hash(value: Any) -> str:
+    """SQL mirror of repo.title_hash for translation-validity predicates."""
+    text = str(value or "").strip()
+    return hashlib.sha1(text.encode("utf-8")).hexdigest() if text else ""
+
+
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(config.DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.create_function("suk_title_hash", 1, _sql_title_hash, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")

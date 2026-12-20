@@ -41,6 +41,11 @@ import type {
   SmartOperationsResponse,
   SmartVerifyResult,
   FeedScopeResponse,
+  WatchListResponse,
+  WatchUnreadResponse,
+  WatchItemResponse,
+  WatchFollowResponse,
+  WatchState,
 } from "./types";
 
 export class ApiError extends Error {
@@ -165,6 +170,8 @@ export type FeedQuery = {
   window_anchor?: number;
   /** 新发现视图分类：all/new_work/new_version/new_relation/downloaded_new */
   discover?: string;
+  /** 只看当前登录用户关注的作品 */
+  watch?: boolean;
 };
 
 export function feedParams(query: FeedQuery): URLSearchParams {
@@ -194,6 +201,7 @@ export function feedParams(query: FeedQuery): URLSearchParams {
     if (query.preferred) params.set("preferred", query.preferred);
     if (query.window_anchor) params.set("window_anchor", String(query.window_anchor));
     if (query.discover) params.set("discover", query.discover);
+    if (query.watch) params.set("watch", "1");
     if (query.cover && query.cover !== "any") params.set("cover", query.cover);
     if (query.source_id) params.set("source_id", String(query.source_id));
     if (query.category) params.set("category", query.category);
@@ -366,6 +374,7 @@ export const api = {
     codeKey: string,
     sourceId?: number,
     discover?: { category: string; days: number; anchor: number },
+    scope?: Record<string, string | number | boolean | undefined | null>,
   ) {
     const params = new URLSearchParams();
     if (sourceId) params.set("source_id", String(sourceId));
@@ -373,6 +382,12 @@ export const api = {
       params.set("discover", discover.category);
       params.set("days", String(discover.days));
       params.set("window_anchor", String(discover.anchor));
+    }
+    if (scope) {
+      for (const [k, v] of Object.entries(scope)) {
+        if (v === undefined || v === null || v === "" || v === false) continue;
+        params.set(k, String(v));
+      }
     }
     const q = params.toString();
     return req<CodeVersions>(`/api/codes/${encodeURIComponent(codeKey)}${q ? `?${q}` : ""}`);
@@ -666,6 +681,43 @@ export const api = {
         username: username ?? null,
       }),
     });
+  },
+  watchlist(params: { tab?: string; q?: string; sort?: string; limit?: number; offset?: number } = {}) {
+    const sp = new URLSearchParams();
+    if (params.tab) sp.set("tab", params.tab);
+    if (params.q) sp.set("q", params.q);
+    if (params.sort) sp.set("sort", params.sort);
+    if (params.limit != null) sp.set("limit", String(params.limit));
+    if (params.offset != null) sp.set("offset", String(params.offset));
+    const qs = sp.toString();
+    return req<WatchListResponse>(`/api/watchlist${qs ? `?${qs}` : ""}`);
+  },
+  watchUnread() {
+    return req<WatchUnreadResponse>("/api/watchlist/unread");
+  },
+  watchCodes() {
+    return req<{ ok: boolean; codes: string[] }>("/api/watchlist/codes");
+  },
+  watchItem(codeKey: string) {
+    return req<WatchItemResponse>(`/api/watchlist/${encodeURIComponent(codeKey)}`);
+  },
+  watchFollow(codeKey: string) {
+    return req<WatchFollowResponse>(`/api/watchlist/${encodeURIComponent(codeKey)}`, { method: "PUT" });
+  },
+  watchUnfollow(codeKey: string) {
+    return req<WatchFollowResponse>(`/api/watchlist/${encodeURIComponent(codeKey)}`, { method: "DELETE" });
+  },
+  watchMarkRead(codeKey: string, keys: { key: string; at: number }[]) {
+    return req<{ ok: boolean; code_key: string; state: WatchState; previous: { read_through: number; read_keys: string[] }; unread: number }>(
+      "/api/watchlist/read",
+      { method: "POST", body: JSON.stringify({ code_key: codeKey, keys }) },
+    );
+  },
+  watchUndoRead(codeKey: string, readThrough: number, readKeys: string[]) {
+    return req<{ ok: boolean; code_key: string; state: { read_through: number; read_keys: string[] } }>(
+      "/api/watchlist/read/undo",
+      { method: "POST", body: JSON.stringify({ code_key: codeKey, read_through: readThrough, read_keys: readKeys }) },
+    );
   },
   downloadItem: (items: DownloadItem[], infohash: string) =>
     items.find((item) => item.infohash === infohash),

@@ -106,6 +106,8 @@ export function TorrentCard({
   onGoDownloads,
   onGoSendHistory,
   onRefresh,
+  followed = false,
+  onToggleFollow,
 }: {
   item: Torrent;
   blur: boolean;
@@ -127,6 +129,9 @@ export function TorrentCard({
   onGoSendHistory?: (requestId?: string) => void;
   /** 筛选范围失效时让列表按当前条件重新加载 */
   onRefresh?: () => void;
+  /** 已关注这个番号（关注是作品级，不是种子收藏） */
+  followed?: boolean;
+  onToggleFollow?: (codeKey: string) => void;
 }) {
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -346,6 +351,21 @@ export function TorrentCard({
           <span className="chip card-code">{item.code || "无番号"}</span>
           {versionCount > 1 ? <span className="chip">{versionCount} 个版本</span> : null}
           {item.code_key ? null : <span className="muted small">不可发送</span>}
+          {item.code_key && onToggleFollow ? (
+            <button
+              type="button"
+              className={`follow-btn${followed ? " on" : ""}`}
+              aria-pressed={followed}
+              aria-label={followed ? `取消关注 ${item.code || item.code_key}` : `关注 ${item.code || item.code_key}`}
+              title={followed ? "已关注：新版本/新来源会进入我的关注收件箱" : "关注这个番号，新版本/新来源进入收件箱"}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleFollow(item.code_key as string);
+              }}
+            >
+              {followed ? "★ 已关注" : "☆ 关注"}
+            </button>
+          ) : null}
         </div>
         <h3 title={displayTitle} onClick={() => onOpen(item)}>
           {displayTitle}

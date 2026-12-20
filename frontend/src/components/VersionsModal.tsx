@@ -180,6 +180,9 @@ export function VersionsModal({
   busy,
   sourceId,
   discover,
+  scope,
+  followed = false,
+  onToggleFollow,
 }: {
   codeKey: string;
   current: string;
@@ -190,6 +193,10 @@ export function VersionsModal({
   sourceId?: number;
   /** 从新发现视图打开时带入的窗口范围；只影响“本窗口版本”查看，不静默放宽 */
   discover?: { category: string; days: number; anchor: number };
+  /** 与列表完全一致的筛选范围（发现分类/时间窗口/来源/搜索/大小/评分/历史等） */
+  scope?: Record<string, string | number | boolean | undefined | null>;
+  followed?: boolean;
+  onToggleFollow?: (codeKey: string) => void;
 }) {
   const toast = useToast();
   const liveSeq = useRef(0);
@@ -206,9 +213,10 @@ export function VersionsModal({
   const [filter, setFilter] = useState<"eligible" | "all" | "excluded">("eligible");
   const [sentKey, setSentKey] = useState<string>("");
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const [scopeView, setScopeView] = useState<"window" | "all">("all");
+  const [scopeView, setScopeView] = useState<"hit" | "window" | "all">("hit");
   const [compare, setCompare] = useState<string[]>([]);
   const discKey = discover ? `${discover.category}:${discover.days}:${discover.anchor}` : "";
+  const scopeKey = scope ? JSON.stringify(scope) : "";
 
   useEffect(() => {
     let alive = true;
@@ -222,20 +230,15 @@ export function VersionsModal({
     setSentKey("");
     setWaiting(new Set());
     setCompare([]);
-    setScopeView("all");
+    setScopeView("hit");
     api
-      .codeVersions(codeKey, sourceId, discover)
+      .codeVersions(codeKey, sourceId, discover, scope)
       .then((result) => {
         if (alive) {
           setData(result);
           setThreshold(result.threshold);
-          // 从发现视图打开且当前条目在窗口内时，默认只看本窗口版本；
-          // 否则明确回到全部已知版本，避免显示一个空列表。
-          if (discover && result.discover) {
-            const currentRow = result.items.find((item) => item.infohash === current);
-            const inWindow = currentRow?.discovery_categories?.includes("all");
-            setScopeView(inWindow ? "window" : "all");
-          }
+          // 始终默认「当前筛选命中」；没有命中就显示空，不回退到全部版本。
+          setScopeView("hit");
         }
       })
       .catch((err: Error) => {
@@ -247,7 +250,7 @@ export function VersionsModal({
     };
     // discKey captures discover category/days/anchor; discover object identity is not stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [codeKey, sourceId, discKey, current]);
+  }, [codeKey, sourceId, discKey, scopeKey, current]);
 
   useEffect(() => {
     if (!data) return;
@@ -283,6 +286,7 @@ export function VersionsModal({
   useEffect(() => {
     if (!data || !smartSel?.infohash) return;
     if (!data.items.some((item) => item.infohash === smartSel.infohash)) return;
+    setScopeView("hit");
     setSelected(smartSel.infohash);
     if (smartSel.source_id) {
       setChoice((prev) => ({ ...prev, [smartSel.infohash]: smartSel.source_id as number }));
@@ -293,6 +297,10 @@ export function VersionsModal({
 
   const checkLive = async () => {
     if (checking) return;
+    if (browseOnly) {
+      toast("info", "浏览范围不发起探测；请切回「当前筛选命中」后再检测");
+      return;
+    }
     setChecking(true);
     const requestId = ++liveSeq.current;
     try {
@@ -302,10 +310,15 @@ export function VersionsModal({
       setLive(out);
       setCheckedAt(out.checked_at);
       setThreshold(out.threshold);
-      const available = out.items.filter((item) => item.sendable).length;
-      const source = out.cached ? "缓存结果" : "已探测";
-      if (available > 0) toast("ok", `${source}：${available} 个版本达到做种阈值，可发送`);
-      else if (out.items.length) toast("info", `${source}：暂无达到做种阈值的版本；可登记等待`);
+      // 探测按整作品执行（后端按番号+来源缓存，有限候选、不绕过冷却）。
+      // 结果按当前命中范围分别计数，避免把范围外版本说成「可发送」。
+      const hitHashes = new Set(rows.map((row) => row.infohash));
+      const availableAll = out.items.filter((item) => item.sendable).length;
+      const availableHit = out.items.filter((item) => item.sendable && hitHashes.has(item.infohash)).length;
+      const source = out.cached ? "整作品探测（缓存结果）" : "整作品探测";
+      if (availableHit > 0) toast("ok", `${source}：当前范围 ${availableHit} 个版本达到做种阈值，可发送`);
+      else if (availableAll > 0) toast("info", `${source}：整作品有 ${availableAll} 个可发送版本，但不在当前筛选范围；切换范围后查看`);
+      else if (out.items.length) toast("info", `${source}：整作品暂无达到做种阈值的版本；可登记等待`);
       else toast("info", `${source}：1–10 GiB 范围内暂无可发送版本`);
     } catch (err) {
       if (requestId === liveSeq.current) toast("err", (err as Error).message);
@@ -314,18 +327,25 @@ export function VersionsModal({
     }
   };
 
+  const browseOnly = scopeView !== "hit";
+  const baseItems = useMemo(() => {
+    if (!data) return [];
+    if (scopeView === "window") return data.window_items ?? [];
+    if (scopeView === "all") return data.all_items ?? data.items;
+    return data.hit_items ?? data.items;
+  }, [data, scopeView]);
   const rows = useMemo<VersionRow[]>(() => {
     if (!data) return [];
-    return data.items.map((item) => buildRow(item, choice, live, liveExpired, sourceId));
-  }, [data, choice, live, liveExpired, sourceId]);
+    const out = baseItems.map((item) => buildRow(item, choice, live, liveExpired, sourceId));
+    // 浏览层只读：不提供可发送选择，避免用弹窗里的旧选择去发送范围外版本。
+    return browseOnly ? out.map((row) => ({ ...row, sendable: false })) : out;
+  }, [data, baseItems, choice, live, liveExpired, sourceId, browseOnly]);
 
   const windowScoped = Boolean(discover && data?.discover);
-  const inWindow = (item: VersionRow) => (item.discovery_categories ?? []).includes("all");
-  const windowRows = windowScoped ? rows.filter(inWindow) : rows;
-  const scopedRows = windowScoped && scopeView === "window" ? windowRows : rows;
+  const scopedRows = rows;
   const eligible = scopedRows.filter((item) => item.eligible);
   const excluded = scopedRows.filter((item) => !item.eligible);
-  const selectedRow = rows.find((r) => r.infohash === selected) ?? null;
+  const selectedRow = scopeView === "hit" ? rows.find((r) => r.infohash === selected) ?? null : null;
   const selectedOption = selectedRow?.selectedOption ?? null;
   const workTitle = rows.find((r) => r.work_title)?.work_title || "";
   const staticPick = scopedRows.find((r) => r.staticBest && r.eligible) ?? null;
@@ -386,7 +406,7 @@ export function VersionsModal({
   };
 
   const send = async () => {
-    if (!selectedRow || !selectedOption || !selectedRow.sendable) return;
+    if (browseOnly || !selectedRow || !selectedOption || !selectedRow.sendable) return;
     const hash = selectedRow.infohash;
     if (busy.has(hash)) return;
     const ok = window.confirm(
@@ -559,7 +579,7 @@ export function VersionsModal({
     : false;
   const isWaiting = selectedRow ? waiting.has(selectedRow.infohash) : false;
   const waitBusy = selectedRow ? waitingBusy.has(selectedRow.infohash) : false;
-  const canSend = Boolean(selectedRow && selectedOption && selectedRow.sendable && selectedOption.enabled);
+  const canSend = Boolean(!browseOnly && selectedRow && selectedOption && selectedRow.sendable && selectedOption.enabled);
   const canWait = Boolean(selectedRow && selectedOption && selectedOption.enabled && selectedRow.eligible);
   const selReason = selectedRow?.reason_text || (selectedRow?.reasons?.length ? selectedRow.reasons.map(reasonLabel).join("；") : "") || "";
 
@@ -615,7 +635,7 @@ export function VersionsModal({
   return (
     <Modal
       title={data?.code ?? codeKey}
-      subtitle={`${eligible.length} 个符合 1–10 GiB · 共 ${scopedRows.length} 个独立 infohash${windowScoped ? (scopeView === "window" ? " · 本窗口" : " · 全部已知") : ""}${sourceId ? " · 仅当前来源" : " · 多来源需先选择"} · 做种阈值 ${threshold ?? "—"}`}
+      subtitle={`${eligible.length} 个符合 1–10 GiB · 共 ${scopedRows.length} 个独立 infohash${windowScoped ? (scopeView === "hit" ? " · 当前筛选命中" : scopeView === "window" ? " · 本窗口全部事件（只读）" : " · 全部已知（只读）") : ""}${browseOnly ? " · 浏览只读，不参与发送" : ""}${sourceId ? " · 仅当前来源" : " · 多来源需先选择"} · 做种阈值 ${threshold ?? "—"}`}
       onClose={onClose}
       wide
       fixed
@@ -625,9 +645,20 @@ export function VersionsModal({
       {!data && !error ? <Spinner label="加载版本列表…" /> : null}
       {data ? (
         <div className="versions-tools">
-          <button className="ghost-btn" onClick={checkLive} disabled={checking}>
+          <button className="ghost-btn" onClick={checkLive} disabled={checking || browseOnly}>
             {checking ? "探测中…" : "检测活跃度"}
           </button>
+          {data.code_key && onToggleFollow ? (
+            <button
+              type="button"
+              className={`ghost-btn follow-btn${followed ? " on" : ""}`}
+              aria-pressed={followed}
+              onClick={() => onToggleFollow(data.code_key as string)}
+              title="关注作品：新版本/新来源进入我的关注收件箱；不会自动下载"
+            >
+              {followed ? "★ 已关注" : "☆ 关注作品"}
+            </button>
+          ) : null}
           <span className="muted small">
             {checkedAt
               ? `实时做种 · ${compactDateTime(checkedAt)}（${relative(checkedAt)}）· ${
@@ -649,7 +680,7 @@ export function VersionsModal({
             </div>
             <div className="muted small">
               符合 {eligible.length} · 未入选 {excluded.length} · 共 {scopedRows.length} 个独立 infohash
-              {windowScoped ? (scopeView === "window" ? "（本窗口）" : "（全部已知）") : ""}
+              {windowScoped ? (scopeView === "hit" ? "（当前筛选命中）" : scopeView === "window" ? "（本窗口全部事件，只读）" : "（全部已知，只读）") : ""}
             </div>
             <div className="versions-work-status muted small">
               <span className="chip">静态：库内元数据，不是实测</span>
@@ -675,30 +706,40 @@ export function VersionsModal({
               ) : null}
             </div>
           </div>
-          {windowScoped ? (
+          {data ? (
             <div className="version-scope-row">
               <div className="view-seg version-scope" role="group" aria-label="版本范围">
                 <button
                   type="button"
-                  className={scopeView === "window" ? "view-seg-btn active" : "view-seg-btn"}
-                  aria-pressed={scopeView === "window"}
-                  onClick={() => setScopeView("window")}
+                  className={scopeView === "hit" ? "view-seg-btn active" : "view-seg-btn"}
+                  aria-pressed={scopeView === "hit"}
+                  onClick={() => setScopeView("hit")}
                 >
-                  本窗口版本 {windowRows.length}
+                  当前筛选命中 {data.hit_count ?? data.items.length}
                 </button>
+                {windowScoped ? (
+                  <button
+                    type="button"
+                    className={scopeView === "window" ? "view-seg-btn active" : "view-seg-btn"}
+                    aria-pressed={scopeView === "window"}
+                    onClick={() => setScopeView("window")}
+                  >
+                    本窗口全部事件 {data.window_count ?? 0}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className={scopeView === "all" ? "view-seg-btn active" : "view-seg-btn"}
                   aria-pressed={scopeView === "all"}
                   onClick={() => setScopeView("all")}
                 >
-                  全部已知版本 {rows.length}
+                  全部已知版本 {data.all_count ?? data.all_items?.length ?? 0}
                 </button>
               </div>
               <span className="muted small">
-                {scopeView === "window"
-                  ? "只显示与当前新发现窗口一致的版本；切到全部已知版本仅扩大查看范围，不会放宽列表或一键发送的范围。"
-                  : "当前查看全部已知版本；列表与一键发送仍按打开弹窗时的新发现范围，需要放宽请返回列表切换。"}
+                {scopeView === "hit"
+                  ? "当前筛选命中与列表、一键发送使用同一范围；命中为空时不回退到其它版本。"
+                  : "浏览层只读：可以查看证据和对比，不参与发送授权；切回「当前筛选命中」后才可选择来源并发送。"}
               </span>
             </div>
           ) : null}

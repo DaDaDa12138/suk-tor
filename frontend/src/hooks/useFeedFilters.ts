@@ -53,6 +53,8 @@ export type FeedFiltersApi = {
   setLang: (value: "zh" | "src") => void;
   pref: "preferred" | "all" | "excluded";
   setPref: (value: "preferred" | "all" | "excluded") => void;
+  watch: boolean;
+  setWatch: (value: boolean) => void;
   feedFilters: FeedState;
   applyFilterPatch: (patch: Partial<FeedState>) => void;
 };
@@ -82,6 +84,7 @@ export function useFeedFilters(
   const [minRating, setMinRating] = useState(initial.minRating);
   const [lang, setLang] = useState<"zh" | "src">(initial.lang === "src" ? "src" : "zh");
   const [pref, setPref] = useState<"preferred" | "all" | "excluded">(initial.pref);
+  const [watch, setWatch] = useState(initial.watch);
 
   // 详情弹窗里点标签 → 上层把 tag 送回来。只在 n 变化时应用一次，
   // 否则用户点了「全部」清掉标签，下一次重渲染又会被这条 effect 塞回去。
@@ -125,11 +128,12 @@ export function useFeedFilters(
       minYear,
       minRating,
       pref,
+      watch,
     }),
     [
       query, sort, minSeeders, minSize, coverOnly, sourceId, cat, catFilter,
       days, tag, showDownloaded, history, density, hideViewed, cols, lang, allVersions, minYear,
-      minRating, pref,
+      minRating, pref, watch,
     ],
   );
 
@@ -164,6 +168,7 @@ export function useFeedFilters(
       setCatFilter(next.catFilter);
       setDays(next.days);
       setPref(next.pref);
+      setWatch(next.watch);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -186,6 +191,7 @@ export function useFeedFilters(
     if (patch.density !== undefined) setDensity(patch.density);
     if (patch.viewed !== undefined) setHideViewed(patch.viewed);
     if (patch.pref !== undefined) setPref(patch.pref);
+    if (patch.watch !== undefined) setWatch(patch.watch);
   }, []);
 
   return {
@@ -209,6 +215,7 @@ export function useFeedFilters(
     minRating, setMinRating,
     lang, setLang,
     pref, setPref,
+    watch, setWatch,
     feedFilters,
     applyFilterPatch,
   };

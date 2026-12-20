@@ -48,6 +48,7 @@ export function feedQueryFrom(
     filter: state.flt,
     tag: state.tag,
     preferred: state.pref === "all" ? "" : state.pref,
+    watch: state.watch ? true : undefined,
   };
 }
 
@@ -74,6 +75,7 @@ export function feedStateToInputs(state: FeedState) {
     catFilter: state.flt || "0",
     days: state.days,
     pref: state.pref,
+    watch: state.watch,
   };
 }
 

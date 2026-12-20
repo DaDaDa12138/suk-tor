@@ -5,6 +5,7 @@ import { clock } from "./format";
 import type { Health, SettingsMap, Torrent } from "./types";
 import { DownloadsPage } from "./components/DownloadsPage";
 import { FeedPage } from "./components/FeedPage";
+import { WatchlistPage } from "./components/WatchlistPage";
 import { LoginPage } from "./components/LoginPage";
 import { FirstRunSetupPage } from "./components/FirstRunSetupPage";
 
@@ -23,7 +24,7 @@ import { ErrorBoundary, Menu, ToastHost, useToast } from "./ui";
 import { sendOutcomeFromError } from "./downloadErrors";
 import { resetSmartStore } from "./smart";
 
-type Tab = "feed" | "downloads" | "rules" | "settings";
+type Tab = "feed" | "watch" | "downloads" | "rules" | "settings";
 
 /** 下载成功后对列表做的就地补丁：只改这一张卡，不重拉列表（否则滚动位置会被重置）。 */
 export type DownloadPatch = {
@@ -38,7 +39,7 @@ function Shell() {
   const toast = useToast();
   const [tab, setTab] = useState<Tab>(() => {
     const value = new URLSearchParams(window.location.search).get("tab");
-    return value === "downloads" || value === "rules" || value === "settings"
+    return value === "downloads" || value === "rules" || value === "settings" || value === "watch"
       ? value
       : "feed";
   });
@@ -61,6 +62,48 @@ function Shell() {
   // 详情弹窗里点标签：关掉弹窗，把 tag 交给 FeedPage（n 每次自增，重复点同一个也生效）
   const [tagJump, setTagJump] = useState<{ tag: string; n: number } | null>(null);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  // 作品级关注：集合用于卡片/弹窗状态，未读计数用于导航角标（0 不显示红点）
+  const [followedCodes, setFollowedCodes] = useState<Set<string>>(new Set());
+  const [watchUnread, setWatchUnread] = useState(0);
+  const watchSeq = useRef(0);
+  const refreshWatch = useCallback(() => {
+    const id = ++watchSeq.current;
+    Promise.all([api.watchCodes(), api.watchUnread()])
+      .then(([codes, unread]) => {
+        if (id !== watchSeq.current) return;
+        setFollowedCodes(new Set(codes.codes));
+        setWatchUnread(unread.events || 0);
+      })
+      .catch(() => undefined);
+  }, []);
+  const toggleFollow = useCallback(
+    async (codeKey: string) => {
+      const key = String(codeKey || "").toUpperCase();
+      if (!key) return;
+      try {
+        if (followedCodes.has(key)) {
+          if (!window.confirm(`取消关注 ${key}？历史版本、已下载和发送记录都会保留。`)) return;
+          await api.watchUnfollow(key);
+          toast("ok", "已取消关注；历史与下载记录保留");
+        } else {
+          const out = await api.watchFollow(key);
+          toast("ok", out.created ? "已关注：新版本/新来源会进入「我的关注」" : "已经关注这个作品");
+        }
+        refreshWatch();
+      } catch (err) {
+        toast("err", (err as Error).message);
+      }
+    },
+    [followedCodes, refreshWatch, toast],
+  );
+  useEffect(() => {
+    if (auth && !auth.authenticated) {
+      setFollowedCodes(new Set());
+      setWatchUnread(0);
+      return;
+    }
+    refreshWatch();
+  }, [auth, refreshWatch]);
   // 记住每个 tab 的滚动位置：切回来还在原处，不会跳回顶部
   const scrollMem = useRef<Record<string, number>>({});
 
@@ -108,6 +151,7 @@ function Shell() {
   useEffect(() => {
     const names: Record<Tab, string> = {
       feed: "种子库",
+      watch: "我的关注",
       downloads: "下载任务",
       rules: "订阅规则",
       settings: "设置",
@@ -193,11 +237,11 @@ function Shell() {
       setBusy((prev) => new Set(prev).add(item.infohash));
       try {
         if (item.deferred) {
-          // 已在候补队列：只安排立即复检，保留 first_at/attempts/授权记录，
-          // 不能再次走 /api/downloads 重新登记。
-          await api.retryDeferred(item.infohash, "retry");
-          toast("ok", "已安排立即复检；达到做种阈值后才会送入 qB");
-          return { kind: "confirmed_not_sent", message: "已安排立即复检；达到做种阈值后才会送入 qB" };
+          // 普通发送入口绝不隐式改走候补复检：旧候补可能已过期/已复核，
+          // 复检必须由用户在候补工作台显式操作。
+          const message = "该版本已在候补队列；普通发送不会自动复检或重复登记。请到下载任务 → 候补查看，或重新选择版本。";
+          toast("err", message);
+          return { kind: "confirmed_not_sent", message };
         }
         // 发送必须带用户在版本面板选中的来源与证据版本；只有一条启用来源时
         // 旧调用方（卡片/详情）才允许回退到该唯一来源。多来源未选择时传空，
@@ -380,6 +424,10 @@ function Shell() {
             种子库
             <span className="count">{total || health?.db.total || 0}</span>
           </button>
+          <button className={tab === "watch" ? "active" : ""} onClick={() => go("watch")}>
+            我的关注
+            {watchUnread > 0 ? <span className="count count-unread" aria-label={`${watchUnread} 个未读更新`}>{watchUnread}</span> : null}
+          </button>
           <button className={tab === "downloads" ? "active" : ""} onClick={goDownloads}>
             下载任务
           </button>
@@ -464,8 +512,21 @@ function Shell() {
             active={tab === "feed"}
             user={auth?.user ?? null}
             onGoSendHistory={openSendHistory}
+            followedCodes={followedCodes}
+            onToggleFollow={(key) => void toggleFollow(key)}
           />
         </div>
+
+        {tab === "watch" ? (
+          <WatchlistPage
+            active={tab === "watch"}
+            blur={blur}
+            onDownload={download}
+            busy={busy}
+            onGoFeed={() => go("feed")}
+            onFollowChanged={refreshWatch}
+          />
+        ) : null}
 
         {tab === "downloads" ? (
           <DownloadsPage
@@ -495,6 +556,11 @@ function Shell() {
         <button className={tab === "feed" ? "active" : ""} onClick={() => go("feed")}>
           <span className="bn-icon">▦</span>
           种子库
+        </button>
+        <button className={tab === "watch" ? "active" : ""} onClick={() => go("watch")}>
+          <span className="bn-icon">♥</span>
+          关注
+          {watchUnread > 0 ? <span className="count count-unread">{watchUnread}</span> : null}
         </button>
         <button className={tab === "downloads" ? "active" : ""} onClick={goDownloads}>
           <span className="bn-icon">↓</span>

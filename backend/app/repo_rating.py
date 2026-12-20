@@ -89,7 +89,12 @@ def rating_of(code_key: str) -> dict[str, Any] | None:
             "FROM code_ratings WHERE code_key = ?",
             (code_key,),
         ).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    item = dict(row)
+    if item.get("votes") is not None and int(item["votes"]) < 0:
+        item["votes"] = None
+    return item
 
 
 def forget_rating(code_key: str) -> bool:

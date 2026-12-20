@@ -41,7 +41,7 @@ def test_discover_counts_library_time_not_publish_time() -> None:
     src = "d" * 40
     with db.session() as conn:
         conn.execute(
-            "INSERT INTO sources(id,name,url,enabled,kind) VALUES(1,'s1','https://example.org/rss',1,'rss'),(2,'s2','https://example.org/rss2',1,'rss')"
+            "INSERT INTO sources(id,name,url,enabled,kind,params) VALUES(1,'s1','https://example.org/rss',1,'rss','{\"title_language\":\"zh\"}'),(2,'s2','https://example.org/rss2',1,'rss','{\"title_language\":\"zh\"}')"
         )
     repo.upsert_items([_item(old, "AAA-001 old", published=NOW - 86400 * 30)])
     repo.upsert_items([_item(new, "AAA-001 new"), _item(work, "BBB-002 work"), _item(src, "CCC-003 source")])
@@ -71,7 +71,7 @@ def test_source_translation_isolation_by_source() -> None:
     h = "e" * 40
     with db.session() as conn:
         conn.execute(
-            "INSERT INTO sources(id,name,url,enabled,kind) VALUES(1,'s1','https://example.org/rss',1,'rss'),(2,'s2','https://example.org/rss2',1,'rss')"
+            "INSERT INTO sources(id,name,url,enabled,kind,params) VALUES(1,'s1','https://example.org/rss',1,'rss','{\"title_language\":\"zh\"}'),(2,'s2','https://example.org/rss2',1,'rss','{\"title_language\":\"zh\"}')"
         )
     item = _item(h, "XYZ-009 原标题")
     item["source_id"] = 1

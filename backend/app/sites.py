@@ -307,6 +307,7 @@ from .sites_javdb import (  # noqa: E402
     _JD_MAX_DETAILS,
     _JD_SCOPE_LABEL,
     _date_to_ts,
+    _detail_identity,
     _fetch_javdb,
     _parse_rating,
     _parse_rating_info,

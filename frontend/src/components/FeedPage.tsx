@@ -95,6 +95,8 @@ export function FeedPage({
   onGoDownloads,
   onGoSendHistory,
   user,
+  followedCodes,
+  onToggleFollow,
 }: {
   blur: boolean;
   pageSize: number;
@@ -119,6 +121,9 @@ export function FeedPage({
   onGoSendHistory?: (requestId?: string) => void;
   /** 当前登录用户（只用于发送记录的本地隔离与恢复） */
   user?: string | null;
+  /** 已关注番号集合（作品级关注） */
+  followedCodes?: Set<string>;
+  onToggleFollow?: (codeKey: string) => void;
 }) {
   const toast = useToast();
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
@@ -625,27 +630,33 @@ export function FeedPage({
               <span className="seg" role="group" aria-label="新发现时间窗口">
                 {[1, 7].map((d) => (
                   <button key={d} type="button" className={discDays === d ? "on" : ""}
-                    onClick={() => changeDiscover(discCat, d)}>近 {d * 24} 小时</button>
+                    onClick={() => changeDiscover(discCat, d)}>{d === 1 ? "近 24 小时" : "近 7 天"}</button>
                 ))}
               </span>
+              <button type="button" className={feedFilters.watch ? "ghost-btn on" : "ghost-btn"}
+                aria-pressed={feedFilters.watch}
+                title="只显示你已关注番号的版本；与分类、时间窗口、来源等筛选一起生效"
+                onClick={() => applyFilterPatch({ watch: !feedFilters.watch })}>
+                {feedFilters.watch ? "★ 只看关注" : "☆ 只看关注"}
+              </button>
             </>
           ) : null}
         </div>
         {discOpen ? (
           <>
             <div className="seg discover-cats" role="group" aria-label="新发现分类">
-              {[["all", "全部发现"], ["new_work", "新收录作品"], ["new_version", "已有作品新增"],
-                ["new_relation", "已有 hash 新来源"], ["downloaded_new", "同番号有下载历史新版本"]].map(([key, label]) => {
+              {[["all", "全部"], ["new_work", "新作品"], ["new_version", "新版本"],
+                ["new_relation", "新来源"], ["downloaded_new", "已下载新版本"]].map(([key, label]) => {
                 const counts = discoverInfo?.counts;
                 const win = counts ? (key === "all" ? counts.window.hashes : counts.window.categories[key] ?? 0) : null;
                 const hit = counts ? (key === "all" ? counts.filtered.hashes : counts.filtered.categories[key] ?? 0) : null;
                 return (
                   <button key={key} type="button" className={discCat === key ? "on" : ""}
                     aria-pressed={discCat === key}
-                    title={counts ? `窗口内全部新收录 ${win} 个 hash；当前筛选命中 ${hit} 个 hash（保留其它筛选）` : undefined}
+                    title={counts ? `窗口内全部新收录 ${win} 个 hash；当前筛选命中 ${hit} 个 hash（保留其它筛选）` : key === "new_work" ? "首次入库的作品" : key === "new_version" ? "已有作品的新 hash" : key === "new_relation" ? "已有 hash 出现新的来源关系（不是新 hash）" : key === "downloaded_new" ? "同番号有下载历史的新版本" : "全部发现事件"}
                     onClick={() => changeDiscover(key, discDays)}>
                     {label}{" "}
-                    {counts ? <span className="discover-cat-count">窗口 {win} · 当前 {hit}</span> : null}
+                    {counts ? <span className="discover-cat-count" title={`窗口内 ${win} · 当前筛选命中 ${hit}`}>{win}/{hit}</span> : null}
                   </button>
                 );
               })}
@@ -737,6 +748,8 @@ export function FeedPage({
                   siteView={isJavdb}
                   priority={index === 0 && i < 8}
                   allVersions={allVersions}
+                  followed={Boolean(item.code_key && followedCodes?.has(item.code_key))}
+                  onToggleFollow={onToggleFollow}
                 />
               ))}
             </div>
@@ -813,6 +826,16 @@ export function FeedPage({
           busy={busy}
           sourceId={sourceId || undefined}
           discover={discOpen ? { category: discCat, days: discDays, anchor: discAnchor } : undefined}
+          scope={(() => {
+            const full = feedQueryFrom(
+              { ...feedFilters, q: debounced },
+              { page: 1, limit: pageSize, scopeIsCat: isJavdb },
+            );
+            const { page: _p, limit: _l, cursor: _c, hide_before: _h, window_anchor: _w, ...rest } = full;
+            return { ...rest, days: discOpen ? discDays : feedFilters.days };
+          })()}
+          followed={Boolean(versions.code_key && followedCodes?.has(versions.code_key))}
+          onToggleFollow={onToggleFollow}
         />
       ) : null}
 

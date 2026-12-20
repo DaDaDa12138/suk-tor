@@ -101,7 +101,8 @@ def discover_facets(
 
     - window: every new hash in the window (no feed filters).
     - filtered: hits under the current feed filters; ``categories`` keeps every
-      filter except the category itself, so the counts are an explicit facet.
+      filter including the site/resource category, varying only the discovery
+      category chip, so the counts are an explicit facet of the current scope.
     All counts reuse list_torrents, never a second approximation of the filters.
     """
     d, anchor, start = discovery.window(days, anchor)
@@ -123,7 +124,9 @@ def discover_facets(
     base["source_id"] = source_id
     for cat in ("new_work", "new_version", "new_relation", "downloaded_new"):
         facet = dict(base)
-        facet["category"] = ""  # explicit facet: all filters except the category itself
+        # Preserve every current filter (including site category / source scope);
+        # vary only the discovery category. The facet answer is "how many hits if
+        # the user switches this one chip", never a silently widened scope.
         _, facet_total = list_torrents(
             **facet, discover=cat, all_versions=True, limit=1, page=1, sort="discovered"
         )
@@ -137,7 +140,7 @@ def discover_facets(
     out["filtered"]["hashes"] = int(hashes_total)
     out["filtered"]["groups"] = int(groups_total)
     out["filtered"]["category"] = current
-    out["filtered"]["category_filter_ignored"] = True
+    out["filtered"]["category_filter_ignored"] = False
     return out
 
 
@@ -178,6 +181,7 @@ def list_torrents(
     history: str = "",
     qb_hashes: list[str] | None = None,
     discover: str = "",
+    watch_user: str = "",
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
 
@@ -261,6 +265,24 @@ def list_torrents(
         # (works even when the ordered scope window is truncated at 500 rows).
         where.append("t.infohash = ?")
         params.append(str(infohash).strip().lower())
+    if source_view:
+        _eff_zh = (
+            "EXISTS (SELECT 1 FROM source_translations st JOIN sources ss ON ss.id = st.source_id"
+            " WHERE st.source_id = si.source_id AND st.infohash = t.infohash"
+            " AND ss.enabled = 1 AND COALESCE(json_extract(ss.params,'$.title_language'),'original') = 'zh'"
+            " AND st.status = 'ok' AND COALESCE(st.title_zh,'') != ''"
+            " AND st.src_hash = suk_title_hash(si.title))"
+        )
+    else:
+        _eff_zh = (
+            "(EXISTS (SELECT 1 FROM source_translations st JOIN sources ss ON ss.id = st.source_id"
+            " WHERE st.source_id = t.source_id AND st.infohash = t.infohash"
+            " AND ss.enabled = 1 AND COALESCE(json_extract(ss.params,'$.title_language'),'original') = 'zh'"
+            " AND st.status = 'ok' AND COALESCE(st.title_zh,'') != ''"
+            " AND st.src_hash = suk_title_hash((SELECT x.title FROM source_items x"
+            "   WHERE x.source_id = t.source_id AND x.infohash = t.infohash)))"
+            " OR (t.source_id IS NULL AND COALESCE(t.title_zh,'') != ''))"
+        )
     if query:
         from .numbering import normalize_query
 
@@ -277,6 +299,14 @@ def list_torrents(
             phrase = '"' + stripped.replace('"', '""') + '"'
             branches = ["t.rowid IN (SELECT rowid FROM torrents_fts WHERE torrents_fts MATCH ?)"]
             params.append(phrase)
+            # Effective per-source zh title may differ from global torrents.title_zh.
+            branches.append("(" + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
+                            " JOIN sources s2 ON s2.id = st2.source_id"
+                            " WHERE st2.infohash = t.infohash AND st2.status = 'ok'"
+                            " AND st2.title_zh LIKE ?"
+                            + (" AND st2.source_id = si.source_id" if source_view else " AND st2.source_id = t.source_id")
+                            + "))")
+            params.append(like)
             if re.fullmatch(r"[0-9a-fA-F]{40}", stripped):
                 branches.append("t.infohash = ?")
                 params.append(stripped.lower())
@@ -286,8 +316,12 @@ def list_torrents(
             where.append("(" + " OR ".join(branches) + ")")
         else:
             # 短查询（<3 字，如「巨乳」）走不了 trigram，用 LIKE 兜底；译文也要能搜到
-            where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ?)")
-            params += [like, like, like, key_like]
+            where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR ("
+                         + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
+                         " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
+                         + (" AND st2.source_id = si.source_id" if source_view else " AND st2.source_id = t.source_id")
+                         + ")))")
+            params += [like, like, like, key_like, like]
     if filter_id == "2":
         # Trusted only：站点只给可信发布者的条目
         where.append("t.trusted = 1")
@@ -381,7 +415,7 @@ def list_torrents(
             where.append(pred)
             params += p
     if lang == "zh":
-        where.append("t.title_zh IS NOT NULL AND t.title_zh != ''")
+        where.append(_eff_zh)
     if hide_viewed:
         where.append("t.viewed_at IS NULL")
     if not include_downloaded:
@@ -635,6 +669,7 @@ def list_torrents(
         "include_downloaded": bool(include_downloaded), "min_year": min_year,
         "hide_before": hide_before,
         "history": history, "discover": discover,
+        "watch": hashlib.sha1(watch_user.encode("utf-8")).hexdigest()[:8] if watch_user else "",
         "qb_sig": hashlib.sha1(("\n".join(sorted({str(h).lower() for h in (qb_hashes or []) if h})))
                                 .encode("ascii")).hexdigest()[:16] if history == "in_qb" else "",
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]

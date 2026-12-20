@@ -476,6 +476,16 @@ export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => 
                           {item.result_kind_label}
                         </span>
                       ) : null}
+                      {item.diagnosis_label ? (
+                        <span className="chip" title={item.diagnosis_advice || "按最近一轮证据给出的诊断分组"}>
+                          诊断：{item.diagnosis_label}
+                        </span>
+                      ) : null}
+                      {item.consecutive_failures ? (
+                        <span className="chip" title="最近连续失败轮次（最多看最近 5 轮）">
+                          连续失败 {item.consecutive_failures} 轮
+                        </span>
+                      ) : null}
                     </div>
                     <div className="src-health-actions">
                       {onViewDiscover ? (
@@ -730,6 +740,10 @@ export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => 
                       <span className="src-health-error-text">{item.last_error}</span>
                       {item.last_advice ? <p className="muted small">{item.last_advice}</p> : null}
                     </div>
+                  ) : null}
+
+                  {item.diagnosis_advice && !item.last_advice ? (
+                    <p className="muted small src-health-advice">下一步：{item.diagnosis_advice}</p>
                   ) : null}
 
                   {!canRetry && !isPending ? (

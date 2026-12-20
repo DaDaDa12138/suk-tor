@@ -32,7 +32,7 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from . import config, net, proxy_pool, repo, settings_store
 from .numbering import normalize_query, parse_code
-from .sites import _JD_BASE, _JD_HEADERS, _parse_rating
+from .sites import _JD_BASE, _JD_HEADERS, _parse_rating_info, _detail_identity
 
 logger = logging.getLogger("app.ratings")
 
@@ -253,9 +253,9 @@ async def _fetch_once(code_key: str, url: str | None = None, *,
     if not candidates:
         candidates = await _search_urls(code_key, proxy=proxy, slot=slot)
         if not candidates:
-            repo.set_rating(code_key, None, 0, status="missing", error="搜索没有匹配结果")
+            repo.set_rating(code_key, None, None, status="missing", error="搜索没有匹配结果")
             return {"code_key": code_key, "status": "missing", "score": None,
-                    "votes": 0, "url": None, "error": "no match"}
+                    "votes": None, "url": None, "error": "no match"}
 
     last_error = ""
     for candidate in candidates[:MAX_CANDIDATES]:
@@ -277,27 +277,36 @@ async def _fetch_once(code_key: str, url: str | None = None, *,
         if not any(b.css_first("strong") is not None for b in tree.css("div.panel-block")):
             # 整页没有一块「番號 / 評分」信息，基本就是被 302 到 /login 的登录页。
             # 这种条目（无码、FC2）匿名看不到，重试只会白烧预算，记成 login 停下。
-            repo.set_rating(code_key, None, 0, url=candidate, status="login",
-                            error="需要登录：这一页匿名看不到")
+            repo.set_rating(code_key, None, None, url=candidate, status="login",
+                            error="需要登录：这一页匿名看不到",
+                            detail_id=_detail_identity(candidate, code_key))
             return {"code_key": code_key, "status": "login", "score": None,
-                    "votes": 0, "url": candidate, "error": "需要登录"}
+                    "votes": None, "url": candidate, "error": "需要登录"}
         found = _detail_code(tree)
         if not _same_code(code_key, found):
             last_error = f"番号不符：页面是 {found or '空'}"
             continue
-        score, votes = _parse_rating(tree)
+        info = _parse_rating_info(tree)
+        score, votes = info.get("score"), info.get("votes")
+        detail_id = _detail_identity(candidate, code_key)
         if not score:
+            if info.get("status") == "schema_changed":
+                repo.set_rating(code_key, None, None, url=candidate, status="error",
+                                error="评分结构变化或无法解析", detail_id=detail_id)
+                return {"code_key": code_key, "status": "error", "score": None,
+                        "votes": votes, "url": candidate, "error": "rating schema changed"}
             repo.set_rating(code_key, None, votes, url=candidate, status="missing",
-                            error="页面没有评分")
+                            error="页面没有评分", detail_id=detail_id)
             return {"code_key": code_key, "status": "missing", "score": None,
                     "votes": votes, "url": candidate, "error": "no score"}
-        repo.set_rating(code_key, score, votes, url=candidate)
+        repo.set_rating(code_key, score, votes, url=candidate, detail_id=detail_id)
         return {"code_key": code_key, "status": "ok", "score": score,
                 "votes": votes, "url": candidate, "error": ""}
 
-    repo.set_rating(code_key, None, 0, url=tried[-1] if tried else None,
-                    status="error", error=last_error or "解析失败")
-    return {"code_key": code_key, "status": "error", "score": None, "votes": 0,
+    repo.set_rating(code_key, None, None, url=tried[-1] if tried else None,
+                    status="error", error=last_error or "解析失败",
+                    detail_id=_detail_identity(tried[-1], code_key) if tried else None)
+    return {"code_key": code_key, "status": "error", "score": None, "votes": None,
             "url": tried[-1] if tried else None, "error": last_error}
 
 
@@ -390,7 +399,7 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
                 break
             if kind == "error":
                 logger.warning("rating fetch failed %s: %s", code_key, payload)
-                repo.set_rating(code_key, None, 0, status="error", error=str(payload)[:200])
+                repo.set_rating(code_key, None, None, status="error", error=str(payload)[:200])
                 result["error"] += 1
                 result["tried"] += 1
                 continue

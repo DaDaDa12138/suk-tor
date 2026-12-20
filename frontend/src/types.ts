@@ -51,6 +51,10 @@ export type SourceHealthItem = {
   coverage?: SourceCoverage;
   latest_round?: SourceRound | null;
   rounds?: SourceRound[];
+  consecutive_failures?: number | null;
+  diagnosis_group?: string;
+  diagnosis_label?: string;
+  diagnosis_advice?: string;
   translation?: {
     preference: "zh" | "original";
     preference_label: string;
@@ -470,10 +474,17 @@ export type CodeVersions = {
   code_key: string;
   source_id?: number | null;
   items: Torrent[];
+  hit_items?: Torrent[];
+  window_items?: Torrent[];
+  all_items?: Torrent[];
+  hit_count?: number;
+  window_count?: number;
+  all_count?: number;
   recommended_hash?: string | null;
   threshold?: number;
   probed?: boolean;
-  discover?: { category: string; days: number; anchor: number; since: number } | null;
+  discover?: { category: string; days: number; anchor: number; since?: number } | null;
+  scope?: Record<string, unknown>;
 };
 
 export type LiveVersion = {
@@ -1265,4 +1276,96 @@ export type SmartVerifyResult = {
   status: "present" | "absent" | "unavailable" | "target_changed" | "target_unverified" | "not_applicable";
   error?: string;
   found_present?: boolean;
+};
+
+export type WatchState = {
+  followed_at: number;
+  read_through: number;
+  read_keys: string[];
+  updated_at: number;
+};
+
+export type WatchEvent = {
+  key: string;
+  kind: "new_version" | "new_relation" | string;
+  kind_label: string;
+  at: number;
+  infohash: string;
+  code_key: string;
+  code: string;
+  title: string;
+  size_bytes: number;
+  size_conflict: number | boolean;
+  source_id?: number | null;
+  source_name?: string | null;
+  source_kind?: string;
+  cover_path?: string;
+  cover_status?: string;
+  downloaded?: boolean;
+  download_status?: string | null;
+  code_downloaded?: boolean;
+  relation?: string;
+  read?: boolean;
+};
+
+export type WatchWork = {
+  code_key: string;
+  code: string;
+  title: string;
+  title_zh?: string | null;
+  cover_path?: string;
+  cover_status?: string;
+  followed_at: number;
+  read_through: number;
+  latest_at: number;
+  latest_event?: WatchEvent | null;
+  unread_count: number;
+  unread_versions: number;
+  unread_relations: number;
+  event_count: number;
+  version_count: number;
+  downloaded?: boolean;
+  download_status?: string | null;
+  code_downloaded?: boolean;
+  missing?: boolean;
+  no_source?: boolean;
+};
+
+export type WatchSummary = {
+  works: number;
+  events: number;
+  new_versions: number;
+  new_relations: number;
+  latest_at: number;
+};
+
+export type WatchListResponse = {
+  ok?: boolean;
+  items: WatchWork[];
+  total: number;
+  limit: number;
+  offset: number;
+  tab: string;
+  sort: string;
+  q: string;
+  summary: WatchSummary;
+};
+
+export type WatchUnreadResponse = WatchSummary & { ok: boolean };
+
+export type WatchItemResponse = {
+  ok: boolean;
+  followed: boolean;
+  code_key: string;
+  state?: WatchState;
+  events: WatchEvent[];
+};
+
+export type WatchFollowResponse = {
+  ok: boolean;
+  followed: boolean;
+  created?: boolean;
+  removed?: boolean;
+  code_key: string;
+  state?: WatchState;
 };

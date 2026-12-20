@@ -48,7 +48,7 @@ SCOPE_KEYS = (
     "source_id", "filter", "days", "tag", "maker", "min_rating", "max_rating",
     "unrated", "lang", "hide_downloaded", "hide_viewed", "include_downloaded",
     "min_year", "preferred", "all_versions", "sort", "hide_before",
-    "window_anchor", "history", "discover",
+    "window_anchor", "history", "discover", "watch",
 )
 
 _probe_cache: dict[str, dict[str, int]] = {}
@@ -143,6 +143,7 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
         "window_anchor": window_anchor,
         "history": history,
         "discover": discover,
+        "watch": _bool("watch"),
         "qb_sig": qb_sig if history == "in_qb" and len(qb_sig) == 16 else "",
     }
 
@@ -228,6 +229,7 @@ def _scope_list_kwargs(scope: dict[str, Any], code_key: str, infohash: str) -> d
         history=str(scope.get("history") or ""),
         discover=str(scope.get("discover") or ""),
         qb_hashes=scope.get("qb_hashes") if isinstance(scope.get("qb_hashes"), list) else None,
+        watch_user=str(scope.get("watch_user") or "") if scope.get("watch") else "",
     )
 
 
@@ -1154,6 +1156,8 @@ async def _handle_smart_impl(body: Any, user: str, client: Any, config_error: st
     if not payload:
         return {**base_result, "status": "scope_changed", "error": "筛选范围已失效，请刷新列表后重试"}
     scope = normalize_scope(payload.get("scope") or {})
+    if scope.get("watch"):
+        scope["watch_user"] = user
     if scope.get("history") == "in_qb":
         if client is None:
             return {**base_result, "status": "unknown", "submit_disposition": "not_attempted",

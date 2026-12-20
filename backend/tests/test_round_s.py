@@ -33,10 +33,10 @@ def _reset() -> None:
                       "detail_pending", "downloaded_codes"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute(
-            "INSERT INTO sources(id,name,url,enabled,kind) VALUES"
-            "(1,'s1','https://example.org/rss',1,'rss'),"
-            "(2,'s2','https://example.org/rss2',1,'rss'),"
-            "(3,'s3','https://example.org/rss3',0,'rss')"
+            "INSERT INTO sources(id,name,url,enabled,kind,params) VALUES"
+            "(1,'s1','https://example.org/rss',1,'rss','{\"title_language\":\"zh\"}'),"
+            "(2,'s2','https://example.org/rss2',1,'rss','{\"title_language\":\"zh\"}'),"
+            "(3,'s3','https://example.org/rss3',0,'rss','{\"title_language\":\"zh\"}')"
         )
 
 
@@ -212,8 +212,11 @@ def test_javdb_detail_structure_permission_and_rating_evidence() -> None:
     def soup(html: str):
         return HTMLParser(html)
 
-    assert sites_javdb._detail_magnet_structure(soup("<div id='magnets-content'></div>"), []) == "empty"
+    # A container alone is not proof of an empty list (renamed anchors/loading).
+    assert sites_javdb._detail_magnet_structure(soup("<div id='magnets-content'></div>"), []) == "unknown"
     assert sites_javdb._detail_magnet_structure(soup("<div>普通区块</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(soup("<div>暫無磁力鏈接</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(soup("<div>請先登入</div>"), [], True) == "permission"
     anchors = [{"magnet": "magnet:?xt=urn:btih:" + "a" * 40}]
     assert sites_javdb._detail_magnet_structure(soup("<div class='magnet-name'>x</div>"), anchors) == "anchors"
     assert sites_javdb._detail_permission_hint(soup("<form><input type='password'></form>")) is True

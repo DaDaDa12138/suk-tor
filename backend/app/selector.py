@@ -465,6 +465,7 @@ def scope_versions(
     history: str = "",
     qb_hashes: list[str] | None = None,
     discover: str = "",
+    watch_keys: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return the versions that belong to the CURRENT feed filter scope.
 
@@ -542,6 +543,8 @@ def scope_versions(
             continue
         if filter_id == "1" and int(bool(r.get("remake"))):
             continue
+        if watch_keys is not None and code_key not in watch_keys:
+            continue
         if lang == "zh" and not str(r.get("title_zh") or "").strip():
             continue
         if min_rating > 0:
@@ -589,16 +592,16 @@ def scope_versions(
             continue
         if q:
             if len(q) >= 3 and db.FTS_ENABLED:
-                title = r.get("_global_title") if "_global_title" in r else r.get("title")
-                title_zh = r.get("_global_title_zh") if "_global_title_zh" in r else r.get("title_zh")
+                title = r.get("title")
+                title_zh = r.get("title_zh")
                 matched = needle in str(title or "").lower() or needle in str(title_zh or "").lower()
                 if not matched and re.fullmatch(r"[0-9a-fA-F]{40}", q):
                     matched = str(r.get("infohash") or "").lower() == needle
                 if not matched and norm and code_key.lower().startswith(norm):
                     matched = True
             else:
-                title = r.get("_global_title") if "_global_title" in r else r.get("title")
-                title_zh = r.get("_global_title_zh") if "_global_title_zh" in r else r.get("title_zh")
+                title = r.get("title")
+                title_zh = r.get("title_zh")
                 matched = (needle in str(title or "").lower()
                            or needle in str(title_zh or "").lower()
                            or needle in str(r.get("infohash") or "").lower()

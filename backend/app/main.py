@@ -24,7 +24,7 @@ from . import (auth, config, covers, db, deferred, feed, gallery, javdb_auth, ma
                sources, translate_worker, translator)
 from .api import bootstrap as bootstrap_api
 from .api import auth as auth_api
-from .api import javdb as javdb_api
+from .api import javdb as javdb_api, watch as watch_api
 from .api import categories as categories_api
 from .api import codes as codes_api
 from .api import downloads as downloads_api
@@ -204,6 +204,7 @@ app.include_router(net_api.router)
 app.include_router(notify_api.router)
 app.include_router(ratings_api.router)
 app.include_router(translate_api.router)
+app.include_router(watch_api.router)
 
 
 def _task_done(task: asyncio.Task) -> None:

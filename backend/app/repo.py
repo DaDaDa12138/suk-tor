@@ -910,7 +910,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
     return rows
 
 
-def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> dict[str, list[dict[str, Any]]]:
+def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None) -> dict[str, list[dict[str, Any]]]:
     """Batch version rows for card recommendations (avoids one query per code).
 
     With source_id, only versions observed by that source participate, and that
@@ -927,7 +927,7 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
         for start in range(0, len(keys), 200):
             chunk = keys[start:start + 200]
             marks = ",".join("?" for _ in chunk)
-            params: list[Any] = []
+            params: list[Any] = [rel_start, rel_start, rel_anchor, rel_anchor]
             select_extra = ""
             joins = ""
             if source_id:
@@ -965,7 +965,9 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
                                  AND d.status IN {_STATUS_SQL}) AS _dl_done,
                        (SELECT MAX(sx.first_at) FROM source_items sx
                           JOIN sources s ON s.id=sx.source_id
-                         WHERE sx.infohash=t.infohash AND s.enabled=1) AS _rel_max_at,
+                         WHERE sx.infohash=t.infohash AND s.enabled=1
+                           AND (? IS NULL OR sx.first_at >= ?)
+                           AND (? IS NULL OR sx.first_at <= ?)) AS _rel_max_at,
                        (SELECT MIN(p.first_seen) FROM torrents p
                          WHERE p.code_key IS NOT NULL AND p.code_key=t.code_key) AS _code_first_seen,
                        EXISTS(SELECT 1 FROM downloaded_codes dc
@@ -982,15 +984,16 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None) -> di
             ).fetchall()
             collected.extend(dict(row) for row in rows)
     apply_source_evidence(collected, source_id)
+    apply_effective_titles(collected, source_id)
     out: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
     for row in collected:
         out.setdefault(row["code_key"], []).append(row)
     return out
 
-def versions(code_key: str, source_id: int | None = None) -> list[dict[str, Any]]:
+def versions(code_key: str, source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None) -> list[dict[str, Any]]:
     """同一番号的所有版本，按体积从大到小。带 source_id 时只取该订阅源见过的版本。"""
     src_sql = " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)" if source_id else ""
-    params: tuple[Any, ...] = (code_key, int(source_id)) if source_id else (code_key,)
+    params: tuple[Any, ...] = (rel_start, rel_start, rel_anchor, rel_anchor, code_key, int(source_id)) if source_id else (rel_start, rel_start, rel_anchor, rel_anchor, code_key)
     with db.session() as conn:
         rows = conn.execute(
             f"""SELECT t.*, (
@@ -1013,7 +1016,9 @@ def versions(code_key: str, source_id: int | None = None) -> list[dict[str, Any]
                                  AND d.status IN {_STATUS_SQL}) AS code_downloaded,
                        (SELECT MAX(sx.first_at) FROM source_items sx
                           JOIN sources s ON s.id=sx.source_id
-                         WHERE sx.infohash=t.infohash AND s.enabled=1) AS _rel_max_at,
+                         WHERE sx.infohash=t.infohash AND s.enabled=1
+                           AND (? IS NULL OR sx.first_at >= ?)
+                           AND (? IS NULL OR sx.first_at <= ?)) AS _rel_max_at,
                        (SELECT MIN(p.first_seen) FROM torrents p
                          WHERE p.code_key IS NOT NULL AND p.code_key=t.code_key) AS _code_first_seen,
                        EXISTS(SELECT 1 FROM downloaded_codes dc
@@ -1022,6 +1027,7 @@ def versions(code_key: str, source_id: int | None = None) -> list[dict[str, Any]
             params,
         ).fetchall()
     items = apply_source_evidence([dict(row) for row in rows], source_id)
+    apply_effective_titles(items, source_id)
     # 同一个 payload_key 的行其实是同一份文件（不同站/不同人重发），
     # 前端据此把「同尺寸 ×N」收成一组，别让人以为有 N 个不同版本。
     groups: dict[str, list[str]] = {}
@@ -2293,28 +2299,65 @@ def source_translation_stats(source_id: int) -> dict[str, Any]:
 
 
 def set_source_translation(source_id: int, infohash: str, title_zh: str | None, *, status: str = "ok",
-                           src_hash: str = "") -> bool:
-    """Write a translation for the revision it was produced from.
+                           src_hash: str = "", expected_src_hash: str | None = None) -> bool:
+    """Write a translation only for the source title revision it came from.
 
-    A newer revision is allowed to replace an older row; stale late responses
-    are rejected by the worker's revision check before this call.
+    The revision check and the write share one IMMEDIATE transaction so a late
+    response cannot overwrite a newer success or write after the source is
+    disabled. Without expected_src_hash the caller opts into legacy behavior.
     """
     with db.session() as conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if expected_src_hash is not None:
+            item = conn.execute(
+                "SELECT si.title, s.enabled FROM source_items si JOIN sources s ON s.id=si.source_id"
+                " WHERE si.source_id=? AND si.infohash=?",
+                (source_id, infohash),
+            ).fetchone()
+            if not item or not int(item["enabled"] or 0):
+                return False
+            current = _source_title_hash(item["title"])
+            if not current or current != str(expected_src_hash or ""):
+                return False
+        if expected_src_hash is not None and not src_hash:
+            src_hash = expected_src_hash
+        guard = ""
+        if expected_src_hash is not None:
+            # Never overwrite an already-recorded success for this same revision;
+            # a stale/different revision row may be replaced after the title check.
+            guard = (" WHERE NOT (source_translations.status='ok'"
+                     " AND COALESCE(source_translations.src_hash,'') = COALESCE(excluded.src_hash,''))")
         cur = conn.execute(
             """INSERT INTO source_translations(source_id, infohash, title_zh, status, src_hash, attempts, updated_at)
                VALUES(?,?,?,?,?,0,?)
                ON CONFLICT(source_id, infohash) DO UPDATE SET
                    title_zh=excluded.title_zh, status=excluded.status, src_hash=excluded.src_hash,
-                   attempts=0, updated_at=excluded.updated_at""",
+                   attempts=0, updated_at=excluded.updated_at""" + guard,
             (source_id, infohash, title_zh, status, src_hash or None, int(time.time())),
         )
         return bool(cur.rowcount)
 
 
 def mark_source_translation_failed(source_id: int, infohash: str, *, status: str = "failed",
-                                   src_hash: str = "") -> int:
-    """Failure counter reset whenever the source title revision changes."""
+                                   src_hash: str = "", expected_src_hash: str | None = None) -> int:
+    """Failure counter reset whenever the source title revision changes.
+
+    Conditional on the revision that was attempted and never overwrites a
+    success recorded for that same revision. Returns 0 when the write was
+    rejected because the source item or its translation moved on.
+    """
     with db.session() as conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if expected_src_hash is not None:
+            item = conn.execute(
+                "SELECT si.title FROM source_items si WHERE si.source_id=? AND si.infohash=?",
+                (source_id, infohash),
+            ).fetchone()
+            current = _source_title_hash(item["title"]) if item else ""
+            if not current or current != str(expected_src_hash or ""):
+                return 0
         conn.execute(
             """INSERT INTO source_translations(source_id, infohash, status, src_hash, attempts, updated_at)
                VALUES(?,?,?,?,1,?)
@@ -2327,8 +2370,12 @@ def mark_source_translation_failed(source_id: int, infohash: str, *, status: str
                    attempts=CASE
                        WHEN COALESCE(source_translations.src_hash,'') <> COALESCE(excluded.src_hash,'')
                        THEN 1 ELSE COALESCE(source_translations.attempts,0)+1 END,
-                   updated_at=excluded.updated_at""",
-            (source_id, infohash, status, src_hash or None, int(time.time())),
+                   updated_at=excluded.updated_at
+               WHERE NOT (source_translations.status='ok'
+                          AND COALESCE(source_translations.src_hash,'') = COALESCE(excluded.src_hash,''))
+                 AND (? IS NULL OR COALESCE(source_translations.src_hash,'') = ?)""",
+            (source_id, infohash, status, src_hash or None, int(time.time()),
+             expected_src_hash, expected_src_hash),
         )
         row = conn.execute(
             "SELECT attempts FROM source_translations WHERE source_id=? AND infohash=?",
@@ -2338,35 +2385,84 @@ def mark_source_translation_failed(source_id: int, infohash: str, *, status: str
 
 
 def source_title_overrides(pairs: list[tuple[int, str]]) -> dict[tuple[int, str], dict[str, Any]]:
-    """Return per-source translations only (never the global cross-source value)."""
+    """Effective per-source title, batched and respecting source preference.
+
+    - Only enabled sources with params.title_language == "zh" show a translation.
+    - Original-language sources keep their source title; a cached translation is
+      preserved in the table but never displayed.
+    - A translation is valid only when status='ok' and src_hash matches the
+      current source_items.title revision. Never falls back to global title_zh.
+    """
+    clean = list(dict.fromkeys((int(s or 0), str(h or "").lower()) for s, h in pairs if s and h))
     out: dict[tuple[int, str], dict[str, Any]] = {}
-    if not pairs:
+    if not clean:
         return out
     with db.session() as conn:
-        for source_id, infohash in pairs:
-            row = conn.execute(
-                """SELECT si.title AS item_title, st.title_zh, st.status, st.src_hash
-                     FROM source_items si
-                     LEFT JOIN source_translations st
-                       ON st.source_id = si.source_id AND st.infohash = si.infohash
-                    WHERE si.source_id=? AND si.infohash=?""",
-                (source_id, infohash),
-            ).fetchone()
-            if not row:
-                continue
-            current = _source_title_hash(row["item_title"])
-            if not current:
-                continue
-            status = str(row["status"] or "")
-            if not status:
-                out[(source_id, infohash)] = {"title_zh": None, "title_zh_status": "pending"}
-                continue
-            stale = str(row["src_hash"] or "") != current
-            if stale or status != "ok":
-                out[(source_id, infohash)] = {
-                    "title_zh": None,
-                    "title_zh_status": "stale" if stale else (status or "pending"),
-                }
-            else:
-                out[(source_id, infohash)] = {"title_zh": row["title_zh"], "title_zh_status": "ok"}
+        for start in range(0, len(clean), 150):
+            chunk = clean[start:start + 150]
+            cond = " OR ".join("(si.source_id=? AND si.infohash=?)" for _ in chunk)
+            params: list[Any] = []
+            for sid, h in chunk:
+                params += [sid, h]
+            rows = conn.execute(
+                f"""SELECT si.source_id, si.infohash, si.title AS item_title,
+                           s.enabled, s.params AS source_params,
+                           st.title_zh, st.status AS st_status, st.src_hash AS st_src_hash
+                      FROM source_items si
+                      JOIN sources s ON s.id=si.source_id
+                      LEFT JOIN source_translations st
+                        ON st.source_id=si.source_id AND st.infohash=si.infohash
+                     WHERE {cond}""",
+                params,
+            ).fetchall()
+            for row in rows:
+                sid = int(row["source_id"])
+                h = str(row["infohash"]).lower()
+                try:
+                    params_obj = json.loads(row["source_params"] or "{}")
+                except (TypeError, ValueError):
+                    params_obj = {}
+                pref = str((params_obj or {}).get("title_language") or "original").lower()
+                if not int(row["enabled"] or 0) or pref != "zh":
+                    out[(sid, h)] = {"title_zh": None, "title_zh_status": "original"}
+                    continue
+                current = _source_title_hash(row["item_title"])
+                if not current:
+                    continue
+                status = str(row["st_status"] or "")
+                if not status:
+                    out[(sid, h)] = {"title_zh": None, "title_zh_status": "pending"}
+                    continue
+                stale = str(row["st_src_hash"] or "") != current
+                if stale or status != "ok" or not str(row["title_zh"] or "").strip():
+                    out[(sid, h)] = {
+                        "title_zh": None,
+                        "title_zh_status": "stale" if stale else (status or "pending"),
+                    }
+                else:
+                    out[(sid, h)] = {"title_zh": row["title_zh"], "title_zh_status": "ok"}
     return out
+
+
+def apply_effective_titles(rows: list[dict[str, Any]], source_id: int | None = None) -> list[dict[str, Any]]:
+    """Attach the explainable effective title for the selected/owner source."""
+    pairs: list[tuple[int, str]] = []
+    for r in rows:
+        sid = int(source_id or r.get("source_id") or 0)
+        h = str(r.get("infohash") or "").lower()
+        if sid and h:
+            pairs.append((sid, h))
+    overrides = source_title_overrides(pairs) if pairs else {}
+    for r in rows:
+        sid = int(source_id or r.get("source_id") or 0)
+        h = str(r.get("infohash") or "").lower()
+        ov = overrides.get((sid, h)) if sid and h else None
+        if ov:
+            r["title_zh"] = ov["title_zh"]
+            r["title_zh_status"] = ov["title_zh_status"]
+            r["title_zh_source_id"] = sid if ov.get("title_zh") else None
+        else:
+            r["title_zh"] = None
+            r["title_zh_status"] = "original"
+            r["title_zh_source_id"] = None
+    return rows

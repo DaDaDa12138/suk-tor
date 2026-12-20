@@ -253,11 +253,14 @@ async def _translate_source_pairs(pairs: list[tuple[int, str, str]]) -> None:
             if not row or str(row.get("src_hash") or "") != sent_hash:
                 continue
             attempts = repo.mark_source_translation_failed(
-                sid, infohash, status="failed", src_hash=sent_hash
+                sid, infohash, status="failed", src_hash=sent_hash,
+                expected_src_hash=sent_hash,
             )
+            if attempts <= 0:
+                continue
             if attempts >= 5:
                 repo.set_source_translation(sid, infohash, None, status="giveup",
-                                            src_hash=sent_hash)
+                                            src_hash=sent_hash, expected_src_hash=sent_hash)
             FAILED += 1
         return
     translator.note_success()
@@ -274,13 +277,13 @@ async def _translate_source_pairs(pairs: list[tuple[int, str, str]]) -> None:
             continue
         out = (out or "").strip()
         if not out or translator.looks_untranslated(title, out):
-            repo.set_source_translation(sid, infohash, None, status="skip",
-                                        src_hash=sent_hash)
-            SKIPPED += 1
+            if repo.set_source_translation(sid, infohash, None, status="skip",
+                                            src_hash=sent_hash, expected_src_hash=sent_hash):
+                SKIPPED += 1
             continue
-        repo.set_source_translation(sid, infohash, out, status="ok",
-                                    src_hash=sent_hash)
-        DONE += 1
+        if repo.set_source_translation(sid, infohash, out, status="ok",
+                                       src_hash=sent_hash, expected_src_hash=sent_hash):
+            DONE += 1
 
 async def _translate_pairs(pairs: list[tuple[str, str]]) -> None:
     """翻一批：成功写 ok，上游原样返回的标 skip，失败记 attempts。"""
