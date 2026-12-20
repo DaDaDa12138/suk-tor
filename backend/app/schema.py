@@ -373,7 +373,9 @@ CREATE TABLE IF NOT EXISTS code_ratings (
     attempted_at INTEGER,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     retry_after INTEGER,
-    verified_detail_id TEXT
+    verified_detail_id TEXT,
+    attempt_url TEXT,
+    attempt_detail_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cr_status ON code_ratings(status, at);
 
@@ -437,6 +439,8 @@ CREATE TABLE IF NOT EXISTS work_watchlist (
     read_through INTEGER NOT NULL DEFAULT 0,
     read_keys TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    watch_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (user, code_key)
 );
 CREATE INDEX IF NOT EXISTS idx_watch_code ON work_watchlist(code_key);

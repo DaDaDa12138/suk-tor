@@ -442,6 +442,43 @@ describe("FeedPage", () => {
     expect(screen.queryByText(/可重新发起/)).not.toBeInTheDocument();
   });
 
+  it("应用快速视图：原子替换筛选、进入/退出新发现并回到第一页", async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    const search = screen.getByPlaceholderText(/搜索标题/);
+    await user.type(search, "SSIS");
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ q: "SSIS" }), { timeout: 2000 });
+    const before = feed.mock.calls.length;
+    const qv = within(screen.getByRole("region", { name: "快速视图" }));
+
+    await user.click(qv.getByRole("button", { name: /近24h新版本/ }));
+    await waitFor(() => expect(feed.mock.calls.length).toBeGreaterThan(before));
+    const discoverCall = feed.mock.calls.at(-1)?.[0];
+    expect(discoverCall).toMatchObject({ page: 1, q: "", discover: "new_version", days: 1, preferred: "preferred" });
+    expect(discoverCall.window_anchor).toBeGreaterThan(1_700_000_000);
+
+    await user.click(qv.getByRole("button", { name: /只看关注/ }));
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1, watch: true }));
+    expect(feed.mock.calls.at(-1)?.[0].discover).toBeUndefined();
+
+    await user.click(qv.getByRole("button", { name: /全部优选/ }));
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1, preferred: "preferred" }));
+    expect(feed.mock.calls.at(-1)?.[0].watch).toBeUndefined();
+  });
+
   it("首屏加载失败时显示错误与重试，不误报空列表", async () => {
     const user = userEvent.setup();
     feed.mockRejectedValueOnce(new Error("网络暂时不可用"));

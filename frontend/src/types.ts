@@ -1306,6 +1306,10 @@ export type WatchEvent = {
   code_downloaded?: boolean;
   relation?: string;
   read?: boolean;
+  source_enabled?: boolean;
+  size_known?: boolean;
+  send_candidate?: boolean;
+  not_send_candidate_reason?: string;
 };
 
 export type WatchWork = {

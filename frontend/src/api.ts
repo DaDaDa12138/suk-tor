@@ -708,15 +708,15 @@ export const api = {
     return req<WatchFollowResponse>(`/api/watchlist/${encodeURIComponent(codeKey)}`, { method: "DELETE" });
   },
   watchMarkRead(codeKey: string, keys: { key: string; at: number }[]) {
-    return req<{ ok: boolean; code_key: string; state: WatchState; previous: { read_through: number; read_keys: string[] }; unread: number }>(
+    return req<{ ok: boolean; code_key: string; state: WatchState; previous: { read_through: number; read_keys: string[]; revision?: number }; undo_token: string; marked: number; unread: number }>(
       "/api/watchlist/read",
       { method: "POST", body: JSON.stringify({ code_key: codeKey, keys }) },
     );
   },
-  watchUndoRead(codeKey: string, readThrough: number, readKeys: string[]) {
+  watchUndoRead(codeKey: string, undoToken: string) {
     return req<{ ok: boolean; code_key: string; state: { read_through: number; read_keys: string[] } }>(
       "/api/watchlist/read/undo",
-      { method: "POST", body: JSON.stringify({ code_key: codeKey, read_through: readThrough, read_keys: readKeys }) },
+      { method: "POST", body: JSON.stringify({ code_key: codeKey, undo_token: undoToken }) },
     );
   },
   downloadItem: (items: DownloadItem[], infohash: string) =>

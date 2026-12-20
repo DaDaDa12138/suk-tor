@@ -173,3 +173,16 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **修复**：关注卡片标题优先作品标题而非代表种子标题；封面路径兼容裸文件名；版本弹窗不再因为展示语言参数而误用严格中文过滤导致 0 条；评分解析补充多语言与 0 票回归测试。
 - **性能与限制**：本地合成 22k/44k 基准中既有 default/preferred p95 回归在 10% 内（44k default 重跑 p95 +1.6%）；新发现 discover=all 因跨表事件判定明显更慢（22k p95 ~1.6s，44k ~2.1s），属于已知取舍；未改生产抓取频率与发送逻辑。
 - **迁移**：仅新增 `work_watchlist` 幂等表与索引；不改旧表结构，不做历史回填。升级前仍需 SQLite 恢复点与隔离副本预检。
+
+## 8. v2026-12-20a 快速视图、关注筛选与发现读路径
+
+- **关注筛选真正进入 SQL**：`repo_list.list_torrents` 新增参数化成员关系 `EXISTS (SELECT 1 FROM work_watchlist ww WHERE ww.user=? AND ww.code_key=t.code_key)`，列表、counts、facet 与 `count_only` 路径共享同一 WHERE；`watch_user` 只由服务端认证身份派生，`watch_rev` 进入游标签名。`watchlist.watch_revision` 对关注集合的 code_key/followed_at/revision/watch_id 做摘要，取消关注、重新关注或标阅都会改变修订，旧 cursor/scope token 自然失效。`smart.SCOPE_VERSION` 升到 4，候选校验、最终写前复核均重新检查成员关系，未关注作品不会被签发范围覆盖。
+- **关注未读精确标阅**：`mark_read` 只把用户明确提交的事件 key 写入 `read_keys`，不再推进 `read_through`，因此只标较新事件不会吞掉较早或同秒事件；每次标阅递增 `revision`（CAS `WHERE revision=?`）。返回短期 HMAC 撤销凭证，绑定用户、作品、`watch_id`、`followed_at`、操作后 revision 与前次状态；`restore_read` 校验凭证与当前 revision 后 CAS 写回，过期、重放、另一个标签页已更新或取消后重新关注都会拒绝。
+- **关注列表批量化**：`watchlist.list_works` 先按用户一次取关注行，`events_for_codes` 按 code 批量生成事件，代表种子行按每 200 个 code 分块批量读取（含最近下载状态、已下载台账、启用来源标记），避免逐作品 N+1 查询；API 路由用 `asyncio.to_thread` 调用同步 SQLite，较重请求不阻塞事件循环。事件仍保留已停用来源历史，但明确标记来源状态与体积证据，不视为发送候选。
+- **关注事件证据**：新增关系事件检查来源启用与来源级大小证据，不借用全局 `t.size_bytes`；同秒事件按稳定键排序去重；已下载作品台账与当前 qB 状态、历史发送状态分开呈现。
+- **发现查询读路径**：`discover_counts` 由五次独立扫描合并为一次条件 `COUNT(DISTINCT CASE ...)`；`discover_facets` 使用 `list_torrents(count_only=True)` 只做计数，不取宽行、不排序、不计算窗口编号；发现排序的 `relwin` 由逐行相关子查询改为按窗口与启用来源一次聚合后 LEFT JOIN；窗口表达式只使用服务端锚点与字面量整数，绑定顺序保持稳定。
+- **来源内搜索隔离**：来源视图（`source_view`）的全文/短词搜索只匹配 `si.title`、该来源自己的有效译文、infohash 与 code_key，不再回退到全局 `t.title`，不借用其它来源的标题。
+- **译文与评分证据**：`set_source_translation`/`mark_source_translation_failed` 在 IMMEDIATE 事务内 JOIN sources 复核来源存在、启用与中文偏好，即使没有 expected_src_hash 也执行；评分成功更新对 url/verified_detail_id 使用 COALESCE，失败尝试不会覆盖最近一次可信成功的评分出处。
+- **快速视图（前端本地方案）**：新增 `frontend/src/quickViews.ts` 与 `QuickViewsBar.tsx`。内置三个只读模板：全部优选、近24h新版本（相对窗口，每次应用取新锚点）、只看关注；用户方案保存在 `localStorage` 的 `suk.feed.quickviews.v1.<user>`，按账号隔离。存储结构带 version=1，读入时白名单清洗字段、名称去重（最多 24 字）、最多 20 个方案、最多固定 3 个；只保存可重现的查询语义（搜索、来源/分类、体积、做种、评分、历史、关注、优选、时间与排序、发现类别/天数），不保存 scope token、cursor、页码、hash、磁力、qB 地址、路径或授权状态。损坏或未知版本数据直接失效为空，不会放宽成全库。已删除/禁用的来源方案显式提示并要求编辑重选；应用方案重置第一页并重新签发范围，额外手动修改筛选时显示「已调整」。
+- **迁移**：新增 `work_watchlist.watch_id`（关注实例标识）与 `revision`（乐观并发版本）列、`code_ratings.attempt_url`/`attempt_detail_id`（最近尝试位置，与可信评分出处分开），并新增索引 `idx_si_source_first(source_id, first_at, infohash)`；均采用幂等 ALTER TABLE / CREATE INDEX IF NOT EXISTS，旧记录保留原有已阅状态，不批量推断未读。`smart.SCOPE_VERSION=4` 使旧 scope token 失效，需要用户重新点击发送。
+

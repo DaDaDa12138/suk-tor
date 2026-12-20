@@ -285,6 +285,7 @@ async def get_feed(
     history = history if history in ("no_history", "same_code_new", "in_qb") else ""
     watch_user = (auth.current_user(request) or "local") if watch else ""
     watch_keys = watchlist.watch_codes(watch_user) if watch else None
+    watch_rev = watchlist.watch_revision(watch_user) if watch else ""
     # Library-discovery mode: discovery time is torrents.first_seen / source_items.first_at,
     # never a source upload time. Invalid values fail loudly instead of silently widening.
     try:
@@ -355,6 +356,7 @@ async def get_feed(
                 qb_hashes=qb_hashes,
                 discover=discover,
                 watch_user=watch_user,
+                watch_rev=watch_rev,
             )
         except repo_list.CursorInvalid as exc:
             return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
@@ -471,7 +473,7 @@ async def get_feed(
                 include_downloaded=include_downloaded, min_year=min_year,
                 hide_before=hide_before, preferred=preferred if preferred in ("preferred", "excluded") else "",
                 history=history, qb_hashes=qb_hashes, code_source_id=code_source_id,
-                watch_user=watch_user,
+                watch_user=watch_user, watch_rev=watch_rev,
             )
             payload["discover"] = {
                 "category": discover,
@@ -500,8 +502,9 @@ async def get_code(
     request: Request,
     source_id: int = 0,
     discover: str = "",
-    days: int = 7,
+    days: int = 0,
     window_anchor: int = 0,
+    sort: str = "date",
     q: str = "",
     category: str = "",
     scope: str = "",
@@ -536,6 +539,17 @@ async def get_code(
     filter_view = filter if filter in ("0", "1", "2") else ""
     watch_user = (auth.current_user(request) or "local") if watch else ""
     watch_keys = watchlist.watch_codes(watch_user) if watch else None
+    watch_rev = watchlist.watch_revision(watch_user) if watch else ""
+    code_source_id = 0
+    if source_id:
+        from .. import sources as sources_mod
+        src = sources_mod.get_source(source_id)
+        if src and (src.get("kind") or "nyaa") == "javdb":
+            code_source_id = source_id
+    eff_sort = repo_list.normalize_sort(sort, code_source_id=code_source_id)
+    if disc:
+        eff_sort = "discovered"
+    eff_days = max(1, min(int(days or 0), 30)) if disc else max(0, min(int(days or 0), 365))
 
     qb_hashes: list[str] | None = None
     if history == "in_qb":
@@ -555,7 +569,10 @@ async def get_code(
         key = normalize_query(code_key) or code_key.strip().upper()
         from .. import selector
 
-        d_days, d_anchor, d_start = discovery.window(days, window_anchor or int(time.time()))
+        d_days, d_anchor, d_start = discovery.window(days or 7, window_anchor or int(time.time()))
+        # Ordinary (non-discover) time windows share the exact feed semantics:
+        # server anchor, normalized sort, same filters and watch membership.
+        eff_anchor = d_anchor if disc else (int(window_anchor or 0) or int(time.time()) if eff_days > 0 else 0)
         source_view = bool(source_id)
         rows = repo.versions(
             key, source_id=source_id or None,
@@ -571,12 +588,12 @@ async def get_code(
             preferred=pref_view, min_size=min_size, max_size=max_size,
             min_seeders=min_seeders, category=category, scope=scope,
             tag=tag.strip()[:40], maker=maker.strip()[:80], query=q.strip(),
-            filter_id=filter_view, days=days if disc else 0, lang=lang_view,
-            sort="discovered" if disc else "date", source_id=source_id or None,
+            filter_id=filter_view, days=eff_days, lang=lang_view,
+            sort=eff_sort, source_id=source_id or None,
             now=now, cover=cover, min_rating=min_rating, max_rating=max_rating,
             unrated=unrated, hide_downloaded=hide_downloaded, hide_viewed=hide_viewed,
             include_downloaded=include_downloaded, hide_before=hide_before,
-            min_year=min_year, code=key, window_anchor=d_anchor if disc else 0,
+            min_year=min_year, code=key, window_anchor=eff_anchor,
             history=history, qb_hashes=qb_hashes, discover=disc,
             watch_keys=watch_keys,
         )
@@ -637,8 +654,10 @@ async def get_code(
             "scope": {
                 "source_id": source_id or None,
                 "discover": disc or None,
-                "days": d_days if disc else None,
-                "anchor": d_anchor if disc else None,
+                "days": d_days if disc else (eff_days or None),
+                "anchor": eff_anchor or None,
+                "window_anchor": eff_anchor,
+                "sort": eff_sort,
                 "q": q.strip(), "category": category, "scope": scope,
                 "min_seeders": min_seeders, "cover": cover,
                 "min_size": min_size, "max_size": max_size,
@@ -646,6 +665,7 @@ async def get_code(
                 "min_rating": min_rating, "max_rating": max_rating, "unrated": unrated,
                 "lang": lang_view, "preferred": pref_view, "history": history,
                 "watch": bool(watch), "watch_user": watch_user or None,
+                "watch_rev": watch_rev or None,
                 "hide_downloaded": hide_downloaded, "hide_viewed": hide_viewed,
                 "include_downloaded": include_downloaded,
                 "min_year": min_year, "hide_before": hide_before,

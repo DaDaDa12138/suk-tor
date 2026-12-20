@@ -69,23 +69,28 @@ DISCOVER_CATEGORIES = discovery.DISCOVER_CATEGORIES
 
 
 def discover_counts(*, days: int = 7, anchor: int = 0, source_id: int = 0) -> dict[str, Any]:
-    """Distinct-hash counts for the canonical server-anchored discovery window."""
+    """Distinct-hash counts for the canonical server-anchored discovery window.
+
+    One scan with conditional COUNT(DISTINCT CASE ...) instead of five separate
+    scans; the predicates are the same discovery.predicate_sql definitions used
+    by the list query.
+    """
     d, anchor, start = discovery.window(days, anchor)
     join = " JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?" if source_id else ""
     out: dict[str, Any] = {"anchor": anchor, "since": start, "days": d, "hashes": 0, "categories": {}}
+    cats = ("all", "new_work", "new_version", "new_relation", "downloaded_new")
+    cols = []
+    params: list[Any] = [source_id] if source_id else []
+    for cat in cats:
+        pred, p = discovery.predicate_sql(cat, start, anchor, source_view=bool(source_id))
+        cols.append(f"COUNT(DISTINCT CASE WHEN ({pred}) THEN t.infohash END) AS c_{cat}")
+        params += p
+    sql = f"SELECT {', '.join(cols)} FROM torrents t{join} WHERE length(t.infohash) = 40"
     with db.session() as conn:
-        def count(pred: str, pred_params: list[Any]) -> int:
-            sql = f"SELECT COUNT(DISTINCT t.infohash) AS c FROM torrents t{join} WHERE length(t.infohash) = 40"
-            params: list[Any] = [source_id] if source_id else []
-            if pred:
-                sql += " AND " + pred
-                params += pred_params
-            return int(conn.execute(sql, params).fetchone()["c"])
-        all_sql, all_p = discovery.predicate_sql("all", start, anchor, source_view=bool(source_id))
-        out["hashes"] = count(all_sql, all_p)
-        for cat in ("new_work", "new_version", "new_relation", "downloaded_new"):
-            pred, p = discovery.predicate_sql(cat, start, anchor, source_view=bool(source_id))
-            out["categories"][cat] = count(pred, p)
+        row = conn.execute(sql, params).fetchone()
+    out["hashes"] = int(row["c_all"] or 0)
+    for cat in ("new_work", "new_version", "new_relation", "downloaded_new"):
+        out["categories"][cat] = int(row["c_" + cat] or 0)
     return out
 
 
@@ -128,14 +133,17 @@ def discover_facets(
         # vary only the discovery category. The facet answer is "how many hits if
         # the user switches this one chip", never a silently widened scope.
         _, facet_total = list_torrents(
-            **facet, discover=cat, all_versions=True, limit=1, page=1, sort="discovered"
+            **facet, discover=cat, all_versions=True, limit=1, page=1, sort="discovered",
+            count_only=True,
         )
         out["filtered"]["categories"][cat] = int(facet_total)
     _, hashes_total = list_torrents(
-        **base, discover=current, all_versions=True, limit=1, page=1, sort="discovered"
+        **base, discover=current, all_versions=True, limit=1, page=1, sort="discovered",
+        count_only=True,
     )
     _, groups_total = list_torrents(
-        **base, discover=current, all_versions=False, limit=1, page=1, sort="discovered"
+        **base, discover=current, all_versions=False, limit=1, page=1, sort="discovered",
+        count_only=True,
     )
     out["filtered"]["hashes"] = int(hashes_total)
     out["filtered"]["groups"] = int(groups_total)
@@ -182,6 +190,8 @@ def list_torrents(
     qb_hashes: list[str] | None = None,
     discover: str = "",
     watch_user: str = "",
+    watch_rev: str = "",
+    count_only: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
 
@@ -259,6 +269,17 @@ def list_torrents(
     join += " LEFT JOIN code_ratings cr ON cr.code_key = t.code_key"
     # Work release date is a work-level fact (site_codes), never the torrent upload time.
     join += " LEFT JOIN (SELECT code_key, MAX(release_at) AS release_at FROM site_codes WHERE release_at > 0 GROUP BY code_key) wrel ON wrel.code_key = t.code_key"
+    if sort == "discovered" and not source_view and discover:
+        _dart = int(window_anchor or 0) or int(time.time())
+        _dstart = _dart - max(1, days or 7) * 86400
+        # Aggregated once per hash instead of a correlated MAX subquery per row.
+        join += (
+            " LEFT JOIN (SELECT sx.infohash AS infohash, MAX(sx.first_at) AS rel_max"
+            " FROM source_items sx JOIN sources s ON s.id = sx.source_id"
+            " WHERE s.enabled = 1 AND sx.first_at >= ? AND sx.first_at <= ?"
+            " GROUP BY sx.infohash) relwin ON relwin.infohash = t.infohash"
+        )
+        join_params += [_dstart, _dart]
     params: list[Any] = []
     if infohash:
         # Explicit single-hash membership probe for the smart final gate
@@ -297,8 +318,15 @@ def list_torrents(
             # —— LIKE 那两个分支用不上索引，会把整表扫一遍，FTS 反而更慢。
             # 所以这里每个分支都必须能走索引：FTS 索引 / 主键等值 / code_key 范围。
             phrase = '"' + stripped.replace('"', '""') + '"'
-            branches = ["t.rowid IN (SELECT rowid FROM torrents_fts WHERE torrents_fts MATCH ?)"]
-            params.append(phrase)
+            if source_view:
+                # Source view searches the source's own title (or its effective
+                # translation), never another source's global title that happens
+                # to share the infohash.
+                branches = ["si.title LIKE ?"]
+                params.append(like)
+            else:
+                branches = ["t.rowid IN (SELECT rowid FROM torrents_fts WHERE torrents_fts MATCH ?)"]
+                params.append(phrase)
             # Effective per-source zh title may differ from global torrents.title_zh.
             branches.append("(" + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                             " JOIN sources s2 ON s2.id = st2.source_id"
@@ -316,12 +344,18 @@ def list_torrents(
             where.append("(" + " OR ".join(branches) + ")")
         else:
             # 短查询（<3 字，如「巨乳」）走不了 trigram，用 LIKE 兜底；译文也要能搜到
-            where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR ("
-                         + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
-                         " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
-                         + (" AND st2.source_id = si.source_id" if source_view else " AND st2.source_id = t.source_id")
-                         + ")))")
-            params += [like, like, like, key_like, like]
+            if source_view:
+                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR ("
+                             + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
+                             " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
+                             " AND st2.source_id = si.source_id)))")
+                params += [like, like, key_like, like]
+            else:
+                where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR ("
+                             + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
+                             " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
+                             " AND st2.source_id = t.source_id)))")
+                params += [like, like, like, key_like, like]
     if filter_id == "2":
         # Trusted only：站点只给可信发布者的条目
         where.append("t.trusted = 1")
@@ -334,6 +368,13 @@ def list_torrents(
         # NULL size makes the size predicate NULL; NOT NULL is still NULL and the
         # row silently disappears. Excluded is the exact complement of preferred.
         where.append(f"COALESCE({preferred_expr}, 0) = 0")
+    if watch_user:
+        # Server-derived namespace only. Every list/count/candidate path shares
+        # this predicate; an unfollowed work can never satisfy its own scope.
+        where.append(
+            "EXISTS (SELECT 1 FROM work_watchlist ww WHERE ww.user=? AND ww.code_key = t.code_key)"
+        )
+        params.append(str(watch_user))
     if category:
         # 站点视图里分类要用来源自己的口径（JavDB 有碼/無碼），不是种子原始来源的 nyaa 分类
         col = "COALESCE(sc.category_id, t.category_id)" if code_source_id else "t.category_id"
@@ -515,6 +556,22 @@ def list_torrents(
             ).fetchall()
         return [dict(r) for r in rows], total
 
+    if count_only:
+        # Facet counts do not need ordering, window numbering or wide rows. The
+        # grouped count is the same "distinct work group" definition the folded
+        # list uses (code_key, or h:<infohash> for codeless rows).
+        with db.session() as conn:
+            if all_versions:
+                total = conn.execute(
+                    f"SELECT COUNT(*) AS c FROM torrents t{join}{clause}", join_params + params
+                ).fetchone()["c"]
+            else:
+                total = conn.execute(
+                    f"SELECT COUNT(DISTINCT COALESCE(t.code_key, 'h:' || t.infohash)) AS c FROM torrents t{join}{clause}",
+                    join_params + params,
+                ).fetchone()["c"]
+        return [], int(total)
+
     # 排序键 + 游标：无限滚动不能用 OFFSET——抓取一插新种子，整页就往下错位，
     # 下一页会把上一页末尾的条目再发一遍（用户看到的就是「滚动时又出现一遍」）。
     # 这里把排序用的列显式选出来（_k1/_k2/_rid），翻页时按「上一页最后一条」做
@@ -560,12 +617,7 @@ def list_torrents(
         dart = anchor or int(time.time())
         dstart = dart - max(1, days or 7) * 86400
         # Literal ints keep the SELECT-list placeholders out of the WHERE bind order.
-        relmax = (
-            "COALESCE((SELECT MAX(sx.first_at) FROM source_items sx"
-            " JOIN sources s ON s.id = sx.source_id"
-            " WHERE sx.infohash = t.infohash AND s.enabled = 1"
-            f" AND sx.first_at >= {int(dstart)} AND sx.first_at <= {int(dart)}), 0)"
-        )
+        relmax = "COALESCE(relwin.rel_max, 0)"
         if source_view:
             event_expr = "si.first_at"
         elif discover == "new_relation":
@@ -670,6 +722,7 @@ def list_torrents(
         "hide_before": hide_before,
         "history": history, "discover": discover,
         "watch": hashlib.sha1(watch_user.encode("utf-8")).hexdigest()[:8] if watch_user else "",
+        "watch_rev": str(watch_rev or "") if watch_user else "",
         "qb_sig": hashlib.sha1(("\n".join(sorted({str(h).lower() for h in (qb_hashes or []) if h})))
                                 .encode("ascii")).hexdigest()[:16] if history == "in_qb" else "",
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]

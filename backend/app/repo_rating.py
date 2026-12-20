@@ -52,8 +52,8 @@ def set_rating(code_key: str, score: float | None, votes: int | None = 0, *,
             """INSERT INTO code_ratings(
                     code_key, score, votes, status, url, at, attempts, error,
                     attempt_status, attempted_at, consecutive_failures, retry_after,
-                    verified_detail_id)
-               VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?)
+                    verified_detail_id, attempt_url, attempt_detail_id)
+               VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)
                ON CONFLICT(code_key) DO UPDATE SET
                     score = CASE WHEN excluded.attempt_status = 'ok'
                                  THEN excluded.score ELSE code_ratings.score END,
@@ -62,20 +62,27 @@ def set_rating(code_key: str, score: float | None, votes: int | None = 0, *,
                     at = CASE WHEN excluded.attempt_status = 'ok'
                               THEN excluded.at ELSE code_ratings.at END,
                     status = CASE WHEN excluded.attempt_status = 'ok' THEN 'ok'
-                                  WHEN code_ratings.status = 'ok' AND COALESCE(code_ratings.score,0) > 0
+                                  WHEN code_ratings.status = 'ok' AND code_ratings.at IS NOT NULL
                                   THEN 'ok' ELSE excluded.status END,
-                    url = COALESCE(excluded.url, code_ratings.url),
+                    -- url / verified_detail_id describe the last VALID rating evidence only.
+                    url = CASE WHEN excluded.attempt_status = 'ok'
+                               THEN COALESCE(excluded.url, code_ratings.url) ELSE code_ratings.url END,
+                    verified_detail_id = CASE WHEN excluded.attempt_status = 'ok'
+                               THEN COALESCE(excluded.verified_detail_id, code_ratings.verified_detail_id)
+                               ELSE code_ratings.verified_detail_id END,
                     attempts = code_ratings.attempts + 1,
                     error = excluded.error,
                     attempt_status = excluded.attempt_status,
                     attempted_at = excluded.attempted_at,
+                    attempt_url = excluded.attempt_url,
+                    attempt_detail_id = excluded.attempt_detail_id,
                     consecutive_failures = CASE WHEN excluded.attempt_status = 'ok' THEN 0
                         ELSE COALESCE(code_ratings.consecutive_failures,0) + 1 END,
-                    retry_after = excluded.retry_after,
-                    verified_detail_id = COALESCE(excluded.verified_detail_id, code_ratings.verified_detail_id)""",
+                    retry_after = excluded.retry_after""",
             (code_key, score if status == "ok" else None, votes, status, url,
              now if status == "ok" else None, (error or "")[:200] or None,
-             status, now, 0 if status == "ok" else 1, retry_after, detail_id),
+             status, now, 0 if status == "ok" else 1, retry_after, detail_id,
+             url, detail_id),
         )
 
 
@@ -85,7 +92,8 @@ def rating_of(code_key: str) -> dict[str, Any] | None:
     with db.session() as conn:
         row = conn.execute(
             "SELECT code_key, score, votes, status, url, at, attempts, error, "
-            "attempt_status, attempted_at, consecutive_failures, retry_after, verified_detail_id "
+            "attempt_status, attempted_at, consecutive_failures, retry_after, verified_detail_id, "
+            "attempt_url, attempt_detail_id "
             "FROM code_ratings WHERE code_key = ?",
             (code_key,),
         ).fetchone()

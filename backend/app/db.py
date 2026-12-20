@@ -289,6 +289,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_si_source_posted ON source_items(source_id, posted_at DESC)"
     )
+    ww_cols = {r["name"] for r in conn.execute("PRAGMA table_info(work_watchlist)")}
+    for name, ddl in (
+        ("revision", "ALTER TABLE work_watchlist ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"),
+        ("watch_id", "ALTER TABLE work_watchlist ADD COLUMN watch_id TEXT NOT NULL DEFAULT ''"),
+    ):
+        if ww_cols and name not in ww_cols:
+            conn.execute(ddl)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_si_source_first ON source_items(source_id, first_at, infohash)"
+    )
     sc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(site_codes)")}
     if "category_id" not in sc_cols:
         conn.execute("ALTER TABLE site_codes ADD COLUMN category_id TEXT")
@@ -322,6 +332,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("consecutive_failures", "ALTER TABLE code_ratings ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0"),
         ("retry_after", "ALTER TABLE code_ratings ADD COLUMN retry_after INTEGER"),
         ("verified_detail_id", "ALTER TABLE code_ratings ADD COLUMN verified_detail_id TEXT"),
+        ("attempt_url", "ALTER TABLE code_ratings ADD COLUMN attempt_url TEXT"),
+        ("attempt_detail_id", "ALTER TABLE code_ratings ADD COLUMN attempt_detail_id TEXT"),
     ):
         if name not in cr_cols:
             conn.execute(ddl)

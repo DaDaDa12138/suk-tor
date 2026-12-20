@@ -51,6 +51,11 @@ async def mint_feed_scope(
         except ValueError:
             raise HTTPException(status_code=400, detail="discover 参数无效")
     scope = smart.normalize_scope(params)
+    if scope.get("watch"):
+        from .. import watchlist as watchlist_mod
+        owner = _user(request)
+        scope["watch_user"] = owner
+        scope["watch_rev"] = watchlist_mod.watch_revision(owner)
     if scope.get("history") == "in_qb":
         from . import downloads as downloads_api
 

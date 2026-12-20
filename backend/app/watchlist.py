@@ -8,11 +8,15 @@
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import secrets
 import time
 from typing import Any, Iterable
 
-from . import db, redact
+from . import auth, db, redact
 from .numbering import normalize_query
 from .repo import DONE_STATUSES
 
@@ -51,6 +55,8 @@ def _state(row: Any) -> dict[str, Any]:
         "read_through": int(row["read_through"] or 0),
         "read_keys": [str(k) for k in keys],
         "updated_at": int(row["updated_at"] or 0),
+        "revision": int(row["revision"] or 0),
+        "watch_id": str(row["watch_id"] or ""),
     }
 
 
@@ -63,14 +69,14 @@ def _is_read(event: dict[str, Any], state: dict[str, Any]) -> bool:
     boundary = _boundary(state)
     if at < boundary:
         return True
-    if at == boundary and event["key"] in set(state.get("read_keys") or []):
-        return True
-    return False
+    # 精确键：read_keys 记录被明确标记的事件，同秒后续新事件不在其中就仍算未读。
+    return event["key"] in set(state.get("read_keys") or [])
 
 
 def _event_row(row: Any, kind: str, at: int, key: str, source_id: int | None,
                source_name: Any, source_kind: Any, size_bytes: int,
-               size_conflict: int = 0) -> dict[str, Any]:
+               size_conflict: int = 0, source_enabled: bool = True,
+               size_known: bool = True) -> dict[str, Any]:
     downloaded = bool(row["downloaded"])
     status = row["download_status"]
     title = row["title"] or row["code"] or row["code_key"]
@@ -94,20 +100,18 @@ def _event_row(row: Any, kind: str, at: int, key: str, source_id: int | None,
         "download_status": status,
         "code_downloaded": bool(row["code_downloaded"]),
         "relation": "new_version" if kind == "new_version" else "new_relation",
+        "source_enabled": bool(source_enabled),
+        "size_known": bool(size_known),
+        # 关注事件只用于提示；历史事件本身不是发送候选，禁用来源尤其不是。
+        "send_candidate": bool(source_enabled and size_known and 1024 ** 3 <= int(size_bytes or 0) < 10 * 1024 ** 3 and not int(size_conflict or 0)),
+        "not_send_candidate_reason": ("" if (source_enabled and size_known) else ("来源已禁用，仅保留历史记录" if not source_enabled else "来源未记录体积，不能作为发送候选")),
     }
 
 
-def events_for_code(code_key: str, conn: Any | None = None) -> list[dict[str, Any]]:
-    """All watch events for a code, newest first, deduped by stable event key."""
-    own = conn is None
-    ctx = db.session() if own else None
-    if own:
-        conn = ctx.__enter__()
-    try:
-        rows = conn.execute(
-            f"""SELECT t.infohash, t.code_key, t.code, t.title, t.title_zh, t.size_bytes,
+_EVENT_SQL = f"""SELECT t.infohash, t.code_key, t.code, t.title, t.title_zh, t.size_bytes,
                        t.first_seen, t.cover_path, t.cover_status, t.source_id,
                        ts.name AS owner_source_name, ts.kind AS owner_source_kind,
+                       ts.enabled AS owner_source_enabled,
                        si.source_id AS rel_source_id, si.first_at AS rel_first_at,
                        si.size_bytes AS rel_size_bytes, si.size_conflict AS rel_size_conflict,
                        s.name AS rel_source_name, s.kind AS rel_source_kind,
@@ -121,33 +125,75 @@ def events_for_code(code_key: str, conn: Any | None = None) -> list[dict[str, An
                   FROM torrents t
                   LEFT JOIN sources ts ON ts.id=t.source_id
                   LEFT JOIN source_items si ON si.infohash=t.infohash
-                  LEFT JOIN sources s ON s.id=si.source_id
-                 WHERE t.code_key=?
-                 ORDER BY t.first_seen DESC, t.infohash ASC""",
-            (code_key,),
-        ).fetchall()
-        out: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            first_seen = int(row["first_seen"] or 0)
-            if first_seen > 0:
-                key = "v:" + str(row["infohash"]).lower()
-                out.setdefault(key, _event_row(
-                    row, "new_version", first_seen, key, row["source_id"],
-                    row["owner_source_name"], row["owner_source_kind"],
-                    int(row["size_bytes"] or 0),
-                ))
-            rel_at = int(row["rel_first_at"] or 0)
-            rel_sid = int(row["rel_source_id"] or 0)
-            # 初始入库关系不是「新增来源」；只有晚于该 hash 首次入库的来源才算事件。
-            if rel_sid and rel_at > first_seen:
-                key = f"r:{str(row['infohash']).lower()}:{rel_sid}"
-                out.setdefault(key, _event_row(
-                    row, "new_relation", rel_at, key, rel_sid,
-                    row["rel_source_name"], row["rel_source_kind"],
-                    int(row["rel_size_bytes"] or row["size_bytes"] or 0),
-                    int(row["rel_size_conflict"] or 0),
-                ))
-        return sorted(out.values(), key=lambda e: (-int(e["at"]), e["kind"], e["infohash"], e["key"]))
+                  LEFT JOIN sources s ON s.id=si.source_id"""
+
+
+def _events_from_rows(rows: Any) -> list[dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        first_seen = int(row["first_seen"] or 0)
+        if first_seen > 0:
+            key = "v:" + str(row["infohash"]).lower()
+            out.setdefault(key, _event_row(
+                row, "new_version", first_seen, key, row["source_id"],
+                row["owner_source_name"], row["owner_source_kind"],
+                int(row["size_bytes"] or 0),
+                source_enabled=bool(row["owner_source_enabled"]) if "owner_source_enabled" in row.keys() else True,
+            ))
+        rel_at = int(row["rel_first_at"] or 0)
+        rel_sid = int(row["rel_source_id"] or 0)
+        # 初始入库关系不是「新增来源」；只有晚于该 hash 首次入库的来源才算事件。
+        if rel_sid and rel_at > first_seen:
+            key = f"r:{str(row['infohash']).lower()}:{rel_sid}"
+            rel_size = int(row["rel_size_bytes"] or 0)
+            out.setdefault(key, _event_row(
+                row, "new_relation", rel_at, key, rel_sid,
+                row["rel_source_name"], row["rel_source_kind"],
+                rel_size,
+                int(row["rel_size_conflict"] or 0),
+                source_enabled=bool(row["rel_source_enabled"]),
+                size_known=rel_size > 0,
+            ))
+    return sorted(out.values(), key=lambda e: (-int(e["at"]), e["kind"], e["infohash"], e["key"]))
+
+
+def events_for_code(code_key: str, conn: Any | None = None) -> list[dict[str, Any]]:
+    """All watch events for a code, newest first, deduped by stable event key."""
+    own = conn is None
+    ctx = db.session() if own else None
+    if own:
+        conn = ctx.__enter__()
+    try:
+        rows = conn.execute(_EVENT_SQL + " WHERE t.code_key=? ORDER BY t.first_seen DESC, t.infohash ASC", (code_key,)).fetchall()
+        return _events_from_rows(rows)
+    finally:
+        if own:
+            ctx.__exit__(None, None, None)
+
+
+def events_for_codes(codes: list[str], conn: Any | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Batch form of events_for_code: one query per 200 codes instead of per work."""
+    out: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
+    if not codes:
+        return out
+    own = conn is None
+    ctx = db.session() if own else None
+    if own:
+        conn = ctx.__enter__()
+    try:
+        for start in range(0, len(codes), 200):
+            chunk = codes[start:start + 200]
+            marks = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                _EVENT_SQL + f" WHERE t.code_key IN ({marks}) ORDER BY t.first_seen DESC, t.infohash ASC",
+                chunk,
+            ).fetchall()
+            grouped: dict[str, list[Any]] = {}
+            for row in rows:
+                grouped.setdefault(str(row["code_key"]), []).append(row)
+            for code in chunk:
+                out[code] = _events_from_rows(grouped.get(code, []))
+        return out
     finally:
         if own:
             ctx.__exit__(None, None, None)
@@ -185,9 +231,9 @@ def follow(user: str, code_key: str) -> dict[str, Any]:
             # 关注前同一秒已存在的事件视为基线已读；之后同秒新增的事件仍会未读。
             baseline = [e["key"] for e in events_for_code(code_key, conn) if int(e["at"]) == now]
             conn.execute(
-                """INSERT INTO work_watchlist(user, code_key, followed_at, read_through, read_keys, updated_at)
-                   VALUES (?,?,?,?,?,?)""",
-                (user, code_key, now, now, json.dumps(baseline), now),
+                """INSERT INTO work_watchlist(user, code_key, followed_at, read_through, read_keys, updated_at, revision, watch_id)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (user, code_key, now, now, json.dumps(baseline), now, 1, secrets.token_hex(8)),
             )
             created = True
             row = _watch_row(conn, user, code_key)
@@ -203,6 +249,61 @@ def unfollow(user: str, code_key: str) -> dict[str, Any]:
         return {"ok": True, "followed": False, "removed": bool(cur.rowcount), "code_key": code_key}
 
 
+def watch_revision(user: str) -> str:
+    """Revision over follow set + read state; used to invalidate cursors and send scopes."""
+    if not user:
+        return ""
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT code_key, followed_at, revision, watch_id, read_through, read_keys FROM work_watchlist WHERE user=? ORDER BY code_key",
+            (str(user),),
+        ).fetchall()
+    h = hashlib.sha256()
+    for row in rows:
+        h.update(("%s|%s|%s|%s|%s|%s\n" % (
+            row["code_key"], row["followed_at"], row["revision"], row["watch_id"],
+            row["read_through"], row["read_keys"],
+        )).encode("utf-8"))
+    return h.hexdigest()[:16] if rows else "empty"
+
+
+def _undo_key() -> bytes:
+    return hmac.new(auth._sign_key(), b"watch-undo-v1", hashlib.sha256).digest()
+
+
+def _undo_token(user: str, code_key: str, state: dict[str, Any], prev: dict[str, Any],
+                new_revision: int, ttl: int = 600) -> str:
+    payload = {
+        "v": 1, "u": user, "c": code_key, "f": state["followed_at"],
+        "w": state["watch_id"], "r": new_revision,
+        "p": {"rt": prev["read_through"], "rk": prev["read_keys"]},
+        "e": int(time.time()) + ttl,
+    }
+    body = base64.urlsafe_b64encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = hmac.new(_undo_key(), body.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    return body + "." + sig
+
+
+def _verify_undo(token: str, user: str, code_key: str) -> dict[str, Any]:
+    if not isinstance(token, str) or len(token) > 4096 or token.count(".") != 1:
+        raise ValueError("撤销凭证格式不正确")
+    body, sig = token.split(".", 1)
+    expect = hmac.new(_undo_key(), body.encode("ascii", "ignore"), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(sig, expect):
+        raise ValueError("撤销凭证无效")
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except Exception as exc:
+        raise ValueError("撤销凭证格式不正确") from exc
+    if not isinstance(payload, dict) or payload.get("v") != 1:
+        raise ValueError("撤销凭证版本不受支持")
+    if payload.get("u") != user or payload.get("c") != code_key:
+        raise ValueError("撤销凭证与当前账号或作品不匹配")
+    if int(payload.get("e") or 0) < int(time.time()):
+        raise ValueError("撤销已过期，请刷新后查看当前已阅状态")
+    return payload
+
+
 def mark_read(user: str, code_key: str, keys: Iterable[dict[str, Any]]) -> dict[str, Any]:
     wanted: dict[str, int] = {}
     for item in keys:
@@ -215,52 +316,66 @@ def mark_read(user: str, code_key: str, keys: Iterable[dict[str, Any]]) -> dict[
             wanted[key] = at
     if not wanted:
         raise ValueError("没有指定要标记已阅的事件")
+    if len(wanted) > 500:
+        raise ValueError("一次最多标记 500 个事件")
     with db.session() as conn:
         row = _watch_row(conn, user, code_key)
         if not row:
             raise LookupError("尚未关注这个作品")
         state = _state(row)
-        previous = {"read_through": state["read_through"], "read_keys": state["read_keys"]}
         events = {e["key"]: e for e in events_for_code(code_key, conn)}
         unknown = [k for k in wanted if k not in events]
         if unknown:
             raise ValueError("事件不存在或已不在当前数据中：" + unknown[0])
-        max_at = max(int(events[k]["at"]) for k in wanted)
-        old_boundary = _boundary(state)
-        new_boundary = max(old_boundary, max_at)
-        old_keys = set(state["read_keys"]) if new_boundary == old_boundary else set()
-        add_keys = {k for k, at in wanted.items() if int(events[k]["at"]) == new_boundary}
-        new_keys = sorted(old_keys | add_keys)
+        old_keys = set(state["read_keys"])
+        # 只把明确选中的事件键记为已读；不推进 read_through，避免吞掉未展示的旧/同秒事件。
+        new_keys = sorted(old_keys | set(wanted))
+        if len(new_keys) > 10000:
+            new_keys = new_keys[-10000:]
+        new_revision = max(1, state["revision"] + 1)
+        now = int(time.time())
         conn.execute(
-            "UPDATE work_watchlist SET read_through=?, read_keys=?, updated_at=? WHERE user=? AND code_key=?",
-            (new_boundary, json.dumps(new_keys), int(time.time()), user, code_key),
+            "UPDATE work_watchlist SET read_keys=?, revision=?, updated_at=? WHERE user=? AND code_key=? AND revision=?",
+            (json.dumps(new_keys), new_revision, now, user, code_key, state["revision"]),
         )
-        state = {"followed_at": state["followed_at"], "read_through": new_boundary,
-                 "read_keys": new_keys, "updated_at": int(time.time())}
-        unread = [e for e in events.values() if not _is_read(e, state)]
-        return {"ok": True, "code_key": code_key, "state": state,
-                "previous": previous, "unread": len(unread)}
+        new_state = dict(state, read_keys=new_keys, revision=new_revision, updated_at=now)
+        unread = [e for e in events.values() if not _is_read(e, new_state)]
+        token = _undo_token(user, code_key, state, {"read_through": state["read_through"], "read_keys": state["read_keys"]}, new_revision)
+        return {"ok": True, "code_key": code_key, "state": new_state,
+                "previous": {"read_through": state["read_through"], "read_keys": state["read_keys"],
+                             "revision": state["revision"]},
+                "undo_token": token, "marked": len(wanted), "unread": len(unread)}
 
 
-def restore_read(user: str, code_key: str, state: dict[str, Any]) -> dict[str, Any]:
+def restore_read(user: str, code_key: str, token: str) -> dict[str, Any]:
+    payload = _verify_undo(token, user, code_key)
     with db.session() as conn:
         row = _watch_row(conn, user, code_key)
         if not row:
             raise LookupError("尚未关注这个作品")
+        state = _state(row)
+        if (state["watch_id"] != payload.get("w") or state["followed_at"] != payload.get("f")
+                or state["revision"] != payload.get("r")):
+            raise ValueError("已阅状态已变化或关注关系已重建，无法撤销；请刷新查看当前状态")
+        prev = payload.get("p") if isinstance(payload.get("p"), dict) else {}
         try:
-            read_through = max(0, int(state.get("read_through") or 0))
-            keys = state.get("read_keys") or []
+            read_through = max(0, int(prev.get("rt") or 0))
+            keys = prev.get("rk") or []
             if not isinstance(keys, list):
                 keys = []
             clean = sorted({str(k) for k in keys if isinstance(k, str)})[:10000]
         except (TypeError, ValueError) as exc:
             raise ValueError("撤销状态格式不正确") from exc
-        conn.execute(
-            "UPDATE work_watchlist SET read_through=?, read_keys=?, updated_at=? WHERE user=? AND code_key=?",
-            (read_through, json.dumps(clean), int(time.time()), user, code_key),
+        new_revision = state["revision"] + 1
+        cur = conn.execute(
+            "UPDATE work_watchlist SET read_through=?, read_keys=?, revision=?, updated_at=? WHERE user=? AND code_key=? AND revision=?",
+            (read_through, json.dumps(clean), new_revision, int(time.time()), user, code_key, state["revision"]),
         )
+        if cur.rowcount != 1:
+            raise ValueError("已阅状态已变化，无法撤销；请刷新查看当前状态")
         return {"ok": True, "code_key": code_key,
-                "state": {"read_through": read_through, "read_keys": clean}}
+                "state": {"read_through": read_through, "read_keys": clean,
+                          "revision": new_revision, "followed_at": state["followed_at"]}}
 
 
 def unread_summary(user: str) -> dict[str, Any]:
@@ -268,10 +383,11 @@ def unread_summary(user: str) -> dict[str, Any]:
         rows = conn.execute(
             "SELECT * FROM work_watchlist WHERE user=?", (user,)
         ).fetchall()
+        events_by_code = events_for_codes([r["code_key"] for r in rows], conn)
     works = events = versions = relations = latest = 0
     for row in rows:
         state = _state(row)
-        unread = [e for e in events_for_code(row["code_key"]) if not _is_read(e, state)]
+        unread = [e for e in events_by_code.get(row["code_key"], []) if not _is_read(e, state)]
         if unread:
             works += 1
             events += len(unread)
@@ -332,17 +448,20 @@ def list_works(user: str, *, tab: str = "all", q: str = "", sort: str = "updated
             "SELECT * FROM work_watchlist WHERE user=? ORDER BY followed_at DESC, code_key ASC",
             (user,),
         ).fetchall()
-    if not rows:
-        return {"items": [], "total": 0, "limit": limit, "offset": offset,
-                "tab": tab, "sort": sort, "q": q, "summary": unread_summary(user)}
-    codes = [r["code_key"] for r in rows]
-    torrent_rows: dict[str, Any] = {}
-    with db.session() as conn:
+        if not rows:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                    "tab": tab, "sort": sort, "q": q,
+                    "summary": {"works": 0, "events": 0, "new_versions": 0,
+                                "new_relations": 0, "latest_at": 0}}
+        codes = [r["code_key"] for r in rows]
+        events_by_code = events_for_codes(codes, conn)
+        torrent_rows: dict[str, Any] = {}
         for start in range(0, len(codes), 200):
             chunk = codes[start:start + 200]
             marks = ",".join("?" for _ in chunk)
             for tr in conn.execute(
-                f"""SELECT t.*,
+                f"""SELECT t.infohash, t.code_key, t.code, t.title, t.title_zh, t.work_title, t.cover_path,
+                           t.cover_status, t.is_primary, t.seeders, t.size_bytes,
                            (SELECT d.status FROM download_log d WHERE d.infohash=t.infohash
                              ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS last_download_status,
                            EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=t.infohash
@@ -360,13 +479,20 @@ def list_works(user: str, *, tab: str = "all", q: str = "", sort: str = "updated
                 torrent_rows.setdefault(tr["code_key"], tr)
     needle = (q or "").strip().lower()
     items = []
+    unread_works = unread_events = unread_versions = unread_relations = latest_unread = 0
     for row in rows:
         state = _state(row)
-        events = events_for_code(row["code_key"])
+        events = events_by_code.get(row["code_key"], [])
         item = _work_item(row, state, torrent_rows.get(row["code_key"]), events)
+        if item["unread_count"]:
+            unread_works += 1
+            unread_events += item["unread_count"]
+            unread_versions += item["unread_versions"]
+            unread_relations += item["unread_relations"]
+            latest_unread = max(latest_unread, int(item["latest_event"]["at"]) if item["latest_event"] else 0)
+        trow = torrent_rows.get(row["code_key"])
         item["downloaded"] = bool(item["downloaded"] or (
-            torrent_rows.get(row["code_key"]) is not None
-            and bool(torrent_rows[row["code_key"]]["ledger_downloaded"])
+            trow is not None and bool(trow["ledger_downloaded"])
         ))
         item["code_downloaded"] = item["downloaded"]
         if tab == "updates" and not item["unread_count"]:
@@ -385,9 +511,11 @@ def list_works(user: str, *, tab: str = "all", q: str = "", sort: str = "updated
     else:
         items.sort(key=lambda i: (-int(i["latest_at"]), -int(i["followed_at"]), i["code_key"]))
     total = len(items)
+    summary = {"works": unread_works, "events": unread_events,
+               "new_versions": unread_versions, "new_relations": unread_relations,
+               "latest_at": latest_unread}
     return {"items": items[offset:offset + limit], "total": total, "limit": limit,
-            "offset": offset, "tab": tab, "sort": sort, "q": q,
-            "summary": unread_summary(user)}
+            "offset": offset, "tab": tab, "sort": sort, "q": q, "summary": summary}
 
 
 def events_page(user: str, code_key: str, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:

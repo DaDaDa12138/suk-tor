@@ -2298,6 +2298,16 @@ def source_translation_stats(source_id: int) -> dict[str, Any]:
     return counts
 
 
+def _source_zh_preferred(params_raw: Any) -> bool:
+    try:
+        params = json.loads(params_raw or "{}") if isinstance(params_raw, str) else (params_raw or {})
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(params, dict):
+        return False
+    return str(params.get("title_language") or "original").lower() == "zh"
+
+
 def set_source_translation(source_id: int, infohash: str, title_zh: str | None, *, status: str = "ok",
                            src_hash: str = "", expected_src_hash: str | None = None) -> bool:
     """Write a translation only for the source title revision it came from.
@@ -2309,14 +2319,15 @@ def set_source_translation(source_id: int, infohash: str, title_zh: str | None, 
     with db.session() as conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute(
+            "SELECT si.title, s.enabled, s.params AS source_params"
+            " FROM source_items si JOIN sources s ON s.id=si.source_id"
+            " WHERE si.source_id=? AND si.infohash=?",
+            (source_id, infohash),
+        ).fetchone()
+        if not item or not int(item["enabled"] or 0) or not _source_zh_preferred(item["source_params"]):
+            return False
         if expected_src_hash is not None:
-            item = conn.execute(
-                "SELECT si.title, s.enabled FROM source_items si JOIN sources s ON s.id=si.source_id"
-                " WHERE si.source_id=? AND si.infohash=?",
-                (source_id, infohash),
-            ).fetchone()
-            if not item or not int(item["enabled"] or 0):
-                return False
             current = _source_title_hash(item["title"])
             if not current or current != str(expected_src_hash or ""):
                 return False
@@ -2350,12 +2361,16 @@ def mark_source_translation_failed(source_id: int, infohash: str, *, status: str
     with db.session() as conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute(
+            "SELECT si.title, s.enabled, s.params AS source_params"
+            " FROM source_items si JOIN sources s ON s.id=si.source_id"
+            " WHERE si.source_id=? AND si.infohash=?",
+            (source_id, infohash),
+        ).fetchone()
+        if not item or not int(item["enabled"] or 0) or not _source_zh_preferred(item["source_params"]):
+            return 0
         if expected_src_hash is not None:
-            item = conn.execute(
-                "SELECT si.title FROM source_items si WHERE si.source_id=? AND si.infohash=?",
-                (source_id, infohash),
-            ).fetchone()
-            current = _source_title_hash(item["title"]) if item else ""
+            current = _source_title_hash(item["title"])
             if not current or current != str(expected_src_hash or ""):
                 return 0
         conn.execute(

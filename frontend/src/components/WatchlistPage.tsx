@@ -23,6 +23,8 @@ function eventDetail(e: WatchEvent): string {
     e.source_name || (e.source_id ? `来源 #${e.source_id}` : ""),
     e.kind === "new_relation" ? "原版本新增来源关系（不是新 hash）" : "首次入库的新 hash",
     e.code_downloaded ? "作品已有下载记录" : e.downloaded ? "该版本已下载/在任务中" : "",
+    e.source_enabled === false ? "来源已禁用，仅保留历史记录，不是发送候选" : "",
+    e.not_send_candidate_reason || "",
   ];
   return parts.filter(Boolean).join(" · ");
 }
@@ -54,13 +56,13 @@ export function WatchlistPage({
   const [more, setMore] = useState(false);
   const [expanded, setExpanded] = useState<string>("");
   const [events, setEvents] = useState<Record<string, WatchEvent[]>>({});
-  const [undo, setUndo] = useState<{ code_key: string; read_through: number; read_keys: string[] } | null>(null);
+  const [undo, setUndo] = useState<{ code_key: string; undo_token: string } | null>(null);
   const [versions, setVersions] = useState<WatchWork | null>(null);
   const seq = useRef(0);
   const limit = 12;
 
   const load = useCallback(
-    async (offset = 0) => {
+    async (offset = 0, keepLoaded = false) => {
       const id = ++seq.current;
       setLoading(true);
       setError("");
@@ -68,7 +70,14 @@ export function WatchlistPage({
         const out = await api.watchlist({ tab, q: q.trim(), sort, limit, offset });
         if (id !== seq.current) return;
         setData(out);
-        setItems((prev) => (offset === 0 ? out.items : [...prev, ...out.items]));
+        setItems((prev) => {
+          if (offset !== 0) return [...prev, ...out.items];
+          if (!keepLoaded || prev.length <= limit) return out.items;
+          // Low-frequency refresh keeps already-loaded pages: replace the first
+          // page in place and retain later items whose code is not in it.
+          const fresh = new Set(out.items.map((i) => i.code_key));
+          return [...out.items, ...prev.slice(limit).filter((i) => !fresh.has(i.code_key))];
+        });
         setStale(false);
       } catch (err) {
         if (id !== seq.current) return;
@@ -90,7 +99,7 @@ export function WatchlistPage({
   useEffect(() => {
     if (!active) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible" && !loading) void load(0);
+      if (document.visibilityState === "visible" && !loading) void load(0, true);
     }, 90000);
     return () => window.clearInterval(timer);
   }, [active, load, loading]);
@@ -112,17 +121,28 @@ export function WatchlistPage({
 
   const markRead = async (work: WatchWork) => {
     try {
-      const out = events[work.code_key]?.length ? { events: events[work.code_key] } : await api.watchItem(work.code_key);
-      const unread = out.events.filter((e) => !e.read && e.key).map((e) => ({ key: e.key, at: e.at }));
+      // Use the server snapshot; when events are expanded mark exactly the
+      // unread events the user can see in the panel. Never guess by timestamp.
+      const shown = expanded === work.code_key && events[work.code_key]?.length ? events[work.code_key] : null;
+      const out = shown ? { events: shown } : await api.watchItem(work.code_key);
+      const unreadEvents = out.events.filter((e) => !e.read && e.key);
+      const unread = unreadEvents.map((e) => ({ key: e.key, at: e.at }));
       if (!unread.length) {
         toast("info", "这个作品没有未读更新");
         return;
       }
+      const times = unreadEvents.map((e) => e.at);
+      const range = `${compactDateTime(Math.min(...times))} – ${compactDateTime(Math.max(...times))}`;
+      if (!window.confirm(`将把 ${unread.length} 个未读事件标为已阅（${range}）。
+这是固定快照；之后新增的事件仍会保持未读。`)) return;
       const res = await api.watchMarkRead(work.code_key, unread);
-      setUndo({ code_key: work.code_key, read_through: res.previous.read_through, read_keys: res.previous.read_keys });
-      toast("ok", "已把本次看到的事件标为已阅；之后的新事件仍会提醒");
-      setExpanded("");
-      await load(0);
+      setUndo({ code_key: work.code_key, undo_token: res.undo_token });
+      const markedKeys = new Set(unread.map((e) => e.key));
+      setEvents((prev) => prev[work.code_key]
+        ? { ...prev, [work.code_key]: prev[work.code_key].map((e) => (markedKeys.has(e.key) ? { ...e, read: true } : e)) }
+        : prev);
+      toast("ok", `已将 ${res.marked ?? unread.length} 个事件标为已阅；之后的新事件仍会提醒`);
+      await load(0, true);
       onFollowChanged?.();
     } catch (err) {
       toast("err", (err as Error).message);
@@ -132,10 +152,10 @@ export function WatchlistPage({
   const undoRead = async () => {
     if (!undo) return;
     try {
-      await api.watchUndoRead(undo.code_key, undo.read_through, undo.read_keys);
+      await api.watchUndoRead(undo.code_key, undo.undo_token);
       setUndo(null);
       toast("ok", "已恢复之前的已阅状态");
-      await load(0);
+      await load(0, true);
       onFollowChanged?.();
     } catch (err) {
       toast("err", (err as Error).message);
@@ -267,7 +287,7 @@ export function WatchlistPage({
                 </button>
                 {work.unread_count > 0 ? (
                   <button type="button" className="ghost-btn" onClick={() => void markRead(work)}>
-                    标为已阅
+                    {expanded === work.code_key ? "标为已阅（本次事件）" : "全部标为已阅"}
                   </button>
                 ) : null}
                 <button type="button" className="ghost-btn danger" onClick={() => void unfollow(work)}>

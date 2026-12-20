@@ -646,7 +646,7 @@ export function VersionsModal({
       {data ? (
         <div className="versions-tools">
           <button className="ghost-btn" onClick={checkLive} disabled={checking || browseOnly}>
-            {checking ? "探测中…" : "检测活跃度"}
+            {checking ? "探测中…" : "实测整作品做种"}
           </button>
           {data.code_key && onToggleFollow ? (
             <button

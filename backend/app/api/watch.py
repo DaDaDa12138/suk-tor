@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -33,8 +34,7 @@ class ReadBody(BaseModel):
 
 class UndoBody(BaseModel):
     code_key: str
-    read_through: int = 0
-    read_keys: list[str] = []
+    undo_token: str
 
 
 @router.get("/api/watchlist")
@@ -46,19 +46,19 @@ async def get_watchlist(
     limit: int = Query(20, ge=1, le=50),
     offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
-    return watchlist.list_works(
-        _user(request), tab=tab, q=q, sort=sort, limit=limit, offset=offset
+    return await asyncio.to_thread(
+        watchlist.list_works, _user(request), tab=tab, q=q, sort=sort, limit=limit, offset=offset
     )
 
 
 @router.get("/api/watchlist/unread")
 async def get_watchlist_unread(request: Request) -> dict[str, Any]:
-    return {"ok": True, **watchlist.unread_summary(_user(request))}
+    return {"ok": True, **await asyncio.to_thread(watchlist.unread_summary, _user(request))}
 
 
 @router.get("/api/watchlist/codes")
 async def get_watchlist_codes(request: Request) -> dict[str, Any]:
-    codes = sorted(watchlist.watch_codes(_user(request)))
+    codes = sorted(await asyncio.to_thread(watchlist.watch_codes, _user(request)))
     return {"ok": True, "codes": codes}
 
 
@@ -68,7 +68,7 @@ async def get_watch_item(code_key: str, request: Request) -> dict[str, Any]:
         key = watchlist.canonical_code(code_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    item = watchlist.get_watch(_user(request), key)
+    item = await asyncio.to_thread(watchlist.get_watch, _user(request), key)
     if item is None:
         return {"ok": True, "followed": False, "code_key": key, "events": []}
     return {"ok": True, **item}
@@ -78,7 +78,7 @@ async def get_watch_item(code_key: str, request: Request) -> dict[str, Any]:
 async def put_watch_item(code_key: str, request: Request) -> dict[str, Any]:
     try:
         key = watchlist.canonical_code(code_key)
-        return watchlist.follow(_user(request), key)
+        return await asyncio.to_thread(watchlist.follow, _user(request), key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
@@ -91,7 +91,7 @@ async def delete_watch_item(code_key: str, request: Request) -> dict[str, Any]:
         key = watchlist.canonical_code(code_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return watchlist.unfollow(_user(request), key)
+    return await asyncio.to_thread(watchlist.unfollow, _user(request), key)
 
 
 @router.get("/api/watchlist/{code_key}/events")
@@ -103,7 +103,7 @@ async def get_watch_events(
 ) -> dict[str, Any]:
     try:
         key = watchlist.canonical_code(code_key)
-        return watchlist.events_page(_user(request), key, limit=limit, offset=offset)
+        return await asyncio.to_thread(watchlist.events_page, _user(request), key, limit=limit, offset=offset)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
@@ -114,8 +114,8 @@ async def get_watch_events(
 async def mark_watch_read(body: ReadBody, request: Request) -> dict[str, Any]:
     try:
         key = watchlist.canonical_code(body.code_key)
-        return watchlist.mark_read(
-            _user(request), key, [{"key": e.key, "at": e.at} for e in body.keys]
+        return await asyncio.to_thread(
+            watchlist.mark_read, _user(request), key, [{"key": e.key, "at": e.at} for e in body.keys]
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -127,10 +127,7 @@ async def mark_watch_read(body: ReadBody, request: Request) -> dict[str, Any]:
 async def undo_watch_read(body: UndoBody, request: Request) -> dict[str, Any]:
     try:
         key = watchlist.canonical_code(body.code_key)
-        return watchlist.restore_read(
-            _user(request), key,
-            {"read_through": body.read_through, "read_keys": body.read_keys},
-        )
+        return await asyncio.to_thread(watchlist.restore_read, _user(request), key, body.undo_token)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:

@@ -3,6 +3,8 @@ import { api, ApiError } from "../api";
 import type { Category, FilterOption, JavdbFacets, Source, SourcePreset, SmartResult, SmartSelected, Torrent } from "../types";
 import { TorrentCard } from "./TorrentCard";
 import { FeedToolbar } from "./FeedToolbar";
+import { QuickViewsBar } from "./QuickViewsBar";
+import type { QuickView } from "../quickViews";
 import { VersionsModal } from "./VersionsModal";
 import { SourceHealthPanel } from "./SourceHealthPanel";
 import { useToast } from "../ui";
@@ -138,6 +140,8 @@ export function FeedPage({
   const [discCat, setDiscCat] = useState("all");
   const [discDays, setDiscDays] = useState(1);
   const [discAnchor, setDiscAnchor] = useState(() => Math.floor(Date.now() / 1000));
+  // 每次应用快速视图都重新取锚点：同一视图再点一次也要刷新相对时间窗口。
+  const [anchorNonce, setAnchorNonce] = useState(0);
   const discScrollRef = useRef(0);
   const restoreScrollRef = useRef<number | null>(null);
 
@@ -205,8 +209,10 @@ export function FeedPage({
       feedQuerySignature(
         { ...feedFilters, q: debounced },
         { limit: pageSize, scopeIsCat: isJavdb },
-      ) + (discOpen ? "|discover:" + discCat + ":" + discDays + ":" + discAnchor : ""),
-    [feedFilters, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor],
+      ) + (discOpen
+        ? "|discover:" + discCat + ":" + discDays + ":" + discAnchor
+        : feedFilters.days > 0 ? "|window:" + anchorNonce : ""),
+    [feedFilters, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, anchorNonce],
   );
   // One time-window anchor per filter signature: feed pages, scope token and
   // smart validation all share the exact same cutoff.
@@ -608,6 +614,20 @@ export function FeedPage({
   const changeDiscover = (nextCat: string, nextDays: number) => {
     setDiscCat(nextCat); setDiscDays(nextDays); setDiscAnchor(Math.floor(Date.now() / 1000));
   };
+  const applyQuickView = (view: QuickView) => {
+    if (view.discover) {
+      if (!discOpen) discScrollRef.current = window.scrollY;
+      setDiscCat(view.discover.category);
+      setDiscDays(view.discover.days);
+      setDiscAnchor(Math.floor(Date.now() / 1000));
+      setDiscOpen(true);
+    } else if (discOpen) {
+      setDiscOpen(false);
+    }
+    setAnchorNonce((n) => n + 1);
+    applyFilterPatch(view.filters);
+    window.scrollTo({ top: 0 });
+  };
   useEffect(() => {
     if (discOpen || restoreScrollRef.current == null) return;
     const y = restoreScrollRef.current;
@@ -698,6 +718,15 @@ export function FeedPage({
         onFetchCategory={() => void fetchCategory(cat)}
         onRefreshFeed={refreshFeed}
         onOpenSourceHealth={() => setHealthOpen(true)}
+      />
+
+      <QuickViewsBar
+        user={user}
+        filters={feedFilters}
+        discover={discOpen ? { category: discCat, days: discDays } : null}
+        sources={sources}
+        onApply={applyQuickView}
+        onNotify={(message, kind) => toast(kind === "warn" ? "err" : "ok", message)}
       />
 
       {pendingNew > 0 ? (
@@ -827,12 +856,24 @@ export function FeedPage({
           sourceId={sourceId || undefined}
           discover={discOpen ? { category: discCat, days: discDays, anchor: discAnchor } : undefined}
           scope={(() => {
+            // Canonical feed query: the modal must see the same ordinary time
+            // window, anchor, sort, hide_before, watch and discovery scope.
             const full = feedQueryFrom(
               { ...feedFilters, q: debounced },
-              { page: 1, limit: pageSize, scopeIsCat: isJavdb },
+              {
+                page: 1,
+                limit: pageSize,
+                hideBefore: hideBeforeRef.current,
+                windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
+                scopeIsCat: isJavdb,
+              },
             );
-            const { page: _p, limit: _l, cursor: _c, hide_before: _h, window_anchor: _w, ...rest } = full;
-            return { ...rest, days: discOpen ? discDays : feedFilters.days };
+            const { page: _p, limit: _l, cursor: _c, ...rest } = full;
+            return {
+              ...rest,
+              discover: discOpen ? discCat : undefined,
+              days: discOpen ? discDays : feedFilters.days,
+            };
           })()}
           followed={Boolean(versions.code_key && followedCodes?.has(versions.code_key))}
           onToggleFollow={onToggleFollow}

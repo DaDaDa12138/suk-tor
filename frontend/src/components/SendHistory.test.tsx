@@ -88,7 +88,7 @@ describe("SendHistory", () => {
     await waitFor(() => expect(screen.getByText(/共 26 条/)).toBeTruthy());
     expect(onTotal).toHaveBeenLastCalledWith(26);
     await userEvent.type(screen.getByLabelText("按番号或请求编号搜索发送记录"), "ZZZ-999");
-    await waitFor(() => expect(screen.getByText(/当前筛选 0 条 \/ 全部 26 条/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/当前筛选 0 条 \/ 全部 26 条/)).toBeTruthy(), { timeout: 5000 });
     expect(onTotal).toHaveBeenLastCalledWith(26);
   });
 

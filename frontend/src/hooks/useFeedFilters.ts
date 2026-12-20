@@ -175,6 +175,11 @@ export function useFeedFilters(
   }, []);
 
   const applyFilterPatch = useCallback((patch: Partial<FeedState>) => {
+    if (patch.q !== undefined) {
+      setQuery(patch.q);
+      setDebounced(patch.q.trim());
+    }
+    if (patch.flt !== undefined) setCatFilter(patch.flt || "0");
     if (patch.sort !== undefined) setSort(patch.sort);
     if (patch.seeders !== undefined) setMinSeeders(patch.seeders);
     if (patch.size !== undefined) setMinSize(patch.size);

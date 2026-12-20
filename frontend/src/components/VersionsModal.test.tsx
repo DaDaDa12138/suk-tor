@@ -206,8 +206,8 @@ describe("VersionsModal", () => {
       items: [{ ...liveItem, infohash: HASH_A, seeders: 0, leechers: 0, completed: 0 }],
     });
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
-    await waitFor(() => expect(screen.getByRole("button", { name: "检测活跃度" })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "检测活跃度" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "实测整作品做种" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "实测整作品做种" }));
     await waitFor(() => expect(codeLive).toHaveBeenCalledWith("ABC001", false, undefined));
     await waitFor(() => expect(screen.getByText(/实测做种不足/)).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
@@ -221,7 +221,7 @@ describe("VersionsModal", () => {
     codeLive.mockResolvedValue({ code: "ABC-001", code_key: "ABC001", threshold: 2, checked_at: 1_800_000_100, cached: true, items: [] });
     render(<ToastHost><VersionsModal codeKey="ABC001" sourceId={7} current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
     await waitFor(() => expect(codeVersions).toHaveBeenCalledWith("ABC001", 7, undefined, undefined));
-    fireEvent.click(screen.getByRole("button", { name: "检测活跃度" }));
+    fireEvent.click(screen.getByRole("button", { name: "实测整作品做种" }));
     await waitFor(() => expect(codeLive).toHaveBeenCalledWith("ABC001", false, 7));
     expect(screen.getByText(/仅当前来源/)).toBeTruthy();
   });

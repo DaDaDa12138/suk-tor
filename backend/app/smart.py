@@ -28,7 +28,7 @@ PROBE_TOTAL_MAX = 48
 CANDIDATE_READ_MAX = 2000
 PROBE_TIMEOUT = 8.0
 SCOPE_TTL = 600
-SCOPE_VERSION = 3
+SCOPE_VERSION = 4
 PROBE_CACHE_MAX = 256
 OP_STALE_SEC = 120
 OP_RETENTION_DAYS = 30
@@ -144,6 +144,7 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
         "history": history,
         "discover": discover,
         "watch": _bool("watch"),
+        "watch_rev": (str(params.get("watch_rev") or "")[:32] if _bool("watch") else ""),
         "qb_sig": qb_sig if history == "in_qb" and len(qb_sig) == 16 else "",
     }
 
@@ -1158,6 +1159,10 @@ async def _handle_smart_impl(body: Any, user: str, client: Any, config_error: st
     scope = normalize_scope(payload.get("scope") or {})
     if scope.get("watch"):
         scope["watch_user"] = user
+        from . import watchlist as watchlist_mod
+        if scope.get("watch_rev") != watchlist_mod.watch_revision(user):
+            return {**base_result, "status": "scope_changed",
+                    "error": "关注列表已变化，请刷新列表后再操作"}
     if scope.get("history") == "in_qb":
         if client is None:
             return {**base_result, "status": "unknown", "submit_disposition": "not_attempted",
@@ -1447,6 +1452,11 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     from .api import downloads as downloads_api
 
     base: dict[str, Any] = {"request_id": request_id, "selected": selected, "candidate_summary": summary}
+    if scope.get("watch"):
+        from . import watchlist as watchlist_mod
+        if scope.get("watch_rev") != watchlist_mod.watch_revision(str(scope.get("watch_user") or "")):
+            return {**base, "status": "scope_changed",
+                    "error": "关注列表已变化，请刷新列表后再操作；本次未提交种子"}
     # Fail closed when the live-seed threshold changed while probing.
     if selector.min_seeders() != threshold:
         return {**base, "status": "evidence_changed", "error": "实测做种阈值已变化，未提交种子；请刷新后重试"}

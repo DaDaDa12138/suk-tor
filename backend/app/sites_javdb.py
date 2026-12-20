@@ -323,7 +323,7 @@ _JD_SCOPE_LABEL = JD_SCOPE_LABEL
 DETAIL_FAILURE_RESULTS = frozenset({
     "attempt", "rate_limited", "timeout", "auth_fail", "network_error",
     "parse_error", "persist_failed", "identity_mismatch", "list_layout", "unknown_result",
-    "detail_structure_unknown", "detail_permission_denied",
+    "detail_structure_unknown", "detail_permission_denied", "detail_partial",
 })
 
 
@@ -1414,6 +1414,10 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             and int(it.get("torrent_posted_at") or it.get("source_published_at") or 0) > 0
         )
         result = "stored" if items else ("all_out_of_range" if counts["parsed"] else "no_valid_versions")
+        # A bounded window with more anchors than we parsed cannot prove the
+        # whole work has no valid version; never advance pending as success.
+        if not items and counts["truncated"] > 0:
+            result = "detail_partial"
         return items, result, counts
 
     out: list[dict[str, Any]] = []
