@@ -2,10 +2,10 @@
 
 - 版本：v2026-12-20a
 - 日期：2026-12-20（Asia/Shanghai）
-- 代码提交：待补充
-- 文档提交：待补充
-- 标签：v2026-12-20a -> 待补充
-- 生产状态：待部署验证
+- 代码提交：7459f3eb2012146289bfbe72f4ef845c4248722d（`feat(feed): 新增快速视图并修复关注范围与发现查询性能`）
+- 文档提交：本次 `docs(release)` 提交（记录部署与验证；SHA 见 GitHub 提交历史）
+- 标签：v2026-12-20a -> 7459f3eb2012146289bfbe72f4ef845c4248722d
+- 生产状态：已部署 2026-12-20a（上一版 2026-12-19e），容器 healthy
 
 ## 新增
 
@@ -61,8 +61,10 @@
 
 - 测试：后端全量 pytest 635 passed；前端 Vitest 20 文件 142 passed；`tsc --noEmit` 与 `pnpm build` 通过。
 - 前端构建文件：`index-DXzk5-_a.js`、`index-BftX_e2l.css`（以 CI/镜像内构建为准）。
-- CI：待补充；Release workflow：待补充；镜像 digest：待补充。
-- 候选镜像预检（生产 SQLite 备份副本，`--network none`、`SUK_WORKERS=0`）：待补充。
-- 生产部署与只读验证：待补充。
-- 截图：待补充（生产只读实拍 + 合成预览）。
+- CI：[50628026824](https://github.com/DaDaDa12138/suk-tor/actions/runs/50628026824) 成功；Release workflow：[50628386711](https://github.com/DaDaDa12138/suk-tor/actions/runs/50628386711) 成功；GitHub Release：[v2026-12-20a](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-20a)（2026-12-20T13:01:19Z）。
+- 镜像：`nick404/suk:2026-12-20a` / `latest`；index digest `sha256:de713dc08fe859b4f7c582fb34b919dee93414350e5b93a925d0b05b75dc7634`；linux/amd64 manifest `sha256:0aec7d3c6098dafb59e9839a285cf0de8be0987df4fc91c53718a6fb49182a31`；attestation manifest `sha256:7d9d9245af186241da8d4e475a1d3238eab9ea363eb5ee659942adbae6737100`；生产运行镜像 ID `sha256:aff4c953493aaa8e2096f9ad318a30467d90a9795487159883dd22f3d31282ef`。
+- 生产镜像内前端构建：`index-DXzk5-_a.js`、`index-BftX_e2l.css`、`DetailModal-ByzHtUvY.js`、`RulesPage-Q6fRHCrO.js`、`SettingsPage-CRa5aDPs.js`、`react-CrowJ5J7.js`。
+- 候选镜像预检（生产 SQLite 备份副本，`--network none`、`SUK_WORKERS=0`）：启动日志确认 `background workers disabled (SUK_WORKERS=0): 只提供页面与 API，不主动抓取`；`/api/health` ok=true，db total 45152、with_cover 38126、pending_cover 0；`PRAGMA integrity_check` ok；torrents 45152、smart_operations 110、code_ratings 15863、work_watchlist 0；新列 `work_watchlist.revision/watch_id` 与 `code_ratings.attempt_url/attempt_detail_id` 已存在。预检容器与副本随后删除。
+- 生产部署与只读验证：先在运行中实例用 SQLite backup 创建恢复点 `/opt/suk/restore-points/suk-pre-2026-12-20a.db`（280,776,704 字节），`scripts/upgrade.sh 2026-12-20a` 升级成功；`.suk-image=2026-12-20a`、`.suk-previous=2026-12-19e`，容器 healthy。健康检查 ok=true，db total 45158、with_cover 38127、feed item_count 75；未认证访问 `/api/feed`、`/api/sources/health`、`/api/watchlist`、`/api/watchlist/unread` 均 401。使用临时会话只读校验（随后删除，未写入任何业务数据）：feed total 24281；discover=all 近 1 天 total 692（窗口 2810 hashes，new_work 1564 / new_version 927 / new_relation 319 / downloaded_new 126；筛选后 2607 hashes / 692 组），近 7 天 total 4416（窗口 14751 hashes；筛选后 13003 hashes / 4416 组）；来源 11 个、启用 11、正常 9、需关注 2（均为 JavDB 详情页批次失败：`JavDB · 无码` 60/60、`JavDB · 无码标签` 40/40）；关注为空（works 0 / events 0）；smart operations total 110；候补 waiting 94 / review 94 / sent 63 / expired 10 / due 0，worker_alive true；下载只读任务 17 个。未触发发送、探测、重试、评分或关注写入。
+- 截图：生产只读实拍 31 张（1440x900、1024x768、834x1194、393x659、430x700、320x700）+ 合成预览 24 张（已剔除重复的 `desktop-detail-footer.png`）；清单与 PNG sha256 随审计交付包 `screenshots.zip` 提供。生产敏感字段使用 `#161616` 实心不透明遮罩，来源健康面板无敏感内容保持未遮罩。
 - 已知限制：合成基准仅覆盖 44k 与关注 0/20/200 场景，未跑 1000 关注规模；生产性能未做压力测试。快速视图保存在本机浏览器，不跨设备同步；生产未写入任何个人方案/关注/已阅数据，相关生产截图只展示内置方案与真实空态。自动发现查询仍受 SQLite 单机读路径限制。
