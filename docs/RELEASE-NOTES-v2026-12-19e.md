@@ -38,11 +38,13 @@
 ## 验证与镜像
 
 - 后端：`pytest` 626 passed；前端：`vitest` 20 文件 / 129 passed；`tsc --noEmit` 通过；`pnpm build` 通过。
-- 本地合成截图：待补充；qBittorrent 模拟 add 调用 0 次。
-- CI：待补充
-- Release workflow：待补充
-- 镜像 digest：待补充
-- 生产预检：待补充
-- 生产部署与只读验证：待补充
-- 生产截图：待补充
-- 已知限制：关注事件基于本地已收录版本/来源关系，不回溯未收录历史；discover=all 查询较慢；翻译未配置时保持原文；未做生产规模性能基准。
+- 本地合成截图 30 张（标签「合成数据 / SYNTHETIC PREVIEW」）；qBittorrent 模拟 add 调用 0 次。
+- CI：代码提交 e6bb512 的 CI [50598366398](https://github.com/DaDaDa12138/suk-tor/actions/runs/50598366398) 通过（后端测试与前端构建）。
+- Release workflow：[50598736875](https://github.com/DaDaDa12138/suk-tor/actions/runs/50598736875) 成功，生成唯一标签 v2026-12-19e 并推送镜像；GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-19e （2026-12-20T07:54:19Z 发布）。
+- 镜像 digest：索引 sha256:1db9ddc8e3616814546adc2e2a808792eaaf3d514a2f62f5fae076d79367d7da；linux/amd64 manifest sha256:6752325fa52a7a96fdbec65ce8110f74116110cdb9bf368aebe7e9c087911004。
+- 生产预检：在生产 SQLite 备份副本上以 --network none、SUK_WORKERS=0 启动候选镜像；integrity_check ok，torrents 45041，smart_operations 110，code_ratings 15830，work_watchlist 表存在；/api/health ok=true（total 45041 / with_cover 38028 / pending_cover 0）。
+- 生产部署：scripts/upgrade.sh 2026-12-19e 成功，.suk-image=2026-12-19e、.suk-previous=2026-12-19d；升级前 restore point 为 /opt/suk/restore-points/suk-pre-2026-12-19e.db（268M，integrity ok）。容器健康，/api/health ok=true（db total 45041 / with_cover 38028 / pending_cover 0）；未授权 /api/feed、/api/sources/health、/api/watchlist/unread 均 401。
+- 生产只读验证：/api/feed total 24209；discover=all&days=7 total 4455；/api/sources/health 11 个来源全部启用，9 正常 / 2 需关注；/api/watchlist total 0（nick 未关注任何作品，未做生产写入）；/api/watchlist/unread works 0；/api/downloads/smart/operations total 110；/api/deferred waiting 94 / review 94 / sent 63 / expired 10 / due 0，worker_alive true；/api/downloads 只读 18 条。未执行线上关注、发送、重试或探测。
+- 生产截图 29 张（桌面 1440×900、平板 1024×768 与 834×1194、手机 393×659、320/430 宽），敏感字段使用不透明遮罩，关注页为空状态（未做生产写入）。
+- 清理：删除旧镜像 2026-12-19c 与 restore point suk-pre-2026-12-19d.db；保留镜像 2026-12-19e/latest、2026-12-19d、2026-12-17c 与 restore point suk-pre-2026-12-19e.db；未 prune、未删除数据。df 前后均为 57G/98G（61%），restore-points 527M→268M。
+- 已知限制：关注事件基于本地已收录版本/来源关系，不回溯未收录历史；discover=all 查询较慢（44k 合成 p95 约 2.1s）；翻译未配置时保持原文；生产关注页因只读验证为空状态；未做生产规模性能基准。
