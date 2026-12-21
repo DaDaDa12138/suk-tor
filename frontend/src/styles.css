@@ -5416,6 +5416,12 @@ section.panel {
 .src-round-detail p { margin: 0; overflow-wrap: anywhere; }
 .src-round-reasons { display: flex; flex-wrap: wrap; gap: 5px; }
 .src-round-reasons .chip { font-size: 11.5px; }
+.src-identity-summary { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.src-identity-summary h4 { margin: 0; font-size: 12px; }
+.src-identity-counts { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; }
+.src-identity-counts b { font-weight: 600; }
+.src-identity-summary p { margin: 0; overflow-wrap: anywhere; }
+.src-identity-advice { color: var(--text); line-height: 1.5; }
 .src-conservation { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; }
 .src-conservation b { font-weight: 600; }
 .src-detail-backlog { border-top: 1px solid var(--line); padding-top: 10px; }

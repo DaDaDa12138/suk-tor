@@ -57,7 +57,7 @@ def _result_kind(stats: dict[str, int], *, last_error: str | None, last_new: int
         return "partial"
     if int(stats.get("feed_ok_empty") or 0):
         return "legal_empty"
-    if int(stats.get("identity_mismatch") or 0):
+    if int(stats.get("identity_mismatch") or 0) or int(stats.get("identity_unreadable") or 0):
         return "identity_pending"
     if int(stats.get("ingest_new_hashes") or 0) > 0:
         return "new_versions"
@@ -231,6 +231,13 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "unknown_time": _stat(stats, "unknown_time"),
             "detail_structure_unknown": _stat(stats, "detail_structure_unknown"),
             "detail_permission_denied": _stat(stats, "detail_permission_denied"),
+            "identity_matched": _stat(stats, "identity_matched"),
+            "identity_mismatched": _stat(stats, "identity_mismatched"),
+            "identity_unreadable": _stat(stats, "identity_unreadable"),
+            "identity_evidence_panel_label": _stat(stats, "identity_evidence_panel_label"),
+            "identity_evidence_title_prefix": _stat(stats, "identity_evidence_title_prefix"),
+            "identity_evidence_canonical": _stat(stats, "identity_evidence_canonical"),
+            "identity_evidence_structured_attribute": _stat(stats, "identity_evidence_structured_attribute"),
             "rating_saved": _stat(stats, "rating_saved"),
             "rating_schema_changed": _stat(stats, "rating_schema_changed"),
             "rating_unknown_votes": _stat(stats, "rating_unknown_votes"),
@@ -595,8 +602,11 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     ev_fields = ("quality_unknown", "quality_conflict", "size_conflict",
                  "time_conflict", "time_trusted", "duplicate_conflict", "truncated",
                  "unknown_size", "unknown_time", "detail_structure_unknown",
-                 "detail_permission_denied", "rating_saved", "rating_schema_changed",
-                 "rating_unknown_votes")
+                 "detail_permission_denied", "identity_matched", "identity_mismatched",
+                 "identity_unreadable", "identity_evidence_panel_label",
+                 "identity_evidence_title_prefix", "identity_evidence_canonical",
+                 "identity_evidence_structured_attribute", "rating_saved",
+                 "rating_schema_changed", "rating_unknown_votes")
     evidence_summary: dict[str, dict[str, Any]] = {}
     for field in ev_fields:
         vals = [

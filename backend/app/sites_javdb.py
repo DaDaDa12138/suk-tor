@@ -17,6 +17,8 @@ import json
 import logging
 import re
 import time
+import unicodedata
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
@@ -136,40 +138,74 @@ _TITLE_CODE_RE = re.compile(
 )
 
 
+_IDENTITY_CODE_LABELS = {"番號", "番号"}
+
+
+@dataclass(frozen=True)
+class DetailIdentity:
+    """Strict identity proof from the detail page, independent of the candidate."""
+    status: str          # matched | mismatched | unreadable
+    evidence: str        # panel_label | title_prefix | none
+    claimed: str = ""    # internal only; never persisted or returned to clients
+
+
+def _identity_label_text(text: str) -> str:
+    return re.sub(r"[\s:：]+", "", unicodedata.normalize("NFKC", text or ""))
+
+
 def _detail_claimed_code(detail: Any) -> str:
     """Code printed by the detail page itself (never the list candidate code)."""
     for block in detail.css("div.panel-block"):
         label = block.css_first("strong")
-        if label and "番號" in label.text(strip=True) or label and "番号" in label.text(strip=True):
-            value = block.css_first("span.value")
-            text = (value.text(strip=True) if value is not None else "")
-            if not text:
-                text = block.text(strip=True).replace(label.text(strip=True), "", 1).strip()
-            return text
+        if not label or _identity_label_text(label.text(strip=True)) not in _IDENTITY_CODE_LABELS:
+            continue
+        value = block.css_first("span.value")
+        if value is not None:
+            return value.text(strip=True) or ""
+        text = block.text(strip=True).replace(label.text(strip=True), "", 1).strip()
+        return text
     return ""
 
 
-def _detail_identity_ok(detail: Any, code_key: str) -> bool:
-    """Exact normalized code proof: panel code, else title code at its start."""
-    from .numbering import normalize_query
+def _detail_identity_result(detail: Any, code_key: str) -> DetailIdentity:
+    """Panel label first, then a strict title prefix. No fuzzy or substring proof."""
+    from .numbering import normalize_detail_code
 
-    want = normalize_query(code_key or "")
-    if not want:
-        return False
+    want = normalize_detail_code(code_key or "")
     claimed = _detail_claimed_code(detail)
-    got = normalize_query(claimed) if claimed else None
-    if got:
-        return got == want
+    if claimed.strip():
+        got = normalize_detail_code(claimed)
+        if not got or not want:
+            return DetailIdentity("unreadable", "none", claimed)
+        return DetailIdentity("matched" if got == want else "mismatched", "panel_label", claimed)
     title_node = detail.css_first("h2.title")
-    title = html.unescape(title_node.text(strip=True)) if title_node else ""
-    m = _TITLE_CODE_RE.match(title.strip())
-    if not m:
-        return False
-    # reject a longer alphanumeric continuation such as SSIS-8584
-    end = m.end()
-    if end < len(title) and title[end].isascii() and title[end].isalnum():
-        return False
-    return normalize_query(m.group(0)) == want
+    title = unicodedata.normalize("NFKC", html.unescape(title_node.text(strip=True))) if title_node else ""
+    title = title.strip()
+    m = _TITLE_CODE_RE.match(title)
+    if m:
+        end = m.end()
+        # A longer alphanumeric continuation (e.g. SSIS-85845) is not proof.
+        if end >= len(title) or not (title[end].isascii() and title[end].isalnum()):
+            got = normalize_detail_code(m.group(0))
+            if got and want:
+                return DetailIdentity("matched" if got == want else "mismatched", "title_prefix", m.group(0))
+    return DetailIdentity("unreadable", "none", "")
+
+
+def _detail_identity_ok(detail: Any, code_key: str) -> bool:
+    """Backward-compatible boolean: only a strict match may proceed."""
+    return _detail_identity_result(detail, code_key).status == "matched"
+
+
+def _identity_counts(identity: DetailIdentity) -> dict[str, int]:
+    counts = {
+        f"identity_{identity.status}": 1,
+        "identity_evidence_canonical": 0,
+        "identity_evidence_structured_attribute": 0,
+    }
+    if identity.evidence != "none":
+        counts[f"identity_evidence_{identity.evidence}"] = 1
+    return counts
 
 
 def _parse_samples(detail: Any, limit: int = 20) -> list[str]:
@@ -673,6 +709,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("details_unattempted", 0)
     stats.setdefault("detail_structure_unknown", 0)
     stats.setdefault("detail_permission_denied", 0)
+    stats.setdefault("identity_matched", 0)
+    stats.setdefault("identity_mismatched", 0)
+    stats.setdefault("identity_unreadable", 0)
+    stats.setdefault("identity_evidence_panel_label", 0)
+    stats.setdefault("identity_evidence_title_prefix", 0)
+    stats.setdefault("identity_evidence_canonical", 0)
+    stats.setdefault("identity_evidence_structured_attribute", 0)
     stats.setdefault("rating_saved", 0)
     stats.setdefault("rating_schema_changed", 0)
     stats.setdefault("rating_unknown_votes", 0)
@@ -1166,14 +1209,19 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         if not has_page:
             reason = "detail_permission_denied" if permission_hint else "parse_error"
             return [], reason, {
-                "empty": 1, "fail": 1, "identity_mismatch": 0,
+                "empty": 1, "fail": 1,
                 "detail_permission_denied": 1 if reason == "detail_permission_denied" else 0}
-        verified = bool(_detail_identity_ok(detail, cand.get("code_key") or ""))
-        if not verified:
-            reason = "detail_permission_denied" if permission_hint else "identity_mismatch"
-            return [], reason, {
-                "empty": 1, "fail": 1, "identity_mismatch": 1 if reason == "identity_mismatch" else 0,
-                "detail_permission_denied": 1 if reason == "detail_permission_denied" else 0}
+        identity = _detail_identity_result(detail, cand.get("code_key") or "")
+        ident_counts = _identity_counts(identity)
+        if identity.status != "matched":
+            if permission_hint:
+                return [], "detail_permission_denied", {
+                    "empty": 1, "fail": 1, "detail_permission_denied": 1}
+            if identity.status == "mismatched":
+                return [], "identity_mismatch", {
+                    "empty": 1, "fail": 1, "identity_mismatch": 1, **ident_counts}
+            return [], "detail_structure_unknown", {
+                "empty": 1, "fail": 1, "detail_structure_unknown": 1, **ident_counts}
         detail_id = _detail_identity(cand.get("view_url", ""), cand.get("code_key", ""))
         structure = _detail_magnet_structure(detail, anchors, permission_hint)
         if structure == "permission":
@@ -1181,7 +1229,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 "empty": 0, "fail": 1, "detail_permission_denied": 1}
         if structure == "unknown":
             return [], "detail_structure_unknown", {
-                "empty": 0, "fail": 1, "detail_structure_unknown": 1}
+                "empty": 0, "fail": 1, "detail_structure_unknown": 1, **ident_counts}
         rating_info = _parse_rating_info(detail)
         rating_probe, rating_votes = rating_info.get("score"), rating_info.get("votes")
         rating_counts = {
@@ -1201,7 +1249,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             except Exception as exc:  # noqa: BLE001
                 logger.warning("save rating failed: %s", exc)
         if not anchors:
-            counts = {"empty": 1, "fail": 0, **rating_counts}
+            counts = {"empty": 1, "fail": 0, **rating_counts, **ident_counts}
             return [], "no_magnet", counts
 
         detail_title = detail.css_first("h2.title")
@@ -1229,7 +1277,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                   "invalid_hash": 0, "anchors_total": len(anchors), "duplicate": 0,
                   "quality_unknown": 0, "quality_conflict": 0, "size_conflict": 0,
                   "time_conflict": 0, "time_trusted": 0, "duplicate_conflict": 0,
-                  "truncated": max(0, len(anchors) - _JD_MAX_ANCHORS)}
+                  "truncated": max(0, len(anchors) - _JD_MAX_ANCHORS), **ident_counts}
         items: list[dict[str, Any]] = []
         by_hash: dict[str, int] = {}
 
@@ -1543,6 +1591,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         stats["duplicate_conflict"] += counts.get("duplicate_conflict", 0)
         stats["detail_structure_unknown"] += counts.get("detail_structure_unknown", 0)
         stats["detail_permission_denied"] += counts.get("detail_permission_denied", 0)
+        stats["identity_matched"] += counts.get("identity_matched", 0)
+        stats["identity_mismatched"] += counts.get("identity_mismatched", 0)
+        stats["identity_unreadable"] += counts.get("identity_unreadable", 0)
+        stats["identity_evidence_panel_label"] += counts.get("identity_evidence_panel_label", 0)
+        stats["identity_evidence_title_prefix"] += counts.get("identity_evidence_title_prefix", 0)
+        stats["identity_evidence_canonical"] += counts.get("identity_evidence_canonical", 0)
+        stats["identity_evidence_structured_attribute"] += counts.get("identity_evidence_structured_attribute", 0)
         stats["rating_saved"] += counts.get("rating_saved", 0)
         stats["rating_schema_changed"] += counts.get("rating_schema_changed", 0)
         stats["rating_unknown_votes"] += counts.get("rating_unknown_votes", 0)

@@ -92,6 +92,9 @@ const ROUND_LATEST: SourceRound = {
   stats: {
     details_planned: 40, details_attempted: 1, detail_cache_hits: 0, details_unattempted: 39,
     details_success: 0, details_empty: 0, details_failed: 1,
+    identity_matched: 0, identity_mismatched: 1, identity_unreadable: 1,
+    identity_evidence_panel_label: 0, identity_evidence_title_prefix: 1,
+    identity_evidence_canonical: 0, identity_evidence_structured_attribute: 0,
   },
 };
 
@@ -102,7 +105,11 @@ const ROUND_OLDER: SourceRound = {
   outcome: "ok_no_new",
   outcome_label: "成功 · 无新增",
   reasons: [],
-  stats: { details_planned: 12, details_attempted: 4, detail_cache_hits: 2, details_unattempted: 6, details_success: 4, details_empty: 0, details_failed: 0 },
+  stats: {
+    details_planned: 12, details_attempted: 4, detail_cache_hits: 2, details_unattempted: 6, details_success: 4, details_empty: 0, details_failed: 0,
+    identity_matched: 4, identity_mismatched: 0, identity_unreadable: 0,
+    identity_evidence_panel_label: 4, identity_evidence_title_prefix: 0,
+  },
 };
 
 const ROUND_LEGACY: SourceRound = {
@@ -226,11 +233,19 @@ describe("SourceHealthPanel workbench", () => {
     expect(detail.textContent).toContain("= 已确认 0");
     expect(detail.textContent).toContain("+ 失败 1");
     expect(detail.textContent).not.toContain("计数不守恒");
+    expect(detail.textContent).toContain("身份核验摘要");
+    expect(detail.textContent).toContain("一致 0");
+    expect(detail.textContent).toContain("不一致 1");
+    expect(detail.textContent).toContain("无法确认 1");
+    expect(detail.textContent).toContain("不会改用页面上的番号");
+    expect(detail.textContent).toContain("这不是合法空结果");
 
     const user = userEvent.setup();
     await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
     expect(detail.textContent).toContain("查看历史轮次（非当前状态）");
     expect(detail.textContent).toContain("计划 12");
+    expect(detail.textContent).toContain("一致 4");
+    expect(detail.textContent).toContain("只有一致时才继续核验磁力并保存评分");
     await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
     expect(detail.textContent).toContain("计划 40");
     expect(detail.textContent).toContain("该轮未记录结构化原因");
@@ -253,6 +268,8 @@ describe("SourceHealthPanel workbench", () => {
     const detail = await screen.findByRole("region", { name: "旧记录源 采集状态" });
     expect(detail.textContent).toContain("缺少结构化原因/阶段（旧记录）");
     await waitFor(() => expect(detail.textContent).toContain("该轮未记录结构化原因"));
+    expect(detail.textContent).toContain("未记录（旧轮次或本轮未进入详情身份校验）");
+    expect(detail.textContent).toContain("身份核验摘要");
     expect(detail.textContent).not.toContain("被限流");
   });
 

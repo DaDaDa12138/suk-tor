@@ -1,0 +1,114 @@
+[
+  {
+    "id": "panel_label_traditional_chinese",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "matched",
+    "expected_evidence": "panel_label",
+    "dom": "<div class=\"panel-block\"><strong>番號:</strong><span class=\"value\">SSIS-858</span></div>"
+  },
+  {
+    "id": "panel_label_japanese",
+    "code_key": "IPX123",
+    "claim": "IPX-123",
+    "expected_status": "matched",
+    "expected_evidence": "panel_label",
+    "dom": "<div class=\"panel-block\"><strong>番号:</strong><span class=\"value\">IPX-123</span></div>"
+  },
+  {
+    "id": "panel_mismatch_other_code",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "mismatched",
+    "expected_evidence": "panel_label",
+    "dom": "<div class=\"panel-block\"><strong>番號:</strong><span class=\"value\">SSIS-859</span></div>"
+  },
+  {
+    "id": "title_prefix_panel_missing",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "matched",
+    "expected_evidence": "title_prefix",
+    "dom": "<h2 class=\"title\">SSIS-858 合成标题</h2>"
+  },
+  {
+    "id": "title_prefix_mismatch_other_code",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "mismatched",
+    "expected_evidence": "title_prefix",
+    "dom": "<h2 class=\"title\">SSIS-859 合成标题</h2>"
+  },
+  {
+    "id": "unreadable_page_no_identity",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "unreadable",
+    "expected_evidence": "none",
+    "dom": "<div class=\"detail-page\"><h2 class=\"title\">合成标题</h2><p>合成占位内容</p></div>"
+  },
+  {
+    "id": "panel_label_empty_value_unreadable",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "unreadable",
+    "expected_evidence": "none",
+    "dom": "<div class=\"panel-block\"><strong>番號:</strong><span class=\"value\">　</span></div><h2 class=\"title\">合成标题</h2>"
+  },
+  {
+    "id": "panel_fullwidth_colon_unicode_space_nested",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "matched",
+    "expected_evidence": "panel_label",
+    "dom": "<div class=\"panel-block\"><strong>番號：</strong><span class=\"value\">　<span class=\"code\"><a>SSIS-858</a></span>　</span></div>"
+  },
+  {
+    "id": "title_prefix_nested_span_unicode_space",
+    "code_key": "IPX123",
+    "claim": "IPX-123",
+    "expected_status": "matched",
+    "expected_evidence": "title_prefix",
+    "dom": "<h2 class=\"title\">　<span class=\"code\">IPX-123</span> 合成标题</h2>"
+  },
+  {
+    "id": "fc2_short_panel_label",
+    "code_key": "FC25009781",
+    "claim": "FC2-5009781",
+    "expected_status": "matched",
+    "expected_evidence": "panel_label",
+    "dom": "<div class=\"panel-block\"><strong>番號:</strong><span class=\"value\">FC2-5009781</span></div>"
+  },
+  {
+    "id": "fc2_ppv_title_prefix",
+    "code_key": "FC25009781",
+    "claim": "FC2-PPV-5009781",
+    "expected_status": "matched",
+    "expected_evidence": "title_prefix",
+    "dom": "<h2 class=\"title\">FC2-PPV-5009781 合成标题</h2>"
+  },
+  {
+    "id": "numeric_prefix_panel_label",
+    "code_key": "300MIUM1451",
+    "claim": "300MIUM-1451",
+    "expected_status": "matched",
+    "expected_evidence": "panel_label",
+    "dom": "<div class=\"panel-block\"><strong>番号:</strong><span class=\"value\">300MIUM-1451</span></div>"
+  },
+  {
+    "id": "date_style_numeric_panel_label",
+    "code_key": "121626001",
+    "claim": "121626-001",
+    "expected_status": "matched",
+    "expected_evidence": "panel_label",
+    "dom": "<div class=\"panel-block\"><strong>番號:</strong><span class=\"value\">121626-001</span></div>"
+  },
+  {
+    "id": "longer_code_continuation_rejected",
+    "code_key": "SSIS858",
+    "claim": "SSIS-858",
+    "expected_status": "mismatched",
+    "expected_evidence": "title_prefix",
+    "dom": "<h2 class=\"title\">SSIS-8584 合成标题</h2>"
+  }
+]

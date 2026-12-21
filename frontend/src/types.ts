@@ -123,6 +123,13 @@ export type SourceEvidenceCounters = {
   rating_saved?: number | null;
   rating_schema_changed?: number | null;
   rating_unknown_votes?: number | null;
+  identity_matched?: number | null;
+  identity_mismatched?: number | null;
+  identity_unreadable?: number | null;
+  identity_evidence_panel_label?: number | null;
+  identity_evidence_title_prefix?: number | null;
+  identity_evidence_canonical?: number | null;
+  identity_evidence_structured_attribute?: number | null;
 };
 
 export type SourceCoverage = {

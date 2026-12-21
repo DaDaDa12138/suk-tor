@@ -1,0 +1,14 @@
+[
+  "rate_limited",
+  "auth_fail",
+  "detail_permission_denied",
+  "timeout",
+  "network_error",
+  "list_layout",
+  "identity_mismatch",
+  "parse_error",
+  "detail_structure_unknown",
+  "detail_partial",
+  "persist_failed",
+  "unknown_result"
+]

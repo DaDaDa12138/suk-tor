@@ -1,0 +1,20 @@
+[package]
+name = "suk-core"
+description = "Pure R0 contract types shared by the suk Python backend and future Rust components"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "suk_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[lints]
+workspace = true

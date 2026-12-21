@@ -19,6 +19,7 @@ sukebei 的标题是自由文本，同一部片可能写成 `FC2-PPV-5004007`、
 from __future__ import annotations
 
 import re
+import unicodedata
 
 _FC2 = re.compile(r"FC2[\s_-]*PPV[\s_-]*(\d{5,8})", re.I)
 # JavDB 的 FC2 页把番号写成 `FC2-5009781`（没有 PPV 三个字）。key 必须和
@@ -93,7 +94,7 @@ def parse_code(title: str) -> tuple[str, str] | None:
 
 
 def normalize_query(text: str) -> str | None:
-    """把用户输入的番号归一成 code_key；不像番号就返回 None。"""
+    """把用户输入的关键词归一成 code_key；不像番号就返回 None（用于搜索）。"""
     if not text:
         return None
     raw = text.strip()
@@ -107,6 +108,41 @@ def normalize_query(text: str) -> str | None:
     if len(key) < 5 or not re.search(r"[A-Z]", key) or not re.search(r"\d", key):
         return None
     return key
+
+
+def normalize_detail_code(text: str) -> str | None:
+    """严格归一一个**页面身份字段里的完整番号**；只用于详情页身份核对。
+
+    与 ``normalize_query`` 的区别是允许无码常见的纯数字日期式番号
+    （``121626-001``、``112826_01``，即 6 位日期 + 2~3 位序号），
+    但仍要求整个值是一个完整、可识别的番号——不做子串、不猜前缀、
+    不把带额外文字的字段当成证据。搜索行为不受影响。
+    """
+    if not text:
+        return None
+    raw = unicodedata.normalize("NFKC", str(text)).strip().strip(":：").strip()
+    if not raw:
+        return None
+    # Allow spaces only inside the FC2/PPV spelling; other identity values must
+    # be a single tight token (no "code + extra text" as proof).
+    if re.fullmatch(r"FC2[\s_-]*(?:PPV[\s_-]*)?\d{5,8}", raw, re.I):
+        pass
+    elif not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", raw):
+        return None
+    key = _clean(raw)
+    if key.startswith("FC2PPV") and key[6:].isdigit():
+        key = "FC2" + key[6:]
+    if re.fullmatch(r"FC2\d{5,8}", key):
+        return key
+    if re.fullmatch(r"\d{3}[A-Z]{2,6}\d{3,5}", key):
+        return key
+    if re.fullmatch(r"[A-Z]{2,6}\d{2,5}", key) and re.match(r"^[A-Z]{2,6}", key).group(0) not in _BLOCKLIST:
+        return key
+    if re.fullmatch(r"\d{6}\d{2,3}", key):
+        return key
+    if re.fullmatch(r"\d{6}\d{2,3}[A-Z0-9]{2,7}", key) and re.search(r"[A-Z]", key[8:]):
+        return key
+    return None
 
 # ---------------------------------------------------------------------------
 # 同一份文件：番号 + 体积

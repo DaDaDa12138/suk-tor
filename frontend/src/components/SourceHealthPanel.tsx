@@ -117,7 +117,36 @@ const TECHNICAL_STATS: Array<[string, string]> = [
   ["pending_actionable", "本轮可排期"], ["pending_cooldown", "冷却中待复检"], ["pending_redundant", "已覆盖待清理"],
   ["anchors_total", "磁力行总数"], ["anchors_submitted", "提交解析"], ["anchors_truncated", "截断/未检查"],
   ["known_rechecks", "已知番号复检"], ["signal_changed", "信号变化"], ["detail_outqueued", "成功出队"],
+  ["identity_matched", "身份一致"], ["identity_mismatched", "身份不一致"], ["identity_unreadable", "身份无法确认"],
+  ["identity_evidence_panel_label", "证据：番号面板"], ["identity_evidence_title_prefix", "证据：标题前缀"],
+  ["identity_evidence_canonical", "证据：Canonical"], ["identity_evidence_structured_attribute", "证据：结构化属性"],
 ];
+
+function identitySummary(round: SourceRound | null | undefined) {
+  const s = round?.stats;
+  const matched = statNum(s, "identity_matched");
+  const mismatched = statNum(s, "identity_mismatched");
+  const unreadable = statNum(s, "identity_unreadable");
+  const hasAny = (matched ?? 0) + (mismatched ?? 0) + (unreadable ?? 0) > 0;
+  if (!hasAny) return null;
+  const evidenceOf = (key: string) => statNum(s, key);
+  const panel = evidenceOf("identity_evidence_panel_label");
+  const title = evidenceOf("identity_evidence_title_prefix");
+  const canonical = evidenceOf("identity_evidence_canonical");
+  const structured = evidenceOf("identity_evidence_structured_attribute");
+  const advice = [
+    (mismatched ?? 0) > 0
+      ? "页面出现了另一个合法番号，与候选不一致；不会改用页面上的番号，也不会提交种子或保存评分。先确认来源列表链接是否指向错误作品。"
+      : "",
+    (unreadable ?? 0) > 0
+      ? "页面可读但缺少足够身份证据，无法确认是否同一作品；这不是合法空结果。先确认是否遇到页面结构变化、登录/权限页或未识别的标签写法。"
+      : "",
+    (mismatched ?? 0) === 0 && (unreadable ?? 0) === 0 && (matched ?? 0) > 0
+      ? "页面身份证据与候选一致；只有一致时才继续核验磁力并保存评分。"
+      : "",
+  ].filter(Boolean);
+  return { matched, mismatched, unreadable, panel, title, canonical, structured, advice };
+}
 
 export function SourceHealthPanel({
   onClose,
@@ -375,6 +404,7 @@ export function SourceHealthPanel({
   const activeIndex = activeRound ? roundList.findIndex((r) => r.id === activeRound.id) : -1;
   const viewingHistory = selectedRoundId != null && selectedRound != null;
   const summary = stageSummary(activeRound);
+  const identity = identitySummary(activeRound);
   const activeReasons = activeRound ? (activeRound.reasons ?? []) : (selected?.reasons ?? []);
   const isChecking = selected ? selected.id in checking || selected.status === "running" : false;
   const isPending = selected ? pending.includes(selected.id) : false;
@@ -611,6 +641,24 @@ export function SourceHealthPanel({
                         ) : activeRound && !activeRound.ok ? (
                           <p className="src-health-warn">该轮未记录结构化原因（旧记录或仅有通用错误），不能把通用失败文本当成确定的限流/权限结论。</p>
                         ) : null}
+                        <div className="src-identity-summary" aria-label="身份核验摘要">
+                          <h4>身份核验摘要</h4>
+                          {identity ? (
+                            <>
+                              <div className="src-identity-counts">
+                                <span>一致 <b>{num(identity.matched)}</b></span>
+                                <span>不一致 <b>{num(identity.mismatched)}</b></span>
+                                <span>无法确认 <b>{num(identity.unreadable)}</b></span>
+                              </div>
+                              <p className="muted small">
+                                证据：番号面板 {num(identity.panel)} · 标题前缀 {num(identity.title)} · Canonical {num(identity.canonical)} · 结构化属性 {num(identity.structured)}
+                              </p>
+                              {identity.advice.map((line) => <p key={line} className="src-identity-advice">{line}</p>)}
+                            </>
+                          ) : (
+                            <p className="muted small">未记录（旧轮次或本轮未进入详情身份校验）；不能当作 0 一致 / 0 不一致。</p>
+                          )}
+                        </div>
                         <div className="src-conservation">
                           <span>计划 <b>{num(summary.planned)}</b></span>
                           <span>= 已尝试 <b>{num(summary.attempted)}</b></span>
