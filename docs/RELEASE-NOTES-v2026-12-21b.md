@@ -1,7 +1,7 @@
 # v2026-12-21b 发布说明
 
-状态：待发布（CI、tag、镜像 digest 与生产验证待补充）
-代码提交：待补充 · 源码 tag：v2026-12-21b 待创建
+状态：已发布并部署
+代码提交：20ffe92cea4584e1523159b2cb3234551f6da74e · 源码 tag：v2026-12-21b（同提交）
 
 ## 新增
 
@@ -40,24 +40,35 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充
-- CI：待补充
-- Release workflow：待补充
-- GitHub Release：待补充
-- 镜像 digest：待补充
+- 代码提交：20ffe92cea4584e1523159b2cb3234551f6da74e
+- CI：https://github.com/DaDaDa12138/suk-tor/actions/runs/50761343581 （success，含 Rust job）
+- Release workflow：https://github.com/DaDaDa12138/suk-tor/actions/runs/50761742818 （success，ci job 通过后构建镜像并发布）
+- GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-21b （2026-12-21T08:39:41Z）
+- 镜像 digest：index sha256:f0b5f00de2f696c2db0f7ae5076fd9f1f44a84841635fbfd4a2870c110315f29；linux/amd64 manifest sha256:c16325849c6b177ca784609b33060725492b4940db6e9d3a71c82f24f171cf41
 
 ### 部署前隔离预检
-待补充。
+- 在生产 SQLite 备份副本上以候选镜像 `nick404/suk:2026-12-21b` 运行（--network none，SUK_WORKERS=0，仅隔离副本）：日志确认 background workers disabled；/api/health ok=true，db total 48523、with_cover 41393、pending_cover 0；PRAGMA integrity_check ok；torrents 48523、smart_operations 124、code_ratings 16162、source_rounds 550、detail_pending 196、sources 11。预检容器与临时目录随后删除。
 
 ### 生产部署与只读验证
-待补充。
+- 升级前创建恢复点 /opt/suk/restore-points/suk-pre-2026-12-21b.db（288M，integrity ok，torrents 48523、smart_operations 124、source_rounds 550）。
+- scripts/upgrade.sh 2026-12-21b 成功：.suk-image=2026-12-21b，.suk-previous=2026-12-21a，容器 running/healthy，运行镜像 ID sha256:ddd3756c269962b573248d81b15e6c507f082060c3dc04ae92da440fa0198db8。
+- /api/health ok=true，db total 48526、with_cover 41396、pending_cover 0，feed item_count 75；未登录访问 /api/feed、/api/sources/health、/api/sources/health/rounds?source_id=1、/api/deferred、/api/downloads 均返回 401。
+- 临时会话只读访问：/api/auth username nick authenticated true；/api/feed?limit=1 total 24677；/api/sources/health 11 源全部启用，healthy 9 / attention 2（source 6 partial，source 10 failed，均为身份错配原因），worker alive tick_age 2.9；coverage scanned 788 / attempted 29 / persisted 13 / deferred 196；/api/deferred waiting 94 / review 94 / sent 63 / expired 10 / due 0；/api/downloads readonly true 17 条；smart operations total 124。未在生产触发发送、手动检查、评分或设置写入。
 
-## 真实生产证据（代表性 / 未闭环如实说明）
-待补充。
+## 真实生产证据（自然调度轮次闭环）
+
+- 部署完成时只读快照：11 个来源全部启用，healthy 9 / attention 2（source 6 部分成功、source 10 失败，均因身份错配）；coverage scanned 788 / attempted 29 / persisted 13 / deferred 196；待复检 196。
+- 未触发手动检查或重试，等待生产自然调度轮次：
+  - source 6（JavDB · 无码）轮次 #1763，2026-12-21 17:33:26 CST：details_planned 49、details_attempted 49、details_success 49、details_committed 49、details_failed 0；identity_matched 49、identity_mismatched 0、identity_unreadable 0、identity_evidence_panel_label 49；结果 ok_new，versions_updated 1。上一轮 #1744（16:27:14，部署前）为 details_success 1 / details_failed 10、identity_mismatch 10。
+  - source 10（JavDB · 无码标签）轮次 #1767，2026-12-21 17:35:41 CST：details_planned 31、details_attempted 1（30 条详情缓存命中，detail_cache_hits 30）、details_success 31、details_committed 31、details_failed 0；identity_matched 31、identity_mismatched 0、identity_unreadable 0、identity_evidence_panel_label 31；结果 ok_new。上一轮 #1748（16:29:46，部署前）为 details_planned 11 / details_success 0 / details_failed 11、identity_mismatch 11。
+  - source 5（JavDB · 有码新片）轮次 #1762，2026-12-21 17:30:25 CST：本轮 details_planned 0，身份计数为 0，结果 ok_no_new；不据此声称该源身份修复效果。
+- 自然轮次完成后只读快照：11 源全部 healthy、attention 0、全部 ok_empty；coverage scanned 788 / attempted 53 / persisted 83 / deferred 117；待复检 117（部署时 196）；/api/feed?limit=1 total 24676；smart operations total 124；deferred waiting 94 / review 94 / sent 63 / expired 10 / due 0；downloads readonly 17。全程未在生产执行发送、手动检查、评分或设置写入。
+- 生产截图共 13 张（桌面 1440×900：feed、versions、source-health、source-health-identity、source-health-partial-identity、settings-sources；平板 1024×768 与 834×1194：source-health-identity；手机 393×659：feed、source-health、source-health-detail、source-health-identity、settings-sources），敏感标题/番号/封面与来源摘要行用 CSS 模糊，采集源诊断保持清晰；另有 8 张带「合成数据」标识的合成预览截图，共 21 张随 screenshots.zip 交付。
 
 ## 已知限制
 - Rust 仅 R0 纯契约与夹具验证，尚未接入任何运行时路径、未验证 JavDB 抓取或 qB 行为；不构成“全面 Rust 化”。
-- 身份摘要只在新的成功/失败详情统计中写入；历史轮次仅显示「未记录」。生产闭环需要等待自然调度轮次，不能绕过冷却手动触发。
+- 身份摘要只在新的成功/失败详情统计中写入；部署前的历史轮次仅显示「未记录」。生产自然轮次已证明 source 6/10 恢复，但旧轮次不会回填。
 - 本轮未覆盖真实 JavDB 登录页/验证码/结构变化的线上全矩阵；夹具来自已观察结构与脱敏样本。
+- source 10 的 details_attempted 1 与 success 31 的差异来自 30 条详情缓存命中，不是漏计；统计口径保持原样。
 - 基准为合成 37k 库，非生产真实负载；feed p95 有小幅波动。
 - 前端并行 vitest 偶发两个既有计时敏感用例失败，单独重跑通过；未修改其业务逻辑。
