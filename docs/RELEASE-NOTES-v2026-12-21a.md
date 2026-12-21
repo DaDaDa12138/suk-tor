@@ -2,10 +2,10 @@
 
 - 版本：v2026-12-21a
 - 日期：2026-12-21（Asia/Shanghai）
-- 代码提交：待补充（`feat(collect): 采集失败证据与来源诊断工作台`）
+- 代码提交：`629fbc5`（`feat(collect): 采集失败证据与来源诊断工作台`）+ `afb429e`（`fix(ui): 移动端诊断深链直接打开来源详情`）
 - 文档提交：本次 `docs(release)` 提交（记录部署与验证；SHA 见 GitHub 提交历史）
-- 标签：v2026-12-21a -> 待补充
-- 生产状态：待部署验证
+- 标签：v2026-12-21a -> `afb429eec9685837a61ab9b37b2b53fe66613251`
+- 生产状态：已部署 `2026-12-21a`（上一版本 `2026-12-20a`），容器健康；只读验证通过
 
 ## 新增
 
@@ -41,12 +41,12 @@
 
 ## 验证与镜像
 
-- CI：待补充
-- Release workflow：待补充
-- GitHub Release：待补充
-- 镜像 digest：待补充
-- 预检（生产 SQLite 副本、无网络、无后台任务）：待补充
-- 生产部署与只读验证：待补充
-- 生产截图：待补充
-- 本地合成预览截图（全部标注「合成数据」）：待补充
+- CI：代码提交 `afb429e` 的 CI 运行 [50720853540](https://github.com/DaDaDa12138/suk-tor/actions/runs/50720853540) 成功；此前 `629fbc5` 的 [50720352479](https://github.com/DaDaDa12138/suk-tor/actions/runs/50720352479) 成功。
+- Release workflow：[50721229999](https://github.com/DaDaDa12138/suk-tor/actions/runs/50721229999) 成功，创建 `v2026-12-21a` 标签与 GitHub Release。
+- GitHub Release：[v2026-12-21a](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-21a)，发布于 2026-12-21T03:27:50Z。
+- 镜像 digest：`sha256:cdd581667d0aea1e842efc3a147950899b067f378d2694ede203f1c0107a6ddf`（index）；`linux/amd64` manifest `sha256:b3baa76f61110ac09061c57a03bbb67a68568728c95771a494642179e3f28681`。
+- 预检（生产 SQLite 副本、无网络、无后台任务）：`--network none`、`SUK_WORKERS=0` 启动日志确认后台任务关闭；`/api/health` ok=true，db total 46793、with_cover 39682、pending_cover 0；`PRAGMA integrity_check` ok；torrents 46793、smart_operations 110、code_ratings 16070、sources 11、source_rounds 550、detail_pending 197、gate_keys 为空。
+- 生产部署与只读验证：升级前恢复点 `/opt/suk/restore-points/suk-pre-2026-12-21a.db`（280M，完整性检查 ok）；`scripts/upgrade.sh 2026-12-21a` 成功，容器健康，`.suk-image=2026-12-21a`、`.suk-previous=2026-12-20a`。`/api/health` ok=true（db total 46794、with_cover 39683）；未登录访问 `/api/feed`、`/api/sources/health`、`/api/sources/health/rounds?source_id=1`、`/api/deferred` 均为 401。临时管理员会话只读验证：feed total 24581；来源 11 个全部启用，首次采样 8 正常/3 需关注（旧轮次缺结构化原因），12:01 采样时后台自然触发同站退避，界面显示「被限流或退避」及全局退避剩余时间；来源 1 最近 50 轮分页正常；发送记录 total 110；候补等待 94/需复核 94/已送入 63/已过期 10/到期待复检 0；下载任务只读 17。验证期间未触发立即检查、发送、探测、候补或评分回填。
+- 生产截图：12 张（桌面 1440×900、平板 1024×768/834×1194、手机 393×659），敏感字段用 CSS 模糊遮罩，采集源健康面板不遮罩；截图与时间见交付目录 `screenshots.zip` 内的 `manifest.md`。
+- 本地合成预览截图（全部标注「合成数据」）：10 张，覆盖桌面/平板/手机诊断工作台、权限失败与旧轮次缺失证据、更早轮次历史、320px 深链；预览夹具为合成数据，未向真实 qBittorrent 发送任何任务（mock add 调用 0 次）。
 - 已知限制：只读生产验证不触发立即检查、发送、探测、候补或评分回填；历史轮次只展示已记录的最近 10 轮/页；旧轮次缺少结构化原因时只能展示原始计数与「未记录」，无法还原当时真实原因；性能数字来自本机合成数据，不代表生产峰值。
