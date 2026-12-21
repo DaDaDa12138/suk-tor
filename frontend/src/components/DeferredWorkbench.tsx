@@ -474,15 +474,19 @@ export function DeferredWorkbench({
                   <details className="deferred-facts-wrap">
                     <summary>候选 {item.candidates.length} 个 · 已探测 {item.probed ?? 0} 个</summary>
                     <ul className="deferred-candidate-list">
-                      {item.candidates.slice(0, 12).map((cand) => (
+                      {item.candidates.slice(0, 12).map((cand) => {
+                        const isChosen = Boolean(item.chosen && item.chosen.infohash === cand.infohash
+                          && Number(item.chosen.source_id) === Number(cand.source_id));
+                        return (
                         <li key={`${cand.source_id}-${cand.infohash}`}>
                           <span>{cand.title_zh || cand.title || cand.infohash.slice(0, 12)}</span>
                           {cand.title_zh && cand.title && cand.title_zh !== cand.title ? (
                             <span className="muted small deferred-title-original">原标题：{cand.title}</span>
                           ) : null}
-                          <span className="muted small"> {bytes(cand.size_bytes ?? 0)} · {cand.seeders_known ? `实测 ${cand.seeders ?? 0} 做种` : "实测未知"} · 来源 #{cand.source_id}{cand.reason_text ? ` · ${cand.reason_text}` : ""}</span>
+                          <span className="muted small"> {bytes(cand.size_bytes ?? 0)} · {cand.seeders_known ? `实测 ${cand.seeders ?? 0} 做种` : "实测未知"} · 来源 #{cand.source_id}{isChosen ? " · 预计选择" : (cand.reason_text ? ` · ${cand.reason_text}` : "")}</span>
                         </li>
-                      ))}
+                        );
+                      })}
                     </ul>
                   </details>
                 ) : null}

@@ -73,7 +73,8 @@ def test_work_code_preview_confirm_and_no_duplicate(monkeypatch) -> None:
     p2 = asyncio.run(deferred.preview_work_codes(["ABC-123"]))
     assert p2["items"][0]["conclusion"] == "already_authorized"
     c2 = asyncio.run(deferred.confirm_work_codes([{"code": "ABC-123", "preview_token": p2["items"][0]["preview_token"]}], operator="tester", now=2001))
-    assert c2["ok_count"] == 0 and c2["items"][0]["code"] == "already_authorized"
+    assert c2["ok_count"] == 0 and c2["items"][0]["code_error"] == "already_authorized"
+    assert c2["items"][0]["code"] == "ABC-123" and c2["items"][0]["code_key"] == "ABC123"
 
 
 def test_work_code_confirm_requires_token_and_no_candidate(monkeypatch) -> None:
@@ -81,7 +82,8 @@ def test_work_code_confirm_requires_token_and_no_candidate(monkeypatch) -> None:
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     monkeypatch.setattr(deferred, "LOOP_ALIVE", True)
     out = asyncio.run(deferred.confirm_work_codes([{"code": "ABC-123", "preview_token": "bogus"}], operator="tester", now=2000))
-    assert out["ok_count"] == 0 and out["items"][0]["code"] == "preview_required"
+    assert out["ok_count"] == 0 and out["items"][0]["code_error"] == "preview_required"
+    assert out["items"][0]["code"] == "ABC-123" and out["items"][0]["code_key"] == "ABC123"
 
 
 def test_work_code_preview_no_candidate_for_missing_code(monkeypatch) -> None:

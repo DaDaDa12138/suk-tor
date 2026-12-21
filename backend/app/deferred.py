@@ -1288,31 +1288,31 @@ async def confirm_work_codes(items: list[dict[str, Any]], *, operator: str = "",
         preview = _PREVIEWS.get(token)
         base = {"code": code, "code_key": code_key}
         if not code_key or not token or not preview or preview.get("code_key") != code_key:
-            results.append({**base, "ok": False, "code": "preview_required",
+            results.append({**base, "ok": False, "code_error": "preview_required",
                             "error": "确认前需要先成功预览候选"})
             continue
         if int(preview.get("expires_at") or 0) < int(time.time()):
             _PREVIEWS.pop(token, None)
-            results.append({**base, "ok": False, "code": "preview_expired",
+            results.append({**base, "ok": False, "code_error": "preview_expired",
                             "error": "预览已过期，请重新预览当前候选"})
             continue
         shown = preview.get("chosen")
         if not shown:
-            results.append({**base, "ok": False, "code": "no_candidate",
+            results.append({**base, "ok": False, "code_error": "no_candidate",
                             "error": "没有可发送候选，不能确认"})
             continue
         async with mutation_lock():
             existing = _get_work_row(code_key)
             if existing and str(existing.get("status") or "") in ("sent", "confirmed_present"):
-                results.append({**base, "ok": False, "code": "already_present",
+                results.append({**base, "ok": False, "code_error": "already_present",
                                 "error": "已有已发送/已存在记录，不会重复登记"})
                 continue
             if existing and str(existing.get("status") or "") == "authorized_waiting" and str(existing.get("scope") or "") == WORK_CODE_SCOPE:
-                results.append({**base, "ok": False, "code": "already_authorized",
+                results.append({**base, "ok": False, "code_error": "already_authorized",
                                 "error": "该番号已有授权等待记录，不会重复登记"})
                 continue
             if existing and str(existing.get("status") or "") == "authorized_waiting" and str(existing.get("scope") or "") == EXACT_HASH_SCOPE:
-                results.append({**base, "ok": False, "code": "already_authorized",
+                results.append({**base, "ok": False, "code_error": "already_authorized",
                                 "error": "该番号已有精确 hash 授权等待记录，请先取消或等待其完成"})
                 continue
             fresh = await work_candidates(code_key, preview.get("sources") or sources_now,
@@ -1321,7 +1321,7 @@ async def confirm_work_codes(items: list[dict[str, Any]], *, operator: str = "",
             if not chosen or (chosen["infohash"] != shown["infohash"]
                               or int(chosen["source_id"]) != int(shown["source_id"])
                               or chosen["evidence_rev"] != shown["evidence_rev"]):
-                results.append({**base, "ok": False, "code": "preview_changed",
+                results.append({**base, "ok": False, "code_error": "preview_changed",
                                 "error": "候选或来源证据已变化，请重新预览后再确认"})
                 continue
             # 授权绑定：来源快照 + 规则版本 + 大小/做种策略 + 到期时间 + qB 目标。

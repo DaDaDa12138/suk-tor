@@ -1,7 +1,7 @@
 # v2026-12-21c 发布说明
 
-状态：已发布并部署
-代码提交：待补充 · 源码 tag：v2026-12-21c（同提交）
+状态：已发布并部署（后续由 v2026-12-21d 补丁取代）
+代码提交：97bfb16d3fbce9ed86ab374fbb518d438d94780c · 源码 tag：v2026-12-21c（同提交）
 
 ## 新增
 
@@ -56,20 +56,23 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充
-- CI：待补充
-- Release workflow：待补充
-- GitHub Release：待补充
-- 镜像 digest：待补充
+- 代码提交：97bfb16d3fbce9ed86ab374fbb518d438d94780c
+- CI：https://github.com/DaDaDa12138/suk-tor/actions/runs/50837694048 （success）
+- Release workflow：https://github.com/DaDaDa12138/suk-tor/actions/runs/50838069750 （success）
+- GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-21c （2026-12-21T15:50:13Z）
+- 镜像 digest：`sha256:e0dfacc4ed78308ef1aa5943534430653ad56d71cc21fb7abc6428f55e3620aa`（index）；linux/amd64 manifest `sha256:2c3921e58e3aa8cd0dc670f638e80ac6173ebbc3ee090c389b630492f74b5740`
 
 ### 部署前隔离预检
-- 待补充
+- 在生产 SQLite 备份副本上以 `--network none`、`SUK_WORKERS=0` 启动候选镜像；日志确认 background workers disabled。
+- `PRAGMA integrity_check` 通过；torrents 49518、smart_operations 126、code_ratings 16214、source_rounds 550、detail_pending 3、sources 11、source_items 62803、source_translations 0。
+- 迁移后 deferred 状态：review_required 94、sent 63、expired 10，生命周期全部为 exact_hash；11 个启用来源均为 zh / explicit / config version 1；source_translations 全量 pending 62803。预检过程没有 qB add，没有替用户确认授权。
 
 ### 生产部署与只读验证
-- 待补充
-
-### 截图
-- 待补充
+- `scripts/upgrade.sh 2026-12-21c` 成功；`.suk-image=2026-12-21c`，`.suk-previous=2026-12-21b`，容器 healthy，运行镜像 ID `sha256:ed9d53e9701d45ead52773eadeff33244132c33a1ec85cea1183a8cde3221c86`。
+- 部署快照：`/api/health` ok=true，db total 49518 / with_cover 42291；未认证访问 feed/sources/deferred/downloads 均为 401；认证账号 nick。
+- 只读 API：feed total 24883；sources 11 enabled / 11 healthy / 10 normal / 1 attention（source 9 `detail_structure_unknown` 2）；deferred total 167（review_required 94、authorized_waiting 0、sent 63、expired 10、due 0）；downloads readonly 17；smart operations 126；translate total 38195、coverage 1.5%。
+- 后台自然运行后：translate total 38378、coverage 14.3%、queue 897、worker runs 564 / done 4842 / failed 0；随后 11 个来源因共享 JavDB 闸门显示 rate_limited，coverage scanned 727 / attempted 97 / persisted 95 / deferred 183、plan actionable 180。没有执行任何生产发送、确认、重试或评分写入。
+- 截图：生产 25 张（桌面 1440x900 8 张、手机 393x659 8 张、宽度 1024x768 / 834x1194 / 320x700 9 张）；合成预览 20 张（均带「合成数据 · SYNTHETIC PREVIEW」标记）；合计 45 张，敏感字段以 CSS blur 遮蔽。
 
 ## 已知限制
 - Rust R1a 仅完成只读解析器、共享 fixture 与默认关闭的 shadow 桥接；未取得生产 shadow 运行证据，不声称 R1 已完成。Rust 不发送 qB、不写数据库、不接管候补状态机。
