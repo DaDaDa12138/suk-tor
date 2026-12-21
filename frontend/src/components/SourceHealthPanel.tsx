@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
-import type { SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot } from "../types";
+import type { SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceRound } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
+const ROUND_PAGE = 10;
 
-/** 剩余秒数只用于「退避/间隔还有多久」，不拿来推断上次运行时间。 */
 function remaining(seconds: number | null | undefined): string {
   const value = Math.max(0, Math.round(seconds ?? 0));
   if (value < 60) return `${value} 秒`;
@@ -21,33 +21,68 @@ function remaining(seconds: number | null | undefined): string {
   return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
 }
 
-function lastResultText(item: SourceHealthItem): string {
-  if (item.last_result === "failed") return "失败";
-  if (item.last_result === "partial") return "部分失败（已保留成功条目）";
-  if (item.last_result === "ok") return "成功";
+function num(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : "未记录";
+}
+
+function statNum(stats: SourceRound["stats"] | undefined, key: string): number | null {
+  const value = stats?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function outcomeText(round: SourceRound | null | undefined, item?: SourceHealthItem): string {
+  if (round?.outcome_label) return round.outcome_label;
+  if (round) return round.ok ? "成功" : "失败";
+  if (item?.outcome_label) return item.outcome_label;
+  if (item?.last_result === "failed") return "失败";
+  if (item?.last_result === "partial") return "部分失败";
+  if (item?.last_result === "ok") return "成功";
   return "尚无记录";
 }
 
-function nextRunText(item: SourceHealthItem, workerAlive: boolean): string {
-  if (!item.enabled) return "已禁用";
-  if (item.status === "running") return "正在抓取";
-  if (!workerAlive) return "未知（采集循环未运行）";
-  if (!item.next_run_at) return "未知";
-  return dateTime(item.next_run_at);
+function statusRank(item: SourceHealthItem): number {
+  if (item.enabled === false || item.status === "disabled") return 9;
+  if (["failed", "rate_limited", "auth", "unknown"].includes(item.status)) return 0;
+  if (item.status === "partial") return 1;
+  if (item.status === "running") return 2;
+  if (item.status === "never") return 3;
+  if (item.status === "ok" || item.status === "ok_empty") return 4;
+  return 5;
 }
 
-function countText(value: number | null): string {
-  return value === null || value === undefined ? "尚无记录" : `${value} 条`;
+function sortItems(items: SourceHealthItem[]): SourceHealthItem[] {
+  return [...items].sort((a, b) => {
+    const r = statusRank(a) - statusRank(b);
+    if (r !== 0) return r;
+    const g = Number(a.gate_remaining ?? 0) > 0 ? 0 : 1;
+    const h = Number(b.gate_remaining ?? 0) > 0 ? 0 : 1;
+    if (g !== h) return g - h;
+    return a.id - b.id;
+  });
 }
 
-function statText(stats: Record<string, number> | null | undefined, key: string): string {
-  const value = stats?.[key];
-  return typeof value === "number" ? String(value) : "—";
+function nextStep(item: SourceHealthItem): string {
+  if (!item.enabled) return "在设置页启用该来源后再检查；禁用期间不会自动抓取。";
+  if (item.status === "running") return "正在抓取，请等待本轮结束，无需重复提交。";
+  if (item.status === "rate_limited") return "触发限流：等退避或同站冷却结束后再试，不要连续手动检查。";
+  if (item.status === "auth") return "需要登录或权限不足：在设置页更新登录态/来源配置后再检查。";
+  if (item.status === "failed") return item.diagnosis_advice || item.last_advice || "先查看当前错误与建议，修复后再手动检查。";
+  if (item.status === "never") return item.retry_allowed ? "尚未运行，可立即检查一次。" : item.retry_reason || "等待调度。";
+  if (item.diagnosis_advice || item.last_advice) return item.diagnosis_advice || item.last_advice || "";
+  return "无需操作，保持自动轮询即可。";
 }
 
-/** 未知（缺计数）与真实的 0 分开显示；不把缺失写成 0。 */
-function numText(value: number | null | undefined, suffix = ""): string {
-  return typeof value === "number" ? `${value}${suffix}` : "未知";
+function stageSummary(round: SourceRound | null | undefined) {
+  const s = round?.stats;
+  const planned = statNum(s, "details_planned");
+  const attempted = statNum(s, "details_attempted") ?? statNum(s, "detail_requests");
+  const cache = statNum(s, "detail_cache_hits");
+  const unattempted = statNum(s, "details_unattempted");
+  const success = statNum(s, "details_success");
+  const empty = statNum(s, "details_empty");
+  const failed = statNum(s, "details_failed");
+  const confirmed = success !== null || empty !== null ? (success ?? 0) + (empty ?? 0) : null;
+  return { planned, attempted, cache, unattempted, success, empty, failed, confirmed };
 }
 
 const EVIDENCE_FIELDS: Array<{ key: keyof SourceEvidenceCounters; label: string }> = [
@@ -67,105 +102,129 @@ const EVIDENCE_FIELDS: Array<{ key: keyof SourceEvidenceCounters; label: string 
   { key: "rating_unknown_votes", label: "评分人数未知" },
 ];
 
-/** 证据质量汇总：缺失字段显示「尚无记录」，不写成 0。 */
-function evidenceSumText(
-  summary: Partial<Record<keyof SourceEvidenceCounters, { sum: number; participants: number }>> | undefined,
-  key: keyof SourceEvidenceCounters,
-): string {
-  const row = summary?.[key];
-  if (!row || typeof row.sum !== "number") return "尚无记录";
-  return `${row.sum}（${row.participants} 个源记录）`;
-}
+const TECHNICAL_STATS: Array<[string, string]> = [
+  ["lists_scanned", "列表扫描"], ["works_scanned", "作品扫描"], ["details_planned", "计划详情"],
+  ["details_attempted", "详情已尝试"], ["details_success", "详情成功"], ["details_empty", "详情无磁力/空"],
+  ["details_failed", "详情失败"], ["details_unattempted", "详情未尝试"], ["detail_cache_hits", "详情缓存命中"],
+  ["detail_requests", "详情请求"], ["http_requests", "真实请求"], ["lists_failed", "列表失败"],
+  ["details_committed", "详情已持久化"], ["detail_state_committed", "持久化详情状态"], ["versions_new", "新增版本"],
+  ["versions_updated", "更新版本"], ["versions_unchanged", "无变化/重复"], ["out_of_range", "超出 1–10 GiB"],
+  ["unknown_size", "大小未知"], ["unknown_time", "时间未知"], ["time_trusted", "时间可信"],
+  ["quality_unknown", "清晰度未知"], ["quality_conflict", "清晰度冲突"], ["size_conflict", "体积证据冲突"],
+  ["time_conflict", "时间证据冲突"], ["duplicate_conflict", "重复证据冲突"], ["stopped_early", "访问限制提前停止"],
+  ["backfill_requests", "旁路元数据请求"], ["backfill_stopped", "元数据被同站冷却停止"], ["backfill_attempted", "元数据尝试"],
+  ["backfill_success", "元数据成功"], ["backfill_failed", "元数据失败"], ["pending_total", "待复检计划"],
+  ["pending_actionable", "本轮可排期"], ["pending_cooldown", "冷却中待复检"], ["pending_redundant", "已覆盖待清理"],
+  ["anchors_total", "磁力行总数"], ["anchors_submitted", "提交解析"], ["anchors_truncated", "截断/未检查"],
+  ["known_rechecks", "已知番号复检"], ["signal_changed", "信号变化"], ["detail_outqueued", "成功出队"],
+];
 
-export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => void; onViewDiscover?: (sourceId: number) => void }) {
+export function SourceHealthPanel({
+  onClose,
+  onViewDiscover,
+  initialSourceId,
+}: {
+  onClose: () => void;
+  onViewDiscover?: (sourceId: number) => void;
+  initialSourceId?: number | null;
+}) {
   const toast = useToast();
   const [data, setData] = useState<SourceHealthSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastGoodAt, setLastGoodAt] = useState<number | null>(null);
-  const [listFilter, setListFilter] = useState<"all" | "new" | "no_new" | "restricted" | "backlog" | "attention">("all");
-  // id -> 点击「立即检查」前看到的 last_attempt_at；等后端写入新的尝试时间后清掉并提示结果。
+  const [filter, setFilter] = useState<"all" | "attention" | "backlog" | "ok" | "disabled">("all");
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<number | null>(initialSourceId ?? null);
+  const [mobileDetail, setMobileDetail] = useState(false);
+  const [selectedRoundId, setSelectedRoundId] = useState<number | null>(null);
+  const [rounds, setRounds] = useState<Record<number, { items: SourceRound[]; total: number; loading: boolean; error: string | null }>>({});
+  const [roundsLoadingMore, setRoundsLoadingMore] = useState(false);
+  const [expiredNotice, setExpiredNotice] = useState(false);
   const [checking, setChecking] = useState<Record<number, number | null>>({});
   const [pending, setPending] = useState<number[]>([]);
   const aliveRef = useRef(true);
   const inflightRef = useRef(false);
   const checkingRef = useRef<Record<number, number | null>>({});
+  const roundsAbortRef = useRef<AbortController | null>(null);
+  const roundsReqRef = useRef(0);
+  const selectedIdRef = useRef<number | null>(selectedId);
+  const selectedRoundRef = useRef<number | null>(selectedRoundId);
+  const roundDetailAbortRef = useRef<AbortController | null>(null);
+  selectedIdRef.current = selectedId;
+  selectedRoundRef.current = selectedRoundId;
 
   useEffect(() => {
     checkingRef.current = checking;
   }, [checking]);
 
-  const settleChecking = useCallback(
-    (snapshot: SourceHealthSnapshot) => {
-      const current = checkingRef.current;
-      const ids = Object.keys(current).map(Number);
-      if (!ids.length) return;
-      const next = { ...current };
-      let changed = false;
-      for (const id of ids) {
-        const item = snapshot.items.find((row) => row.id === id);
-        if (!item) {
-          delete next[id];
-          changed = true;
-          continue;
-        }
-        if (item.last_attempt_at === null || item.last_attempt_at === current[id]) continue;
-        delete next[id];
-        changed = true;
-        if (item.last_error || item.last_result === "failed") {
-          toast("err", `「${item.name}」检查失败：${item.last_error ?? "未知错误"}`);
-        } else {
-          toast("ok", `「${item.name}」检查完成，新增 ${item.last_new ?? 0} 条`);
-        }
+  const settleChecking = useCallback((snapshot: SourceHealthSnapshot) => {
+    const current = checkingRef.current;
+    const ids = Object.keys(current).map(Number);
+    if (!ids.length) return;
+    const next = { ...current };
+    let changed = false;
+    for (const id of ids) {
+      const item = snapshot.items.find((row) => row.id === id);
+      if (!item) { delete next[id]; changed = true; continue; }
+      if (item.last_attempt_at === null || item.last_attempt_at === current[id]) continue;
+      delete next[id];
+      changed = true;
+      if (item.last_error || item.last_result === "failed") {
+        toast("err", `「${item.name}」检查失败：${item.last_error ?? "未知错误"}`);
+      } else {
+        toast("ok", `「${item.name}」检查完成，新增 ${item.last_new ?? 0} 条`);
       }
-      if (changed) {
-        checkingRef.current = next;
-        setChecking(next);
-      }
-    },
-    [toast],
-  );
+    }
+    if (changed) { checkingRef.current = next; setChecking(next); }
+  }, [toast]);
 
-  const load = useCallback(
-    async (manual = false) => {
-      if (inflightRef.current) return;
-      inflightRef.current = true;
-      if (manual) setRefreshing(true);
-      try {
-        const snapshot = await api.sourceHealth();
-        if (!aliveRef.current) return;
-        setData(snapshot);
-        setLastGoodAt(snapshot.generated_at * 1000);
-        setError(null);
-        settleChecking(snapshot);
-      } catch (err) {
-        if (!aliveRef.current) return;
-        // 保留上一次成功的数据与时间，只在顶部提示这次刷新失败。
-        setError((err as Error).message || "读取采集源状态失败");
-      } finally {
-        inflightRef.current = false;
-        if (aliveRef.current) {
-          setLoading(false);
-          if (manual) setRefreshing(false);
+  const load = useCallback(async (manual = false) => {
+    if (inflightRef.current) return;
+    inflightRef.current = true;
+    if (manual) setRefreshing(true);
+    try {
+      const snapshot = await api.sourceHealth();
+      if (!aliveRef.current) return;
+      setData(snapshot);
+      setLastGoodAt(snapshot.generated_at * 1000);
+      setError(null);
+      settleChecking(snapshot);
+      // 新轮次到了：只把最新一轮并入已加载历史，不重置当前选择。
+      const sid = selectedIdRef.current;
+      if (sid && snapshot.latest_round) {
+        const latest = snapshot.latest_round;
+        const latestId = latest.id ?? snapshot.items.find((x) => x.id === sid)?.latest_round_id;
+        if (latestId != null) {
+          setRounds((prev) => {
+            const cur = prev[sid];
+            if (!cur || cur.items.some((x) => x.id === latestId)) return prev;
+            return { ...prev, [sid]: { ...cur, items: [latest, ...cur.items] } };
+          });
         }
       }
-    },
-    [settleChecking],
-  );
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setError((err as Error).message || "读取采集源状态失败");
+    } finally {
+      inflightRef.current = false;
+      if (aliveRef.current) { setLoading(false); if (manual) setRefreshing(false); }
+    }
+  }, [settleChecking]);
 
   useEffect(() => {
     aliveRef.current = true;
     void load();
-    const tick = () => {
-      if (document.visibilityState === "visible") void load();
-    };
+    const tick = () => { if (document.visibilityState === "visible") void load(); };
     const timer = window.setInterval(tick, AUTO_REFRESH_MS);
     document.addEventListener("visibilitychange", tick);
     return () => {
       aliveRef.current = false;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
+      roundsAbortRef.current?.abort();
+      roundDetailAbortRef.current?.abort();
     };
   }, [load]);
 
@@ -173,11 +232,119 @@ export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => 
   const checkingCount = Object.keys(checking).length;
   useEffect(() => {
     if (!running && checkingCount === 0) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void load();
-    }, FAST_POLL_MS);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(); }, FAST_POLL_MS);
     return () => window.clearInterval(timer);
   }, [running, checkingCount, load]);
+
+  const items = useMemo(() => sortItems(data?.items ?? []), [data]);
+  const itemBacklog = (item: SourceHealthItem) => {
+    const p = item.coverage?.plan;
+    return p && typeof p.pending_total === "number" ? p.pending_total : 0;
+  };
+  const ATTENTION = new Set(["failed", "partial", "auth", "rate_limited", "unknown"]);
+  const filtered = items.filter((item) => {
+    if (filter === "attention" && !ATTENTION.has(item.status)) return false;
+    if (filter === "backlog" && itemBacklog(item) <= 0) return false;
+    if (filter === "ok" && !(item.status === "ok" || item.status === "ok_empty")) return false;
+    if (filter === "disabled" && item.enabled) return false;
+    const q = query.trim().toLowerCase();
+    if (q && !`${item.name} ${item.kind_label}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const counts = data?.summary.counts ?? {};
+  const attentionCount = items.filter((i) => ATTENTION.has(i.status)).length;
+  const backlogCount = items.filter((i) => itemBacklog(i) > 0).length;
+  const okCount = items.filter((i) => i.status === "ok" || i.status === "ok_empty").length;
+  const disabledCount = items.filter((i) => !i.enabled).length;
+
+  // 首次/数据变化时选一个默认来源（异常优先），但绝不覆盖用户当前选择。
+  useEffect(() => {
+    if (!data) return;
+    if (selectedIdRef.current != null && data.items.some((x) => x.id === selectedIdRef.current)) return;
+    const first = filtered[0] ?? items[0];
+    if (first) setSelectedId(first.id);
+  }, [data, items, filtered]);
+
+  const selected = data?.items.find((x) => x.id === selectedId) ?? null;
+
+  const loadRounds = useCallback(async (sourceId: number, offset = 0, append = false) => {
+    if (!append) roundsAbortRef.current?.abort();
+    const req = ++roundsReqRef.current;
+    if (!append) {
+      const controller = new AbortController();
+      roundsAbortRef.current = controller;
+      setRounds((prev) => ({
+        ...prev,
+        [sourceId]: { items: append ? prev[sourceId]?.items ?? [] : [], total: prev[sourceId]?.total ?? 0, loading: true, error: null },
+      }));
+      try {
+        const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset, controller.signal);
+        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
+        setRounds((prev) => ({ ...prev, [sourceId]: { items: res.items, total: res.total, loading: false, error: null } }));
+        const rid = selectedRoundRef.current;
+        if (rid != null && !res.items.some((r) => r.id === rid)) {
+          setSelectedRoundId(null);
+          setExpiredNotice(true);
+        }
+      } catch (err) {
+        if ((err as Error).name === "AbortError" || req !== roundsReqRef.current) return;
+        setRounds((prev) => ({
+          ...prev,
+          [sourceId]: { items: prev[sourceId]?.items ?? [], total: prev[sourceId]?.total ?? 0, loading: false, error: (err as Error).message || "读取轮次失败" },
+        }));
+      }
+    } else {
+      setRoundsLoadingMore(true);
+      try {
+        const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset);
+        if (selectedIdRef.current !== sourceId) return;
+        setRounds((prev) => {
+          const cur = prev[sourceId];
+          const seen = new Set((cur?.items ?? []).map((r) => r.id));
+          const merged = [...(cur?.items ?? []), ...res.items.filter((r) => r.id == null || !seen.has(r.id))];
+          return { ...prev, [sourceId]: { items: merged, total: res.total, loading: false, error: null } };
+        });
+      } catch (err) {
+        toast("err", (err as Error).message || "读取更早轮次失败");
+      } finally {
+        setRoundsLoadingMore(false);
+      }
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    if (selectedId == null) return;
+    setSelectedRoundId(null);
+    setExpiredNotice(false);
+    const existing = rounds[selectedId];
+    if (!existing || existing.items.length === 0) void loadRounds(selectedId, 0, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  // 选中的历史轮次不在已加载列表时，向后端核对；404/不匹配则明确提示过期并回到最新。
+  useEffect(() => {
+    if (selectedId == null || selectedRoundId == null) return;
+    const cur = rounds[selectedId];
+    if (cur?.items.some((r) => r.id === selectedRoundId)) return;
+    roundDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    roundDetailAbortRef.current = controller;
+    api.sourceRound(selectedRoundId, selectedId, controller.signal)
+      .then((round) => {
+        if (controller.signal.aborted) return;
+        setRounds((prev) => {
+          const row = prev[selectedId];
+          if (!row) return prev;
+          if (row.items.some((r) => r.id === round.id)) return prev;
+          return { ...prev, [selectedId]: { ...row, items: [round, ...row.items] } };
+        });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setSelectedRoundId(null);
+        setExpiredNotice(true);
+      });
+  }, [selectedId, selectedRoundId, rounds]);
 
   const retry = async (item: SourceHealthItem) => {
     if (!item.retry_allowed || pending.includes(item.id) || item.status === "running") return;
@@ -198,207 +365,64 @@ export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => 
   };
 
   const worker = data?.worker;
-  const counts = data?.summary.counts ?? {};
-  const healthy = data?.summary.healthy ?? 0;
-  const attention = data?.summary.attention ?? 0;
   const cov = data?.coverage;
   const currentPending = cov?.current;
   const plan = currentPending?.plan_known ? currentPending.plan ?? null : null;
-  const ATTENTION = new Set(["failed", "partial", "auth", "rate_limited", "unknown"]);
-  const RESTRICTED = new Set(["partial", "auth", "rate_limited", "failed", "unknown"]);
-  const itemNew = (item: SourceHealthItem): boolean => item.result_kind === "new_versions" || item.result_kind === "new_relation";
-  const itemBacklog = (item: SourceHealthItem): number => {
-    const p = item.coverage?.plan;
-    return p && typeof p.pending_total === "number" ? p.pending_total : 0;
-  };
-  const filteredItems = (data?.items ?? []).filter((item) => {
-    if (listFilter === "new") return itemNew(item);
-    if (listFilter === "no_new") return item.result_kind === "no_new" || item.result_kind === "legal_empty";
-    if (listFilter === "restricted") return RESTRICTED.has(item.status) || item.result_kind === "partial" || item.result_kind === "identity_pending";
-    if (listFilter === "backlog") return itemBacklog(item) > 0;
-    if (listFilter === "attention") return ATTENTION.has(item.status);
-    return true;
-  });
-  const backlogCount = (data?.items ?? []).filter((item) => itemBacklog(item) > 0).length;
-  const attentionCount = (data?.items ?? []).filter((item) => ATTENTION.has(item.status)).length;
-  const newCount = (data?.items ?? []).filter(itemNew).length;
-  const noNewCount = (data?.items ?? []).filter((item) => item.result_kind === "no_new" || item.result_kind === "legal_empty").length;
-  const restrictedCount = (data?.items ?? []).filter((item) => RESTRICTED.has(item.status) || item.result_kind === "partial" || item.result_kind === "identity_pending").length;
-  const disc = data?.discovery;
+  const roundState = selectedId != null ? rounds[selectedId] : undefined;
+  const roundList = roundState?.items ?? [];
+  const selectedRound = selectedRoundId != null ? roundList.find((r) => r.id === selectedRoundId) ?? null : null;
+  const activeRound = selectedRound ?? roundList[0] ?? selected?.latest_round ?? null;
+  const activeIndex = activeRound ? roundList.findIndex((r) => r.id === activeRound.id) : -1;
+  const viewingHistory = selectedRoundId != null && selectedRound != null;
+  const summary = stageSummary(activeRound);
+  const activeReasons = activeRound ? (activeRound.reasons ?? []) : (selected?.reasons ?? []);
+  const isChecking = selected ? selected.id in checking || selected.status === "running" : false;
+  const isPending = selected ? pending.includes(selected.id) : false;
+  const canRetry = Boolean(selected?.retry_allowed && !isPending && !isChecking);
 
   return (
-    <Modal
-      title="采集源状态"
-      subtitle="每个订阅源最近一次抓取结果、下次计划与安全重试"
-      onClose={onClose}
-      wide
-      fixed
-    >
-      <div className="src-health">
+    <Modal title="采集源状态" subtitle="每个来源当前结果、失败证据与最近轮次" onClose={onClose} wide fixed>
+      <div className="src-health src-workbench">
         <div className="src-health-head">
           <div className="src-health-stats" aria-label="采集源状态汇总">
-            <span className="chip">
-              已启用 {data?.summary.enabled ?? 0} / 共 {data?.summary.total ?? 0} 个源
-            </span>
-            <span className="chip src-chip-ok">正常 {healthy}</span>
-            <span className="chip src-chip-warn">需关注 {attention}</span>
+            <span className="chip">已启用 {data?.summary.enabled ?? 0} / 共 {data?.summary.total ?? 0} 个源</span>
+            <span className="chip src-chip-ok">正常 {data?.summary.healthy ?? 0}</span>
+            <span className="chip src-chip-warn">需关注 {data?.summary.attention ?? 0}</span>
             <span className="chip">正在抓取 {counts.running ?? 0}</span>
             {counts.partial ? <span className="chip">部分失败 {counts.partial}</span> : null}
             {counts.auth ? <span className="chip">认证异常 {counts.auth}</span> : null}
-            <span className="chip">已禁用 {counts.disabled ?? 0}</span>
-            <span className="chip">尚未运行 {counts.never ?? 0}</span>
+            {counts.disabled ? <span className="chip">已禁用 {counts.disabled}</span> : null}
+            {counts.never ? <span className="chip">尚未运行 {counts.never}</span> : null}
           </div>
-          <button
-            className="ghost-btn"
-            onClick={() => void load(true)}
-            disabled={refreshing || loading}
-          >
+          <button className="ghost-btn" onClick={() => { void load(true); if (selectedId != null) void loadRounds(selectedId, 0, false); }} disabled={refreshing || loading}>
             {refreshing ? "刷新中…" : "刷新"}
           </button>
         </div>
 
         <p className="muted small src-health-meta">
-          {lastGoodAt
-            ? `状态获取于 ${dateTime(Math.floor(lastGoodAt / 1000))}`
-            : "正在读取状态"}
+          {lastGoodAt ? `状态获取于 ${dateTime(Math.floor(lastGoodAt / 1000))}` : "正在读取状态"}
           {" · "}每 30 秒自动刷新（仅页面可见时）
         </p>
 
         {worker ? (
           <div className="src-health-worker">
             <span className={`src-worker-dot${worker.alive ? " live" : ""}`} aria-hidden />
-            <span>
-              {worker.alive
-                ? worker.running_source_name
-                  ? `后台采集运行中 · 正在抓取「${worker.running_source_name}」`
-                  : "后台采集循环运行中"
-                : "后台采集循环未运行"}
-            </span>
-            {worker.alive && worker.next_run_at ? (
-              <span className="muted">下次计划 {dateTime(worker.next_run_at)}</span>
-            ) : null}
-            {worker.backoff_remaining > 0 ? (
-              <span className="src-worker-backoff">全局退避剩余 {remaining(worker.backoff_remaining)}</span>
-            ) : null}
+            <span>{worker.alive ? (worker.running_source_name ? `后台采集运行中 · 正在抓取「${worker.running_source_name}」` : "后台采集循环运行中") : "后台采集循环未运行"}</span>
+            {worker.alive && worker.next_run_at ? <span className="muted">下次计划 {dateTime(worker.next_run_at)}</span> : null}
+            {worker.backoff_remaining > 0 ? <span className="src-worker-backoff">全局退避剩余 {remaining(worker.backoff_remaining)}</span> : null}
             {worker.retrying ? <span className="muted">手动检查进行中</span> : null}
           </div>
         ) : null}
 
-        {data ? (
-          <div className="src-health-coverage" aria-label="近 24 小时新增与质量中心">
-            <div className="src-health-coverage-item">
-              <span className="chip">近 24 小时（本库收录时间）</span>
-              <span>新增不同版本 <b>{disc?.new_versions == null ? "未知" : disc.new_versions}</b></span>
-              <span>新来源关系 <b>{disc?.categories ? (disc.categories.new_relation ?? 0) : "未知"}</b></span>
-              <span>身份待核实源 <b>{numText(data.summary.identity_pending)}</b></span>
-              <span>独立新作品 <b>{disc?.categories ? (disc.categories.new_work ?? 0) : "未知"}</b></span>
-              <span className="muted">按本库首次收录时间统计，不是来源发布时间；同 hash 多来源全局只算一次。</span>
-            </div>
-          </div>
-        ) : null}
-
-        <div className="src-health-coverage" aria-label="采集可用性与详情积压">
-          <div className="src-health-coverage-item">
-            <span className="chip">采集可用性（源站/抓取）</span>
-            <span>正常 <b>{healthy}</b></span>
-            <span>需关注 <b>{attention}</b></span>
-            <span>正在抓取 <b>{counts.running ?? 0}</b></span>
-            <span>已禁用 <b>{counts.disabled ?? 0}</b></span>
-            <span>尚未运行 <b>{counts.never ?? 0}</b></span>
-            <span className="muted">可用性正常不代表没有详情积压；两者分开统计。</span>
-          </div>
-          <div className="src-health-coverage-item">
-            <span className="chip">详情待复检积压（实时）</span>
-            {plan ? (
-              <>
-                <span>物理积压 <b>{numText(plan.total_rows ?? currentPending?.pending)}</b></span>
-                <span>真实待复检 <b>{numText(plan.total)}</b></span>
-                <span>本轮可排期 <b>{numText(plan.actionable)}</b></span>
-                <span>冷却中 <b>{numText(plan.cooldown)}</b></span>
-                <span>已覆盖待清理 <b>{numText(plan.redundant)}</b></span>
-                <span className="muted">
-                  真实待复检最早等待 {plan.oldest_at ? dateTime(plan.oldest_at) : "尚无记录"}
-                </span>
-                {plan.complete === false ? (
-                  <span className="src-health-warn">
-                    分类不完整：每源最多扫描 5000 行，当前已扫描 {numText(plan.scanned)} / 共 {numText(plan.total_rows)} 行；以上为已扫描前缀计数。
-                  </span>
-                ) : null}
-              </>
-            ) : (
-              <span>尚无记录（没有 JavDB 计划统计；不代表积压为 0）</span>
-            )}
-          </div>
-          <details className="src-health-detail-fold">
-            <summary>采集详情：积压分类、版本证据与最近轮次</summary>
-            <div className="src-health-coverage-item">
-              <span className="chip">详情积压分类（实时）</span>
-              {plan ? (
-                <>
-                  {plan.physical_oldest_at ? (
-                    <span className="muted">
-                      物理积压最早 {dateTime(plan.physical_oldest_at)}
-                      {plan.redundant_oldest_at ? ` · 已覆盖最早 ${dateTime(plan.redundant_oldest_at)}` : ""}
-                    </span>
-                  ) : null}
-                  <span className="muted">
-                    首次 {numText(plan.first)} · 信号变化 {numText(plan.changed)} · 到期 {numText(plan.due)} · 尝试未完成{" "}
-                    {numText(plan.incomplete)} · 未知 {numText(plan.unknown)}
-                  </span>
-                  <span className="muted">
-                    超过 1 天 {numText(plan.age_1d)} · 超过 3 天 {numText(plan.age_3d)} · 超过 7 天 {numText(plan.age_7d)}（≥1/3/7 天累计）；可排期还受预算与冷却限制。
-                  </span>
-                </>
-              ) : (
-                <span className="muted">尚无记录；不代表积压为 0。</span>
-              )}
-            </div>
-            <div className="src-health-coverage-item" aria-label="版本证据质量汇总">
-              <span className="chip">版本证据质量（各源最近一轮合计）</span>
-              {EVIDENCE_FIELDS.map((f) => (
-                <span key={f.key}>
-                  {f.label} <b>{evidenceSumText(data?.summary.evidence, f.key)}</b>
-                </span>
-              ))}
-              <span>
-                本轮合法持久化 <b>{numText(cov?.recent?.persisted)}</b>
-                <span className="muted">
-                  （{cov?.recent?.participants?.persisted ?? 0} 个源有计数；各源最近一轮成功写入详情状态的条目合计，缺计数为未知）
-                </span>
-              </span>
-              <span className="muted">
-                口径：各源最近一轮抓取，非同一轮、非全站；缺失字段显示「尚无记录」，不代表 0。时间可信 = 有明确发布时间且无冲突；未知与冲突分开统计。旧记录缺少版本级证据时，清晰度按未知处理，不沿用作品标题。
-              </span>
-            </div>
-          </details>
-        </div>
-
-        {worker?.error ? (
-          <div className="src-health-banner" role="status">
-            最近一轮错误：{worker.error}
-          </div>
-        ) : null}
-
+        {worker?.error ? <div className="src-health-banner" role="status">最近一轮错误：{worker.error}</div> : null}
         {error ? (
           <div className="src-health-banner is-error" role="alert">
-            <span>
-              刷新失败：{error}
-              {data ? "（下方保留上次成功获取的数据）" : ""}
-            </span>
-            <button className="ghost-btn" onClick={() => void load(true)} disabled={refreshing}>
-              重试
-            </button>
+            <span>刷新失败：{error}{data ? "（下方保留上次成功获取的数据）" : ""}</span>
+            <button className="ghost-btn" onClick={() => void load(true)} disabled={refreshing}>重试</button>
           </div>
         ) : null}
-
         {loading && !data ? <Spinner label="正在读取采集源状态…" /> : null}
-
-        {!loading && !data && !error ? (
-          <div className="empty-state">
-            <p>还没有读取到采集源状态。</p>
-          </div>
-        ) : null}
-
+        {!loading && !data && !error ? <div className="empty-state"><p>还没有读取到采集源状态。</p></div> : null}
         {data && data.items.length === 0 ? (
           <div className="empty-state">
             <p>还没有配置订阅源。</p>
@@ -408,358 +432,307 @@ export function SourceHealthPanel({ onClose, onViewDiscover }: { onClose: () => 
 
         {data && data.items.length > 0 ? (
           <>
-            <div className="src-health-filters" role="group" aria-label="筛选采集源">
-              <button
-                type="button"
-                className={`ghost-btn${listFilter === "all" ? " is-active" : ""}`}
-                aria-pressed={listFilter === "all"}
-                onClick={() => setListFilter("all")}
-              >
-                全部 {data.items.length}
-              </button>
-              <button type="button" className={`ghost-btn${listFilter === "new" ? " is-active" : ""}`}
-                aria-pressed={listFilter === "new"} onClick={() => setListFilter("new")}>
-                有新发现版本/来源 {newCount}
-              </button>
-              <button type="button" className={`ghost-btn${listFilter === "no_new" ? " is-active" : ""}`}
-                aria-pressed={listFilter === "no_new"} onClick={() => setListFilter("no_new")}>
-                正常无新增 {noNewCount}
-              </button>
-              <button type="button" className={`ghost-btn${listFilter === "restricted" ? " is-active" : ""}`}
-                aria-pressed={listFilter === "restricted"} onClick={() => setListFilter("restricted")}>
-                受限/待核实 {restrictedCount}
-              </button>
-              <button
-                type="button"
-                className={`ghost-btn${listFilter === "backlog" ? " is-active" : ""}`}
-                aria-pressed={listFilter === "backlog"}
-                onClick={() => setListFilter("backlog")}
-              >
-                有待复检 {backlogCount}
-              </button>
-              <button
-                type="button"
-                className={`ghost-btn${listFilter === "attention" ? " is-active" : ""}`}
-                aria-pressed={listFilter === "attention"}
-                onClick={() => setListFilter("attention")}
-              >
-                需关注 {attentionCount}
-              </button>
+            <div className="src-workbench-tools">
+              <div className="src-health-filters" role="group" aria-label="筛选采集源">
+                {([
+                  ["all", `全部 ${items.length}`],
+                  ["attention", `需关注 ${attentionCount}`],
+                  ["backlog", `有待复检 ${backlogCount}`],
+                  ["ok", `正常 ${okCount}`],
+                  ["disabled", `已禁用 ${disabledCount}`],
+                ] as Array<[typeof filter, string]>).map(([key, label]) => (
+                  <button key={key} type="button" className={`ghost-btn${filter === key ? " is-active" : ""}`} aria-pressed={filter === key} onClick={() => setFilter(key)}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <label className="src-workbench-search">
+                <span className="sr-only">搜索来源</span>
+                <input type="search" placeholder="搜索来源名称或类型" value={query} onChange={(e) => setQuery(e.target.value)} />
+              </label>
             </div>
-          <div className="src-health-list">
-            {filteredItems.map((item) => {
-              const isChecking = item.id in checking || item.status === "running";
-              const isPending = pending.includes(item.id);
-              const canRetry = item.retry_allowed && !isPending && !isChecking;
-              const label = isPending ? "提交中…" : isChecking ? "检查中…" : "立即检查";
-              return (
-                <article
-                  key={item.id}
-                  className={`src-health-item src-health-${item.status}`}
-                  aria-label={`${item.name} 采集状态`}
-                >
-                  <header className="src-health-item-head">
-                    <div className="src-health-name">
-                      <strong>{item.name}</strong>
-                      <span className="chip">{item.kind_label}</span>
-                      <span
-                        className={`chip src-health-enabled${item.enabled ? "" : " is-off"}`}
-                        title="采集源开关状态"
-                      >
-                        {item.enabled ? "启用" : "禁用"}
+
+            <div className={`src-workbench-grid${mobileDetail ? " is-detail" : ""}`}>
+              <nav className="src-master" aria-label="采集源列表">
+                {filtered.map((item) => {
+                  const active = item.id === selectedId;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`src-master-item src-health-${item.status}${active ? " is-active" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => { setSelectedId(item.id); setMobileDetail(true); }}
+                    >
+                      <span className="src-master-top">
+                        <strong>{item.name}</strong>
+                        <span className={`src-health-badge src-health-badge-${item.status}`}>{item.status_label}</span>
                       </span>
-                      <span className={`src-health-badge src-health-badge-${item.status}`}>
-                        {item.status_label}
+                      <span className="src-master-meta">
+                        {item.kind_label} · {item.enabled ? "启用" : "禁用"}
+                        {item.last_attempt_at ? ` · 尝试 ${dateTime(item.last_attempt_at)}` : " · 尚未运行"}
                       </span>
-                      {item.result_kind_label && item.result_kind !== "unknown" ? (
-                        <span className="chip" title="最近一轮实际结果分类">
-                          {item.result_kind_label}
-                        </span>
-                      ) : null}
-                      {item.diagnosis_label ? (
-                        <span className="chip" title={item.diagnosis_advice || "按最近一轮证据给出的诊断分组"}>
-                          诊断：{item.diagnosis_label}
-                        </span>
-                      ) : null}
-                      {item.consecutive_failures ? (
-                        <span className="chip" title="最近连续失败轮次（最多看最近 5 轮）">
-                          连续失败 {item.consecutive_failures} 轮
-                        </span>
-                      ) : null}
+                      <span className="src-master-meta">
+                        最近结果 {outcomeText(null, item)}
+                        {typeof item.last_new === "number" ? ` · 新增 ${item.last_new}` : ""}
+                        {itemBacklog(item) > 0 ? ` · 待复检 ${itemBacklog(item)}` : ""}
+                      </span>
+                    </button>
+                  );
+                })}
+                {filtered.length === 0 ? <div className="empty-state"><p>没有匹配的来源。</p></div> : null}
+              </nav>
+
+              {selected ? (
+                <section className="src-detail" aria-label={`${selected.name} 采集状态`}>
+                  <button type="button" className="ghost-btn src-back" onClick={() => setMobileDetail(false)}>← 返回来源列表</button>
+                  <header className="src-detail-head">
+                    <div>
+                      <h3>{selected.name}</h3>
+                      <div className="src-detail-chips">
+                        <span className="chip">{selected.kind_label}</span>
+                        <span className={`chip src-health-enabled${selected.enabled ? "" : " is-off"}`}>{selected.enabled ? "启用" : "禁用"}</span>
+                        <span className={`src-health-badge src-health-badge-${selected.status}`}>{selected.status_label}</span>
+                        {selected.gate_remaining ? <span className="chip">同站冷却 {remaining(selected.gate_remaining)}</span> : null}
+                      </div>
                     </div>
                     <div className="src-health-actions">
-                      {onViewDiscover ? (
-                        <button className="ghost-btn" onClick={() => onViewDiscover(item.id)} title="打开近 24 小时新发现并带上该来源筛选">
-                          查看新增
-                        </button>
-                      ) : null}
+                      {onViewDiscover ? <button className="ghost-btn" onClick={() => onViewDiscover(selected.id)}>查看新增</button> : null}
+                      <button className="ghost-btn" onClick={() => window.location.assign(`/?tab=settings&group=sources&source=${selected.id}`)}>编辑来源</button>
                       <button
-                        className="ghost-btn"
-                        onClick={() => {
-                          window.location.assign(`/?tab=settings&group=sources&source=${item.id}`);
-                        }}
-                        title="进入该来源的配置（保存前需重新只读预检）"
-                      >
-                        编辑来源
-                      </button>
-                      <button
-                        className="ghost-btn"
-                        onClick={() => void retry(item)}
+                        className="ghost-btn primary-outline"
+                        onClick={() => void retry(selected)}
                         disabled={!canRetry}
-                        title={canRetry ? "只检查这个源，不绕过退避与刷新间隔" : item.retry_reason ?? item.status_label}
+                        title={canRetry ? "只检查这个源，不绕过退避、同站冷却与刷新间隔" : selected.retry_reason ?? selected.status_label}
                       >
-                        {label}
+                        {isPending ? "提交中…" : isChecking ? "检查中…" : "立即检查"}
                       </button>
                     </div>
                   </header>
+                  {!canRetry && !isPending ? <p className="muted small src-health-reason">{isChecking ? "正在检查，完成后会自动刷新结果。" : selected.retry_reason}</p> : null}
 
-                  <dl className="src-health-facts">
-                    <div>
-                      <dt>上次尝试</dt>
-                      <dd>{item.last_attempt_at ? dateTime(item.last_attempt_at) : "尚未运行"}</dd>
-                    </div>
-                    <div>
-                      <dt>上次成功</dt>
-                      <dd>{item.last_ok_at ? dateTime(item.last_ok_at) : "尚无成功记录"}</dd>
-                    </div>
-                    <div>
-                      <dt>上次结果</dt>
-                      <dd>{lastResultText(item)}</dd>
-                    </div>
-                    <div>
-                      <dt>上次抓取</dt>
-                      <dd>{countText(item.last_count)}</dd>
-                    </div>
-                    <div>
-                      <dt>最近成功新增</dt>
-                      <dd>{countText(item.last_new)}</dd>
-                    </div>
-                    <div>
-                      <dt>下次计划</dt>
-                      <dd>{nextRunText(item, Boolean(worker?.alive))}</dd>
-                    </div>
-                    {item.rate_limit_remaining && item.rate_limit_remaining > 0 ? (
-                      <div>
-                        <dt>{item.status === "rate_limited" ? "限流等待" : "刷新间隔剩余"}</dt>
-                        <dd>{remaining(item.rate_limit_remaining)}</dd>
+                  <div className="src-detail-current" role="group" aria-label="当前状态">
+                    <h4>当前结果</h4>
+                    <dl className="src-health-facts">
+                      <div><dt>当前状态</dt><dd>{selected.status_label}</dd></div>
+                      <div><dt>最近结果</dt><dd>{outcomeText(roundList[0] ?? selected.latest_round, selected)}</dd></div>
+                      <div><dt>阶段</dt><dd>{selected.stop_stage_label ?? "无（未在失败阶段停止）"}</dd></div>
+                      <div><dt>原因</dt><dd>{selected.stop_reason_label ?? (selected.reasons?.length ? selected.reasons.map((r) => r.label).join("、") : "尚无明确失败原因")}</dd></div>
+                      <div><dt>上次尝试</dt><dd>{selected.last_attempt_at ? dateTime(selected.last_attempt_at) : "尚未运行"}</dd></div>
+                      <div><dt>上次成功</dt><dd>{selected.last_ok_at ? dateTime(selected.last_ok_at) : "尚无成功记录"}</dd></div>
+                      <div><dt>最近成功提交</dt><dd>{selected.last_valid_commit_at ? dateTime(selected.last_valid_commit_at) : "尚无记录"}</dd></div>
+                      <div><dt>下次允许</dt><dd>{selected.next_allowed_at ? dateTime(selected.next_allowed_at) : (selected.retry_reason ? "受刷新间隔/退避限制，见下" : "无额外限制")}</dd></div>
+                      <div><dt>下次计划</dt><dd>{!selected.enabled ? "已禁用" : selected.status === "running" ? "正在抓取" : !worker?.alive ? "未知（采集循环未运行）" : selected.next_run_at ? dateTime(selected.next_run_at) : "未知"}</dd></div>
+                      <div><dt>最近新增</dt><dd>{typeof selected.last_new === "number" ? `${selected.last_new} 条` : "尚无记录"}</dd></div>
+                      <div><dt>上次抓取</dt><dd>{typeof selected.last_count === "number" ? `${selected.last_count} 条` : "尚无记录"}</dd></div>
+                      {selected.consecutive_failures ? <div><dt>连续失败</dt><dd>{selected.consecutive_failures} 轮</dd></div> : null}
+                      {selected.gate_remaining ? <div><dt>同站冷却剩余</dt><dd>{remaining(selected.gate_remaining)}</dd></div> : null}
+                      {selected.rate_limit_remaining ? <div><dt>限流/间隔剩余</dt><dd>{remaining(selected.rate_limit_remaining)}</dd></div> : null}
+                      {selected.backoff_remaining ? <div><dt>退避剩余</dt><dd>{remaining(selected.backoff_remaining)}</dd></div> : null}
+                    </dl>
+                    <p className="src-detail-next"><b>建议下一步：</b>{nextStep(selected)}</p>
+                    {selected.evidence_quality === "missing" ? (
+                      <p className="src-health-warn">当前失败轮次只记录了通用错误，缺少结构化原因/阶段（旧记录）；无法据此判断是限流、权限还是解析失败。</p>
+                    ) : null}
+                    {selected.last_error ? (
+                      <div className="src-health-error">
+                        <span className="src-health-error-text">{selected.last_error}</span>
+                        {selected.last_advice ? <p className="muted small">{selected.last_advice}</p> : null}
                       </div>
                     ) : null}
-                    {item.backoff_remaining && item.backoff_remaining > 0 ? (
-                      <div>
-                        <dt>退避剩余</dt>
-                        <dd>{remaining(item.backoff_remaining)}</dd>
-                      </div>
-                    ) : null}
-                    {item.status === "rate_limited" &&
-                    item.retry_after &&
-                    item.retry_after > 0 &&
-                    !(item.backoff_remaining && item.backoff_remaining > 0) &&
-                    !(item.rate_limit_remaining && item.rate_limit_remaining > 0) ? (
-                      <div>
-                        <dt>限流冷却</dt>
-                        <dd>{remaining(item.retry_after)}</dd>
-                      </div>
-                    ) : null}
-                  </dl>
+                  </div>
 
-                  {item.coverage ? (
-                    <div className="src-health-coverage-item">
-                      {item.coverage.applicable ? (
-                        item.coverage.plan ? (
-                          <>
-                            <span>
-                              物理积压 <b>{numText(item.coverage.plan.pending_total_rows)}</b>
-                            </span>
-                            <span>
-                              真实待复检 <b>{numText(item.coverage.plan.pending_total)}</b>
-                            </span>
-                            <span>可排期 <b>{numText(item.coverage.plan.pending_actionable)}</b></span>
-                            <span>冷却中 <b>{numText(item.coverage.plan.pending_cooldown)}</b></span>
-                            <span>已覆盖待清理 <b>{numText(item.coverage.plan.pending_redundant)}</b></span>
-                            <span className="muted">
-                              真实待复检最早等待{" "}
-                              {item.coverage.plan.pending_oldest_at
-                                ? dateTime(item.coverage.plan.pending_oldest_at)
-                                : "尚无记录"}
-                            </span>
-                            {item.coverage.plan.pending_redundant_oldest_at ? (
-                              <span className="muted">已覆盖最早 {dateTime(item.coverage.plan.pending_redundant_oldest_at)}</span>
-                            ) : null}
-                            {item.coverage.plan.pending_truncated ? (
-                              <span className="src-health-warn">
-                                分类不完整：已扫描 {numText(item.coverage.plan.pending_scanned)} / 共{" "}
-                                {numText(item.coverage.plan.pending_total_rows)} 行（每源上限 5000），以下/以上为前缀计数
+                  <div className="src-detail-rounds" role="group" aria-label="最近抓取轮次">
+                    <div className="src-rounds-head">
+                      <h4>{viewingHistory ? "查看历史轮次（非当前状态）" : "最近抓取轮次"}</h4>
+                      <div className="src-round-nav">
+                        <button type="button" className="ghost-btn" disabled={activeIndex < 0 || activeIndex + 1 >= roundList.length} onClick={() => {
+                          const next = roundList[activeIndex + 1];
+                          if (next?.id != null) { setSelectedRoundId(next.id); setExpiredNotice(false); }
+                        }}>← 更早一轮</button>
+                        <button type="button" className="ghost-btn" disabled={activeIndex <= 0} onClick={() => {
+                          const prev = roundList[activeIndex - 1];
+                          if (prev?.id != null) setSelectedRoundId(prev.id);
+                        }}>更新一轮 →</button>
+                        {selectedRoundId != null ? (
+                          <button type="button" className="ghost-btn" onClick={() => { setSelectedRoundId(null); setExpiredNotice(false); }}>返回最新</button>
+                        ) : null}
+                      </div>
+                    </div>
+                    {expiredNotice ? (
+                      <div className="src-health-banner" role="status">所选历史轮次已过期或被清理，已切换回最新轮次。</div>
+                    ) : null}
+                    {roundState?.error ? <div className="src-health-banner is-error" role="alert">读取轮次失败：{roundState.error}</div> : null}
+                    {roundState?.loading && roundList.length === 0 ? <Spinner label="正在读取轮次…" /> : null}
+                    {roundList.length === 0 && !roundState?.loading ? (
+                      <p className="muted small">尚无轮次记录（旧版本可能未写入轮次，或该来源尚未运行）。</p>
+                    ) : null}
+                    <ul className="src-round-list">
+                      {roundList.map((round) => {
+                        const active = activeRound?.id != null && round.id === activeRound.id;
+                        return (
+                          <li key={round.id ?? round.at}>
+                            <button
+                              type="button"
+                              className={`src-round-item${active ? " is-active" : ""}`}
+                              aria-pressed={active}
+                              onClick={() => { if (round.id != null) { setSelectedRoundId(round.id); setExpiredNotice(false); } }}
+                            >
+                              <span>{dateTime(round.at)}</span>
+                              <span className={round.ok ? "src-round-ok" : "src-round-fail"}>{outcomeText(round)}</span>
+                              <span className="muted">
+                                {round.stop_stage_label ? `${round.stop_stage_label} · ` : ""}
+                                {round.stop_reason_label ?? (round.reasons?.length ? round.reasons.map((r) => r.label).join("、") : "无停止原因")}
                               </span>
-                            ) : null}
-                            <span className="muted">
-                              本轮扫描 {numText(item.coverage.scanned)} · 尝试 {numText(item.coverage.attempted)} · 持久化{" "}
-                              {numText(item.coverage.persisted)}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="muted">详情积压 尚无记录（该来源最近一轮未产出计划统计）</span>
-                            <span className="muted">
-                              本轮扫描 {numText(item.coverage.scanned)} · 尝试 {numText(item.coverage.attempted)} · 持久化{" "}
-                              {numText(item.coverage.persisted)}
-                            </span>
-                          </>
-                        )
-                      ) : (
-                        <span className="muted">该来源不适用详情复检统计</span>
-                      )}
-                    </div>
-                  ) : null}
-
-                  {item.latest_round || item.last_stats ? (
-                    <details className="src-health-stats-detail">
-                      <summary>采集详情：版本证据与最近轮次</summary>
-                      {item.latest_round ? (
-                        <p className="muted small src-health-round-note">
-                          最近自然轮次：{dateTime(item.latest_round.at)} ·{" "}
-                          {item.latest_round.ok ? "成功" : "失败/部分失败"} · 扫描{" "}
-                          {item.latest_round.stats.works_scanned ?? item.latest_round.stats.works_unique ?? "—"} · 尝试{" "}
-                          {item.latest_round.stats.details_attempted ?? item.latest_round.stats.detail_requests ?? "—"} ·
-                          成功 {item.latest_round.stats.details_success ?? "—"} · 待复检{" "}
-                          {item.latest_round.stats.pending_total ?? "—"}
-                        </p>
-                      ) : null}
-                      {item.last_stats ? (
-                      <>
-                      <div className="src-health-stats-grid">
-                        <span>列表扫描 <b>{statText(item.last_stats, "lists_scanned")}</b></span>
-                        <span>详情已尝试 <b>{statText(item.last_stats, "details_attempted")}</b></span>
-                        <span>详情已持久化 <b>{statText(item.last_stats, "details_committed")}</b></span>
-                        <span>新作品 <b>{statText(item.last_stats, "works_new")}</b></span>
-                        <span>信号变化作品 <b>{statText(item.last_stats, "works_signal_changed")}</b></span>
-                        <span>到期复检作品 <b>{statText(item.last_stats, "works_due")}</b></span>
-                        <span>待复检计划 <b>{statText(item.last_stats, "pending_total")}</b></span>
-                        <span>首次待复检 <b>{statText(item.last_stats, "pending_first")}</b></span>
-                        <span>信号变化待复检 <b>{statText(item.last_stats, "pending_changed")}</b></span>
-                        <span>到期待复检 <b>{statText(item.last_stats, "pending_due")}</b></span>
-                        <span>尝试未完成 <b>{statText(item.last_stats, "pending_incomplete")}</b></span>
-                        <span>未知待复检 <b>{statText(item.last_stats, "pending_unknown")}</b></span>
-                        <span>已覆盖待清理 <b>{statText(item.last_stats, "pending_redundant")}</b></span>
-                        <span>冷却中待复检 <b>{statText(item.last_stats, "pending_cooldown")}</b></span>
-                        <span>本轮可排期 <b>{statText(item.last_stats, "pending_actionable")}</b></span>
-                        <span>本次清理冗余 <b>{statText(item.last_stats, "pending_reconciled")}</b></span>
-                        <span>作品扫描 <b>{statText(item.last_stats, "works_scanned")}</b></span>
-                        <span>计划详情 <b>{statText(item.last_stats, "details_planned")}</b></span>
-                        <span>计划-新候选 <b>{statText(item.last_stats, "plan_fresh")}</b></span>
-                        <span>计划-待复检 <b>{statText(item.last_stats, "plan_pending")}</b></span>
-                        <span>计划-到期 <b>{statText(item.last_stats, "plan_due")}</b></span>
-                        <span>详情成功 <b>{statText(item.last_stats, "details_success")}</b></span>
-                        <span>成功出队 <b>{statText(item.last_stats, "detail_outqueued")}</b></span>
-                        <span>提交持久化 <b>{statText(item.last_stats, "detail_committed")}</b></span>
-                        <span>详情失败 <b>{statText(item.last_stats, "details_failed")}</b></span>
-                        <span>详情无磁力/空 <b>{statText(item.last_stats, "details_empty")}</b></span>
-                        <span>解析磁力 <b>{statText(item.last_stats, "magnets_parsed")}</b></span>
-                        <span>新增版本 <b>{statText(item.last_stats, "versions_new")}</b></span>
-                        <span>更新版本 <b>{statText(item.last_stats, "versions_updated")}</b></span>
-                        <span>超出 1–10 GiB <b>{statText(item.last_stats, "out_of_range")}</b></span>
-                        <span>大小未知 <b>{statText(item.last_stats, "unknown_size")}</b></span>
-                        <span>时间可信 <b>{statText(item.last_stats, "time_trusted")}</b></span>
-                        <span>时间未知 <b>{statText(item.last_stats, "unknown_time")}</b></span>
-                        <span>清晰度未知 <b>{statText(item.last_stats, "quality_unknown")}</b></span>
-                        <span>清晰度冲突 <b>{statText(item.last_stats, "quality_conflict")}</b></span>
-                        <span>体积证据冲突 <b>{statText(item.last_stats, "size_conflict")}</b></span>
-                        <span>时间证据冲突 <b>{statText(item.last_stats, "time_conflict")}</b></span>
-                        <span>重复证据冲突 <b>{statText(item.last_stats, "duplicate_conflict")}</b></span>
-                        <span>冷却跳过 <b>{statText(item.last_stats, "skipped_cooldown")}</b></span>
-                        <span>预算跳过 <b>{statText(item.last_stats, "skipped_budget")}</b></span>
-                        <span>已知番号复检 <b>{statText(item.last_stats, "known_rechecks")}</b></span>
-                        <span>复检成功 <b>{statText(item.last_stats, "known_recheck_success")}</b></span>
-                        <span>复检失败 <b>{statText(item.last_stats, "known_recheck_failed")}</b></span>
-                        <span>真实请求 <b>{statText(item.last_stats, "http_requests")}</b></span>
-                        <span>详情请求 <b>{statText(item.last_stats, "detail_requests")}</b></span>
-                        <span>详情缓存命中 <b>{statText(item.last_stats, "detail_cache_hits")}</b></span>
-                        <span>信号变化 <b>{statText(item.last_stats, "signal_changed")}</b></span>
-                        <span>磁力行总数 <b>{statText(item.last_stats, "anchors_total")}</b></span>
-                        <span>无效磁力 <b>{statText(item.last_stats, "anchors_invalid")}</b></span>
-                        <span>重复磁力 <b>{statText(item.last_stats, "anchors_duplicate")}</b></span>
-                        <span>截断/未检查 <b>{statText(item.last_stats, "anchors_truncated")}</b></span>
-                        <span>提交解析 <b>{statText(item.last_stats, "anchors_submitted")}</b></span>
-                        <span>限流/认证提前停止 <b>{statText(item.last_stats, "stopped_early")}</b></span>
-                        <span>无变化/重复 <b>{statText(item.last_stats, "versions_unchanged")}</b></span>
-                        <span>持久化详情状态 <b>{statText(item.last_stats, "detail_state_committed")}</b></span>
-                        <span>旁路元数据请求 <b>{statText(item.last_stats, "backfill_requests")}</b></span>
-                      </div>
-                      <p className="muted small">统计来自该源最近一轮抓取；缺少的计数显示「—」，不代表 0。</p>
-                      </>
-                      ) : null}
-                    </details>
-                  ) : null}
-
-                  {item.rounds && item.rounds.length > 0 ? (
-                    <details className="src-health-stats-detail">
-                      <summary>采集详情：最近 {item.rounds.length} 轮抓取</summary>
-                      <ul className="src-health-rounds">
-                        {item.rounds.map((round, index) => (
-                          <li key={`${round.at}-${index}`}>
-                            <span>{dateTime(round.at)}</span>
-                            <span className={round.ok ? "src-round-ok" : "src-round-fail"}>
-                              {round.ok ? "成功" : "失败/部分失败"}
-                            </span>
-                            <span className="muted">
-                              扫描 {round.stats.works_scanned ?? round.stats.works_unique ?? "—"} · 尝试{" "}
-                              {round.stats.details_attempted ?? round.stats.detail_requests ?? "—"} · 成功{" "}
-                              {round.stats.details_success ?? "—"} · 出队 {round.stats.detail_outqueued ?? "—"} · 失败{" "}
-                              {round.stats.details_failed ?? "—"} · 待复检 {round.stats.pending_total ?? "—"}
-                            </span>
+                            </button>
                           </li>
-                        ))}
-                      </ul>
+                        );
+                      })}
+                    </ul>
+                    {roundState && roundList.length < roundState.total ? (
+                      <button type="button" className="ghost-btn" disabled={roundsLoadingMore} onClick={() => void loadRounds(selected.id, roundList.length, true)}>
+                        {roundsLoadingMore ? "加载中…" : `加载更早轮次（已显示 ${roundList.length} / ${roundState.total}）`}
+                      </button>
+                    ) : null}
+
+                    {activeRound ? (
+                      <div className="src-round-detail" aria-label="所选轮次详情">
+                        <p className="muted small">
+                          {viewingHistory ? "历史轮次" : "最新轮次"}：{dateTime(activeRound.at)} · {outcomeText(activeRound)}
+                          {activeRound.id != null ? ` · #${activeRound.id}` : ""}
+                        </p>
+                        {activeRound.stop_stage_label || activeRound.stop_reason_label ? (
+                          <p><b>停止阶段：</b>{activeRound.stop_stage_label ?? "未记录"}　<b>原因：</b>{activeRound.stop_reason_label ?? "未记录"}</p>
+                        ) : null}
+                        {activeReasons.length > 0 ? (
+                          <div className="src-round-reasons">
+                            {activeReasons.map((r) => <span key={r.code} className="chip">{r.label} × {r.count}</span>)}
+                          </div>
+                        ) : activeRound && !activeRound.ok ? (
+                          <p className="src-health-warn">该轮未记录结构化原因（旧记录或仅有通用错误），不能把通用失败文本当成确定的限流/权限结论。</p>
+                        ) : null}
+                        <div className="src-conservation">
+                          <span>计划 <b>{num(summary.planned)}</b></span>
+                          <span>= 已尝试 <b>{num(summary.attempted)}</b></span>
+                          <span>+ 缓存 <b>{num(summary.cache)}</b></span>
+                          <span>+ 未尝试 <b>{num(summary.unattempted)}</b></span>
+                          {summary.planned != null && summary.attempted != null && summary.cache != null && summary.unattempted != null && summary.planned !== summary.attempted + summary.cache + summary.unattempted ? (
+                            <span className="src-health-warn">计数不守恒：记录值不一致，请以原始技术统计为准。</span>
+                          ) : null}
+                        </div>
+                        <div className="src-conservation">
+                          <span>已尝试 <b>{num(summary.attempted)}</b></span>
+                          <span>= 已确认 <b>{num(summary.confirmed)}</b></span>
+                          <span>+ 失败 <b>{num(summary.failed)}</b></span>
+                          <span className="muted">（已确认 = 成功 + 无磁力/空）</span>
+                        </div>
+                        {activeRound.stats && Object.keys(activeRound.stats).length > 0 ? (
+                          <details className="src-health-stats-detail">
+                            <summary>技术统计（原始计数，缺失显示“—”而不是 0）</summary>
+                            <div className="src-health-stats-grid">
+                              {TECHNICAL_STATS.map(([key, label]) => (
+                                <span key={key}>{label} <b>{statNum(activeRound.stats, key) ?? "—"}</b></span>
+                              ))}
+                            </div>
+                          </details>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="src-detail-backlog">
+                    <h4>当前待复检积压（实时，不是历史轮次）</h4>
+                    {selected.coverage?.applicable === false ? (
+                      <p className="muted small">该来源不适用详情复检统计。</p>
+                    ) : selected.coverage?.plan ? (
+                      <div className="src-health-coverage-item">
+                        <span>真实待复检 <b>{num(selected.coverage.plan.pending_total)}</b></span>
+                        <span>可排期 <b>{num(selected.coverage.plan.pending_actionable)}</b></span>
+                        <span>冷却中 <b>{num(selected.coverage.plan.pending_cooldown)}</b></span>
+                        <span>已覆盖待清理 <b>{num(selected.coverage.plan.pending_redundant)}</b></span>
+                        <span>物理积压 <b>{num(selected.coverage.plan.pending_total_rows)}</b></span>
+                        <span className="muted">真实待复检最早等待 {selected.coverage.plan.pending_oldest_at ? dateTime(selected.coverage.plan.pending_oldest_at) : "尚无记录"}</span>
+                        {selected.coverage.plan.pending_truncated ? (
+                          <span className="src-health-warn">分类不完整：已扫描 {num(selected.coverage.plan.pending_scanned)} / 共 {num(selected.coverage.plan.pending_total_rows)} 行（每源上限 5000）。</span>
+                        ) : null}
+                        <span className="muted">最近一轮扫描 {num(selected.coverage.scanned)} · 尝试 {num(selected.coverage.attempted)} · 持久化 {num(selected.coverage.persisted)}</span>
+                      </div>
+                    ) : (
+                      <p className="muted small">尚无记录（该来源最近一轮未产出计划统计）；这不代表积压为 0。</p>
+                    )}
+                  </div>
+
+                  {selected.translation ? (
+                    <details className="src-health-stats-detail">
+                      <summary>来源标题翻译</summary>
+                      <div className="src-health-coverage-item">
+                        <span>偏好 <b>{selected.translation.preference_label}</b></span>
+                        {selected.translation.preference === "zh" ? (
+                          selected.translation.counts ? (
+                            <>
+                              <span>已完成 <b>{selected.translation.counts.ok}</b></span>
+                              <span>等待 <b>{selected.translation.counts.pending}</b></span>
+                              <span>原文更新待重译 <b>{selected.translation.counts.stale}</b></span>
+                              <span>失败 <b>{selected.translation.counts.failed}</b></span>
+                              <span>已放弃 <b>{selected.translation.counts.giveup}</b></span>
+                              <span>无需翻译 <b>{selected.translation.counts.skip}</b></span>
+                            </>
+                          ) : <span className="muted">翻译状态尚无记录</span>
+                        ) : <span className="muted">此来源使用原文标题，不请求翻译</span>}
+                      </div>
                     </details>
                   ) : null}
+                </section>
+              ) : null}
+            </div>
 
-                  {item.translation ? (
-                    <div className="src-health-coverage-item">
-                      <span className="chip">来源标题翻译</span>
-                      <span>偏好 <b>{item.translation.preference_label}</b></span>
-                      {item.translation.preference === "zh" ? (
-                        item.translation.counts ? (
-                          <>
-                            <span>已完成 <b>{item.translation.counts.ok}</b></span>
-                            <span>等待 <b>{item.translation.counts.pending}</b></span>
-                            <span>原文更新待重译 <b>{item.translation.counts.stale}</b></span>
-                            <span>失败 <b>{item.translation.counts.failed}</b></span>
-                            <span>已放弃 <b>{item.translation.counts.giveup}</b></span>
-                            <span>无需翻译 <b>{item.translation.counts.skip}</b></span>
-                          </>
-                        ) : (
-                          <span className="muted">翻译状态尚无记录</span>
-                        )
-                      ) : (
-                        <span className="muted">此来源使用原文标题，不请求翻译</span>
-                      )}
-                    </div>
-                  ) : null}
-
-                  {item.last_error ? (
-                    <div className="src-health-error">
-                      <span className="src-health-error-text">{item.last_error}</span>
-                      {item.last_advice ? <p className="muted small">{item.last_advice}</p> : null}
-                    </div>
-                  ) : null}
-
-                  {item.diagnosis_advice && !item.last_advice ? (
-                    <p className="muted small src-health-advice">下一步：{item.diagnosis_advice}</p>
-                  ) : null}
-
-                  {!canRetry && !isPending ? (
-                    <p className="muted small src-health-reason">
-                      {isChecking ? "正在检查，完成后会自动刷新结果。" : item.retry_reason}
-                    </p>
-                  ) : null}
-                </article>
-              );
-            })}
-            {filteredItems.length === 0 ? (
-              <div className="empty-state">
-                <p>{listFilter === "backlog" ? "当前没有待复检积压的来源。" : "当前没有需关注的来源。"}</p>
-              </div>
-            ) : null}
-          </div>
+            <details className="src-health-detail-fold src-global-details">
+              <summary>全局统计口径与版本证据质量</summary>
+              {data ? (
+                <div className="src-health-coverage">
+                  <div className="src-health-coverage-item">
+                    <span className="chip">近 24 小时（本库收录时间）</span>
+                    <span>新增不同版本 <b>{data.discovery?.new_versions == null ? "未知" : data.discovery.new_versions}</b></span>
+                    <span>新来源关系 <b>{data.discovery?.categories ? (data.discovery.categories.new_relation ?? 0) : "未知"}</b></span>
+                    <span>身份待核实源 <b>{num(data.summary.identity_pending)}</b></span>
+                    <span>独立新作品 <b>{data.discovery?.categories ? (data.discovery.categories.new_work ?? 0) : "未知"}</b></span>
+                    <span className="muted">按本库首次收录时间统计，不是来源发布时间；同 hash 多来源全局只算一次。</span>
+                  </div>
+                  <div className="src-health-coverage-item">
+                    <span className="chip">采集可用性（源站/抓取）</span>
+                    <span>正常 <b>{data.summary.healthy}</b></span>
+                    <span>需关注 <b>{data.summary.attention}</b></span>
+                    <span>正在抓取 <b>{counts.running ?? 0}</b></span>
+                    <span>已禁用 <b>{counts.disabled ?? 0}</b></span>
+                    <span>尚未运行 <b>{counts.never ?? 0}</b></span>
+                    <span className="muted">可用性正常不代表没有详情积压；两者分开统计。</span>
+                  </div>
+                  <div className="src-health-coverage-item">
+                    <span className="chip">详情待复检积压（实时）</span>
+                    {plan ? (
+                      <>
+                        <span>物理积压 <b>{num(plan.total_rows ?? currentPending?.pending)}</b></span>
+                        <span>真实待复检 <b>{num(plan.total)}</b></span>
+                        <span>本轮可排期 <b>{num(plan.actionable)}</b></span>
+                        <span>冷却中 <b>{num(plan.cooldown)}</b></span>
+                        <span>已覆盖待清理 <b>{num(plan.redundant)}</b></span>
+                        <span className="muted">真实待复检最早等待 {plan.oldest_at ? dateTime(plan.oldest_at) : "尚无记录"}</span>
+                        {plan.complete === false ? <span className="src-health-warn">分类不完整：每源最多扫描 5000 行，当前已扫描 {num(plan.scanned)} / 共 {num(plan.total_rows)} 行；以上为已扫描前缀计数。</span> : null}
+                      </>
+                    ) : <span>尚无记录（没有 JavDB 计划统计；不代表积压为 0）</span>}
+                  </div>
+                  <div className="src-health-coverage-item" aria-label="版本证据质量汇总">
+                    <span className="chip">版本证据质量（各源最近一轮合计）</span>
+                    {EVIDENCE_FIELDS.map((f) => {
+                      const row = data.summary.evidence?.[f.key];
+                      return <span key={f.key}>{f.label} <b>{row && typeof row.sum === "number" ? `${row.sum}（${row.participants} 个源记录）` : "尚无记录"}</b></span>;
+                    })}
+                    <span>本轮合法持久化 <b>{num(cov?.recent?.persisted)}</b></span>
+                    <span className="muted">口径：各源最近一轮抓取，非同一轮、非全站；缺失字段显示「尚无记录」，不代表 0。</span>
+                  </div>
+                </div>
+              ) : null}
+            </details>
           </>
         ) : null}
       </div>

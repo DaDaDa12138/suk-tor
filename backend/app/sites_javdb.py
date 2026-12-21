@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, db, evidence, net, repo
+from . import collect_reasons as cr, config, db, evidence, net, repo
 from .sites_util import hex_from_btih as _hex_from_btih, to_int as _int
 
 logger = logging.getLogger(__name__)
@@ -243,6 +243,15 @@ async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None
     stats.setdefault("backfill_requests", 0)
     stats.setdefault("http_requests", 0)
     stats.setdefault("backfill_stopped", 0)
+    stats.setdefault("backfill_attempted", 0)
+    stats.setdefault("backfill_success", 0)
+    stats.setdefault("backfill_failed", 0)
+    gate = cr.get_gate("javdb")
+    if gate:
+        stats["backfill_stopped"] = 1
+        stats["stop_reason"] = gate["reason"]
+        stats["stop_stage"] = "metadata-rating"
+        return 0
     # 先把「分類」对齐：老条目入库时 category_id 还是 'javdb'，按来源的 scope 补成 有碼/無碼
     for source in _javdb_sources():
         scope = str((source.get("params") or {}).get("scope") or "censored")
@@ -258,6 +267,7 @@ async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None
         for headers in (dict(_JD_HEADERS), {}):
             try:
                 stats["backfill_requests"] += 1
+                stats["backfill_attempted"] += 1
                 stats["http_requests"] += 1
                 raw, _c, _f = await net.get(
                     row["view_url"], delay=_JD_DETAIL_DELAY,
@@ -265,8 +275,13 @@ async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None
                     proxy=proxy, slot=slot,
                 )
             except Exception as exc:  # noqa: BLE001
-                low = str(exc).lower()
-                if "429" in low or "401" in low or "403" in low:
+                reason, retry_after = cr.classify_exception(exc)
+                stats["backfill_failed"] += 1
+                cr.add_reason(stats, reason, 1)
+                if reason in cr.BLOCKING_REASONS:
+                    cr.set_gate("javdb", reason, retry_after=retry_after, stage="metadata-rating")
+                    stats["stop_reason"] = reason
+                    stats["stop_stage"] = "metadata-rating"
                     return -1
                 continue
             detail = HTMLParser(raw.decode("utf-8", errors="replace"))
@@ -285,6 +300,7 @@ async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None
         if score and row.get("code_key"):
             repo.set_rating(row["code_key"], score, votes, url=row.get("view_url"),
                             detail_id=_detail_identity(row.get("view_url", ""), row.get("code_key", "")))
+        stats["backfill_success"] += 1
         return 1
 
     # 逐条抓，别并发：补数据不值得把账号搭进去
@@ -335,15 +351,43 @@ _PERMISSION_HINTS = (
 )
 
 
+_PERMISSION_STRONG = (
+    "權限不足", "权限不足", "access denied", "permission denied",
+    "you must be logged in", "login to continue", "存取被拒", "訪問受限", "访问受限",
+)
+_PERMISSION_WEAK = (
+    "請先登入", "请先登录", "請登入", "请登录", "登入後", "登录后", "captcha", "驗證碼", "验证码",
+)
+
+
 def _detail_permission_hint(detail: Any) -> bool:
-    """True only for an explicit permission/login placeholder page."""
+    """True only for an explicit permission/login placeholder page.
+
+    A bare password input or generic footer wording ("登录后可收藏") is not
+    enough: the password field must sit in a real login form, and weak wording
+    only counts in prominent nodes or on a short placeholder page.
+    """
     try:
-        if detail.css_first('form[action*="/login"], input[type=password]') is not None:
-            return True
+        for form in detail.css("form"):
+            if form.css_first("input[type=password]") is None:
+                continue
+            action = str(form.attributes.get("action") or "").lower()
+            has_submit = form.css_first('button, input[type=submit], button[type=submit]') is not None
+            if action or has_submit or "login" in action:
+                return True
         text = detail.text(separator=" ", strip=True).lower()
+        if any(hint in text for hint in _PERMISSION_STRONG):
+            return True
+        nodes = detail.css("title, h1, h2, h3, .alert, .notice, .error, .message, .panel-title")
+        prominent = " ".join(
+            (node.text(separator=" ", strip=True) or "") for node in nodes
+        ).lower()
+        if any(hint in prominent for hint in _PERMISSION_WEAK):
+            return True
+        # Short placeholder pages may carry the hint as the only body text.
+        return len(text) <= 240 and any(hint in text for hint in _PERMISSION_WEAK)
     except Exception:  # noqa: BLE001
         return False
-    return any(hint in text for hint in _PERMISSION_HINTS)
 
 
 def _detail_magnet_structure(detail: Any, anchors: list[Any],
@@ -624,7 +668,9 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("time_trusted", 0)
     stats.setdefault("duplicate_conflict", 0)
     stats.setdefault("stopped_early", 0)
+    stats.setdefault("lists_failed", 0)
     stats.setdefault("details_attempted", 0)
+    stats.setdefault("details_unattempted", 0)
     stats.setdefault("detail_structure_unknown", 0)
     stats.setdefault("detail_permission_denied", 0)
     stats.setdefault("rating_saved", 0)
@@ -668,12 +714,19 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     proxy=list_proxy, slot=list_slot,
                 )
             except Exception as exc:  # noqa: BLE001
-                code = getattr(getattr(exc, "response", None), "status_code", 0) or 0
-                if code == 429:
-                    raise RuntimeError("javdb 列表被限流（429），停止本轮，不绕过限制") from exc
-                if code in (401, 403):
-                    raise RuntimeError("javdb 列表拒绝访问（401/403），停止本轮，不自动重登") from exc
-                raise
+                stats["lists_failed"] += 1
+                stats["http_requests"] += 1
+                reason, retry_after = cr.classify_exception(exc)
+                if reason == "unknown_result":
+                    reason = "network_error"
+                if reason == "rate_limited":
+                    msg = "javdb 列表被限流（429），停止本轮，不绕过限制"
+                elif reason == "auth_fail":
+                    msg = "javdb 列表拒绝访问（401/403），停止本轮，不自动重登"
+                else:
+                    msg = f"javdb 列表抓取失败（{reason}），停止本轮"
+                raise cr.CollectorStop(reason, stage="list", retry_after=retry_after,
+                                       message=msg) from exc
             stats["lists_scanned"] += 1
             stats["http_requests"] += 1
             tree = HTMLParser(raw.decode("utf-8", errors="replace"))
@@ -1102,14 +1155,10 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 timeout=config.HTTP_TIMEOUT, proxy=d_proxy, slot=d_slot,
             )
         except Exception as exc:  # noqa: BLE001
-            low = str(exc).lower()
-            if "429" in low:
-                return [], "rate_limited", {"fail": 1}
-            if "timeout" in low or "timed out" in low:
-                return [], "timeout", {"fail": 1}
-            if "401" in low or "403" in low or "login" in low:
-                return [], "auth_fail", {"fail": 1}
-            return [], "network_error", {"fail": 1}
+            reason, retry_after = cr.classify_exception(exc)
+            if reason not in ("rate_limited", "auth_fail", "timeout", "network_error"):
+                reason = "network_error"
+            return [], reason, {"fail": 1, "_retry_after": retry_after}
         detail = HTMLParser(detail_raw.decode("utf-8", errors="replace"))
         anchors = detail.css("div.magnet-name a[href^=magnet]")
         has_page = detail.css_first("h2.title") is not None or detail.css_first("div.panel-block") is not None
@@ -1503,11 +1552,15 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             stats["details_failed"] += 1
             if known:
                 stats["known_recheck_failed"] += 1
+            cr.add_reason(stats, result if result in cr.REASONS else "unknown_result", 1)
             _state_write(key, code_key=cand["code_key"], last_attempt_at=now, last_result=result,
                          next_recheck_at=now + backoff, fail_count=fail_count,
                          cooldown_until=now + backoff)
-            if result in ("rate_limited", "auth_fail"):
+            if result in cr.BLOCKING_REASONS:
                 stats["stopped_early"] += 1
+                stats["stop_reason"] = result
+                stats["stop_stage"] = "detail"
+                stats["_stop_retry_after"] = int(counts.get("_retry_after") or 0)
                 break
             continue
         if not items:
@@ -1526,6 +1579,9 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             "cache_hit": bool(cache_hit), "attempted_at": now,
         })
         out.extend(items)
+    stats["details_unattempted"] = max(0, int(stats.get("details_planned") or 0)
+                                       - int(stats.get("details_attempted") or 0)
+                                       - int(stats.get("detail_cache_hits") or 0))
     if source_id:
         try:
             with db.session() as conn:

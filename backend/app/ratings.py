@@ -30,7 +30,7 @@ from urllib.parse import quote
 import httpx
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, net, proxy_pool, repo, settings_store
+from . import collect_reasons as cr, config, net, proxy_pool, repo, settings_store
 from .numbering import normalize_query, parse_code
 from .sites import _JD_BASE, _JD_HEADERS, _parse_rating_info, _detail_identity
 
@@ -153,6 +153,9 @@ async def _get(url: str, *, proxy: str | None = None, slot: str | None = None) -
             # Any explicit block stops the whole queue and starts a cooldown.
             # Do not rotate exit IPs to evade the site's rate limit.
             _set_backoff(int(_setting("rating.backoff_hits", 0) or 0) + 1)
+            reason = "rate_limited" if status == 429 else "auth_fail"
+            cr.set_gate("javdb", reason, retry_after=cr.retry_after_seconds(exc),
+                        stage="metadata-rating")
             raise Blocked(str(status)) from exc
         raise
     return raw.decode("utf-8", errors="replace")
@@ -322,6 +325,11 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
         result["reason"] = "评分抓取已关闭"
         return result
     now = int(time.time())
+    gate = cr.get_gate("javdb", now)
+    if gate:
+        result["reason"] = f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"
+        result["blocked"] = True
+        return result
     if _backoff_until() > now:
         result["reason"] = f"被限流，{_backoff_until() - now} 秒后再试"
         result["blocked"] = True

@@ -3,15 +3,19 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastHost } from "../ui";
 import { dateTime } from "../format";
-import type { SourceHealthItem, SourceHealthSnapshot } from "../types";
+import type { SourceHealthItem, SourceHealthSnapshot, SourceRound } from "../types";
 
 const sourceHealth = vi.fn();
 const retrySource = vi.fn();
+const sourceRounds = vi.fn();
+const sourceRound = vi.fn();
 
 vi.mock("../api", () => ({
   api: {
     sourceHealth: (...args: unknown[]) => sourceHealth(...args),
     retrySource: (...args: unknown[]) => retrySource(...args),
+    sourceRounds: (...args: unknown[]) => sourceRounds(...args),
+    sourceRound: (...args: unknown[]) => sourceRound(...args),
   },
 }));
 
@@ -74,6 +78,40 @@ function snapshot(items: SourceHealthItem[]): SourceHealthSnapshot {
   };
 }
 
+const ROUND_LATEST: SourceRound = {
+  id: 11,
+  at: NOW - 30,
+  ok: false,
+  outcome: "blocked",
+  outcome_label: "已停止 · 访问限制",
+  stop_reason: "rate_limited",
+  stop_reason_label: "被限流",
+  stop_stage: "detail",
+  stop_stage_label: "详情",
+  reasons: [{ code: "rate_limited", label: "被限流（429）", count: 1 }],
+  stats: {
+    details_planned: 40, details_attempted: 1, detail_cache_hits: 0, details_unattempted: 39,
+    details_success: 0, details_empty: 0, details_failed: 1,
+  },
+};
+
+const ROUND_OLDER: SourceRound = {
+  id: 10,
+  at: NOW - 900,
+  ok: true,
+  outcome: "ok_no_new",
+  outcome_label: "成功 · 无新增",
+  reasons: [],
+  stats: { details_planned: 12, details_attempted: 4, detail_cache_hits: 2, details_unattempted: 6, details_success: 4, details_empty: 0, details_failed: 0 },
+};
+
+const ROUND_LEGACY: SourceRound = {
+  id: 9,
+  at: NOW - 1800,
+  ok: false,
+  stats: { details_planned: 40, details_attempted: 1, details_failed: 1, details_unattempted: 39 },
+};
+
 const base = snapshot([
   item({}),
   item({
@@ -87,13 +125,22 @@ const base = snapshot([
     last_ok_at: NOW - 3600,
     last_result: "failed",
     last_count: 0,
-    last_new: 1,
+    last_new: 0,
     last_error: "429 Too Many Requests",
     last_advice: "请求过于频繁，请等待退避结束后再试。",
     rate_limit_remaining: 600,
     retry_allowed: false,
-    retry_reason: "JavDB 刷新间隔未到，约 600 秒后再试",
+    retry_reason: "同站访问限制冷却中（被限流），约 600 秒后再试",
     retry_after: 600,
+    latest_round_id: 11,
+    evidence_quality: "recorded",
+    outcome_label: "已停止 · 访问限制",
+    stop_stage_label: "详情",
+    stop_reason_label: "被限流",
+    reasons: [{ code: "rate_limited", label: "被限流（429）", count: 1 }],
+    last_valid_commit_at: NOW - 3600,
+    next_allowed_at: NOW + 600,
+    gate_remaining: 600,
   }),
   item({
     id: 3,
@@ -131,10 +178,12 @@ function renderPanel() {
   );
 }
 
-describe("SourceHealthPanel", () => {
+describe("SourceHealthPanel workbench", () => {
   beforeEach(() => {
     sourceHealth.mockReset().mockResolvedValue(base);
-    retrySource.mockReset();
+    retrySource.mockReset().mockResolvedValue({ ok: true });
+    sourceRounds.mockReset().mockResolvedValue({ source_id: 2, total: 3, limit: 10, offset: 0, items: [ROUND_LATEST, ROUND_OLDER, ROUND_LEGACY] });
+    sourceRound.mockReset().mockRejectedValue(new Error("not found"));
   });
 
   afterEach(() => {
@@ -143,54 +192,124 @@ describe("SourceHealthPanel", () => {
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
   });
 
-  it("展示版本证据质量汇总与最近自然轮次，缺失显示尚无记录", async () => {
-    const snap = snapshot([
-      item({
-        last_stats: { quality_unknown: 2, quality_conflict: 1, size_conflict: 0 },
-        latest_round: { at: NOW - 10, ok: true, stats: { works_scanned: 10, details_attempted: 2, details_success: 2, pending_total: 5 } } as never,
-      }),
-    ]);
-    snap.summary.evidence = {
-      quality_unknown: { sum: 2, participants: 1 },
-      quality_conflict: { sum: 1, participants: 1 },
-    };
-    sourceHealth.mockResolvedValue(snap);
-    const { container } = render(<ToastHost><SourceHealthPanel onClose={() => {}} /></ToastHost>);
-    await waitFor(() => expect(screen.getByText("版本证据质量（各源最近一轮合计）")).toBeTruthy());
-    expect(screen.getByText("2（1 个源记录）")).toBeTruthy();
-    expect(screen.getByText("1（1 个源记录）")).toBeTruthy();
-    expect(screen.getByText(/最近自然轮次/)).toBeTruthy();
-    expect(container.textContent).toContain("清晰度未知 2");
-    expect(container.textContent).toContain("清晰度冲突 1");
+  it("异常源排在前面，详情回答当前结果、阶段、原因与建议", async () => {
+    renderPanel();
+    expect(await screen.findByText("JavDB 有码")).toBeInTheDocument();
+    const master = screen.getByRole("navigation", { name: "采集源列表" });
+    const buttons = within(master).getAllByRole("button");
+    expect(buttons[0]).toHaveTextContent("JavDB 有码");
+    expect(buttons[1]).toHaveTextContent("新订阅源");
+    expect(buttons[2]).toHaveTextContent("Nyaa 主源");
+    expect(buttons[3]).toHaveTextContent("已停用源");
+
+    const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    expect(within(detail).getByText("429 Too Many Requests")).toBeInTheDocument();
+    expect(within(detail).getByText("请求过于频繁，请等待退避结束后再试。")).toBeInTheDocument();
+    await waitFor(() => expect(detail.textContent).toContain("被限流（429） × 1"));
+    expect(detail.textContent).toContain("建议下一步：");
+    expect(detail.textContent).toContain("同站冷却剩余");
+    const retryBtn = within(detail).getByRole("button", { name: "立即检查" });
+    expect(retryBtn).toBeDisabled();
+    expect(retryBtn).toHaveAttribute("title", "同站访问限制冷却中（被限流），约 600 秒后再试");
+    expect(detail.textContent).toContain("同站访问限制冷却中（被限流），约 600 秒后再试");
+    await waitFor(() => expect(sourceRounds).toHaveBeenCalledWith(2, 10, 0, expect.anything()));
   });
 
-  it("展示各源状态、缺失数据和失败原因与建议", async () => {
+  it("展示轮次守恒计数，缺失字段不当作 0", async () => {
     renderPanel();
-    expect(await screen.findByText("Nyaa 主源")).toBeInTheDocument();
+    await screen.findByText("JavDB 有码");
+    const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    await waitFor(() => expect(detail.textContent).toContain("计划 40"));
+    expect(detail.textContent).toContain("= 已尝试 1");
+    expect(detail.textContent).toContain("+ 缓存 0");
+    expect(detail.textContent).toContain("+ 未尝试 39");
+    expect(detail.textContent).toContain("= 已确认 0");
+    expect(detail.textContent).toContain("+ 失败 1");
+    expect(detail.textContent).not.toContain("计数不守恒");
 
-    const ok = screen.getByRole("article", { name: "Nyaa 主源 采集状态" });
-    expect(within(ok).getByText("正常但无新结果")).toBeInTheDocument();
-    expect(within(ok).getByText("0 条")).toBeInTheDocument();
-    expect(within(ok).getByText("40 条")).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
+    expect(detail.textContent).toContain("查看历史轮次（非当前状态）");
+    expect(detail.textContent).toContain("计划 12");
+    await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
+    expect(detail.textContent).toContain("计划 40");
+    expect(detail.textContent).toContain("该轮未记录结构化原因");
+    expect(detail.textContent).not.toContain("= 已确认 0");
+    await user.click(within(detail).getByRole("button", { name: "返回最新" }));
+    expect(detail.textContent).not.toContain("查看历史轮次（非当前状态）");
+  });
 
-    const limited = screen.getByRole("article", { name: "JavDB 有码 采集状态" });
-    expect(within(limited).getByText("被限流或退避")).toBeInTheDocument();
-    expect(within(limited).getByText("429 Too Many Requests")).toBeInTheDocument();
-    expect(within(limited).getByText("请求过于频繁，请等待退避结束后再试。")).toBeInTheDocument();
-    expect(within(limited).getByText("限流等待")).toBeInTheDocument();
-    const limitedBtn = within(limited).getByRole("button", { name: "立即检查" });
-    expect(limitedBtn).toBeDisabled();
-    expect(limitedBtn).toHaveAttribute("title", "JavDB 刷新间隔未到，约 600 秒后再试");
+  it("旧轮次缺结构化原因时明确提示证据缺失", async () => {
+    const legacySnap = snapshot([
+      item({
+        id: 2, name: "旧记录源", status: "failed", status_label: "失败", last_result: "failed",
+        last_error: "JavDB 详情页全部失败（40/40）", last_attempt_at: NOW - 60, last_ok_at: null,
+        latest_round_id: 9, evidence_quality: "missing", retry_allowed: true,
+      }),
+    ]);
+    sourceHealth.mockResolvedValue(legacySnap);
+    sourceRounds.mockResolvedValue({ source_id: 2, total: 1, limit: 10, offset: 0, items: [ROUND_LEGACY] });
+    renderPanel();
+    const detail = await screen.findByRole("region", { name: "旧记录源 采集状态" });
+    expect(detail.textContent).toContain("缺少结构化原因/阶段（旧记录）");
+    await waitFor(() => expect(detail.textContent).toContain("该轮未记录结构化原因"));
+    expect(detail.textContent).not.toContain("被限流");
+  });
 
-    const never = screen.getByRole("article", { name: "新订阅源 采集状态" });
-    expect(within(never).getAllByText("尚未运行")).toHaveLength(2);
-    expect(within(never).getByText("尚无成功记录")).toBeInTheDocument();
-    expect(within(never).getAllByText("尚无记录")).toHaveLength(3);
+  it("轮询刷新不重置已选中的历史轮次，历史过期时提示并回到最新", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    await waitFor(() => expect(detail.textContent).toContain("计划 40"));
+    await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
+    expect(detail.textContent).toContain("查看历史轮次（非当前状态）");
 
-    const disabled = screen.getByRole("article", { name: "已停用源 采集状态" });
-    expect(within(disabled).getByRole("button", { name: "立即检查" })).toBeDisabled();
-    expect(within(disabled).getByText("源已禁用，请先在设置页启用")).toBeInTheDocument();
-    expect(within(disabled).getAllByText("已禁用")).toHaveLength(2);
+    // 后台轮询刷新（可见时触发）只拉状态，不重拉轮次，历史选择保持不变
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    });
+    await waitFor(() => expect(sourceHealth.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(screen.getByRole("region", { name: "JavDB 有码 采集状态" }).textContent).toContain("查看历史轮次（非当前状态）");
+
+    // 手动刷新时轮次被清理：明确提示并回到最新
+    sourceRounds.mockResolvedValue({ source_id: 2, total: 1, limit: 10, offset: 0, items: [ROUND_LATEST] });
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(screen.getByRole("region", { name: "JavDB 有码 采集状态" }).textContent).toContain("所选历史轮次已过期或被清理"));
+    expect(screen.getByRole("region", { name: "JavDB 有码 采集状态" }).textContent).not.toContain("查看历史轮次（非当前状态）");
+  });
+
+  it("立即检查只提交一次，受冷却/禁用的来源按钮保持禁用", async () => {
+    const user = userEvent.setup();
+    let release: (() => void) | null = null;
+    retrySource.mockImplementation(() => new Promise((resolve) => { release = () => resolve({ ok: true }); }));
+    const updated = snapshot([
+      item({ id: 1 }),
+      item({ ...base.items.find((x) => x.id === 2)!, retry_allowed: false }),
+      item({ id: 3, name: "新订阅源", status: "ok", status_label: "正常", last_attempt_at: NOW + 5, last_ok_at: NOW + 5, last_new: 3, last_count: 43 }),
+      base.items.find((x) => x.id === 4)!,
+    ]);
+    sourceHealth.mockResolvedValueOnce(base).mockResolvedValue(updated);
+    sourceRounds.mockResolvedValue({ source_id: 3, total: 0, limit: 10, offset: 0, items: [] });
+    renderPanel();
+    await screen.findByText("JavDB 有码");
+
+    const disabledDetail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    expect(within(disabledDetail).getByRole("button", { name: "立即检查" })).toBeDisabled();
+
+    await user.click(within(screen.getByRole("navigation", { name: "采集源列表" })).getByRole("button", { name: /新订阅源/ }));
+    const detail = screen.getByRole("region", { name: "新订阅源 采集状态" });
+    expect(detail.textContent).toContain("尚未运行");
+    const btn = within(detail).getByRole("button", { name: "立即检查" });
+    expect(btn).toBeEnabled();
+    await user.click(btn);
+    expect(retrySource).toHaveBeenCalledTimes(1);
+    expect(retrySource).toHaveBeenCalledWith(3);
+    expect(await within(detail).findByText("提交中…")).toBeInTheDocument();
+    await user.click(within(detail).getByText("提交中…"));
+    expect(retrySource).toHaveBeenCalledTimes(1);
+    await act(async () => { release?.(); });
+    await waitFor(() => expect(sourceHealth.mock.calls.length).toBeGreaterThanOrEqual(2));
   });
 
   it("只读失败时保留上次成功数据和获取时间", async () => {
@@ -198,127 +317,36 @@ describe("SourceHealthPanel", () => {
     sourceHealth.mockReset();
     sourceHealth.mockResolvedValueOnce(base).mockRejectedValueOnce(new Error("network down"));
     renderPanel();
-    expect(await screen.findByText("Nyaa 主源")).toBeInTheDocument();
+    expect(await screen.findByText("JavDB 有码")).toBeInTheDocument();
     expect(document.querySelector(".src-health-meta")?.textContent).toContain(`状态获取于 ${dateTime(NOW)}`);
 
     await user.click(screen.getByRole("button", { name: "刷新" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("network down");
     expect(alert).toHaveTextContent("下方保留上次成功获取的数据");
-    expect(screen.getByText("Nyaa 主源")).toBeInTheDocument();
+    expect(screen.getAllByText("JavDB 有码").length).toBeGreaterThanOrEqual(1);
     expect(document.querySelector(".src-health-meta")?.textContent).toContain(`状态获取于 ${dateTime(NOW)}`);
   });
 
-  it("自动刷新只在页面可见时发起，且一次只发一个请求", async () => {
+  it("自动刷新只在页面可见时发起，且不重复并发", async () => {
     vi.useFakeTimers();
     let visible = "hidden";
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visible });
     renderPanel();
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     expect(sourceHealth).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      vi.advanceTimersByTime(60_000);
-      await Promise.resolve();
-    });
+    await act(async () => { vi.advanceTimersByTime(60_000); await Promise.resolve(); });
     expect(sourceHealth).toHaveBeenCalledTimes(1);
 
     visible = "visible";
     await act(async () => {
       document.dispatchEvent(new Event("visibilitychange"));
-      await Promise.resolve();
-      await Promise.resolve();
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
     });
     expect(sourceHealth).toHaveBeenCalledTimes(2);
 
-    await act(async () => {
-      vi.advanceTimersByTime(30_000);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await act(async () => { vi.advanceTimersByTime(30_000); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     expect(sourceHealth).toHaveBeenCalledTimes(3);
-  });
-
-  it("立即检查提交一次，完成后提示新增数量", async () => {
-    const user = userEvent.setup();
-    const updated = snapshot([
-      item({
-        status: "ok",
-        status_label: "正常",
-        last_attempt_at: NOW + 5,
-        last_ok_at: NOW + 5,
-        last_new: 3,
-        last_count: 43,
-        next_run_at: NOW + 605,
-      }),
-      ...base.items.slice(1),
-    ]);
-    sourceHealth.mockReset();
-    sourceHealth.mockResolvedValueOnce(base).mockResolvedValue(updated);
-    retrySource.mockResolvedValue({ ok: true, started: true, source_id: 1, name: "Nyaa 主源" });
-    renderPanel();
-
-    const article = await screen.findByRole("article", { name: "Nyaa 主源 采集状态" });
-    await user.click(within(article).getByRole("button", { name: "立即检查" }));
-    expect(retrySource).toHaveBeenCalledTimes(1);
-    expect(retrySource).toHaveBeenCalledWith(1);
-    expect(await screen.findByText("「Nyaa 主源」检查完成，新增 3 条")).toBeInTheDocument();
-    await waitFor(() => expect(within(article).getByText("正常")).toBeInTheDocument());
-  });
-
-  it("提交中禁用按钮，重复点击不会重复提交", async () => {
-    const user = userEvent.setup();
-    let resolveRetry: (value: { ok: boolean; started: boolean }) => void = () => undefined;
-    retrySource.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveRetry = resolve;
-        }),
-    );
-    renderPanel();
-    const article = await screen.findByRole("article", { name: "Nyaa 主源 采集状态" });
-    const btn = within(article).getByRole("button", { name: "立即检查" });
-    await user.click(btn);
-    const pending = await within(article).findByRole("button", { name: "提交中…" });
-    expect(pending).toBeDisabled();
-    await user.click(pending);
-    expect(retrySource).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      resolveRetry({ ok: true, started: true });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-  });
-
-  it("展示最近一轮版本与详情统计，缺失指标显示破折号而非 0", async () => {
-    sourceHealth.mockResolvedValue(
-      snapshot([
-        item({
-          last_stats: {
-            lists_scanned: 1,
-            works_scanned: 12,
-            details_planned: 8,
-            details_success: 6,
-            details_failed: 1,
-            details_empty: 1,
-            magnets_parsed: 9,
-            versions_new: 3,
-            out_of_range: 2,
-            known_rechecks: 4,
-          },
-        }),
-      ]),
-    );
-    renderPanel();
-    const details = await screen.findByText("采集详情：版本证据与最近轮次");
-    await userEvent.setup().click(details);
-    expect(screen.getByText("计划详情")).toBeInTheDocument();
-    expect(screen.getByText("8")).toBeInTheDocument();
-    expect(screen.getByText("已知番号复检")).toBeInTheDocument();
-    expect(screen.getByText("冷却跳过")).toBeInTheDocument();
-    expect(screen.getAllByText("—").length).toBeGreaterThan(0);
   });
 });

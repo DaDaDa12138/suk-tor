@@ -22,7 +22,9 @@ export type SourceHealthStatus =
   | "failed"
   | "rate_limited"
   | "running"
-  | "disabled";
+  | "disabled"
+  | "partial"
+  | "auth";
 
 export type SourceHealthItem = {
   id: number;
@@ -51,6 +53,20 @@ export type SourceHealthItem = {
   coverage?: SourceCoverage;
   latest_round?: SourceRound | null;
   rounds?: SourceRound[];
+  latest_round_id?: number | null;
+  last_valid_commit_at?: number | null;
+  next_allowed_at?: number | null;
+  evidence_quality?: "recorded" | "missing" | "not_applicable";
+  outcome?: string;
+  outcome_label?: string;
+  stop_reason?: string | null;
+  stop_reason_label?: string | null;
+  stop_stage?: string | null;
+  stop_stage_label?: string | null;
+  reasons?: SourceReason[];
+  gate?: SourceGate | null;
+  gate_reason?: string | null;
+  gate_remaining?: number;
   consecutive_failures?: number | null;
   diagnosis_group?: string;
   diagnosis_label?: string;
@@ -130,10 +146,49 @@ export type SourceCoverage = {
   known?: { scanned: boolean; attempted: boolean; persisted: boolean };
 };
 
+export type SourceReason = {
+  code: string;
+  label: string;
+  count: number;
+};
+
+export type SourceRoundStats = Record<string, number> & {
+  outcome?: string;
+  stop_reason?: string;
+  stop_stage?: string;
+  reasons?: Record<string, number>;
+};
+
 export type SourceRound = {
+  id?: number | null;
   at: number;
   ok: boolean;
-  stats: Record<string, number>;
+  outcome?: string;
+  outcome_label?: string;
+  stop_reason?: string | null;
+  stop_reason_label?: string | null;
+  stop_stage?: string | null;
+  stop_stage_label?: string | null;
+  reasons?: SourceReason[];
+  stats: SourceRoundStats;
+};
+
+export type SourceRoundsResponse = {
+  source_id: number;
+  total: number;
+  limit: number;
+  offset: number;
+  items: SourceRound[];
+};
+
+export type SourceGate = {
+  kind: string;
+  reason: string;
+  label: string;
+  stage: string;
+  until: number;
+  remaining: number;
+  at: number;
 };
 
 export type SourceCoverageSummary = {
@@ -190,6 +245,7 @@ export type SourceCoverageSummary = {
 export type SourceHealthSnapshot = {
   generated_at: number;
   items: SourceHealthItem[];
+  latest_round?: SourceRound | null;
   summary: {
     total: number;
     enabled: number;

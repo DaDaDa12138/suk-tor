@@ -519,10 +519,14 @@ export function SourcesPanel({
                     {h?.last_attempt_at ? ` · 最近尝试 ${dateTime(h.last_attempt_at)}` : ""}
                     {h?.next_run_at ? ` · 下次计划 ${dateTime(h.next_run_at)}` : ""}
                     {h?.rate_limit_remaining ? ` · JavDB 间隔剩余 ${Math.ceil(h.rate_limit_remaining / 60)} 分钟` : ""}
+                    {h?.gate_remaining ? ` · 同站冷却 ${h.gate_remaining}s` : ""}
                     {h?.backoff_remaining ? ` · 全局退避 ${h.backoff_remaining}s` : ""}
                   </span>
                 </button>
                 <div className="source-actions">
+                  <button className="ghost-btn" onClick={() => window.location.assign(`/?source_health=${source.id}`)} title="查看这个来源的当前结果、失败证据与最近轮次">
+                    查看诊断
+                  </button>
                   <button className="ghost-btn" onClick={() => void test(source)} disabled={busy === source.id}>
                     {busy === source.id ? "检查中…" : "检查"}
                   </button>

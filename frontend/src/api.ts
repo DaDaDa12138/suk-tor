@@ -19,6 +19,8 @@ import type {
   Source,
   SourcePreflight,
   SourceHealthSnapshot,
+  SourceRoundsResponse,
+  SourceRound,
   SourceRetryResponse,
   TorrentDetail,
   CategoryList,
@@ -602,8 +604,20 @@ export const api = {
   testSource(id: number) {
     return req<SourcePreflight>(`/api/sources/${id}/test`, { method: "POST" });
   },
-  sourceHealth() {
-    return req<SourceHealthSnapshot>("/api/sources/health");
+  sourceHealth(signal?: AbortSignal) {
+    return req<SourceHealthSnapshot>("/api/sources/health", signal ? { signal } : undefined);
+  },
+  sourceRounds(sourceId: number, limit = 10, offset = 0, signal?: AbortSignal) {
+    return req<SourceRoundsResponse>(
+      `/api/sources/health/rounds?source_id=${sourceId}&limit=${limit}&offset=${offset}`,
+      signal ? { signal } : undefined,
+    );
+  },
+  sourceRound(roundId: number, sourceId: number, signal?: AbortSignal) {
+    return req<SourceRound & { source_id: number }>(
+      `/api/sources/health/rounds/${roundId}?source_id=${sourceId}`,
+      signal ? { signal } : undefined,
+    );
   },
   retrySource(id: number) {
     return req<SourceRetryResponse>(`/api/sources/${id}/retry`, {

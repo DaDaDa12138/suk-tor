@@ -172,35 +172,65 @@ _STAT_KEYS = {
     "ingest_updated", "ingest_unchanged",
     "detail_structure_unknown", "detail_permission_denied",
     "rating_saved", "rating_schema_changed", "rating_unknown_votes",
+    "details_unattempted", "lists_failed", "list_permission_denied",
+    "backfill_attempted", "backfill_success", "backfill_failed",
+    "metadata_attempted", "metadata_success", "metadata_failed",
+}
+
+ROUND_OUTCOMES = {
+    "ok_new", "ok_no_new", "ok_legal_empty", "ok_metadata", "partial",
+    "blocked", "failed", "unknown",
 }
 
 
 def _safe_stats(stats: dict[str, Any] | None) -> str | None:
     if not stats:
         return None
-    # Only whitelisted numeric counters, never raw URLs/magnets/headers.
-    return json.dumps(
-        {k: int(v) for k, v in stats.items() if k in _STAT_KEYS and isinstance(v, (int, float))},
-        ensure_ascii=False, sort_keys=True,
-    )
+    from . import collect_reasons
+
+    clean: dict[str, Any] = {}
+    for k, v in stats.items():
+        if k in _STAT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+            clean[k] = int(v)
+        elif k == "outcome" and isinstance(v, str) and v in ROUND_OUTCOMES:
+            clean[k] = v
+        elif k == "stop_reason" and isinstance(v, str) and v in collect_reasons.REASONS:
+            clean[k] = v
+        elif k == "stop_stage" and isinstance(v, str) and v in collect_reasons.STAGES:
+            clean[k] = v
+        elif k == "reasons" and isinstance(v, dict):
+            bucket = {}
+            for code, n in v.items():
+                if code in collect_reasons.REASONS and isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0:
+                    bucket[code] = int(n)
+            if bucket:
+                clean[k] = bucket
+    # Only whitelisted counters/enums, never raw URLs/magnets/headers.
+    return json.dumps(clean, ensure_ascii=False, sort_keys=True)
 
 
-def record_round(source_id: int | None, ok: bool, stats: dict[str, Any] | None = None) -> None:
+def record_round(source_id: int | None, ok: bool, stats: dict[str, Any] | None = None,
+                 *, outcome: str | None = None) -> int | None:
     if source_id is None:
-        return
+        return None
+    payload = dict(stats or {})
+    if outcome and outcome in ROUND_OUTCOMES:
+        payload["outcome"] = outcome
     try:
         with db.session() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
-                (int(source_id), int(time.time()), 1 if ok else 0, _safe_stats(stats) or "{}"),
+                (int(source_id), int(time.time()), 1 if ok else 0, _safe_stats(payload) or "{}"),
             )
+            round_id = int(cur.lastrowid) if cur.lastrowid is not None else None
             conn.execute(
                 """DELETE FROM source_rounds WHERE source_id=? AND id NOT IN (
                        SELECT id FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 50)""",
                 (int(source_id), int(source_id)),
             )
+            return round_id
     except Exception:  # noqa: BLE001 - coverage history must not fail a scrape
-        pass
+        return None
 
 
 def mark_run(

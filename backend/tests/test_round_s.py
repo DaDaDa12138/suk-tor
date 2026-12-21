@@ -219,7 +219,11 @@ def test_javdb_detail_structure_permission_and_rating_evidence() -> None:
     assert sites_javdb._detail_magnet_structure(soup("<div>請先登入</div>"), [], True) == "permission"
     anchors = [{"magnet": "magnet:?xt=urn:btih:" + "a" * 40}]
     assert sites_javdb._detail_magnet_structure(soup("<div class='magnet-name'>x</div>"), anchors) == "anchors"
-    assert sites_javdb._detail_permission_hint(soup("<form><input type='password'></form>")) is True
+    # 证据强度：登录表单需有动作/提交；仅一个密码框不构成权限页证据。
+    assert sites_javdb._detail_permission_hint(soup("<form><input type='password'></form>")) is False
+    assert sites_javdb._detail_permission_hint(soup("<form action='/login'><input type='password'></form>")) is True
+    assert sites_javdb._detail_permission_hint(soup("<form><input type='password'><button>登录</button></form>")) is True
+    assert sites_javdb._detail_permission_hint(soup("<h2>請先登入</h2>")) is True
     assert sites_javdb._detail_permission_hint(soup("<div>正常页面</div>")) is False
     assert "detail_structure_unknown" in sites_javdb.DETAIL_FAILURE_RESULTS
     assert "detail_permission_denied" in sites_javdb.DETAIL_FAILURE_RESULTS

@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import config, db, mem, net, repo, selector, settings_store, sources
+from . import collect_reasons as cr, config, db, mem, net, repo, selector, settings_store, sources
 
 logger = logging.getLogger(__name__)
 
@@ -384,11 +384,25 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     RUNNING_SOURCE_ID = source.get("id")
     RUNNING_SOURCE_NAME = name
     RUNNING_SINCE = time.time()
+    stats: dict = {}
+    gate = cr.get_gate(kind)
+    if gate:
+        stats["stop_reason"] = gate["reason"]
+        stats["stop_stage"] = gate["stage"]
+        cr.add_reason(stats, gate["reason"], 1)
+        msg = f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"
+        repo.save_feed_state(url, error=msg, count=0)
+        sources.mark_run(source.get("id"), count=0, error=msg, stats=stats)
+        sources.record_round(source.get("id"), False, stats, outcome="blocked")
+        RUNNING_SOURCE_ID = None
+        RUNNING_SOURCE_NAME = None
+        RUNNING_SINCE = 0.0
+        return {"source": name, "ok": False, "error": msg, "items": 0, "new": 0,
+                "hashes": [], "stats": stats, "code": "site_gate"}
     # feed.skip_downloaded is deprecated: history visibility is now a browse
     # filter on the feed, never an ingest skip. New versions of same code must
     # still be stored; old values are ignored and left untouched.
     blocked: set[str] = set()
-    stats: dict = {}
     pending_success: list[dict[str, Any]] = []
     try:
         if kind == "nyaa":
@@ -441,11 +455,21 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             planned = int(stats.get("details_planned") or 0)
             failed = int(stats.get("details_failed") or 0)
             confirmed = int(stats.get("details_success") or 0) + int(stats.get("details_empty") or 0)
-            if planned and failed >= planned and confirmed == 0:
-                raise RuntimeError(
-                    f"JavDB 详情页全部失败（{failed}/{planned}），本次未确认任何版本"
+            if planned and failed > 0 and confirmed == 0 and (
+                failed >= planned or stats.get("stop_reason") in cr.BLOCKING_REASONS
+            ):
+                reason = stats.get("stop_reason") or cr.dominant_reason(stats, "unknown_result")
+                unattempted = int(stats.get("details_unattempted") or 0)
+                tail = f"，未尝试 {unattempted} 个" if unattempted else ""
+                raise cr.CollectorStop(
+                    reason, stage="detail",
+                    retry_after=int(stats.get("_stop_retry_after") or 0),
+                    message=(
+                        f"JavDB 详情页已尝试 {failed}/{planned} 个且全部失败{tail}，本次未确认任何版本；"
+                        f"主要原因：{cr.REASON_LABELS.get(reason, reason)}"
+                    ),
                 )
-            if failed:
+            if failed or stats.get("stop_reason"):
                 stats["partial_error"] = 1
         oversize = 0
         # Out-of-range/unknown-size versions are stored with exclusion reasons instead of
@@ -455,7 +479,8 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         # failure cannot leave detail_state saying success while versions are missing.
         success_entries = stats.pop("_detail_success", []) if kind == "javdb" else []
         pending_success = list(success_entries or [])
-        with db.atomic():
+        try:
+          with db.atomic():
             new_hashes = repo.upsert_items(items, source_id=source.get("id"), stats_out=stats)
             stats["versions_new"] = len(new_hashes)
             stats.setdefault("versions_updated", 0)
@@ -471,6 +496,9 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 stats["detail_state_committed"] = sites.javdb_commit_success(
                     source.get("id"), success_entries, details=commit_details)
                 stats.update(commit_details)
+        except Exception as exc:
+            raise cr.CollectorStop("persist_failed", stage="persist",
+                                   message="写入数据库失败，本轮结果未提交") from exc
         if kind == "javdb":
             # The standard counter is only published after the transaction committed;
             # detail_state_committed stays for compatibility with old source_rounds.
@@ -517,34 +545,62 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 translate_worker.enqueue_source_hashes(source.get("id"), new_hashes)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("translate enqueue failed: %s", exc)
+        failed = int(stats.get("details_failed") or 0) if kind == "javdb" else 0
+        planned = int(stats.get("details_planned") or 0) if kind == "javdb" else 0
+        stop_reason = str(stats.get("stop_reason") or "")
         partial_error = None
-        if kind == "javdb" and int(stats.get("details_failed") or 0) > 0:
-            partial_error = (
-                f"部分详情页失败（{int(stats.get('details_failed') or 0)}/"
-                f"{int(stats.get('details_planned') or 0)}），本次结果不完整；"
-                "已保留成功抓取的版本，失败条目将在冷却后重试"
+        if kind == "javdb" and (failed or stop_reason):
+            parts = []
+            if failed:
+                parts.append(f"部分详情页失败（{failed}/{planned}）")
+            if stop_reason:
+                label = cr.REASON_LABELS.get(stop_reason, stop_reason)
+                unattempted = int(stats.get("details_unattempted") or 0)
+                tail = f"，未尝试 {unattempted} 个详情" if unattempted else ""
+                parts.append(f"同站访问限制已触发：{label}{tail}")
+            partial_error = "；".join(parts) + (
+                "；本次结果不完整，已保留成功抓取的版本，失败条目将在冷却后重试"
             )
         if partial_error:
+            if stop_reason in cr.BLOCKING_REASONS:
+                cr.set_gate(kind, stop_reason,
+                            retry_after=int(stats.get("_stop_retry_after") or 0),
+                            stage=str(stats.get("stop_stage") or "detail"))
+            stats["partial_error"] = 1
             repo.save_feed_state(url, error=partial_error, count=len(items))
             sources.mark_run(source.get("id"), count=len(items), error=partial_error, stats=stats)
-            sources.record_round(source.get("id"), False, stats)
+            sources.record_round(source.get("id"), False, stats, outcome="partial")
             logger.warning("feed %s partial failure: %s", name, partial_error)
             return {"source": name, "ok": False, "error": partial_error,
                     "items": len(items), "new": len(new_hashes), "skipped": skipped,
                     "hashes": new_hashes, "stats": stats}
+        if not stop_reason:
+            cr.clear_gate(kind)
+        outcome = _round_outcome(kind, stats, len(new_hashes))
         repo.save_feed_state(url, error=None, count=len(items))
         sources.mark_run(source.get("id"), count=len(items), new=len(new_hashes), stats=stats)
-        sources.record_round(source.get("id"), True, stats)
+        sources.record_round(source.get("id"), True, stats, outcome=outcome)
         logger.info("feed %s: %d items, %d new, %d skipped, %d oversize", name,
                     len(items), len(new_hashes), skipped, oversize)
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
-                "skipped": skipped, "hashes": new_hashes, "stats": stats}
+                "skipped": skipped, "hashes": new_hashes, "stats": stats, "outcome": outcome}
     except Exception as exc:  # noqa: BLE001 - reported through feed_state
         # httpx 的超时/连接类异常 str() 是空的，日志会变成「failed: 」查不出是哪一步，
         # 所以没有消息时退回类名。
         detail = str(exc) or type(exc).__name__
         from .redact import sanitize_error
 
+        reason, retry_after = cr.classify_exception(exc)
+        stage = exc.stage if isinstance(exc, cr.CollectorStop) else (
+            "persist" if stats.get("items_returned") else "list")
+        if isinstance(exc, cr.CollectorStop):
+            retry_after = exc.retry_after or retry_after
+        stats["stop_reason"] = reason
+        stats["stop_stage"] = stage
+        if not any(it["code"] == reason for it in cr.reasons_list(stats)):
+            cr.add_reason(stats, reason, 1)
+        if reason in cr.BLOCKING_REASONS:
+            cr.set_gate(kind, reason, retry_after=retry_after, stage=stage)
         try:
             from . import sites as _sites
             pending = pending_success or (stats.pop("_detail_success", None) if isinstance(stats, dict) else None)
@@ -556,13 +612,28 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         logger.warning("feed %s failed: %s", name, safe_detail)
         repo.save_feed_state(url, error=safe_detail, count=0)
         sources.mark_run(source.get("id"), count=0, error=safe_detail, stats=stats)
-        sources.record_round(source.get("id"), False, stats)
+        outcome = "blocked" if reason in cr.BLOCKING_REASONS else "failed"
+        sources.record_round(source.get("id"), False, stats, outcome=outcome)
         return {"source": name, "ok": False, "error": safe_detail, "items": 0, "new": 0,
-                "hashes": [], "stats": stats}
+                "hashes": [], "stats": stats, "outcome": outcome}
     finally:
         RUNNING_SOURCE_ID = None
         RUNNING_SOURCE_NAME = None
         RUNNING_SINCE = 0.0
+
+
+def _round_outcome(kind: str, stats: dict[str, Any], new_count: int) -> str:
+    """Classify a successful round from recorded counters; never guess from text."""
+    if stats.get("feed_ok_empty"):
+        return "ok_legal_empty"
+    if stats.get("feed_metadata_only"):
+        return "ok_metadata"
+    if kind == "javdb":
+        if int(stats.get("details_success") or 0) > 0 or new_count > 0:
+            return "ok_new"
+        if int(stats.get("details_empty") or 0) > 0 or int(stats.get("list_empty") or 0) > 0:
+            return "ok_legal_empty"
+    return "ok_new" if new_count > 0 else "ok_no_new"
 
 
 def _javdb_interval() -> int:
@@ -590,8 +661,18 @@ async def refresh_all() -> dict[str, Any]:
                     "ok": False, "name": source.get("name") or source_kind,
                     "source_id": source.get("id"), "items": 0, "new": 0, "hashes": [],
                     "skipped": "stopped_after_rate_limit",
-                    "error": "同站上一源被限流或要求重新登录，本轮不再请求该站",
+                    "error": "同站上一源被限流、要求登录或权限不足，本轮不再请求该站",
                 })
+                continue
+            site_gate = cr.get_gate(source_kind)
+            if site_gate:
+                results.append({
+                    "ok": False, "name": source.get("name") or source_kind,
+                    "source_id": source.get("id"), "items": 0, "new": 0, "hashes": [],
+                    "skipped": "site_gate",
+                    "error": f"同站访问限制冷却中（{site_gate['label']}），约 {site_gate['remaining']} 秒后再试",
+                })
+                stopped_sites.add(source_kind)
                 continue
             # 番号站按自己的节奏刷新（默认 3 小时）：JavDB 翻页 + 详情很重，
             # 跟着 10 分钟的 RSS 轮询跑等于持续高频抓取，容易被风控。
@@ -613,7 +694,9 @@ async def refresh_all() -> dict[str, Any]:
                     continue
             result = await refresh_source(source)
             results.append(result)
-            if int((result.get("stats") or {}).get("stopped_early") or 0) > 0:
+            rstats = result.get("stats") or {}
+            if (int(rstats.get("stopped_early") or 0) > 0
+                    or rstats.get("stop_reason") in cr.BLOCKING_REASONS):
                 stopped_sites.add(source_kind)
         backfills = []
         for source in active:
@@ -691,6 +774,18 @@ def retry_block_reason(source: dict[str, Any], now: float | None = None) -> dict
             "code": "backoff",
             "reason": f"全局退避中，约 {backoff} 秒后再试",
             "retry_after": backoff,
+        }
+    kind = source.get("kind") or "nyaa"
+    gate = cr.get_gate(kind, now)
+    if gate:
+        code = "rate_limited" if gate["reason"] == "rate_limited" else (
+            "auth_fail" if gate["reason"] == "auth_fail" else "permission")
+        return {
+            "allowed": False,
+            "code": code,
+            "reason": f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试",
+            "retry_after": gate["remaining"],
+            "gate_reason": gate["reason"],
         }
     jd = _javdb_rate_limit_remaining(source, now)
     if jd > 0:

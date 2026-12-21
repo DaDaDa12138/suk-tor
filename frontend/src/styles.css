@@ -5363,3 +5363,104 @@ section.panel {
   .qv-field input, .qv-field select { min-height: 40px; }
   .qv-panel-btns .ghost-btn, .qv-panel-btns .primary-btn { min-height: 40px; }
 }
+
+/* v2026-12-21a: 采集源诊断工作台（平板优先：主从 30/70，窄屏列表→详情） */
+.modal:has(.src-workbench) { width: min(1180px, calc(100vw - 32px)); max-width: min(1180px, calc(100vw - 32px)); }
+.src-workbench { gap: 10px; }
+.src-workbench .src-health-head { align-items: flex-start; }
+.src-workbench-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.src-workbench-tools .src-health-filters { margin: 0; }
+.src-workbench .src-health-filters .ghost-btn.is-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-2); }
+.src-workbench-search { flex: 1 1 200px; max-width: 320px; }
+.src-workbench-search input { width: 100%; min-height: 36px; }
+.src-workbench-grid { display: grid; grid-template-columns: minmax(230px, 30%) minmax(0, 1fr); gap: 14px; align-items: start; }
+.src-master { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.src-master-item { display: flex; flex-direction: column; gap: 3px; width: 100%; min-height: 44px; padding: 8px 10px; text-align: left; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--text); cursor: pointer; font: inherit; }
+.src-master-item:hover { border-color: var(--line-strong); }
+.src-master-item.is-active { border-color: var(--accent); background: var(--accent-soft); }
+.src-master-item.src-health-failed, .src-master-item.src-health-rate_limited, .src-master-item.src-health-auth, .src-master-item.src-health-unknown { border-left: 3px solid var(--warn); }
+.src-master-item.src-health-partial { border-left: 3px solid var(--warn); }
+.src-master-item.src-health-running { border-left: 3px solid var(--accent); }
+.src-master-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.src-master-top strong { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.src-master-meta { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; line-height: 1.4; }
+.src-master-item .src-health-badge { flex: none; font-size: 11px; padding: 1px 6px; border-radius: 999px; }
+.src-detail { display: flex; flex-direction: column; gap: 12px; min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 14px; }
+.src-detail-head { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: flex-start; }
+.src-detail-head h3 { margin: 0 0 6px; font-size: 15px; overflow-wrap: anywhere; }
+.src-detail-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.src-detail-chips .src-health-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; }
+.src-detail .src-health-actions { justify-content: flex-end; }
+.src-detail .src-health-actions .ghost-btn { min-height: 36px; padding: 0 12px; font-size: 12.5px; }
+.src-health-enabled.is-off { opacity: 0.75; }
+.src-back { display: none; align-self: flex-start; }
+.src-detail-current h4, .src-detail-rounds h4, .src-detail-backlog h4 { margin: 0 0 6px; font-size: 13px; }
+.src-detail-current { border-top: 1px solid var(--line); padding-top: 10px; }
+.src-detail .src-health-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px 14px; margin: 0; }
+.src-detail .src-health-facts > div { padding: 0; border: 0; }
+.src-detail .src-health-facts dt { font-size: 11px; }
+.src-detail .src-health-facts dd { font-size: 12.5px; margin: 2px 0 0; }
+.src-detail-next { margin: 8px 0 0; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.src-detail .src-health-error { margin-top: 8px; }
+.src-detail-rounds { border-top: 1px solid var(--line); padding-top: 10px; }
+.src-rounds-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.src-rounds-head h4 { margin: 0; }
+.src-round-nav { display: flex; flex-wrap: wrap; gap: 6px; }
+.src-round-nav .ghost-btn { min-height: 32px; padding: 0 10px; font-size: 12px; }
+.src-round-list { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; }
+.src-round-item { display: grid; grid-template-columns: minmax(120px, auto) minmax(72px, auto) 1fr; gap: 4px 10px; width: 100%; min-height: 36px; padding: 6px 8px; text-align: left; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-soft); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; align-items: center; }
+.src-round-item:hover { border-color: var(--line-strong); }
+.src-round-item.is-active { border-color: var(--accent); background: var(--accent-soft); }
+.src-round-item .muted { overflow-wrap: anywhere; }
+.src-round-detail { margin-top: 8px; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 8px; background: var(--bg-soft); font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+.src-round-detail p { margin: 0; overflow-wrap: anywhere; }
+.src-round-reasons { display: flex; flex-wrap: wrap; gap: 5px; }
+.src-round-reasons .chip { font-size: 11.5px; }
+.src-conservation { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; }
+.src-conservation b { font-weight: 600; }
+.src-detail-backlog { border-top: 1px solid var(--line); padding-top: 10px; }
+.src-detail-backlog .src-health-coverage-item { margin: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-soft); }
+.src-global-details { margin-top: 4px; }
+.src-health-stats-detail summary { min-height: 32px; display: flex; align-items: center; }
+.src-health-reason { margin: 0; }
+.src-workbench .src-health-badge-ok, .src-workbench .src-health-badge-ok_empty { color: #86efac; }
+.src-workbench .src-health-badge-partial, .src-workbench .src-health-badge-auth, .src-workbench .src-health-badge-rate_limited, .src-workbench .src-health-badge-failed, .src-workbench .src-health-badge-unknown { color: #fcd34d; }
+.src-workbench .src-health-badge-never, .src-workbench .src-health-badge-disabled { color: var(--muted); }
+
+@media (max-width: 900px) {
+  .src-workbench-grid { grid-template-columns: minmax(200px, 34%) minmax(0, 1fr); gap: 10px; }
+  .src-detail { padding: 10px; gap: 8px; }
+  .src-detail .src-health-facts { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px 10px; }
+  .src-round-item { grid-template-columns: 1fr auto; }
+  .src-round-item .muted { grid-column: 1 / -1; }
+  .src-master-item, .src-round-item, .src-detail .src-health-actions .ghost-btn, .src-workbench-tools .ghost-btn, .src-round-nav .ghost-btn, .src-health-actions .ghost-btn, .src-detail-head .ghost-btn { min-height: 44px; }
+  .src-health-filters .ghost-btn { min-height: 40px; }
+}
+@media (max-width: 699px) {
+  .src-workbench-grid { display: block; }
+  .src-workbench-grid .src-detail { display: none; }
+  .src-workbench-grid.is-detail .src-master { display: none; }
+  .src-workbench-grid.is-detail .src-detail { display: flex; }
+  .src-back { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; }
+  .src-workbench-search { max-width: none; flex-basis: 100%; }
+  .src-workbench-search input { min-height: 44px; }
+  .src-detail-head { flex-direction: column; }
+  .src-detail .src-health-actions { width: 100%; justify-content: flex-start; }
+  .src-detail .src-health-actions .ghost-btn { flex: 1 1 auto; min-height: 44px; }
+  .src-round-list { max-height: none; }
+  .src-round-item { grid-template-columns: 1fr auto; min-height: 44px; }
+  .src-round-item .muted { grid-column: 1 / -1; }
+  .src-round-nav .ghost-btn { min-height: 44px; }
+  .src-workbench .src-health-head .ghost-btn { min-height: 44px; }
+  .src-health-filters { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; max-width: 100%; }
+  .src-health-filters .ghost-btn { flex: none; min-height: 40px; white-space: nowrap; }
+  .src-detail .src-health-facts { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 640px) {
+  .modal:has(.src-workbench) .modal-head p { display: none; }
+  .src-workbench { gap: 8px; padding-top: 8px; }
+  .src-workbench .src-health-meta { display: block; }
+  .src-detail { padding: 10px; }
+  .src-master-top strong { white-space: normal; }
+  .src-workbench .src-health-worker { padding: 6px 8px; }
+}

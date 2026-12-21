@@ -157,7 +157,12 @@ export function FeedPage({
   const [versions, setVersions] = useState<Torrent | null>(null);
   const [showTop, setShowTop] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [healthOpen, setHealthOpen] = useState(false);
+  const initialHealthSource = (() => {
+    const raw = Number(new URLSearchParams(window.location.search).get("source_health") || 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  })();
+  const [healthOpen, setHealthOpen] = useState(initialHealthSource != null);
+  const [healthSourceId, setHealthSourceId] = useState<number | null>(initialHealthSource);
   const [fetching, setFetching] = useState(false);
   const [activated, setActivated] = useState(active);
   // 手机上「列数」只给 1/2 列（4/5/6 在窄屏只会把封面压更小）
@@ -717,7 +722,7 @@ export function FeedPage({
         onPickFilter={pickFilter}
         onFetchCategory={() => void fetchCategory(cat)}
         onRefreshFeed={refreshFeed}
-        onOpenSourceHealth={() => setHealthOpen(true)}
+        onOpenSourceHealth={() => { setHealthSourceId(null); setHealthOpen(true); }}
       />
 
       <QuickViewsBar
@@ -882,7 +887,15 @@ export function FeedPage({
 
       {healthOpen ? (
         <SourceHealthPanel
-          onClose={() => setHealthOpen(false)}
+          initialSourceId={healthSourceId}
+          onClose={() => {
+            setHealthOpen(false);
+            if (new URLSearchParams(window.location.search).has("source_health")) {
+              const url = new URL(window.location.href);
+              url.searchParams.delete("source_health");
+              window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+            }
+          }}
           onViewDiscover={(sid) => {
             setHealthOpen(false);
             setSourceId(sid);

@@ -10,7 +10,7 @@ import json
 import time
 from typing import Any
 
-from . import db, feed, redact, repo, repo_list, sites, sources
+from . import collect_reasons as cr, db, feed, redact, repo, repo_list, sites, sources
 
 STATUS_LABELS = {
     "disabled": "已禁用",
@@ -24,6 +24,17 @@ STATUS_LABELS = {
     "ok_empty": "正常但无新结果",
     "ok": "正常",
     "metadata_only": "仅文章元数据",
+}
+
+OUTCOME_LABELS = {
+    "ok_new": "成功·有新入库",
+    "ok_no_new": "成功·无新增",
+    "ok_legal_empty": "成功·合法空",
+    "ok_metadata": "成功·仅元数据",
+    "partial": "部分成功",
+    "blocked": "已停止·访问限制",
+    "failed": "失败",
+    "unknown": "未知",
 }
 
 RESULT_KIND_LABELS = {
@@ -87,11 +98,14 @@ def _status_for(
     last_new: int | None,
     rate_limit_wait: int,
     partial_error: bool = False,
+    gate_reason: str | None = None,
 ) -> str:
     if not enabled:
         return "disabled"
     if running:
         return "running"
+    if gate_reason:
+        return "rate_limited" if gate_reason == "rate_limited" else "auth"
     # JavDB 的正常刷新间隔不算「被限流」：成功抓取后等待下一轮时仍是正常状态，
     # 间隔只体现在 rate_limit_remaining 与 retry_reason 上。
     if backoff_remaining > 0 or rate_limit_wait > 0:
@@ -111,7 +125,8 @@ def _status_for(
     return "ok"
 
 
-def _safe_stats(raw: Any) -> dict[str, int]:
+def _safe_stats(raw: Any) -> dict[str, Any]:
+    """Whitelisted counters plus outcome/stop/reason enums; never raw text."""
     if isinstance(raw, str):
         try:
             raw = json.loads(raw) if raw else {}
@@ -119,9 +134,43 @@ def _safe_stats(raw: Any) -> dict[str, int]:
             raw = {}
     if not isinstance(raw, dict):
         return {}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k in sources._STAT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = int(v)
+        elif k == "outcome" and isinstance(v, str) and v in sources.ROUND_OUTCOMES:
+            out[k] = v
+        elif k == "stop_reason" and isinstance(v, str) and v in cr.REASONS:
+            out[k] = v
+        elif k == "stop_stage" and isinstance(v, str) and v in cr.STAGES:
+            out[k] = v
+        elif k == "reasons" and isinstance(v, dict):
+            bucket = {
+                code: int(n) for code, n in v.items()
+                if code in cr.REASONS and isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0
+            }
+            if bucket:
+                out[k] = bucket
+    return out
+
+
+def _round_public(row: Any) -> dict[str, Any]:
+    stats = _safe_stats(row["stats"])
+    outcome = str(stats.get("outcome") or ("ok_no_new" if row["ok"] else "failed"))
+    stop_reason = stats.get("stop_reason")
+    stop_stage = stats.get("stop_stage")
     return {
-        k: int(v) for k, v in raw.items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and k in sources._STAT_KEYS
+        "id": int(row["id"]) if row["id"] is not None else None,
+        "at": int(row["at"]),
+        "ok": bool(row["ok"]),
+        "outcome": outcome,
+        "outcome_label": OUTCOME_LABELS.get(outcome, outcome),
+        "stop_reason": stop_reason,
+        "stop_reason_label": cr.REASON_LABELS.get(stop_reason, stop_reason) if stop_reason else None,
+        "stop_stage": stop_stage,
+        "stop_stage_label": cr.STAGE_LABELS.get(stop_stage, stop_stage) if stop_stage else None,
+        "reasons": cr.reasons_list(stats),
+        "stats": stats,
     }
 
 
@@ -267,15 +316,50 @@ def _recent_rounds(source_id: int, limit: int = 5) -> list[dict[str, Any]]:
     try:
         with db.session() as conn:
             rows = conn.execute(
-                "SELECT at, ok, stats FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT ?",
+                "SELECT id, at, ok, stats FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT ?",
                 (source_id, limit),
             ).fetchall()
     except Exception:  # noqa: BLE001 - history is optional for the health panel
         return []
-    return [
-        {"at": int(row["at"]), "ok": bool(row["ok"]), "stats": _safe_stats(row["stats"])}
-        for row in rows
-    ]
+    return [_round_public(row) for row in rows]
+
+
+def rounds_for_source(source_id: int, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    """Read-only paged round evidence for one source, newest first."""
+    limit = max(1, min(int(limit or 20), 50))
+    offset = max(0, int(offset or 0))
+    with db.session() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) AS c FROM source_rounds WHERE source_id=?", (int(source_id),)
+        ).fetchone()
+        rows = conn.execute(
+            "SELECT id, at, ok, stats FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (int(source_id), limit, offset),
+        ).fetchall()
+    return {
+        "source_id": int(source_id),
+        "total": int(total["c"] or 0) if total is not None else 0,
+        "limit": limit,
+        "offset": offset,
+        "items": [_round_public(row) for row in rows],
+    }
+
+
+def round_detail(round_id: int) -> dict[str, Any] | None:
+    """Read-only detail for a single recorded round."""
+    try:
+        with db.session() as conn:
+            row = conn.execute(
+                "SELECT id, source_id, at, ok, stats FROM source_rounds WHERE id=?",
+                (int(round_id),),
+            ).fetchone()
+    except Exception:  # noqa: BLE001
+        return None
+    if row is None:
+        return None
+    out = _round_public(row)
+    out["source_id"] = int(row["source_id"])
+    return out
 
 
 def snapshot(now: float | None = None) -> dict[str, Any]:
@@ -318,6 +402,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         running = running_id is not None and int(running_id) == sid
         jd_remaining = feed._javdb_rate_limit_remaining(source, now)
         rate_limit_wait = _recent_rate_limit_wait(raw_error, last_run, now)
+        gate = cr.get_gate(kind, now)
+        gate_reason = gate["reason"] if gate else None
         result_kind = _result_kind(
             safe_stats, last_error=raw_error, last_new=last_new, last_count=last_count
         )
@@ -331,6 +417,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             last_new=last_new,
             rate_limit_wait=rate_limit_wait,
             partial_error=bool(safe_stats.get("partial_error")) or bool(safe_stats.get("feed_partial")),
+            gate_reason=gate_reason,
         )
         block = feed.retry_block_reason(source, now)
         next_run_at = None
@@ -338,6 +425,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             next_run_at = int(worker["next_run_at"])
             if kind == "javdb" and last_run:
                 next_run_at = max(next_run_at, int(last_run + javdb_interval))
+            if gate:
+                next_run_at = max(next_run_at, int(gate["until"]))
         # 源名默认取自 URL；万一 URL 里带凭据，健康面板也不能原样展示。
         raw_name = source.get("name") or f"源 #{sid}"
         safe_name = redact.sanitize_error(raw_name, limit=80)
@@ -355,6 +444,19 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             except Exception:  # noqa: BLE001 - old DB/read failure stays unknown
                 translation["counts"] = None
         diagnosis_group, diagnosis_advice = _diagnosis_group(status, result_kind, raw_error, redact.advice_for_error(raw_error) if raw_error else None)
+        latest_round = rounds[0] if rounds else None
+        failure_evidenced = bool(
+            latest_round and (latest_round.get("stop_reason") or latest_round.get("reasons"))
+        )
+        if not latest_round or latest_round.get("ok"):
+            evidence_quality = "not_applicable"
+        elif failure_evidenced:
+            evidence_quality = "recorded"
+        else:
+            evidence_quality = "missing"
+        next_allowed_at = None
+        if int(block.get("retry_after") or 0) > 0:
+            next_allowed_at = int(now) + int(block["retry_after"])
         items.append(
             {
                 "id": sid,
@@ -383,6 +485,20 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "coverage": coverage,
                 "rounds": rounds,
                 "latest_round": rounds[0] if rounds else None,
+                "latest_round_id": rounds[0]["id"] if rounds else None,
+                "last_valid_commit_at": last_ok,
+                "next_allowed_at": next_allowed_at,
+                "evidence_quality": evidence_quality,
+                "outcome": rounds[0]["outcome"] if rounds else None,
+                "outcome_label": rounds[0]["outcome_label"] if rounds else None,
+                "stop_reason": rounds[0]["stop_reason"] if rounds else None,
+                "stop_reason_label": rounds[0]["stop_reason_label"] if rounds else None,
+                "stop_stage": rounds[0]["stop_stage"] if rounds else None,
+                "stop_stage_label": rounds[0]["stop_stage_label"] if rounds else None,
+                "reasons": rounds[0]["reasons"] if rounds else [],
+                "gate": gate,
+                "gate_reason": gate_reason,
+                "gate_remaining": gate["remaining"] if gate else 0,
                 "consecutive_failures": _consecutive_failures(rounds),
                 "diagnosis_group": diagnosis_group,
                 "diagnosis_label": DIAGNOSIS_LABELS.get(diagnosis_group, diagnosis_group),
@@ -499,6 +615,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "attention": (counts["failed"] + counts["partial"] + counts["auth"]
                       + counts["rate_limited"] + counts["unknown"]),
         "stat_participants": scanned_n,
+        "gated": sum(1 for item in items if item.get("gate")),
         "pending_known": pending_known,
         "plan_known": plan_known,
         "plan_complete": plan_complete,

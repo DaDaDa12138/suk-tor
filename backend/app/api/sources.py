@@ -43,6 +43,22 @@ async def get_source_health() -> dict[str, Any]:
     return source_health.snapshot()
 
 
+@router.get("/api/sources/health/rounds")
+async def get_source_rounds(source_id: int, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    """Read-only paged round evidence for one source (whitelisted counters only)."""
+    if not sources.get_source(source_id):
+        raise HTTPException(status_code=404, detail="source not found")
+    return source_health.rounds_for_source(source_id, limit=limit, offset=offset)
+
+
+@router.get("/api/sources/health/rounds/{round_id}")
+async def get_source_round(round_id: int, source_id: int | None = None) -> dict[str, Any]:
+    row = source_health.round_detail(round_id)
+    if row is None or (source_id is not None and row.get("source_id") != int(source_id)):
+        raise HTTPException(status_code=404, detail="round not found")
+    return row
+
+
 @router.get("/api/sources")
 async def list_sources() -> dict[str, Any]:
     items = [sources.public_row(row) for row in sources.list_sources()]
