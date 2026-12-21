@@ -137,7 +137,7 @@ export function SourceHealthPanel({
   const [filter, setFilter] = useState<"all" | "attention" | "backlog" | "ok" | "disabled">("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(initialSourceId ?? null);
-  const [mobileDetail, setMobileDetail] = useState(false);
+  const [mobileDetail, setMobileDetail] = useState(initialSourceId != null);
   const [selectedRoundId, setSelectedRoundId] = useState<number | null>(null);
   const [rounds, setRounds] = useState<Record<number, { items: SourceRound[]; total: number; loading: boolean; error: string | null }>>({});
   const [roundsLoadingMore, setRoundsLoadingMore] = useState(false);
