@@ -118,6 +118,6 @@ def test_tick_reschedules_when_no_live_seeders(monkeypatch) -> None:
         saved = conn.execute(
             "SELECT status, attempts, error FROM deferred_downloads WHERE infohash=?", (HASH,)
         ).fetchone()
-    assert saved["status"] == "waiting"
+    assert saved["status"] == "authorized_waiting"
     assert saved["attempts"] == 1
     assert "低于阈值" in (saved["error"] or "")

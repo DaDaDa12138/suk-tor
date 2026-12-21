@@ -379,8 +379,15 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     counts = {key: 0 for key in STATUS_LABELS}
     result_counts = {key: 0 for key in RESULT_KIND_LABELS}
     pending_by_source, pending_known = _pending_by_source()
+    source_rows = sources.list_sources()
+    try:
+        tr_stats_by_source = repo.source_translation_stats_many(
+            int(source["id"]) for source in source_rows
+        )
+    except Exception:  # noqa: BLE001 - old DB/read failure stays unknown
+        tr_stats_by_source = {}
 
-    for source in sources.list_sources():
+    for source in source_rows:
         sid = int(source["id"])
         kind = source.get("kind") or "nyaa"
         enabled = bool(source.get("enabled"))
@@ -439,17 +446,15 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         safe_name = redact.sanitize_error(raw_name, limit=80)
         rounds = _recent_rounds(sid)
         src_params = source.get("params") if isinstance(source.get("params"), dict) else {}
-        title_language = str(src_params.get("title_language") or "original").lower()
+        title_language = str(src_params.get("title_language") or "zh").lower()
+        title_pref = "original" if title_language == "original" else "zh"
         translation: dict[str, Any] = {
-            "preference": "zh" if title_language == "zh" else "original",
-            "preference_label": "中文优先" if title_language == "zh" else "原文",
+            "preference": title_pref,
+            "preference_label": "中文优先" if title_pref == "zh" else "原文",
+            "explicit": bool(src_params.get("title_language_explicit")),
             "counts": None,
         }
-        if title_language == "zh":
-            try:
-                translation["counts"] = repo.source_translation_stats(sid)
-            except Exception:  # noqa: BLE001 - old DB/read failure stays unknown
-                translation["counts"] = None
+        translation["counts"] = tr_stats_by_source.get(sid)
         diagnosis_group, diagnosis_advice = _diagnosis_group(status, result_kind, raw_error, redact.advice_for_error(raw_error) if raw_error else None)
         latest_round = rounds[0] if rounds else None
         failure_evidenced = bool(

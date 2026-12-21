@@ -155,7 +155,7 @@ def test_deferred_api_returns_pagination_and_validates(monkeypatch) -> None:
     assert len(body["items"]) == 2
     assert body["has_more"] is True
     assert body["stats"]["waiting"] == 5
-    assert body["items"][0]["status_label"] == "等待复检"
+    assert body["items"][0]["status_label"] == "已授权等待"
     assert "retry_allowed" in body["items"][0]
 
     for query in ("status=nope", "sort=nope", "limit=0", "offset=-1"):
@@ -212,7 +212,7 @@ def test_terminal_requeue_and_disabled_worker_errors(monkeypatch) -> None:
         saved = dict(conn.execute(
             "SELECT status, attempts, first_at, error FROM deferred_downloads WHERE infohash=?", (h,)
         ).fetchone())
-    assert saved["status"] == "waiting"
+    assert saved["status"] == "authorized_waiting"
     assert saved["attempts"] == 0
     assert saved["first_at"] > 1000
     assert saved["error"] is None
@@ -391,14 +391,14 @@ def test_send_timeout_uncertain_reschedules_with_sanitized_error(monkeypatch) ->
         saved = dict(conn.execute(
             "SELECT status, attempts, error FROM deferred_downloads WHERE infohash=?", (h,)
         ).fetchone())
-    assert saved["status"] == "waiting"
-    assert saved["attempts"] == 1
+    assert saved["status"] == "review_required"
+    assert saved["attempts"] == 0
     error = saved["error"] or ""
     assert error.startswith("发送结果未确认")
     for secret in ("user:pass", "token=abc", "session=secret", "Bearer xyz", "tracker.example"):
         assert secret not in error
 
-    page = _call("GET", "/api/deferred?status=waiting&limit=10")
+    page = _call("GET", "/api/deferred?status=review_required&limit=10")
     assert page.status_code == 200
     item = next(row for row in page.json()["items"] if row["infohash"] == h)
     assert "user:pass" not in (item["error"] or "")

@@ -221,7 +221,27 @@ CREATE TABLE IF NOT EXISTS deferred_downloads (
     auth_category  TEXT,
     -- 用户明确选定的来源与证据版本；发送前必须重新核对，旧记录为空时不得自动发送。
     auth_source_id INTEGER,
-    evidence_rev   TEXT
+    evidence_rev   TEXT,
+    -- v2026-12-21c：候补生命周期与 work_code 授权快照。
+    lifecycle_state TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'exact_hash',
+    auth_code_key TEXT,
+    auth_rule_version TEXT,
+    auth_sources_json TEXT NOT NULL DEFAULT '[]',
+    auth_size_min INTEGER,
+    auth_size_max INTEGER,
+    auth_min_seeders INTEGER,
+    auth_expires_at INTEGER,
+    auth_operator TEXT,
+    archived_at INTEGER,
+    archive_reason TEXT,
+    terminal_reason TEXT,
+    last_reconcile_at INTEGER,
+    last_reconcile_reason TEXT,
+    selected_hash TEXT,
+    selected_source_id INTEGER,
+    selected_rev TEXT,
+    preview_token TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
 
@@ -302,6 +322,12 @@ CREATE TABLE IF NOT EXISTS source_items (
     time_source TEXT,
     -- 本源自己上报的大小与全局/其他源冲突时置 1；未解决前不参与发送。
     size_conflict INTEGER NOT NULL DEFAULT 0,
+    -- v2026-12-21c：按来源标题修订维护的翻译队列（源内译文，绝不跨来源借用）。
+    tr_status TEXT NOT NULL DEFAULT 'pending',
+    tr_src_hash TEXT NOT NULL DEFAULT '',
+    tr_attempts INTEGER NOT NULL DEFAULT 0,
+    tr_next_at INTEGER NOT NULL DEFAULT 0,
+    tr_updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (source_id, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);

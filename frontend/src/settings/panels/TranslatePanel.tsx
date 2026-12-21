@@ -83,7 +83,7 @@ export function TranslatePanel({
     setBusy(true);
     try {
       const out = await api.translateRun();
-      toast("ok", `已排队 ${out.queued} 条，后台慢慢翻`);
+      toast("ok", `已排队 ${out.queued} 条（共扫描 ${out.total ?? "—"} 条），后台按来源分批补全`);
       load();
     } catch (error) {
       toast("err", error instanceof Error ? error.message : "排队失败");
@@ -94,6 +94,7 @@ export function TranslatePanel({
 
   const st = info?.status;
   const worker = info?.worker;
+  const overview = info?.overview;
 
   return (
     <section className="panel">
@@ -101,17 +102,39 @@ export function TranslatePanel({
         <div>
           <h2>标题翻译</h2>
           <p className="muted small">
-            抓到的标题大多是日文/英文，这里用 DeepL 的免密钥通道翻成中文，卡片上中文当主标题、原文留在下面一行。
+            每个启用来源只使用自己的标题与来源内译文：中文优先显示为主标题，原文保留在下面一行；已经中文、纯番号或无需翻译的标题计入完成。
             通道走服务端，不需要 API key；也可以指向自建的 DLX / DeepLX-Serverless 端点。
-            上游挂了会自动切到 MyMemory / Google，全挂才暂停。
+            上游挂了会自动切到 MyMemory / Google；429 不消耗尝试次数，失败按指数退避重试。
           </p>
         </div>
       </header>
 
+      {overview ? (
+        <div className="translate-overview">
+          <p className="small">
+            <b>启用源覆盖 {overview.totals.coverage_pct}%</b>
+            ：完成（已翻译 + 无需翻译）{overview.totals.complete} / 可翻译 {overview.totals.total}
+            （已翻译 {overview.totals.ok} · 无需翻译 {overview.totals.not_needed} · 待翻译 {overview.totals.pending} · 已过期 {overview.totals.stale} · 失败 {overview.totals.failed} · 已放弃 {overview.totals.giveup}）
+            ，覆盖 {overview.source_count} 个启用来源；显式保留原文的来源不计入。
+          </p>
+          <details>
+            <summary className="muted small">按来源查看覆盖</summary>
+            <ul className="translate-source-list small">
+              {overview.sources.map((src) => (
+                <li key={src.source_id}>
+                  <b>{src.name}</b>（#{src.source_id}）· {src.title_language === "original" ? "保留原文" : "中文优先"}
+                  {src.explicit ? " · 显式设置" : ""} · 完成 {src.counts.complete ?? 0}/{src.counts.total ?? 0}（{src.counts.coverage_pct ?? 0}%）
+                  {" "}· 已翻译 {src.counts.ok ?? 0} · 无需翻译 {src.counts.not_needed ?? 0} · 待翻译 {src.counts.pending ?? 0} · 已过期 {src.counts.stale ?? 0} · 失败 {src.counts.failed ?? 0} · 已放弃 {src.counts.giveup ?? 0}
+                </li>
+              ))}
+            </ul>
+          </details>
+        </div>
+      ) : null}
+
       {st ? (
         <p className="muted small">
-          已翻译 {st.done} · 待翻译 {st.pending} · 跳过 {st.skip} · 失败 {st.failed} · 放弃 {st.giveup}
-          {worker ? ` · 队列 ${worker.queued}` : ""}
+          {worker ? `后台队列 ${worker.queued}` : "后台翻译队列未运行"}
           {st.paused ? " · 已暂停（连续失败，10 分钟后自动重试）" : ""}
           {st.cooling?.length
             ? ` · ${st.cooling.map((c) => `${c.provider} 冷却 ${c.seconds}s`).join("、")}`
@@ -197,7 +220,7 @@ export function TranslatePanel({
           测试翻译
         </button>
         <button className="ghost-btn" disabled={busy} onClick={() => void runAll()}>
-          立即翻译全部
+          继续补全启用源
         </button>
       </div>
     </section>

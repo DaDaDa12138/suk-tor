@@ -331,6 +331,12 @@ export type SourceOption = {
 export type RecommendedVersion = {
   infohash: string;
   title?: string;
+  title_zh?: string | null;
+  title_zh_status?: string | null;
+  title_original?: string | null;
+  translation_status?: string | null;
+  translation_source_id?: number | null;
+  translation_revision_valid?: boolean;
   work_title?: string;
   size_bytes: number;
   quality_label: string;
@@ -391,7 +397,12 @@ export type Torrent = {
   title: string;
   /** 机器翻译的中文标题；null = 还没翻或不需要翻 */
   title_zh?: string | null;
-  title_zh_status?: "pending" | "ok" | "skip" | "failed" | "giveup" | string;
+  title_zh_status?: "pending" | "ok" | "skip" | "failed" | "giveup" | "not_needed" | "stale" | string;
+  /** v2026-12-21c：原文标题与来源内译文状态（共享展示标题模型） */
+  title_original?: string | null;
+  translation_status?: string | null;
+  translation_source_id?: number | null;
+  translation_revision_valid?: boolean;
   view_url: string;
   size_bytes: number;
   seeders: number;
@@ -644,13 +655,26 @@ export type DownloadsResponse = {
   items: DownloadItem[];
 };
 
-export type DeferredStatus = "waiting" | "sent" | "cancelled" | "expired";
+export type DeferredStatus =
+  | "authorized_waiting"
+  | "review_required"
+  | "archived"
+  | "confirmed_present"
+  | "sent"
+  | "cancelled"
+  | "expired"
+  | "waiting";
 
 export type DeferredItem = {
   infohash: string;
   code?: string | null;
   code_key?: string | null;
   title?: string | null;
+  title_zh?: string | null;
+  title_original?: string | null;
+  translation_status?: string | null;
+  translation_source_id?: number | null;
+  translation_revision_valid?: boolean | null;
   size_bytes?: number;
   seeders?: number;
   leechers?: number;
@@ -676,9 +700,31 @@ export type DeferredItem = {
   retry_reason?: string | null;
   policy_state?: string;
   policy_reason?: string | null;
+  lifecycle_state?: string;
+  scope?: string;
+  auth_state?: string;
+  auth_code_key?: string | null;
+  auth_rule_version?: string | null;
+  auth_sources?: number[];
+  auth_size_min?: number | null;
+  auth_size_max?: number | null;
+  auth_min_seeders?: number | null;
+  auth_expires_at?: number | null;
+  auth_operator?: string | null;
+  selected_hash?: string | null;
+  selected_source_id?: number | null;
+  archived_at?: number | null;
+  archive_reason?: string | null;
+  terminal_reason?: string | null;
+  last_reconcile_at?: number | null;
+  last_reconcile_reason?: string | null;
+  age_sec?: number;
+  age_bucket?: string;
+  total?: number;
 };
 
 export type DeferredStats = {
+  total?: number;
   enabled: boolean;
   mode?: "manual";
   worker_alive?: boolean;
@@ -688,12 +734,84 @@ export type DeferredStats = {
   expired: number;
   due: number;
   review?: number;
+  authorized_waiting?: number;
+  review_required?: number;
+  archived?: number;
+  confirmed_present?: number;
+  terminal?: Record<string, number>;
+  by_reason?: Record<string, number>;
+  age_buckets?: Record<string, number>;
+  review_age_buckets?: Record<string, number>;
+  scope_counts?: Record<string, number>;
+  review_archive_days?: number;
   interval: number;
   days: number;
   last_run?: number;
   last_tick_at?: number;
   last_sent?: string[];
   error?: string | null;
+};
+
+export type WorkCandidate = {
+  infohash: string;
+  source_id?: number;
+  evidence_rev?: string;
+  title?: string | null;
+  title_zh?: string | null;
+  size_bytes?: number;
+  seeders?: number;
+  leechers?: number;
+  seeders_known?: boolean;
+  eligible?: boolean;
+  sendable?: boolean;
+  availability?: string;
+  reason_text?: string | null;
+  reasons?: string[];
+};
+
+export type WorkPreviewItem = {
+  code: string;
+  code_key: string;
+  conclusion: string;
+  conclusion_label?: string;
+  preview_token?: string;
+  candidates?: WorkCandidate[];
+  chosen?: WorkCandidate | null;
+  probed?: number;
+  threshold?: number;
+  size_min?: number;
+  size_max?: number;
+  existing?: DeferredItem | null;
+};
+
+export type WorkPreviewResponse = {
+  ok: boolean;
+  items: WorkPreviewItem[];
+  counts: Record<string, number>;
+  total: number;
+  expires_in?: number;
+  rule_version?: string;
+  error?: string;
+};
+
+export type WorkConfirmItemResult = {
+  code: string;
+  code_key: string;
+  ok: boolean;
+  code_error?: string;
+  error?: string;
+  action?: string;
+  selected?: WorkCandidate;
+  item?: DeferredItem | null;
+};
+
+export type WorkConfirmResponse = {
+  ok: boolean;
+  items: WorkConfirmItemResult[];
+  total: number;
+  ok_count: number;
+  failed_count: number;
+  error?: string;
 };
 
 export type DeferredResponse = {
@@ -945,6 +1063,12 @@ export type TranslateRecent = {
   title_zh_at: number;
 };
 
+export type TranslateOverview = {
+  totals: { total: number; ok: number; not_needed: number; pending: number; stale: number; failed: number; giveup: number; skip: number; complete: number; coverage_pct: number };
+  sources: { source_id: number; name: string; title_language: string; explicit: boolean; counts: Record<string, number> }[];
+  source_count: number;
+};
+
 export type TranslateInfo = {
   status: TranslateStatus;
   worker: TranslateWorker;
@@ -952,6 +1076,7 @@ export type TranslateInfo = {
   sample: string;
   providers: { key: string; label: string }[];
   targets: { key: string; label: string }[];
+  overview?: TranslateOverview;
 };
 
 export type DownloadedCode = {
@@ -1380,6 +1505,10 @@ export type WatchWork = {
   code: string;
   title: string;
   title_zh?: string | null;
+  title_original?: string | null;
+  translation_status?: string | null;
+  translation_source_id?: number | null;
+  translation_revision_valid?: boolean | null;
   cover_path?: string;
   cover_status?: string;
   followed_at: number;

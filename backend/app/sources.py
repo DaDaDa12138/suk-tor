@@ -73,9 +73,17 @@ def save_source(payload: dict[str, Any], source_id: int | None = None, *, preser
     kind = str(payload.get("kind") or "nyaa").strip()
     if kind not in sites.KINDS:
         raise HTTPException(status_code=400, detail=f"不支持的源类型：{kind}")
-    params = payload.get("params") or {}
-    if not isinstance(params, dict):
+    params = dict(payload.get("params") or {})
+    if not isinstance(payload.get("params") or {}, dict):
         raise HTTPException(status_code=400, detail="params 必须是对象")
+    # v2026-12-21c: 全局中文优先；显式选择保留原文才写 original。
+    if "title_language" in params:
+        params["title_language"] = "original" if str(params.get("title_language") or "").lower() == "original" else "zh"
+        params["title_language_explicit"] = True
+    else:
+        params.setdefault("title_language", "zh")
+        params.setdefault("title_language_explicit", False)
+    params["title_language_config_version"] = 1
     if kind in ("nyaa", "rss"):
         url = _clean_url(str(payload.get("url") or ""))
     else:

@@ -106,6 +106,10 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "title": row.get("title") or row.get("site_title") or "",
         "title_zh": row.get("title_zh"),
         "title_zh_status": row.get("title_zh_status") or "pending",
+        "title_original": row.get("title_original") or row.get("title") or row.get("site_title") or "",
+        "translation_status": row.get("translation_status") or row.get("title_zh_status") or "pending",
+        "translation_source_id": row.get("translation_source_id") or row.get("title_zh_source_id"),
+        "translation_revision_valid": bool(row.get("translation_revision_valid")),
         "view_url": view_url,
         "size_bytes": row.get("size_bytes") or 0,
         "seeders": row.get("seeders") or 0,
@@ -681,11 +685,17 @@ async def get_code(
 
 
 @router.get("/api/torrents/{infohash}")
-async def get_torrent(infohash: str, refresh: bool = False) -> dict[str, Any]:
+async def get_torrent(infohash: str, refresh: bool = False, source_id: int | None = None) -> dict[str, Any]:
     row = await detail.fetch_detail(infohash.lower(), force=refresh)
     if not row:
         raise HTTPException(status_code=404, detail="torrent not found")
     from .. import selector
+    rows = [row]
+    if source_id:
+        rows = repo.apply_source_evidence(rows, source_id)
+        row = rows[0]
+    rows = repo.apply_effective_titles(rows, source_id=source_id or row.get("source_id"))
+    row = rows[0]
     data = serialize(row)
     data["source_options"] = selector.source_options([row]).get(str(row.get("infohash") or "").lower(), [])
     data.update(

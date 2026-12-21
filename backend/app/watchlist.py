@@ -16,7 +16,7 @@ import secrets
 import time
 from typing import Any, Iterable
 
-from . import auth, db, redact
+from . import auth, db, redact, repo
 from .numbering import normalize_query
 from .repo import DONE_STATUSES
 
@@ -460,7 +460,7 @@ def list_works(user: str, *, tab: str = "all", q: str = "", sort: str = "updated
             chunk = codes[start:start + 200]
             marks = ",".join("?" for _ in chunk)
             for tr in conn.execute(
-                f"""SELECT t.infohash, t.code_key, t.code, t.title, t.title_zh, t.work_title, t.cover_path,
+                f"""SELECT t.infohash, t.source_id, t.code_key, t.code, t.title, t.title_zh, t.work_title, t.cover_path,
                            t.cover_status, t.is_primary, t.seeders, t.size_bytes,
                            (SELECT d.status FROM download_log d WHERE d.infohash=t.infohash
                              ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS last_download_status,
@@ -477,6 +477,11 @@ def list_works(user: str, *, tab: str = "all", q: str = "", sort: str = "updated
                 chunk,
             ).fetchall():
                 torrent_rows.setdefault(tr["code_key"], tr)
+    title_pairs = [
+        (int(t["source_id"]), str(t["infohash"]).lower())
+        for t in torrent_rows.values() if t["source_id"] and t["infohash"]
+    ]
+    title_overrides = repo.source_title_overrides(title_pairs) if title_pairs else {}
     needle = (q or "").strip().lower()
     items = []
     unread_works = unread_events = unread_versions = unread_relations = latest_unread = 0
@@ -491,6 +496,15 @@ def list_works(user: str, *, tab: str = "all", q: str = "", sort: str = "updated
             unread_relations += item["unread_relations"]
             latest_unread = max(latest_unread, int(item["latest_event"]["at"]) if item["latest_event"] else 0)
         trow = torrent_rows.get(row["code_key"])
+        if trow is not None and trow["source_id"] and trow["infohash"]:
+            ov = title_overrides.get((int(trow["source_id"]), str(trow["infohash"]).lower()))
+            if ov:
+                item["title"] = ov.get("title_original") or item.get("title") or ""
+                item["title_zh"] = ov.get("title_zh")
+                item["title_original"] = ov.get("title_original") or item.get("title") or ""
+                item["translation_status"] = ov.get("translation_status") or ov.get("title_zh_status")
+                item["translation_source_id"] = ov.get("translation_source_id")
+                item["translation_revision_valid"] = ov.get("translation_revision_valid")
         item["downloaded"] = bool(item["downloaded"] or (
             trow is not None and bool(trow["ledger_downloaded"])
         ))

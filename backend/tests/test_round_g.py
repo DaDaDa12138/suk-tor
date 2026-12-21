@@ -62,7 +62,8 @@ def test_stats_and_due_count_only_fully_valid_authorizations(monkeypatch):
     monkeypatch.setattr(deferred, "_min_seeders", lambda: 2)
     monkeypatch.setattr(deferred, "_enabled", lambda: True)
     st = deferred.stats()
-    assert st["waiting"] == 3
+    assert st["waiting"] == 1
     assert st["review"] == 2
+    assert st["authorized_waiting"] == 1 and st["review_required"] == 2
     rows = deferred.due(now=2000)
     assert [r["infohash"] for r in rows] == [valid]

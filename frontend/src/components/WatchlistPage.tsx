@@ -267,6 +267,9 @@ export function WatchlistPage({
               <h3 title={work.title_zh || work.title} onClick={() => setVersions(work)}>
                 {work.title_zh || work.title}
               </h3>
+              {work.title_zh && (work.title_original || work.title) && work.title_zh !== (work.title_original || work.title) ? (
+                <p className="muted small watch-title-original">原标题：{work.title_original || work.title}</p>
+              ) : null}
               <p className="muted small">
                 关注于 {dateTime(work.followed_at)} · {work.version_count} 个版本事件 · {work.event_count} 条事件
               </p>

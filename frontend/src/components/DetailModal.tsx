@@ -85,7 +85,8 @@ export function DetailModal({
 
   const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
   const titleZh = detail?.title_zh ?? item.title_zh ?? null;
-  const titleSrc = detail?.title ?? item.title;
+  const titleSrc = detail?.title_original ?? detail?.title ?? item.title_original ?? item.title;
+  const titleStatus = detail?.translation_status ?? detail?.title_zh_status ?? item.translation_status ?? item.title_zh_status ?? "";
   const detailItem = detail ?? item;
   const sourceOpts = detailItem.source_options ?? [];
   const enabledSourceOpts = sourceOpts.filter((o) => o.enabled);
@@ -106,12 +107,15 @@ export function DetailModal({
   const translateTitle = async () => {
     setTranslating(true);
     try {
-      const out = await api.translateOne(item.infohash);
-      if (out.ok && out.title_zh) {
-        setDetail((prev) => (prev ? { ...prev, title_zh: out.title_zh, title_zh_status: "ok" } : prev));
-        toast("ok", "标题已翻译");
+      const out = await api.translateOne(item.infohash, selectedSource?.source_id);
+      const first = (out.items ?? []).find((row) => row.title_zh) || (out.items ?? [])[0];
+      if (out.ok && first?.title_zh) {
+        setDetail((prev) => (prev ? { ...prev, title_zh: first.title_zh, title_zh_status: first.status || "ok" } : prev));
+        toast("ok", "标题已按当前来源翻译");
+      } else if (out.ok && out.not_needed_count) {
+        toast("ok", "这条标题无需翻译");
       } else {
-        toast("err", out.error ?? "这条标题不需要翻译");
+        toast("err", out.error ?? "标题暂未翻译成功，已保留原文");
       }
     } catch (err) {
       toast("err", (err as Error).message);
@@ -412,6 +416,11 @@ export function DetailModal({
             <button className="link-btn" disabled={translating} onClick={() => void translateTitle()}>
               {translating ? "翻译中…" : titleZh ? "重新翻译标题" : "翻译标题"}
             </button>
+            {titleStatus ? (
+              <span className={`translation-badge status-${titleStatus}`}>
+                {titleStatus === "not_needed" ? "无需翻译" : titleStatus === "pending" ? "待翻译" : titleStatus === "failed" ? "翻译失败" : titleStatus === "giveup" ? "已放弃翻译" : titleStatus === "stale" ? "翻译已过期" : "已翻译"}
+              </span>
+            ) : null}
           </div>
         </div>
 

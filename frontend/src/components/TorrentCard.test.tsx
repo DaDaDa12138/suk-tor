@@ -197,3 +197,50 @@ describe("TorrentCard 时间与推荐", () => {
     expect(screen.queryByText("评分刷新限流")).toBeNull();
   });
 });
+
+
+describe("TorrentCard 来源内标题模型", () => {
+  it("中文优先显示译文，原文保留在副标题，并标出无需翻译状态", () => {
+    renderCard(
+      torrent({
+        title: "ABC-001 日本語タイトル",
+        title_original: "ABC-001 日本語タイトル",
+        title_zh: "ABC-001 中文标题",
+        title_zh_status: "ok",
+        translation_status: "ok",
+        translation_source_id: 1,
+        translation_revision_valid: true,
+      }),
+    );
+    expect(screen.getByRole("heading", { name: "ABC-001 中文标题" })).toBeTruthy();
+    expect(screen.getByText("ABC-001 日本語タイトル")).toBeTruthy();
+    expect(screen.queryByText("待翻译")).toBeNull();
+  });
+
+  it("无需翻译时显示原文并标出状态，翻译失败保留原文并提示", () => {
+    renderCard(
+      torrent({
+        title: "ABC-001 纯番号",
+        title_original: "ABC-001 纯番号",
+        title_zh_status: "not_needed",
+        translation_status: "not_needed",
+      }),
+    );
+    expect(screen.getByRole("heading", { name: "ABC-001 纯番号" })).toBeTruthy();
+    expect(screen.getByText("无需翻译")).toBeTruthy();
+  });
+
+  it("译文缺失且失败时保留原文并标出翻译失败", () => {
+    renderCard(
+      torrent({
+        title: "ABC-001 原标题",
+        title_original: "ABC-001 原标题",
+        title_zh: null,
+        title_zh_status: "failed",
+        translation_status: "failed",
+      }),
+    );
+    expect(screen.getByRole("heading", { name: "ABC-001 原标题" })).toBeTruthy();
+    expect(screen.getByText("翻译失败")).toBeTruthy();
+  });
+});

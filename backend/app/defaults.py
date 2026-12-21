@@ -23,6 +23,8 @@ DEFAULTS: dict[str, Any] = {
     "qbit.deferred_min_seeders": 2,
     "qbit.deferred_interval": 10,
     "qbit.deferred_days": 7,
+    # v2026-12-21c：需确认候补超过这个天数自动软归档（可恢复，不删除数据）。
+    "qbit.review_archive_days": 30,
     "db.retain_days": 0,
     # 每天自动打包一份数据库+封面+图集，保留最近 N 份（0 = 关掉自动备份）
     "db.backup_keep": 7,
@@ -93,6 +95,13 @@ DEFAULTS: dict[str, Any] = {
     "translate.batch": 10,
     "translate.delay_sec": 2.0,
     "translate.fallback": "mymemory,google",
+    # v2026-12-21c：全局中文优先；单个来源可显式保留原文。
+    "translate.title_policy": "zh",
+    "translate.policy_version": 1,
+    "translate.not_needed_marker": "not_needed",
+    # Rust tracker scrape 影子对照（只比较，不参与排序/写库），默认关闭。
+    "rust.scrape_shadow": False,
+    "rust.scrape_bin": "",
     "cover.enabled": True,
     "cover.delay_sec": 2.0,
     "cover.workers": 3,

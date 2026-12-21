@@ -455,14 +455,27 @@ export function VersionsModal({
           </button>
         </div>
         <div className="version-main">
-          <div className="version-title" title={item.title}>
+          <div className="version-title" title={item.title_original || item.title}>
             {item.quality_label ? <span className="chip chip-res">{item.quality_label}</span> : null}
             {item.staticBest ? <span className="chip chip-live">库内最大候选</span> : null}
             {item.liveRecommended ? <span className="chip chip-live">实测推荐</span> : null}
             {item.sendable ? <span className="chip chip-live">实测可发送</span> : null}
             {isCurrent ? <span className="chip">当前查看</span> : null}
-            {item.title}
+            {item.title_zh || item.title}
           </div>
+          {item.title_zh && (item.title_original || item.title) !== item.title_zh ? (
+            <div className="version-title-original muted small" title={item.title_original || item.title}>
+              原标题：{item.title_original || item.title}
+            </div>
+          ) : null}
+          {["not_needed", "pending", "failed", "giveup", "stale"].includes(item.translation_status || item.title_zh_status || "") ? (
+            <span className={`translation-badge status-${item.translation_status || item.title_zh_status}`}>
+              {(() => {
+                const st = item.translation_status || item.title_zh_status;
+                return st === "not_needed" ? "无需翻译" : st === "pending" ? "待翻译" : st === "failed" ? "翻译失败" : st === "giveup" ? "已放弃翻译" : "翻译已过期";
+              })()}
+            </span>
+          ) : null}
           <div className="version-meta muted small">
             {bytes(item.size_bytes)} · {item.source_kind || "来源未知"} · {time.note}
             {release ? ` · 作品发售 ${dateOnly(release)}` : ""}

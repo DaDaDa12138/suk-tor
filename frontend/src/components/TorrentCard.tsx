@@ -142,8 +142,15 @@ export function TorrentCard({
   const masked = blur && !revealed;
   const rec = allVersions ? null : item.recommended_version || null;
   const res = allVersions ? item.quality_label || null : rec?.quality_label || null;
-  const showZh = lang !== "src" && Boolean(item.title_zh);
-  const pendingZh = lang !== "src" && !item.title_zh && item.title_zh_status === "pending";
+  const titleSource = rec && rec.infohash !== item.infohash ? rec : item;
+  const translationStatus = titleSource.translation_status || titleSource.title_zh_status || "";
+  const originalTitle =
+    (rec && rec.infohash !== item.infohash
+      ? rec.title_original || rec.work_title || rec.title
+      : item.title_original || item.title) || "";
+  const translatedTitle = lang !== "src" ? titleSource.title_zh || "" : "";
+  const showZh = lang !== "src" && Boolean(translatedTitle);
+  const pendingZh = lang !== "src" && !translatedTitle && (translationStatus === "pending" || !translationStatus);
   const dl = downloadBadge(item);
   const target = smartTarget(item, allVersions);
   const smart = useSmart(target.key);
@@ -205,10 +212,9 @@ export function TorrentCard({
     firstSeen ? "首次发现：" + dateTime(firstSeen) : "",
     workRelease ? "作品发售：" + dateOnly(workRelease) : "",
   ].filter(Boolean).join(" · ");
-  const recOtherHash = Boolean(rec && rec.infohash !== item.infohash);
-  const displayTitle = recOtherHash
-    ? (rec?.work_title || item.work_title || rec?.title || item.title)
-    : showZh ? (item.title_zh || item.title) : item.title;
+  const displayTitle = lang === "src"
+    ? originalTitle || titleSource.title || item.title
+    : translatedTitle || originalTitle || titleSource.title || item.title;
   const displaySize = allVersions ? item.size_bytes : rec?.size_bytes || item.size_bytes;
   const displaySeeders = !allVersions && rec && typeof rec.seeders === "number" ? rec.seeders : item.seeders;
   const displayLeechers = !allVersions && rec && typeof rec.leechers === "number" ? rec.leechers : item.leechers;
@@ -370,11 +376,16 @@ export function TorrentCard({
         <h3 title={displayTitle} onClick={() => onOpen(item)}>
           {displayTitle}
         </h3>
-        {showZh ? (
-          <p className="title-src" title={item.title}>{item.title}</p>
-        ) : (
-          <p className="title-src muted">{pendingZh ? "标题翻译中…" : ""}</p>
-        )}
+        {showZh && originalTitle && originalTitle !== displayTitle ? (
+          <p className="title-src" title={originalTitle}>{originalTitle}</p>
+        ) : pendingZh ? (
+          <p className="title-src muted">原标题 · 待翻译</p>
+        ) : null}
+        {lang !== "src" && ["not_needed", "pending", "failed", "giveup", "stale"].includes(translationStatus) ? (
+          <span className={`translation-badge status-${translationStatus}`} title="来源内标题翻译状态">
+            {translationStatus === "not_needed" ? "无需翻译" : translationStatus === "pending" ? "待翻译" : translationStatus === "failed" ? "翻译失败" : translationStatus === "giveup" ? "已放弃翻译" : "翻译已过期"}
+          </span>
+        ) : null}
 
         {shownTime ? (
           <div className="card-meta card-time-row" title={timeTitle}>

@@ -290,7 +290,7 @@ def list_torrents(
         _eff_zh = (
             "EXISTS (SELECT 1 FROM source_translations st JOIN sources ss ON ss.id = st.source_id"
             " WHERE st.source_id = si.source_id AND st.infohash = t.infohash"
-            " AND ss.enabled = 1 AND COALESCE(json_extract(ss.params,'$.title_language'),'original') = 'zh'"
+            " AND ss.enabled = 1 AND COALESCE(json_extract(ss.params,'$.title_language'),'zh') <> 'original'"
             " AND st.status = 'ok' AND COALESCE(st.title_zh,'') != ''"
             " AND st.src_hash = suk_title_hash(si.title))"
         )
@@ -298,7 +298,7 @@ def list_torrents(
         _eff_zh = (
             "(EXISTS (SELECT 1 FROM source_translations st JOIN sources ss ON ss.id = st.source_id"
             " WHERE st.source_id = t.source_id AND st.infohash = t.infohash"
-            " AND ss.enabled = 1 AND COALESCE(json_extract(ss.params,'$.title_language'),'original') = 'zh'"
+            " AND ss.enabled = 1 AND COALESCE(json_extract(ss.params,'$.title_language'),'zh') <> 'original'"
             " AND st.status = 'ok' AND COALESCE(st.title_zh,'') != ''"
             " AND st.src_hash = suk_title_hash((SELECT x.title FROM source_items x"
             "   WHERE x.source_id = t.source_id AND x.infohash = t.infohash)))"

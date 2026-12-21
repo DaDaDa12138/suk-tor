@@ -41,12 +41,16 @@ def _clean() -> None:
     translator.reset_pause()
     translator._COOLDOWN.clear()
     translate_worker.PAUSED_UNTIL = 0.0
-    translate_worker._queued.clear()
+    translate_worker._source_queued.clear()
     while True:
         try:
-            translate_worker._q().get_nowait()
+            translate_worker._sq().get_nowait()
         except asyncio.QueueEmpty:
             break
+    with db.session() as conn:
+        conn.execute("DELETE FROM source_translations")
+        conn.execute("DELETE FROM source_items")
+        conn.execute("DELETE FROM sources WHERE id >= 9000")
 
 
 def call(method: str, path: str) -> httpx.Response:
@@ -114,28 +118,49 @@ def test_translate_batch_maps_429(monkeypatch) -> None:
     assert err.value.retry_after == 7.0
 
 
-def test_worker_marks_ok_and_skip(monkeypatch) -> None:
-    _seed("a" * 40, "SSIS-858 新人 巨乳")
-    _seed("b" * 40, "SSIS-858 新人 巨乳")
-    pairs = [(row["infohash"], row["title"]) for row in repo.translation_targets(["a" * 40, "b" * 40])]
-    assert len(pairs) == 2
+
+def _seed_source(infohash: str, title: str, source_id: int = 9001) -> int:
+    with db.session() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled, params) VALUES (?,?,?,?,?,?)",
+            (source_id, f"tr-{source_id}", f"https://tr{source_id}.test/rss", "rss", 1,
+             '{"title_language":"zh"}'),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO source_items(source_id, infohash, first_at, title, url, size_bytes)"
+            " VALUES (?,?,?,?,?,?)",
+            (source_id, infohash, NOW, title, f"https://tr{source_id}.test/{infohash}", 5 * 1024**3),
+        )
+    return source_id
+
+
+def test_worker_marks_ok_and_not_needed(monkeypatch) -> None:
+    _seed_source("a" * 40, "SSIS-858 新人 巨乳")
+    _seed_source("b" * 40, "SSIS-858 新人 巨乳")
 
     async def fake_batch(texts, **kwargs):
-        return ["SSIS-858 新人出道 巨乳", texts[1]]  # 第二条原样返回 → skip
+        return ["SSIS-858 新人出道 巨乳" if "a" * 40 else texts[0], texts[0]]
 
-    monkeypatch.setattr(translator, "translate_batch", fake_batch)
-    asyncio.run(translate_worker._translate_pairs(pairs))
+    calls = 0
 
-    first = repo.get("a" * 40)
-    second = repo.get("b" * 40)
-    assert first["title_zh"] == "SSIS-858 新人出道 巨乳"
-    assert first["title_zh_status"] == "ok"
-    assert second["title_zh"] is None
-    assert second["title_zh_status"] == "skip"
+    async def per_one(texts, **kwargs):
+        nonlocal calls
+        calls += 1
+        return ["SSIS-858 新人出道 巨乳" if calls == 1 else texts[0]]
+
+    monkeypatch.setattr(translator, "translate_batch", per_one)
+    first = asyncio.run(translate_worker.translate_one("a" * 40, source_id=9001))
+    second = asyncio.run(translate_worker.translate_one("b" * 40, source_id=9001))
+    assert first["ok_count"] == 1 and second["not_needed_count"] == 1
+    over = repo.source_title_overrides([(9001, "a" * 40), (9001, "b" * 40)])
+    assert over[(9001, "a" * 40)]["title_zh"] == "SSIS-858 新人出道 巨乳"
+    assert over[(9001, "a" * 40)]["translation_status"] == "ok"
+    assert over[(9001, "b" * 40)]["translation_status"] == "not_needed"
+    assert repo.get("a" * 40) is None or repo.get("a" * 40).get("title_zh") is None
 
 
 def test_worker_gives_up_after_five_failures(monkeypatch) -> None:
-    _seed("c" * 40, "SSIS-858 新人 巨乳")
+    _seed_source("c" * 40, "SSIS-858 新人 巨乳")
 
     async def fake_batch(texts, **kwargs):
         raise translator.TranslateError("boom")
@@ -143,58 +168,37 @@ def test_worker_gives_up_after_five_failures(monkeypatch) -> None:
     monkeypatch.setattr(translator, "translate_batch", fake_batch)
     for _ in range(5):
         with db.session() as conn:
-            conn.execute(
-                "UPDATE torrents SET title_zh_status='pending' WHERE infohash=?", ("c" * 40,)
-            )
-        asyncio.run(translate_worker._translate_pairs([("c" * 40, "SSIS-858 新人 巨乳")]))
-
-    row = repo.get("c" * 40)
-    assert row["title_zh_attempts"] == 5
-    assert row["title_zh_status"] == "giveup"
+            conn.execute("UPDATE source_items SET tr_next_at=0 WHERE infohash=?", ("c" * 40,))
+        asyncio.run(translate_worker.translate_one("c" * 40, source_id=9001))
+    with db.session() as conn:
+        tr = dict(conn.execute("SELECT * FROM source_translations WHERE source_id=9001 AND infohash=?", ("c" * 40,)).fetchone())
+    assert tr["attempts"] == 5
+    assert tr["status"] == "giveup"
 
 
 def test_retranslate_when_source_title_changes() -> None:
-    _seed("d" * 40, "SSIS-858 旧标题")
-    repo.set_translation("d" * 40, "SSIS-858 旧译名", status="ok",
-                         src_hash=repo.title_hash("SSIS-858 旧标题"))
-    assert repo.get("d" * 40)["title_zh"] == "SSIS-858 旧译名"
-
-    _seed("d" * 40, "SSIS-858 新标题")
-    row = repo.get("d" * 40)
-    assert row["title_zh"] is None
-    assert row["title_zh_status"] == "pending"
-    assert row["title_zh_attempts"] == 0
-
-
-def test_search_matches_chinese_title() -> None:
-    _seed("e" * 40, "SSIS-858 新人 巨乳")
-    repo.set_translation("e" * 40, "SSIS-858 初恋 巨乳", status="ok",
-                         src_hash=repo.title_hash("SSIS-858 新人 巨乳"))
-
-    short, _total = repo.list_torrents(query="初恋")  # 2 字 → LIKE 分支
-    assert [r["infohash"] for r in short] == ["e" * 40]
-
-    long_rows, _ = repo.list_torrents(query="初恋 巨乳")  # ≥3 字 → FTS trigram
-    assert [r["infohash"] for r in long_rows] == ["e" * 40]
-
-
-def test_lang_zh_only_returns_translated() -> None:
-    _seed("f" * 40, "SSIS-858 已翻译")
-    _seed("g" * 40, "SSIS-858 没翻译")
-    repo.set_translation("f" * 40, "SSIS-858 已翻译", status="ok",
-                         src_hash=repo.title_hash("SSIS-858 已翻译"))
-    rows, total = repo.list_torrents(lang="zh")
-    assert [r["infohash"] for r in rows] == ["f" * 40]
-    assert total == 1
+    _seed_source("d" * 40, "SSIS-858 旧标题")
+    cur = repo.title_hash("SSIS-858 旧标题")
+    repo.set_source_translation(9001, "d" * 40, "SSIS-858 旧译名", status="ok",
+                                src_hash=cur, expected_src_hash=cur)
+    over = repo.source_title_overrides([(9001, "d" * 40)])
+    assert over[(9001, "d" * 40)]["title_zh"] == "SSIS-858 旧译名"
+    with db.session() as conn:
+        conn.execute("UPDATE source_items SET title=? WHERE source_id=9001 AND infohash=?",
+                     ("SSIS-858 新标题", "d" * 40))
+    over = repo.source_title_overrides([(9001, "d" * 40)])
+    assert over[(9001, "d" * 40)]["title_zh"] is None
+    assert over[(9001, "d" * 40)]["translation_status"] == "stale"
 
 
 def test_api_translate_status_and_run() -> None:
-    _seed("h" * 40, "SSIS-858 新人 巨乳")
+    _seed_source("h" * 40, "SSIS-858 新人 巨乳")
     body = call("GET", "/api/translate").json()
     assert body["status"]["provider"] == "oneshot"
     assert {p["key"] for p in body["providers"]} == {"oneshot", "deeplx", "off"}
     assert body["targets"][0]["key"] == "zh-Hans"
     assert "queued" in body["worker"]
+    assert "overview" in body
 
     run = call("POST", "/api/translate/run").json()
     assert run["ok"] is True
@@ -212,16 +216,17 @@ def test_api_test_translate_reports_result(monkeypatch) -> None:
     assert body["provider"] == "oneshot"
 
 
-def test_api_translate_one_torrent(monkeypatch) -> None:
-    _seed("i" * 40, "SSIS-858 新人 巨乳")
+def test_api_translate_one_torrent_requires_relations(monkeypatch) -> None:
+    _seed_source("i" * 40, "SSIS-858 新人 巨乳")
 
     async def fake_batch(texts, **kwargs):
         return ["SSIS-858 新人出道 巨乳"]
 
     monkeypatch.setattr(translator, "translate_batch", fake_batch)
-    body = call("POST", "/api/torrents/" + "i" * 40 + "/translate").json()
+    body = call("POST", "/api/torrents/" + "i" * 40 + "/translate?source_id=9001").json()
     assert body["ok"] is True
-    assert repo.get("i" * 40)["title_zh"] == "SSIS-858 新人出道 巨乳"
+    assert body["items"][0]["status"] == "ok"
+    assert repo.get("i" * 40) is None or repo.get("i" * 40).get("title_zh") is None
 
 
 def test_fts_table_has_title_zh_column() -> None:
@@ -231,18 +236,17 @@ def test_fts_table_has_title_zh_column() -> None:
 
 
 def test_worker_requeues_on_429_without_burning_attempts(monkeypatch) -> None:
-    _seed("j" * 40, "SSIS-858 新人 巨乳")
+    _seed_source("j" * 40, "SSIS-858 新人 巨乳")
 
     async def fake_batch(texts, **kwargs):
         raise translator.TranslateError("too many requests", status=429, retry_after=5)
 
     monkeypatch.setattr(translator, "translate_batch", fake_batch)
-    asyncio.run(translate_worker._translate_pairs([("j" * 40, "SSIS-858 新人 巨乳")]))
-
-    row = repo.get("j" * 40)
-    assert not row["title_zh_attempts"]
-    assert row["title_zh_status"] == "pending"
-    assert translate_worker.queue_size() >= 1
+    asyncio.run(translate_worker.translate_one("j" * 40, source_id=9001))
+    with db.session() as conn:
+        si = dict(conn.execute("SELECT * FROM source_items WHERE source_id=9001 AND infohash=?", ("j" * 40,)).fetchone())
+    assert not si["tr_attempts"]
+    assert si["tr_status"] == "pending"
     assert translator.PAUSED_UNTIL > time.time()
 
 

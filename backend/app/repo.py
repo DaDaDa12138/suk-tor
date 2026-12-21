@@ -648,13 +648,24 @@ def list_torrents(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]
     for r in rows:
         rid = sid or int(r.get("source_id") or 0)
         ov = overrides.get((rid, str(r.get("infohash") or "")))
+        original = str(r.get("title") or "")
         if ov:
             r["title_zh"] = ov["title_zh"]
             r["title_zh_status"] = ov["title_zh_status"]
+            r["title_zh_source_id"] = ov.get("translation_source_id")
+            r["title_original"] = ov.get("title_original") or original
+            r["translation_status"] = ov.get("translation_status") or ov["title_zh_status"]
+            r["translation_source_id"] = ov.get("translation_source_id")
+            r["translation_revision_valid"] = bool(ov.get("translation_revision_valid"))
         else:
             # 无来源上下文时绝不泄露另一个来源的译文。
             r["title_zh"] = None
             r["title_zh_status"] = "original"
+            r["title_zh_source_id"] = None
+            r["title_original"] = original
+            r["translation_status"] = "original"
+            r["translation_source_id"] = None
+            r["translation_revision_valid"] = False
     return rows, total
 
 
@@ -2163,43 +2174,65 @@ def _source_title_hash(title: Any) -> str:
     return title_hash(text) if text else ""
 
 
-def _source_translation_row(row: Any) -> dict[str, Any] | None:
-    """Classify one source_items row against its own current title revision.
+def _source_zh_preferred(params_raw: Any) -> bool:
+    """v2026-12-21c: 默认中文优先；只有显式选择保留原文的来源才显示原文。"""
+    try:
+        params = json.loads(params_raw or "{}") if isinstance(params_raw, str) else (params_raw or {})
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(params, dict):
+        return True
+    return str(params.get("title_language") or "zh").lower() != "original"
 
-    The global torrents.title/title_src_hash is deliberately ignored: another
-    source may carry a different title for the same infohash.
-    """
+
+def _source_language(params_raw: Any) -> str:
+    return "zh" if _source_zh_preferred(params_raw) else "original"
+
+
+def _source_translation_status(status: str, current: str, stored_hash: str, title_zh: Any) -> str:
+    """Normalize one row to the v2026-12-21c display/queue states."""
+    status = (status or "pending").strip()
+    if status == "skip":
+        status = "not_needed"
+    if status == "stale":
+        return "stale"
+    if status == "ok":
+        if not current or stored_hash != current or not str(title_zh or "").strip():
+            return "stale"
+        return "ok"
+    if status in ("not_needed", "giveup"):
+        return status if (not current or stored_hash == current) else "stale"
+    if status == "failed":
+        return status if (not current or stored_hash == current) else "stale"
+    if status == "pending" and stored_hash and stored_hash != current:
+        return "stale"
+    return "pending"
+
+
+def _source_translation_row(row: Any) -> dict[str, Any] | None:
+    """Classify one source_items row against its own current title revision."""
     title = str(row["title"] or "")
     current = _source_title_hash(title)
     if not current:
         return None
-    status = str(row["st_status"] or "") if row["st_status"] is not None else ""
-    src_hash = str(row["st_src_hash"] or "")
-    attempts = int(row["st_attempts"] or 0)
-    if not status:
-        return {
-            "infohash": row["infohash"], "title": title,
-            "published_at": row["published_at"], "title_src_hash": current,
-            "needs_translation": True,
-        }
-    if src_hash != current:
-        return {
-            "infohash": row["infohash"], "title": title,
-            "published_at": row["published_at"], "title_src_hash": current,
-            "needs_translation": True,
-        }
-    if status in ("pending", "failed") and attempts < 5:
-        return {
-            "infohash": row["infohash"], "title": title,
-            "published_at": row["published_at"], "title_src_hash": current,
-            "needs_translation": True,
-        }
-    return None
+    stored = str(row["tr_src_hash"] or "")
+    status = _source_translation_status(str(row["tr_status"] or ""), current, stored, row["st_title_zh"] if "st_title_zh" in row.keys() else None)
+    attempts = int(row["tr_attempts"] or 0)
+    if status == "ok" or status == "not_needed" or status == "giveup":
+        return None
+    if attempts >= 5:
+        return None
+    return {
+        "infohash": row["infohash"], "title": title,
+        "published_at": row["first_at"], "title_src_hash": current,
+        "status": status, "needs_translation": True,
+    }
 
 
-_SOURCE_TRANSLATION_SELECT = """SELECT si.infohash, si.title, si.first_at AS published_at,
-       st.title_zh, st.status AS st_status, st.src_hash AS st_src_hash,
-       COALESCE(st.attempts,0) AS st_attempts
+_SOURCE_TRANSLATION_SELECT = """SELECT si.source_id, si.infohash, si.title, si.first_at,
+       si.tr_status, si.tr_src_hash, si.tr_attempts, si.tr_next_at,
+       st.title_zh AS st_title_zh, st.status AS st_status,
+       st.src_hash AS st_src_hash, COALESCE(st.attempts,0) AS st_attempts
   FROM source_items si
   LEFT JOIN source_translations st
     ON st.source_id = si.source_id AND st.infohash = si.infohash"""
@@ -2228,22 +2261,38 @@ def source_translation_targets(source_id: int, hashes: Iterable[str]) -> list[di
 
 
 def rows_missing_source_translation(source_id: int, limit: int = 200) -> list[dict[str, Any]]:
+    """Bounded, index-backed queue scan for one source.
+
+    Uses the denormalized tr_* columns so a 40k-row source never needs a full
+    Python-side classification pass. Failed rows wait for tr_next_at and stop
+    after five attempts (giveup); 429 requeues do not consume attempts.
+    """
     out: list[dict[str, Any]] = []
     if limit <= 0:
         return out
+    now = int(time.time())
     with db.session() as conn:
         rows = conn.execute(
             f"""{_SOURCE_TRANSLATION_SELECT}
-                 WHERE si.source_id = ?
-                 ORDER BY si.first_at DESC, si.infohash ASC""",
-            (source_id,),
-        )
+                 JOIN sources s ON s.id = si.source_id
+                 WHERE si.source_id = ? AND s.enabled = 1
+                   AND COALESCE(json_extract(s.params,'$.title_language'),'zh') <> 'original'
+                   AND TRIM(COALESCE(si.title,'')) <> ''
+                   AND si.tr_next_at <= ?
+                   AND (
+                        si.tr_status = 'pending'
+                     OR si.tr_status = 'stale'
+                     OR (si.tr_status = 'failed' AND si.tr_attempts < 5)
+                     OR (si.tr_status = 'ok' AND si.tr_src_hash <> suk_title_hash(si.title))
+                   )
+                 ORDER BY si.first_at DESC, si.infohash ASC
+                 LIMIT ?""",
+            (source_id, now, int(limit)),
+        ).fetchall()
         for row in rows:
             target = _source_translation_row(row)
             if target:
                 out.append(target)
-                if len(out) >= limit:
-                    break
     return out
 
 
@@ -2271,51 +2320,92 @@ def source_item_revisions(source_id: int, hashes: Iterable[str]) -> dict[str, di
     return out
 
 
-def source_translation_stats(source_id: int) -> dict[str, Any]:
-    """Counts by display state for one source; used by source health."""
-    counts = {"total": 0, "ok": 0, "pending": 0, "stale": 0, "failed": 0,
-              "giveup": 0, "skip": 0}
+def _empty_translation_counts() -> dict[str, Any]:
+    return {"total": 0, "ok": 0, "not_needed": 0, "pending": 0, "stale": 0,
+            "failed": 0, "giveup": 0, "skip": 0, "complete": 0,
+            "coverage_pct": 0.0}
+
+
+def source_translation_stats_many(source_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+    """Batched counts by display state; one indexed GROUP BY for all sources."""
+    ids = list(dict.fromkeys(int(x) for x in source_ids))
+    out = {sid: _empty_translation_counts() for sid in ids}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
     with db.session() as conn:
         rows = conn.execute(
-            f"""{_SOURCE_TRANSLATION_SELECT}
-                 WHERE si.source_id = ?""",
-            (source_id,),
+            f"""SELECT source_id, tr_status, COUNT(*) AS c FROM source_items
+                 WHERE source_id IN ({marks}) AND TRIM(COALESCE(title,'')) <> ''
+                 GROUP BY source_id, tr_status""",
+            ids,
         ).fetchall()
     for row in rows:
-        current = _source_title_hash(row["title"])
-        if not current:
+        sid = int(row["source_id"])
+        counts = out.get(sid)
+        if counts is None:
             continue
-        counts["total"] += 1
-        status = str(row["st_status"] or "")
-        if not status:
-            counts["pending"] += 1
-        elif str(row["st_src_hash"] or "") != current:
-            counts["stale"] += 1
-        elif status in counts:
-            counts[status] += 1
+        n = int(row["c"] or 0)
+        counts["total"] += n
+        status = str(row["tr_status"] or "").strip()
+        if status == "skip":
+            status = "not_needed"
+        if status in ("ok", "not_needed", "pending", "stale", "failed", "giveup"):
+            counts[status] += n
         else:
-            counts["pending"] += 1
-    return counts
+            counts["pending"] += n
+    for counts in out.values():
+        counts["skip"] = counts["not_needed"]
+        counts["complete"] = counts["ok"] + counts["not_needed"]
+        if counts["total"]:
+            counts["coverage_pct"] = round(counts["complete"] * 100.0 / counts["total"], 1)
+    return out
 
 
-def _source_zh_preferred(params_raw: Any) -> bool:
+def source_translation_stats(source_id: int) -> dict[str, Any]:
+    """Counts by display state for one source; used by health/settings."""
+    return source_translation_stats_many([int(source_id)])[int(source_id)]
+
+
+def translation_overview() -> dict[str, Any]:
+    """Enabled-source translation coverage for the settings panel."""
+    with db.session() as conn:
+        sources = conn.execute(
+            "SELECT id, name, enabled, params FROM sources WHERE enabled=1 ORDER BY id"
+        ).fetchall()
+    items: list[dict[str, Any]] = []
+    totals = {"total": 0, "ok": 0, "not_needed": 0, "pending": 0, "stale": 0,
+              "failed": 0, "giveup": 0, "skip": 0, "complete": 0}
+    stats_by_source = source_translation_stats_many(int(src["id"]) for src in sources)
+    for src in sources:
+        stats = stats_by_source[int(src["id"])]
+        pref = _source_language(src["params"])
+        for key in totals:
+            totals[key] += int(stats.get(key, 0))
+        items.append({
+            "source_id": int(src["id"]), "name": src["name"],
+            "title_language": pref, "explicit": bool(
+                _source_params(src["params"]).get("title_language_explicit")
+            ),
+            "counts": stats,
+        })
+    totals["coverage_pct"] = round(totals["complete"] * 100.0 / totals["total"], 1) if totals["total"] else 0.0
+    return {"totals": totals, "sources": items, "source_count": len(items)}
+
+
+def _source_params(params_raw: Any) -> dict[str, Any]:
     try:
         params = json.loads(params_raw or "{}") if isinstance(params_raw, str) else (params_raw or {})
     except (TypeError, ValueError):
-        return False
-    if not isinstance(params, dict):
-        return False
-    return str(params.get("title_language") or "original").lower() == "zh"
+        return {}
+    return params if isinstance(params, dict) else {}
 
 
 def set_source_translation(source_id: int, infohash: str, title_zh: str | None, *, status: str = "ok",
                            src_hash: str = "", expected_src_hash: str | None = None) -> bool:
-    """Write a translation only for the source title revision it came from.
-
-    The revision check and the write share one IMMEDIATE transaction so a late
-    response cannot overwrite a newer success or write after the source is
-    disabled. Without expected_src_hash the caller opts into legacy behavior.
-    """
+    """Write a translation only for the source title revision it came from."""
+    if status == "skip":
+        status = "not_needed"
     with db.session() as conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
@@ -2327,37 +2417,61 @@ def set_source_translation(source_id: int, infohash: str, title_zh: str | None, 
         ).fetchone()
         if not item or not int(item["enabled"] or 0) or not _source_zh_preferred(item["source_params"]):
             return False
+        current = _source_title_hash(item["title"])
         if expected_src_hash is not None:
-            current = _source_title_hash(item["title"])
             if not current or current != str(expected_src_hash or ""):
                 return False
-        if expected_src_hash is not None and not src_hash:
-            src_hash = expected_src_hash
+        if not src_hash:
+            src_hash = expected_src_hash or current
+        if current and str(src_hash or "") != current:
+            return False
         guard = ""
-        if expected_src_hash is not None:
-            # Never overwrite an already-recorded success for this same revision;
-            # a stale/different revision row may be replaced after the title check.
+        if expected_src_hash is not None and status == "ok":
             guard = (" WHERE NOT (source_translations.status='ok'"
                      " AND COALESCE(source_translations.src_hash,'') = COALESCE(excluded.src_hash,''))")
+        now = int(time.time())
         cur = conn.execute(
             """INSERT INTO source_translations(source_id, infohash, title_zh, status, src_hash, attempts, updated_at)
                VALUES(?,?,?,?,?,0,?)
                ON CONFLICT(source_id, infohash) DO UPDATE SET
                    title_zh=excluded.title_zh, status=excluded.status, src_hash=excluded.src_hash,
                    attempts=0, updated_at=excluded.updated_at""" + guard,
-            (source_id, infohash, title_zh, status, src_hash or None, int(time.time())),
+            (source_id, infohash, title_zh, status, src_hash or None, now),
+        )
+        if cur.rowcount:
+            conn.execute(
+                """UPDATE source_items SET tr_status=?, tr_src_hash=?, tr_attempts=0,
+                          tr_next_at=0, tr_updated_at=?
+                    WHERE source_id=? AND infohash=?""",
+                (status, src_hash or "", now, source_id, infohash),
+            )
+        return bool(cur.rowcount)
+
+
+def reschedule_source_translation(source_id: int, infohash: str, *, src_hash: str = "",
+                                  delay_sec: float = 0.0) -> bool:
+    """Requeue without consuming an attempt (used for 429 / provider pause)."""
+    now = int(time.time())
+    with db.session() as conn:
+        cur = conn.execute(
+            """UPDATE source_items SET tr_status='pending', tr_next_at=?, tr_updated_at=?
+                WHERE source_id=? AND infohash=?
+                  AND COALESCE(tr_src_hash,'') = COALESCE(?, tr_src_hash)""",
+            (now + max(0, int(delay_sec)), now, source_id, infohash, src_hash or None),
         )
         return bool(cur.rowcount)
 
 
+def _translation_backoff(attempts: int) -> int:
+    """Bounded exponential backoff with jitter (30s → 1h max, ±30%)."""
+    import random
+    base = min(3600, 30 * (2 ** max(0, attempts - 1)))
+    return max(5, int(base * random.uniform(0.7, 1.3)))
+
+
 def mark_source_translation_failed(source_id: int, infohash: str, *, status: str = "failed",
                                    src_hash: str = "", expected_src_hash: str | None = None) -> int:
-    """Failure counter reset whenever the source title revision changes.
-
-    Conditional on the revision that was attempted and never overwrites a
-    success recorded for that same revision. Returns 0 when the write was
-    rejected because the source item or its translation moved on.
-    """
+    """Failure counter reset whenever the source title revision changes."""
     with db.session() as conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
@@ -2369,10 +2483,12 @@ def mark_source_translation_failed(source_id: int, infohash: str, *, status: str
         ).fetchone()
         if not item or not int(item["enabled"] or 0) or not _source_zh_preferred(item["source_params"]):
             return 0
-        if expected_src_hash is not None:
-            current = _source_title_hash(item["title"])
-            if not current or current != str(expected_src_hash or ""):
-                return 0
+        current = _source_title_hash(item["title"])
+        if expected_src_hash is not None and (not current or current != str(expected_src_hash or "")):
+            return 0
+        if current and src_hash and str(src_hash) != current:
+            return 0
+        now = int(time.time())
         conn.execute(
             """INSERT INTO source_translations(source_id, infohash, status, src_hash, attempts, updated_at)
                VALUES(?,?,?,?,1,?)
@@ -2389,22 +2505,37 @@ def mark_source_translation_failed(source_id: int, infohash: str, *, status: str
                WHERE NOT (source_translations.status='ok'
                           AND COALESCE(source_translations.src_hash,'') = COALESCE(excluded.src_hash,''))
                  AND (? IS NULL OR COALESCE(source_translations.src_hash,'') = ?)""",
-            (source_id, infohash, status, src_hash or None, int(time.time()),
+            (source_id, infohash, status, src_hash or None, now,
              expected_src_hash, expected_src_hash),
         )
         row = conn.execute(
-            "SELECT attempts FROM source_translations WHERE source_id=? AND infohash=?",
+            "SELECT attempts, status, src_hash FROM source_translations WHERE source_id=? AND infohash=?",
             (source_id, infohash),
         ).fetchone()
-    return int(row["attempts"]) if row else 0
+        if row:
+            attempts = int(row["attempts"] or 0)
+            final_status = "giveup" if attempts >= 5 else "failed"
+            if attempts >= 5:
+                conn.execute(
+                    "UPDATE source_translations SET status='giveup' WHERE source_id=? AND infohash=?",
+                    (source_id, infohash),
+                )
+            conn.execute(
+                """UPDATE source_items SET tr_status=?, tr_src_hash=?, tr_attempts=?,
+                          tr_next_at=?, tr_updated_at=?
+                    WHERE source_id=? AND infohash=?""",
+                (final_status, str(row["src_hash"] or src_hash or current), attempts,
+                 now + _translation_backoff(attempts), now, source_id, infohash),
+            )
+            return attempts
+    return 0
 
 
 def source_title_overrides(pairs: list[tuple[int, str]]) -> dict[tuple[int, str], dict[str, Any]]:
     """Effective per-source title, batched and respecting source preference.
 
-    - Only enabled sources with params.title_language == "zh" show a translation.
-    - Original-language sources keep their source title; a cached translation is
-      preserved in the table but never displayed.
+    - Enabled sources default to 中文优先; only an explicit title_language=original
+      keeps the source title.
     - A translation is valid only when status='ok' and src_hash matches the
       current source_items.title revision. Never falls back to global title_zh.
     """
@@ -2422,6 +2553,7 @@ def source_title_overrides(pairs: list[tuple[int, str]]) -> dict[tuple[int, str]
             rows = conn.execute(
                 f"""SELECT si.source_id, si.infohash, si.title AS item_title,
                            s.enabled, s.params AS source_params,
+                           si.tr_status, si.tr_src_hash,
                            st.title_zh, st.status AS st_status, st.src_hash AS st_src_hash
                       FROM source_items si
                       JOIN sources s ON s.id=si.source_id
@@ -2433,29 +2565,41 @@ def source_title_overrides(pairs: list[tuple[int, str]]) -> dict[tuple[int, str]
             for row in rows:
                 sid = int(row["source_id"])
                 h = str(row["infohash"]).lower()
-                try:
-                    params_obj = json.loads(row["source_params"] or "{}")
-                except (TypeError, ValueError):
-                    params_obj = {}
-                pref = str((params_obj or {}).get("title_language") or "original").lower()
+                original = str(row["item_title"] or "")
+                base = {
+                    "title_original": original,
+                    "translation_source_id": None,
+                    "translation_revision_valid": False,
+                }
+                pref = _source_language(row["source_params"])
                 if not int(row["enabled"] or 0) or pref != "zh":
-                    out[(sid, h)] = {"title_zh": None, "title_zh_status": "original"}
-                    continue
-                current = _source_title_hash(row["item_title"])
-                if not current:
-                    continue
-                status = str(row["st_status"] or "")
-                if not status:
-                    out[(sid, h)] = {"title_zh": None, "title_zh_status": "pending"}
-                    continue
-                stale = str(row["st_src_hash"] or "") != current
-                if stale or status != "ok" or not str(row["title_zh"] or "").strip():
                     out[(sid, h)] = {
-                        "title_zh": None,
-                        "title_zh_status": "stale" if stale else (status or "pending"),
+                        **base, "title_zh": None, "title_zh_status": "original",
+                        "translation_status": "original",
+                    }
+                    continue
+                current = _source_title_hash(original)
+                if not current:
+                    out[(sid, h)] = {
+                        **base, "title_zh": None, "title_zh_status": "pending",
+                        "translation_status": "pending",
+                    }
+                    continue
+                status = _source_translation_status(
+                    str(row["tr_status"] or row["st_status"] or ""), current,
+                    str(row["tr_src_hash"] or row["st_src_hash"] or ""), row["title_zh"],
+                )
+                if status == "ok":
+                    out[(sid, h)] = {
+                        **base, "title_zh": row["title_zh"], "title_zh_status": "ok",
+                        "translation_status": "ok", "translation_source_id": sid,
+                        "translation_revision_valid": True,
                     }
                 else:
-                    out[(sid, h)] = {"title_zh": row["title_zh"], "title_zh_status": "ok"}
+                    out[(sid, h)] = {
+                        **base, "title_zh": None, "title_zh_status": status,
+                        "translation_status": status,
+                    }
     return out
 
 
@@ -2472,12 +2616,21 @@ def apply_effective_titles(rows: list[dict[str, Any]], source_id: int | None = N
         sid = int(source_id or r.get("source_id") or 0)
         h = str(r.get("infohash") or "").lower()
         ov = overrides.get((sid, h)) if sid and h else None
+        original = str(r.get("title") or "")
         if ov:
             r["title_zh"] = ov["title_zh"]
             r["title_zh_status"] = ov["title_zh_status"]
-            r["title_zh_source_id"] = sid if ov.get("title_zh") else None
+            r["title_zh_source_id"] = ov.get("translation_source_id")
+            r["title_original"] = ov.get("title_original") or original
+            r["translation_status"] = ov.get("translation_status") or ov["title_zh_status"]
+            r["translation_source_id"] = ov.get("translation_source_id")
+            r["translation_revision_valid"] = bool(ov.get("translation_revision_valid"))
         else:
             r["title_zh"] = None
             r["title_zh_status"] = "original"
             r["title_zh_source_id"] = None
+            r["title_original"] = original
+            r["translation_status"] = "original"
+            r["translation_source_id"] = None
+            r["translation_revision_valid"] = False
     return rows

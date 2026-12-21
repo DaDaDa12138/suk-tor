@@ -113,45 +113,37 @@ def test_cover_copies_from_sibling(clean, monkeypatch, tmp_path) -> None:
     assert (tmp_path / ("6" * 40 + ".webp")).read_bytes() == b"RIFFxxxxWEBP"
 
 
-def test_translation_reuses_identical_title(clean, monkeypatch) -> None:
-    title = "SSIS-858 beautiful girl next door 1080p"
-    repo.upsert_items([
-        _item("7" * 40, title, size=5 * GB, seeders=30),
-        _item("8" * 40, title, size=5 * GB, seeders=8),
-    ])
-    repo.set_translation("7" * 40, "SSIS-858 隔壁的漂亮女孩 1080p",
-                         status="ok", src_hash=repo.title_hash(title))
-
-    async def boom(_titles):
-        raise AssertionError("标题完全相同时不该再调翻译接口")
-
-    monkeypatch.setattr(translate_worker.translator, "translate_batch", boom)
-    asyncio.run(translate_worker._translate_pairs([("8" * 40, title)]))
-
-    row = repo.get("8" * 40)
-    assert row["title_zh"] == "SSIS-858 隔壁的漂亮女孩 1080p"
-    assert row["title_zh_status"] == "ok"
+def test_translation_never_reused_across_sources(clean) -> None:
+    from app import db
+    with db.session() as conn:
+        conn.execute("INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) VALUES (101,'A','https://a.test/rss','rss',1)")
+        conn.execute("INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) VALUES (102,'B','https://b.test/rss','rss',1)")
+        conn.execute("INSERT INTO source_items(source_id, infohash, first_at, title, url, size_bytes) VALUES (101, ?, 1, 'SSIS-858 原文', 'https://a.test/1', ?)", ("7" * 40, 5 * GB))
+        conn.execute("INSERT INTO source_items(source_id, infohash, first_at, title, url, size_bytes) VALUES (102, ?, 1, 'SSIS-858 原文', 'https://b.test/1', ?)", ("7" * 40, 5 * GB))
+    repo.set_source_translation(101, "7" * 40, "SSIS-858 译文", status="ok",
+                                src_hash=repo._source_title_hash("SSIS-858 原文"), expected_src_hash=repo._source_title_hash("SSIS-858 原文"))
+    rows = [{"infohash": "7" * 40, "source_id": 101, "title": "SSIS-858 原文", "title_zh": None, "title_zh_status": "pending"},
+            {"infohash": "7" * 40, "source_id": 102, "title": "SSIS-858 原文", "title_zh": None, "title_zh_status": "pending"}]
+    repo.apply_effective_titles(rows)
+    assert rows[0]["title_zh"] == "SSIS-858 译文"
+    assert rows[1]["title_zh"] is None and rows[1]["title_zh_status"] == "pending"
 
 
-def test_translation_not_reused_for_different_title(clean, monkeypatch) -> None:
-    repo.upsert_items([
-        _item("9" * 40, "SSIS-858 [HD] 1080p", size=5 * GB, seeders=30),
-        _item("a" * 40, "SSIS-858 [4K] 2160p", size=5 * GB, seeders=8),
-    ])
-    repo.set_translation("9" * 40, "SSIS-858 [高清] 1080p", status="ok",
-                         src_hash=repo.title_hash("SSIS-858 [HD] 1080p"))
-
-    calls: list[list[str]] = []
-
+def test_translation_failure_keeps_original_and_is_not_global(clean, monkeypatch) -> None:
+    from app import db
+    with db.session() as conn:
+        conn.execute("INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) VALUES (103,'C','https://c.test/rss','rss',1)")
+        conn.execute("INSERT INTO source_items(source_id, infohash, first_at, title, url, size_bytes) VALUES (103, ?, 1, 'SSIS-858 [4K] 2160p', 'https://c.test/1', ?)", ("a" * 40, 5 * GB))
     async def fake(titles):
-        calls.append(list(titles))
-        return ["SSIS-858 [4K] 2160p 翻译" for _ in titles]
-
+        raise translate_worker.translator.TranslateError("boom")
     monkeypatch.setattr(translate_worker.translator, "translate_batch", fake)
-    asyncio.run(translate_worker._translate_pairs([("a" * 40, "SSIS-858 [4K] 2160p")]))
-
-    assert calls == [["SSIS-858 [4K] 2160p"]]
-    assert repo.get("a" * 40)["title_zh"] == "SSIS-858 [4K] 2160p 翻译"
+    out = asyncio.run(translate_worker.translate_one("a" * 40, source_id=103))
+    assert out["failed_count"] == 1
+    row = repo.get("a" * 40)
+    assert row is None or row.get("title_zh") is None
+    with db.session() as conn:
+        tr = dict(conn.execute("SELECT * FROM source_translations WHERE source_id=103 AND infohash=?", ("a" * 40,)).fetchone())
+    assert tr["status"] == "failed" and tr["attempts"] == 1
 
 
 def test_duplicate_summary_counts_same_file_rows(clean) -> None:

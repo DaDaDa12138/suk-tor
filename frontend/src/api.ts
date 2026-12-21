@@ -5,6 +5,8 @@ import type {
   DownloadsResponse,
   DeferredItem,
   DeferredResponse,
+  WorkPreviewResponse,
+  WorkConfirmResponse,
   CodeVersions,
   CodeLive,
   Rule,
@@ -216,15 +218,18 @@ export function feedParams(query: FeedQuery): URLSearchParams {
 export const api = {
   translateStatus: () => req<TranslateInfo>("/api/translate"),
   translateRun: () =>
-    req<{ ok: boolean; queued: number }>("/api/translate/run", { method: "POST", body: "{}" }),
+    req<{ ok: boolean; queued: number; total?: number; status?: Record<string, number>; overview?: Record<string, unknown>; error?: string }>(
+      "/api/translate/run",
+      { method: "POST", body: "{}" },
+    ),
   translateTest: () =>
     req<{ ok: boolean; source: string; result?: string; ms?: number; provider?: string; error?: string }>(
       "/api/translate/test",
       { method: "POST", body: "{}" },
     ),
-  translateOne: (infohash: string) =>
-    req<{ ok: boolean; title?: string; title_zh?: string; error?: string }>(
-      `/api/torrents/${infohash}/translate`,
+  translateOne: (infohash: string, sourceId?: number) =>
+    req<{ ok: boolean; items?: { source_id: number; status: string; title_zh?: string; error?: string }[]; ok_count?: number; failed_count?: number; not_needed_count?: number; skipped_count?: number; error?: string }>(
+      `/api/torrents/${infohash}/translate${sourceId ? `?source_id=${sourceId}` : ""}`,
       { method: "POST", body: "{}" },
     ),
   javdbFacets: (sourceId = 0) =>
@@ -472,6 +477,36 @@ export const api = {
     if (params.sort) query.set("sort", params.sort);
     const suffix = query.toString();
     return req<DeferredResponse>(`/api/deferred${suffix ? `?${suffix}` : ""}`);
+  },
+  workPreview(codes: string[]) {
+    return req<WorkPreviewResponse>("/api/deferred/work/preview", {
+      method: "POST",
+      body: JSON.stringify({ codes }),
+    });
+  },
+  workConfirm(items: { code: string; preview_token: string }[]) {
+    return req<WorkConfirmResponse>("/api/deferred/work/confirm", {
+      method: "POST",
+      body: JSON.stringify({ items }),
+    });
+  },
+  archiveDeferred(infohashes: string[], reason = "manual_archive") {
+    return req<{ ok: boolean; items?: { infohash: string; ok: boolean; error?: string }[]; ok_count?: number; failed_count?: number; error?: string }>(
+      "/api/deferred/archive",
+      { method: "POST", body: JSON.stringify({ infohashes, reason }) },
+    );
+  },
+  restoreDeferred(infohashes: string[]) {
+    return req<{ ok: boolean; items?: { infohash: string; ok: boolean; error?: string }[]; ok_count?: number; failed_count?: number; error?: string }>(
+      "/api/deferred/restore",
+      { method: "POST", body: JSON.stringify({ infohashes }) },
+    );
+  },
+  reconcileDeferred() {
+    return req<{ ok: boolean; checked?: number; confirmed?: number; archived?: number; error?: string }>(
+      "/api/deferred/reconcile",
+      { method: "POST", body: "{}" },
+    );
   },
   cancelDeferred(infohash: string) {
     return req<{ ok: boolean; already?: boolean }>(`/api/deferred/${infohash}`, { method: "DELETE" });

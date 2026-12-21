@@ -96,7 +96,7 @@ def _seed(conn, now: int) -> dict[str, int]:
                                "source_id": 1, "status": "waiting", "policy_state": "authorized",
                                "first_at": now - 7200, "last_at": now - 60, "next_at": now + 60,
                                "priority": 5, "auth_kind": "explicit_wait", "auth_at": now - 100,
-                               "auth_hash": "matrix-auth-hash", "auth_policy_version": 2,
+                               "auth_hash": H, "auth_policy_version": 2,
                                "auth_savepath": "/downloads", "auth_category": "suk",
                                "auth_source_id": 1, "evidence_rev": "matrix-evidence-rev"})
     add("download_log", {"infohash": H, "qbit_hash": H, "savepath": "/downloads",
@@ -166,8 +166,11 @@ def _verify_migrated(db_path: pathlib.Path, fresh: dict, seeded: dict[str, int],
             if n != expected:
                 errors.append(f"{table} row count {n} != {expected}")
         d = conn.execute("SELECT status, policy_state FROM deferred_downloads WHERE infohash=?", (H,)).fetchone()
-        expected_policy = "authorized" if old_had_policy else "legacy_review"  # legacy rows without auth_kind are demoted once
-        if not d or d[0] != "waiting" or d[1] != expected_policy:
+        # v2026-12-21c: valid authorized waiting rows become authorized_waiting;
+        # legacy rows without valid authorization become review_required and never auto-send.
+        expected_status = "authorized_waiting" if old_had_policy else "review_required"
+        expected_policy = "authorized" if old_had_policy else "legacy_review"
+        if not d or d[0] != expected_status or d[1] != expected_policy:
             errors.append(f"deferred row not preserved: {d}")
         t = conn.execute("SELECT title, code_key, size_bytes FROM torrents WHERE infohash=?", (H,)).fetchone()
         if not t or t[1] != "MAT001" or t[2] != 5 * 1024**3:

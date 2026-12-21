@@ -19,7 +19,7 @@ import logging
 import time
 from urllib.parse import quote
 
-from . import db, net, repo
+from . import db, net, repo, rust_scrape
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +122,12 @@ async def scrape(hashes: list[str]) -> dict[str, dict[str, int]]:
         except Exception as exc:  # noqa: BLE001 - tracker 经常抽风
             logger.debug("scrape %s failed: %s", base, exc)
             continue
-        for infohash, stat in parse_scrape(raw).items():
+        parsed = parse_scrape(raw)
+        try:
+            await rust_scrape.shadow_compare(raw, parsed)
+        except Exception:  # noqa: BLE001 - shadow must never affect the authoritative path
+            pass
+        for infohash, stat in parsed.items():
             current = best.get(infohash)
             if current is None or stat["seeders"] > current["seeders"]:
                 best[infohash] = stat

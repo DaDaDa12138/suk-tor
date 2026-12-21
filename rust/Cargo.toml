@@ -1,5 +1,5 @@
 [workspace]
-members = ["suk-core"]
+members = ["suk-core", "suk-scrape"]
 resolver = "2"
 
 [workspace.package]

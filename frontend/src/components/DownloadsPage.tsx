@@ -82,7 +82,7 @@ export function DownloadsPage({
   const [deferredError, setDeferredError] = useState("");
   const [deferredLoading, setDeferredLoading] = useState(true);
   const [deferredGoodAt, setDeferredGoodAt] = useState(0);
-  const [deferredStatus, setDeferredStatus] = useState<DeferredStatusFilter>("waiting");
+  const [deferredStatus, setDeferredStatus] = useState<DeferredStatusFilter>("authorized_waiting");
   const [deferredQuery, setDeferredQuery] = useState("");
   const [deferredSearch, setDeferredSearch] = useState("");
   const [deferredSort, setDeferredSort] = useState("next_at");
@@ -382,14 +382,14 @@ export function DownloadsPage({
   const liveSubtitle = tab === "live"
     ? `只读同步 · 每 5 秒刷新 · ${items.length} 个任务`
     : tab === "deferred"
-      ? `本地待发送 · 每 20 秒刷新 · 等待 ${deferredStats?.waiting ?? "…"}（需复核 ${deferredStats?.review ?? "…"}）`
+      ? `本地待发送 · 每 20 秒刷新 · 已授权等待 ${deferredStats?.authorized_waiting ?? deferredStats?.waiting ?? "…"}（需确认 ${deferredStats?.review_required ?? deferredStats?.review ?? "…"}）`
       : `服务端发送记录 · 只读 · 共 ${historyTotal ?? "…"} 条`;
 
   return (
     <div className="page downloads">
       <PageHeader
         title="下载任务"
-        subtitle={tab === "live" ? liveSubtitle : tab === "deferred" ? "Suk 待发送：等待复检、需复核与到期记录" : "本人发送记录：未确认与处理中优先，可定位请求编号"}
+        subtitle={tab === "live" ? liveSubtitle : tab === "deferred" ? "Suk 待发送：已授权等待、需确认、已归档或已终止与已发送记录" : "本人发送记录：未确认与处理中优先，可定位请求编号"}
         actions={
           <button
             className="icon-btn"
@@ -442,7 +442,7 @@ export function DownloadsPage({
           onClick={() => setTab("deferred")}
         >
           Suk 待发送
-          <span className="cat-count">{deferredStats?.waiting ?? "…"}</span>
+          <span className="cat-count">{deferredStats?.authorized_waiting ?? deferredStats?.waiting ?? "…"}</span>
         </button>
         <button
           role="tab"

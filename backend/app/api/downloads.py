@@ -90,6 +90,28 @@ class WaitRequest(BaseModel):
     evidence_rev: str | None = None
 
 
+class WorkPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    codes: list[str] = []
+
+
+class WorkConfirmItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = ""
+    preview_token: str = ""
+
+
+class WorkConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[WorkConfirmItem] = []
+
+
+class DeferredBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    infohashes: list[str] = []
+    reason: str = "manual_archive"
+
+
 _BTIH_RE = re.compile(r"(?:xt=urn:btih:)([0-9A-Za-z]{32,40})", re.IGNORECASE)
 
 
@@ -448,6 +470,54 @@ async def retry_deferred(infohash: str,
         "action": result.get("action"),
         "item": result.get("item"),
     })
+
+
+@router.post("/api/deferred/work/preview")
+async def preview_work(body: WorkPreviewRequest) -> dict[str, Any]:
+    """按番号等待：只读预览候选（最多 50 个番号）。不写入授权、不发送。"""
+    if len(body.codes) > deferred.WORK_BATCH_MAX:
+        raise HTTPException(status_code=400, detail=f"一次最多预览 {deferred.WORK_BATCH_MAX} 个番号")
+    result = await deferred.preview_work_codes(body.codes)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "预览失败")
+    return result
+
+
+@router.post("/api/deferred/work/confirm")
+async def confirm_work(body: WorkConfirmRequest, request: Request) -> JSONResponse:
+    """确认按番号等待；必须使用成功预览返回的 token，候选变化会被拒绝。"""
+    from .. import auth as auth_mod
+    operator = auth_mod.current_user(request) or "anonymous"
+    items = [i.model_dump() for i in body.items]
+    result = await deferred.confirm_work_codes(items, operator=operator)
+    if not result.get("ok") and result.get("http"):
+        return JSONResponse(status_code=int(result["http"]),
+                            content={"ok": False, "code": result.get("code"),
+                                     "error": result.get("error")})
+    status = 200 if result.get("ok") else 400
+    return JSONResponse(status_code=status, content=result)
+
+
+@router.post("/api/deferred/archive")
+async def archive_deferred(body: DeferredBatchRequest) -> dict[str, Any]:
+    result = await deferred.archive_rows(body.infohashes, reason=body.reason or "manual_archive")
+    if not result.get("ok") and result.get("http"):
+        raise HTTPException(status_code=int(result["http"]), detail=result.get("error"))
+    return result
+
+
+@router.post("/api/deferred/restore")
+async def restore_deferred(body: DeferredBatchRequest) -> dict[str, Any]:
+    result = await deferred.restore_archived(body.infohashes)
+    if not result.get("ok") and result.get("http"):
+        raise HTTPException(status_code=int(result["http"]), detail=result.get("error"))
+    return result
+
+
+@router.post("/api/deferred/reconcile")
+async def reconcile_deferred() -> dict[str, Any]:
+    """只读对账：qB 已存在 → confirmed_present；同番号重复授权 → 仅标记建议。"""
+    return await deferred.reconcile_readonly()
 
 
 def _sync_ledger(rows: list[dict[str, Any]], local: list[str], found: set[str]) -> set[str]:

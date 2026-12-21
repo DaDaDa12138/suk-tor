@@ -350,7 +350,7 @@ def test_tick_blocks_invalid_or_changed_authorization(monkeypatch):
         assert out["sent"] == 0 and not fake.added, name
         with db.session() as conn:
             row = dict(conn.execute("SELECT * FROM deferred_downloads WHERE infohash=?", (h,)).fetchone())
-        assert row["status"] == "waiting" and row["policy_state"] == "blocked", name
+        assert row["status"] == "authorized_waiting" and row["policy_state"] == "blocked", name
         pub = deferred.public_item(row, alive=True, now=2000)
         assert pub["auto_execute"] is False and pub["policy_state"] == "blocked"
         assert pub["retry_allowed"] is True and pub["retry_action"] == "requeue"

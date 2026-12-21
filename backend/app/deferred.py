@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import time
@@ -34,7 +36,24 @@ STALE_CLAIM_SEC = 180
 AUTH_POLICY_VERSION = "v2026-12-17d-1"
 MAX_QUERY_LEN = 120
 
-VALID_STATUSES = {"", "waiting", "sent", "cancelled", "expired"}
+STATUS_GROUPS = {
+    "archived_terminal": ("archived", "cancelled", "expired"),
+    "sent_all": ("sent", "confirmed_present"),
+}
+VALID_STATUSES = {"", "authorized_waiting", "review_required", "archived",
+                  "confirmed_present", "sent", "cancelled", "expired"}
+# 旧客户端只认识 waiting；服务端把它映射到新的权威状态，绝不把未知状态当作授权等待。
+STATUS_ALIASES = {"waiting": "authorized_waiting", "review": "review_required"}
+ACTIVE_STATUSES = ("authorized_waiting", "waiting")
+TERMINAL_STATUSES = ("sent", "confirmed_present", "cancelled", "expired", "archived")
+WORK_CODE_SCOPE = "work_code"
+EXACT_HASH_SCOPE = "exact_hash"
+WORK_RULE_VERSION = "v2026-12-21c-1"
+WORK_PREVIEW_TTL = 300
+WORK_PREVIEW_MAX = 200
+WORK_BATCH_MAX = 50
+WORK_AGE_BUCKETS = (("lt_1d", 0, 86400), ("d1_7", 86400, 7 * 86400),
+                    ("d8_30", 7 * 86400, 30 * 86400), ("gt_30", 30 * 86400, None))
 VALID_SORTS = {
     "next_at": "next_at ASC, first_at ASC, infohash ASC",
     "first_at": "first_at ASC, infohash ASC",
@@ -43,13 +62,21 @@ VALID_SORTS = {
     "seeders": "seeders DESC, next_at ASC, infohash ASC",
 }
 STATUS_LABELS = {
-    "waiting": "等待复检",
+    "authorized_waiting": "已授权等待",
+    "waiting": "已授权等待",
+    "review_required": "需确认",
+    "archived": "已归档",
+    "confirmed_present": "qB 已存在",
     "sent": "已送入 qB",
     "cancelled": "已取消",
     "expired": "已过期",
 }
 STATUS_HINTS = {
-    "waiting": "等待 tracker 复检；做种达到阈值后会补发到 qB",
+    "authorized_waiting": "授权有效；后台复检达标后会自动发送，发送前再次核验来源与证据",
+    "waiting": "授权有效；后台复检达标后会自动发送，发送前再次核验来源与证据",
+    "review_required": "旧候补或授权已失效，不会自动发送；请预览当前候选后确认",
+    "archived": "已软归档，不会自动发送；可恢复后重新确认",
+    "confirmed_present": "qB 中已存在同 hash 任务，不会重复发送",
     "sent": "已确认存在于 qB，不等于下载完成",
     "cancelled": "已取消，后续不会自动发送；可明确重新登记",
     "expired": "已过期，不再自动复检；可明确重新登记",
@@ -59,6 +86,7 @@ LAST_RUN = 0
 LAST_TICK_AT = 0
 LAST_ERROR: str | None = None
 LAST_SENT: list[str] = []
+_RECONCILE_TICKS = 0
 LOOP_ALIVE = False
 
 _INSTANCE_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -168,7 +196,7 @@ def _stale_claims(at: int) -> list[dict[str, Any]]:
     with db.session() as conn:
         rows = conn.execute(
             """SELECT * FROM deferred_downloads
-               WHERE status='waiting' AND claim_at > 0"""
+               WHERE status IN ('authorized_waiting','waiting') AND claim_at > 0"""
         ).fetchall()
     stale: list[dict[str, Any]] = []
     for row in rows:
@@ -205,6 +233,8 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
     )
     policy_state = "authorized" if authorized else "legacy_review"
     policy_reason = None if authorized else "尚未明确授权；请选择来源版本后重新登记"
+    lifecycle_state = "authorized_waiting" if authorized else "review_required"
+    scope = EXACT_HASH_SCOPE
     auth_hash = infohash if authorized else None
     auth_at = at if authorized else None
     auth_policy_version = AUTH_POLICY_VERSION if authorized else None
@@ -229,9 +259,9 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    last_check_at, seeders_known, claim_at, claim_owner, priority,
                    policy_state, policy_reason,
                    auth_kind, auth_at, auth_hash, auth_policy_version, auth_savepath, auth_category,
-                   auth_source_id, evidence_rev)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'waiting',0,?,?,?,NULL,?,?,?,0,NULL,0,?,?,
-                      ?,?,?,?,?,?,?,?)
+                   auth_source_id, evidence_rev, lifecycle_state, scope, auth_sources_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,NULL,?,?,?,0,NULL,0,?,?,
+                      ?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(infohash) DO UPDATE SET
                    code_key=excluded.code_key,
                    code=excluded.code,
@@ -242,7 +272,10 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                    seeders=excluded.seeders,
                    leechers=excluded.leechers,
                    completed=excluded.completed,
-                   status='waiting',
+                   status=excluded.status,
+                   lifecycle_state=excluded.lifecycle_state,
+                   scope=excluded.scope,
+                   auth_sources_json=excluded.auth_sources_json,
                    attempts=0,
                    first_at=excluded.first_at,
                    last_at=excluded.last_at,
@@ -276,6 +309,7 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                 int(row.get("seeders") or 0),
                 int(row.get("leechers") or 0),
                 int(row.get("completed") or 0),
+                lifecycle_state,
                 at,
                 at,
                 at + _interval(),
@@ -292,6 +326,9 @@ def enqueue(row: dict[str, Any], *, error: str = "", now: int | float | None = N
                 auth_category,
                 auth_source_id,
                 evidence_rev,
+                lifecycle_state,
+                scope,
+                json.dumps([int(auth_source_id)]) if authorized and auth_source_id is not None else "[]",
             ),
         )
 
@@ -301,8 +338,10 @@ def due(limit: int = BATCH, *, now: int | float | None = None) -> list[dict[str,
     with db.session() as conn:
         rows = conn.execute(
             """SELECT * FROM deferred_downloads
-               WHERE status='waiting' AND policy_state='authorized' AND next_at<=?
-                 AND auth_source_id IS NOT NULL AND COALESCE(evidence_rev,'') <> ''
+               WHERE status IN ('authorized_waiting','waiting') AND policy_state='authorized'
+                 AND next_at<=?
+                 AND (scope='work_code' OR (auth_source_id IS NOT NULL
+                      AND COALESCE(evidence_rev,'') <> ''))
                ORDER BY priority DESC, next_at, attempts, first_at, infohash
                LIMIT ?""",
             (at, max(1, min(limit, 200))),
@@ -322,7 +361,7 @@ def _record_checks(rows: list[dict[str, Any]], stats: dict[str, Any], at: int) -
             conn.execute(
                 """UPDATE deferred_downloads
                       SET last_check_at=?, seeders=?, leechers=?, completed=?, seeders_known=?
-                    WHERE infohash=? AND status='waiting' AND claim_at=0""",
+                    WHERE infohash=? AND status IN ('authorized_waiting','waiting') AND claim_at=0""",
                 (at, seeders, leechers, completed, 1 if stat is not None else 0, infohash),
             )
 
@@ -349,7 +388,7 @@ def reschedule(infohash: str, *, seeders: int, leechers: int, completed: int,
         params.append(infohash)
         conn.execute(
             f"""UPDATE deferred_downloads SET {sets}
-                WHERE infohash=? AND status='waiting'""",
+                WHERE infohash=? AND status IN ('authorized_waiting','waiting')""",
             params,
         )
 
@@ -360,11 +399,11 @@ def mark(infohash: str, status: str, *, error: str | None = None,
     with db.session() as conn:
         conn.execute(
             """UPDATE deferred_downloads
-                  SET status=?, last_at=?,
+                  SET status=?, lifecycle_state=?, last_at=?,
                       sent_at=CASE WHEN ?='sent' THEN ? ELSE sent_at END,
                       error=?, claim_at=0, claim_owner=NULL, priority=0
                 WHERE infohash=?""",
-            (status, at, status, at, _safe_error(error) if error else None, infohash),
+            (status, status, at, status, at, _safe_error(error) if error else None, infohash),
         )
 
 
@@ -373,7 +412,7 @@ def _claim(infohash: str, at: int) -> bool:
         cur = conn.execute(
             """UPDATE deferred_downloads
                   SET claim_at=?, claim_owner=?, priority=0
-                WHERE infohash=? AND status='waiting' AND claim_at=0""",
+                WHERE infohash=? AND status IN ('authorized_waiting','waiting') AND claim_at=0""",
             (at, _INSTANCE_ID, infohash),
         )
         return cur.rowcount > 0
@@ -396,7 +435,7 @@ async def register_wait(row: dict[str, Any], source_id: int | None = None,
     at = _now()
     async with mutation_lock():
         current = _get_row(infohash)
-        if current and str(current.get("status") or "") == "sent":
+        if current and str(current.get("status") or "") in ("sent", "confirmed_present"):
             return {"ok": False, "http": 409, "code": "already_sent",
                     "error": "已送入 qB，不能重复登记，避免重复提交",
                     "item": public_item(current, now=at)}
@@ -406,7 +445,7 @@ async def register_wait(row: dict[str, Any], source_id: int | None = None,
         resolved = selector.resolve_candidate(infohash, source_id, evidence_rev, {}, now=at)
         if not resolved.get("ok"):
             reason = str(resolved.get("error") or "来源证据不可用")
-            if current and str(current.get("status") or "") == "waiting":
+            if current and str(current.get("status") or "") in ACTIVE_STATUSES:
                 with db.session() as conn:
                     conn.execute(
                         "UPDATE deferred_downloads SET policy_state='blocked', policy_reason=? WHERE infohash=?",
@@ -420,14 +459,14 @@ async def register_wait(row: dict[str, Any], source_id: int | None = None,
         rev = str(resolved["evidence_rev"])
         if not evaluated.get("eligible"):
             reason = "不符合当前策略：" + selector.reason_text(evaluated)
-            if current and str(current.get("status") or "") == "waiting":
+            if current and str(current.get("status") or "") in ACTIVE_STATUSES:
                 with db.session() as conn:
                     conn.execute(
                         "UPDATE deferred_downloads SET policy_state='blocked', policy_reason=? WHERE infohash=?",
                         (reason, infohash),
                     )
             return {"ok": False, "http": 409, "code": "policy_blocked", "error": reason}
-        if current and str(current.get("status") or "") == "waiting":
+        if current and str(current.get("status") or "") in ACTIVE_STATUSES:
             if _claim_is_live(current, at) and worker_alive():
                 return {"ok": False, "http": 409, "code": "checking",
                         "error": "正在复检或发送，请等待本轮结果",
@@ -439,10 +478,12 @@ async def register_wait(row: dict[str, Any], source_id: int | None = None,
                               next_at=?, priority=1, claim_at=0, claim_owner=NULL,
                               auth_kind='explicit_wait', auth_at=?, auth_hash=?,
                               auth_policy_version=?, auth_savepath=?, auth_category=?,
-                              auth_source_id=?, evidence_rev=?
-                        WHERE infohash=? AND status='waiting'""",
+                              auth_source_id=?, evidence_rev=?,
+                              status='authorized_waiting', lifecycle_state='authorized_waiting',
+                              scope='exact_hash', auth_sources_json=?
+                        WHERE infohash=? AND status IN ('authorized_waiting','waiting')""",
                     (at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category,
-                     auth_source, rev, infohash),
+                     auth_source, rev, json.dumps([int(auth_source)]) if auth_source is not None else "[]", infohash),
                 )
             _wake()
             fresh = _get_row(infohash) or current
@@ -546,11 +587,11 @@ async def retry(infohash: str, action: str = "retry", source_id: int | None = No
         dest_savepath = str(settings_now.get("qbit.savepath") or "")
         dest_category = str(settings_now.get("qbit.category") or "")
         status = str(row.get("status") or "")
-        if status == "sent":
+        if status in ("sent", "confirmed_present"):
             return {"ok": False, "http": 409, "code": "already_sent",
                     "error": "已送入 qB，不能重新登记，避免重复提交",
                     "item": public_item(row, now=at)}
-        if status == "waiting":
+        if status in ACTIVE_STATUSES:
             policy_state = str(row.get("policy_state") or "authorized")
             if action == "requeue" and policy_state == "authorized":
                 return {"ok": False, "http": 409, "code": "not_terminal",
@@ -568,11 +609,13 @@ async def retry(infohash: str, action: str = "retry", source_id: int | None = No
                                   claim_at=0, claim_owner=NULL,
                                   auth_kind='explicit_requeue', auth_at=?, auth_hash=?,
                                   auth_policy_version=?, auth_savepath=?, auth_category=?,
-                                  auth_source_id=?, evidence_rev=?
-                            WHERE infohash=? AND status='waiting'""",
+                                  auth_source_id=?, evidence_rev=?, auth_sources_json=?,
+                                  status='authorized_waiting', lifecycle_state='authorized_waiting',
+                                  scope='exact_hash'
+                            WHERE infohash=? AND status IN ('authorized_waiting','waiting')""",
                         ("authorized" if ok else "blocked", None if ok else reason, at,
                          at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category,
-                         auth_source, rev, infohash),
+                         auth_source, rev, json.dumps([int(auth_source)]) if auth_source is not None else "[]", infohash),
                     )
                 if not ok:
                     return {"ok": False, "http": 409, "code": "policy_blocked",
@@ -598,7 +641,7 @@ async def retry(infohash: str, action: str = "retry", source_id: int | None = No
                 conn.execute(
                     """UPDATE deferred_downloads
                           SET next_at=?, priority=1, claim_at=0, claim_owner=NULL
-                        WHERE infohash=? AND status='waiting'""",
+                        WHERE infohash=? AND status IN ('authorized_waiting','waiting')""",
                     (at, infohash),
                 )
         else:
@@ -621,16 +664,16 @@ async def retry(infohash: str, action: str = "retry", source_id: int | None = No
             with db.session() as conn:
                 conn.execute(
                     """UPDATE deferred_downloads
-                          SET status='waiting', attempts=0, first_at=?, last_at=?,
+                          SET status='authorized_waiting', lifecycle_state='authorized_waiting', scope='exact_hash', attempts=0, first_at=?, last_at=?,
                               next_at=?, sent_at=NULL, error=NULL, last_check_at=NULL,
                               seeders_known=0, claim_at=0, claim_owner=NULL, priority=1,
                               policy_state='authorized', policy_reason=NULL,
                               auth_kind='explicit_requeue', auth_at=?, auth_hash=?,
                               auth_policy_version=?, auth_savepath=?, auth_category=?,
-                              auth_source_id=?, evidence_rev=?
+                              auth_source_id=?, evidence_rev=?, auth_sources_json=?
                         WHERE infohash=? AND status IN ('cancelled','expired')""",
                     (at, at, at, at, infohash, AUTH_POLICY_VERSION, dest_savepath, dest_category,
-                     auth_source, rev, infohash),
+                     auth_source, rev, json.dumps([int(auth_source)]) if auth_source is not None else "[]", infohash),
                 )
         _wake()
         fresh = _get_row(infohash) or row
@@ -647,8 +690,9 @@ def list_page(status: str = "waiting", limit: int = 100, offset: int = 0,
               q: str = "", sort: str = "next_at") -> dict[str, Any]:
     """分页/搜索/筛选候补记录；排序字段走白名单，永远带 infohash 唯一兜底。"""
     status = str(status or "")
-    if status not in VALID_STATUSES:
-        raise ValueError("status 只能是 waiting/sent/cancelled/expired 或空串")
+    status = STATUS_ALIASES.get(status, status)
+    if status not in VALID_STATUSES and status not in STATUS_GROUPS:
+        raise ValueError("status 只能是 authorized_waiting/review_required/archived/sent/confirmed_present/cancelled/expired/archived_terminal/sent_all 或空串")
     sort = str(sort or "next_at")
     if sort not in VALID_SORTS:
         raise ValueError("sort 只能是 next_at/first_at/last_at/attempts/seeders")
@@ -665,8 +709,14 @@ def list_page(status: str = "waiting", limit: int = 100, offset: int = 0,
     if len(q) > MAX_QUERY_LEN:
         raise ValueError(f"搜索词不能超过 {MAX_QUERY_LEN} 个字符")
 
-    clauses = ["(?='' OR status=?)"]
-    params: list[Any] = [status, status]
+    if status in STATUS_GROUPS:
+        group = STATUS_GROUPS[status]
+        marks = ",".join("?" for _ in group)
+        clauses = [f"status IN ({marks})"]
+        params: list[Any] = list(group)
+    else:
+        clauses = ["(?='' OR status=?)"]
+        params = [status, status]
     if q:
         like = f"%{_escape_like(q)}%"
         clauses.append(
@@ -712,52 +762,90 @@ def _claim_is_live(row: dict[str, Any], at: int) -> bool:
             or at - claim_at <= STALE_CLAIM_SEC)
 
 
+def _auth_sources(row: dict[str, Any]) -> list[int]:
+    try:
+        raw = json.loads(row.get("auth_sources_json") or "[]")
+    except (TypeError, ValueError):
+        raw = []
+    out: list[int] = []
+    if isinstance(raw, list):
+        for item in raw:
+            try:
+                out.append(int(item))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _work_auth_valid(row: dict[str, Any]) -> bool:
+    """work_code 授权只绑定番号范围与快照规则；选中的 hash 每次发送前重算。"""
+    if str(row.get("scope") or "") != WORK_CODE_SCOPE:
+        return False
+    code_key = str(row.get("auth_code_key") or row.get("code_key") or "")
+    return bool(
+        code_key
+        and str(row.get("auth_kind") or "") == "explicit_work_code"
+        and str(row.get("auth_policy_version") or "") == WORK_RULE_VERSION
+        and _auth_sources(row)
+        and str(row.get("auth_savepath") or "") is not None
+        and str(row.get("auth_category") or "") is not None
+    )
+
+
+def _auth_valid(row: dict[str, Any]) -> bool:
+    if str(row.get("scope") or "") == WORK_CODE_SCOPE:
+        return _work_auth_valid(row)
+    return _auth_fields_valid(row)
+
+
+def _row_status(row: dict[str, Any]) -> str:
+    raw = str(row.get("status") or "review_required")
+    if raw == "waiting" and str(row.get("policy_state") or "") != "authorized":
+        return "review_required"
+    return STATUS_ALIASES.get(raw, raw)
+
+
 def public_item(row: dict[str, Any], *, now: int | float | None = None,
                 enabled: bool | None = None, alive: bool | None = None) -> dict[str, Any]:
     at = _now(now)
     enabled = _enabled() if enabled is None else enabled
     alive = worker_alive() if alive is None else alive
-    status = str(row.get("status") or "waiting")
+    status = _row_status(row)
     policy_state = str(row.get("policy_state") or "authorized")
     policy_reason = row.get("policy_reason")
-    auth_valid = _auth_fields_valid(row)
+    scope = str(row.get("scope") or EXACT_HASH_SCOPE)
+    auth_valid = _auth_valid(row)
     if policy_state == "authorized" and not auth_valid:
         policy_state = "legacy_review"
-        policy_reason = "授权缺少来源或证据版本，请重新选择来源版本并登记"
+        policy_reason = "授权缺少来源、证据版本或番号范围，请重新确认"
     error = _safe_error(row.get("error")) if row.get("error") else None
-    checking = bool(status == "waiting" and alive and _claim_is_live(row, at))
-    if status == "waiting" and policy_state != "authorized":
-        if not enabled:
-            retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
-        elif not alive:
-            retry_allowed, retry_action, retry_reason = False, None, "后台 worker 未运行，自动复检已暂停"
-        elif checking:
-            retry_allowed, retry_action, retry_reason = False, None, "正在复检或发送，请等待本轮结果"
-        else:
-            retry_allowed, retry_action, retry_reason = True, "requeue", policy_reason or "旧候补需按 1–10 GiB 规则复核；确认后重新登记"
-    elif status == "waiting":
-        if not enabled:
-            retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
-        elif not alive:
-            retry_allowed, retry_action, retry_reason = False, None, "后台 worker 未运行，自动复检已暂停"
-        elif checking:
-            retry_allowed, retry_action, retry_reason = False, None, "正在复检或发送，请等待本轮结果"
-        else:
-            retry_allowed, retry_action, retry_reason = True, "retry", None
+    active = status in ACTIVE_STATUSES
+    checking = bool(active and alive and _claim_is_live(row, at))
+    if not enabled:
+        retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
+    elif not alive:
+        retry_allowed, retry_action, retry_reason = False, None, "后台 worker 未运行，自动复检已暂停"
+    elif checking:
+        retry_allowed, retry_action, retry_reason = False, None, "正在复检或发送，请等待本轮结果"
+    elif status in ACTIVE_STATUSES and policy_state != "authorized":
+        retry_allowed, retry_action, retry_reason = True, "requeue", "授权已失效，请重新选择来源与版本后确认"
+    elif status in ACTIVE_STATUSES:
+        retry_allowed, retry_action, retry_reason = True, "retry", None
+    elif status in ("review_required", "archived"):
+        retry_allowed, retry_action, retry_reason = True, "requeue", (
+            "旧候补需按当前规则预览候选后确认" if status == "review_required" else "已归档，可恢复后重新确认")
     elif status in ("cancelled", "expired"):
-        if not enabled:
-            retry_allowed, retry_action, retry_reason = False, None, "死种候补已禁用，请先在设置中开启"
-        elif not alive:
-            retry_allowed, retry_action, retry_reason = False, None, "后台 worker 未运行，自动复检已暂停"
-        else:
-            retry_allowed, retry_action, retry_reason = True, "requeue", None
+        retry_allowed, retry_action, retry_reason = True, "requeue", None
+    elif status == "archived":
+        retry_allowed, retry_action, retry_reason = True, "requeue", None
     else:
-        retry_allowed, retry_action, retry_reason = False, None, "已送入 qB，不能重复登记，避免重复提交"
+        retry_allowed, retry_action, retry_reason = False, None, "已送入 qB 或已确认存在，不能重复登记"
     terminal_at = None
-    if status == "sent":
-        terminal_at = row.get("sent_at")
-    elif status in ("cancelled", "expired"):
-        terminal_at = row.get("last_at")
+    if status in ("sent", "confirmed_present"):
+        terminal_at = row.get("sent_at") or row.get("last_reconcile_at")
+    elif status in ("cancelled", "expired", "archived"):
+        terminal_at = row.get("archived_at") or row.get("last_at")
+    age_sec = max(0, at - int(row.get("first_at") or at))
     data = {
         "infohash": row.get("infohash"),
         "code_key": _safe_text(row.get("code_key"), 80),
@@ -773,16 +861,36 @@ def public_item(row: dict[str, Any], *, now: int | float | None = None,
         "status": status,
         "status_label": STATUS_LABELS.get(status, status),
         "status_hint": STATUS_HINTS.get(status, ""),
+        "lifecycle_state": status,
+        "scope": scope,
+        "auth_state": "authorized" if (policy_state == "authorized" and auth_valid) else "review",
+        "auth_code_key": row.get("auth_code_key") or row.get("code_key"),
+        "auth_rule_version": row.get("auth_rule_version"),
+        "auth_sources": _auth_sources(row),
+        "auth_size_min": row.get("auth_size_min"),
+        "auth_size_max": row.get("auth_size_max"),
+        "auth_min_seeders": row.get("auth_min_seeders"),
+        "auth_expires_at": row.get("auth_expires_at"),
+        "auth_operator": row.get("auth_operator"),
+        "selected_hash": row.get("selected_hash") or (row.get("infohash") if scope == EXACT_HASH_SCOPE else None),
+        "selected_source_id": row.get("selected_source_id") or row.get("auth_source_id"),
+        "archived_at": row.get("archived_at"),
+        "archive_reason": row.get("archive_reason"),
+        "terminal_reason": row.get("terminal_reason"),
+        "last_reconcile_at": row.get("last_reconcile_at"),
+        "last_reconcile_reason": row.get("last_reconcile_reason"),
+        "age_sec": age_sec,
+        "age_bucket": _age_bucket(age_sec),
         "attempts": int(row.get("attempts") or 0),
         "first_at": int(row.get("first_at") or 0),
         "last_at": int(row.get("last_at") or 0),
         "last_check_at": row.get("last_check_at"),
         "next_at": int(row.get("next_at") or 0),
-        "next_in": max(0, int(row.get("next_at") or 0) - at) if status == "waiting" else 0,
+        "next_in": max(0, int(row.get("next_at") or 0) - at) if active else 0,
         "sent_at": row.get("sent_at"),
         "terminal_at": terminal_at,
         "error": error,
-        "last_advice": redact.advice_for_error(row.get("error")) if error and status == "waiting" else None,
+        "last_advice": redact.advice_for_error(row.get("error")) if error else None,
         "checking": checking,
         "policy_state": policy_state,
         "policy_reason": policy_reason,
@@ -791,19 +899,58 @@ def public_item(row: dict[str, Any], *, now: int | float | None = None,
         "auth_policy_version": row.get("auth_policy_version"),
         "auth_source_id": row.get("auth_source_id"),
         "evidence_rev": row.get("evidence_rev"),
-        "auto_execute": bool(status == "waiting" and policy_state == "authorized" and auth_valid and enabled and alive),
-        "retry_allowed": retry_allowed and (status != "waiting" or policy_state == "authorized" or retry_action == "requeue"),
+        "auto_execute": bool(active and policy_state == "authorized" and auth_valid and enabled and alive),
+        "retry_allowed": retry_allowed,
         "retry_action": retry_action,
         "retry_reason": retry_reason,
     }
     return data
 
 
+def _age_bucket(seconds: int) -> str:
+    for name, lo, hi in WORK_AGE_BUCKETS:
+        if seconds >= lo and (hi is None or seconds < hi):
+            return name
+    return "gt_30"
+
+
 def public_items(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     enabled = _enabled()
     alive = worker_alive()
     at = _now()
-    return [public_item(row, now=at, enabled=enabled, alive=alive) for row in rows]
+    pairs: list[tuple[int, str]] = []
+    for row in rows:
+        if str(row.get("scope") or "") == WORK_CODE_SCOPE:
+            sid = row.get("selected_source_id") or row.get("auth_source_id")
+            h = str(row.get("selected_hash") or "")
+        else:
+            sid = row.get("auth_source_id") or row.get("source_id")
+            h = str(row.get("infohash") or "")
+        if sid and h and not h.startswith("wc:"):
+            pairs.append((int(sid), h.lower()))
+    overrides = repo.source_title_overrides(pairs) if pairs else {}
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = public_item(row, now=at, enabled=enabled, alive=alive)
+        if str(row.get("scope") or "") == WORK_CODE_SCOPE:
+            sid = row.get("selected_source_id") or row.get("auth_source_id")
+            h = str(row.get("selected_hash") or "")
+        else:
+            sid = row.get("auth_source_id") or row.get("source_id")
+            h = str(row.get("infohash") or "")
+        ov = overrides.get((int(sid), h.lower())) if sid and h else None
+        if ov:
+            item.update({
+                "title_zh": ov.get("title_zh"),
+                "title_original": ov.get("title_original") or item.get("title"),
+                "translation_status": ov.get("translation_status") or ov.get("title_zh_status"),
+                "translation_source_id": ov.get("translation_source_id"),
+                "translation_revision_valid": ov.get("translation_revision_valid"),
+            })
+        else:
+            item.setdefault("title_original", item.get("title"))
+        out.append(item)
+    return out
 
 
 def stats() -> dict[str, Any]:
@@ -812,35 +959,78 @@ def stats() -> dict[str, Any]:
         counts = {str(r["status"]): int(r["c"]) for r in conn.execute(
             "SELECT status, COUNT(*) AS c FROM deferred_downloads GROUP BY status"
         )}
-        due_count = int(conn.execute(
-            """SELECT COUNT(*) AS c FROM deferred_downloads
-                WHERE status='waiting' AND policy_state='authorized'
-                  AND auth_source_id IS NOT NULL AND COALESCE(evidence_rev,'')<>''
-                  AND auth_kind IN ('explicit_wait','explicit_requeue')
-                  AND auth_policy_version=? AND next_at<=?""",
-            (AUTH_POLICY_VERSION, at),
-        ).fetchone()["c"])
-        valid_authorized = int(conn.execute(
-            """SELECT COUNT(*) AS c FROM deferred_downloads
-                WHERE status='waiting' AND policy_state='authorized'
-                  AND auth_kind IN ('explicit_wait','explicit_requeue')
-                  AND auth_hash=infohash AND auth_policy_version=?
-                  AND auth_source_id IS NOT NULL AND COALESCE(evidence_rev,'')<>''""",
-            (AUTH_POLICY_VERSION,),
-        ).fetchone()["c"])
-        review_count = max(0, counts.get("waiting", 0) - valid_authorized)
+        rows = [dict(r) for r in conn.execute(
+            "SELECT infohash, status, policy_state, scope, auth_kind, auth_hash, auth_source_id,"
+            " auth_policy_version, evidence_rev, auth_sources_json, selected_hash, first_at, next_at,"
+            " terminal_reason, archive_reason, archived_at FROM deferred_downloads"
+        )]
+    # 旧状态别名归并，total 永远守恒。
+    merged: dict[str, int] = {}
+    for name, n in counts.items():
+        key = STATUS_ALIASES.get(name, name)
+        merged[key] = merged.get(key, 0) + int(n)
+    active = [r for r in rows if STATUS_ALIASES.get(str(r.get("status") or ""), str(r.get("status") or "")) in ACTIVE_STATUSES]
+    authorized_waiting = 0
+    due_count = 0
+    for r in active:
+        if str(r.get("policy_state") or "") == "authorized" and _auth_valid(r):
+            authorized_waiting += 1
+            if int(r.get("next_at") or 0) <= at:
+                due_count += 1
+    invalid_active = {str(r.get("infohash")) for r in active
+                      if not (str(r.get("policy_state") or "") == "authorized" and _auth_valid(r))}
+    review_count = merged.get("review_required", 0) + len(invalid_active)
+    archived = merged.get("archived", 0)
+    terminal = {k: merged.get(k, 0) for k in ("sent", "confirmed_present", "cancelled", "expired", "archived")}
+    reason_counts: dict[str, int] = {}
+    for r in rows:
+        status = STATUS_ALIASES.get(str(r.get("status") or ""), str(r.get("status") or ""))
+        if str(r.get("infohash")) in invalid_active:
+            reason_counts["invalid_authorization"] = reason_counts.get("invalid_authorization", 0) + 1
+        elif status in ("review_required", "archived", "cancelled", "expired"):
+            reason = str(r.get("terminal_reason") or r.get("archive_reason") or status)
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    age: dict[str, int] = {name: 0 for name, _, _ in WORK_AGE_BUCKETS}
+    review_age: dict[str, int] = {name: 0 for name, _, _ in WORK_AGE_BUCKETS}
+    for r in rows:
+        status = STATUS_ALIASES.get(str(r.get("status") or ""), str(r.get("status") or ""))
+        invalid = str(r.get("infohash")) in invalid_active
+        if status not in ("review_required", "archived") and not invalid:
+            continue
+        bucket = _age_bucket(max(0, at - int(r.get("first_at") or at)))
+        age[bucket] = age.get(bucket, 0) + 1
+        if status == "review_required" or invalid:
+            review_age[bucket] = review_age.get(bucket, 0) + 1
+    try:
+        archive_days = int(settings_store.get("qbit.review_archive_days", 30) or 30)
+    except (TypeError, ValueError):
+        archive_days = 30
     return {
         "enabled": _enabled(),
         "worker_alive": worker_alive(),
-        "waiting": counts.get("waiting", 0),
-        "sent": counts.get("sent", 0),
-        "cancelled": counts.get("cancelled", 0),
-        "expired": counts.get("expired", 0),
-        "due": due_count,
+        "total": len(rows),
+        "waiting": authorized_waiting,
+        "authorized_waiting": authorized_waiting,
         "review": review_count,
+        "review_required": review_count,
+        "archived": archived,
+        "sent": merged.get("sent", 0),
+        "confirmed_present": merged.get("confirmed_present", 0),
+        "cancelled": merged.get("cancelled", 0),
+        "expired": merged.get("expired", 0),
+        "terminal": terminal,
+        "due": due_count,
+        "by_reason": reason_counts,
+        "age_buckets": age,
+        "review_age_buckets": review_age,
+        "scope_counts": {
+            "exact_hash": sum(1 for r in rows if str(r.get("scope") or EXACT_HASH_SCOPE) == EXACT_HASH_SCOPE),
+            "work_code": sum(1 for r in rows if str(r.get("scope") or "") == WORK_CODE_SCOPE),
+        },
         "min_seeders": _min_seeders(),
         "interval": _interval() // 60,
         "days": _days(),
+        "review_archive_days": max(7, min(archive_days, 365)),
         "last_run": LAST_RUN,
         "last_tick_at": LAST_TICK_AT,
         "last_sent": LAST_SENT,
@@ -851,6 +1041,541 @@ def stats() -> dict[str, Any]:
 def status() -> dict[str, Any]:
     """health 快照用的别名；内容与 stats() 相同。"""
     return stats()
+
+
+# ---- v2026-12-21c: work_code 授权、批量归档/恢复、只读对账 ----
+
+WORK_PROBE_TTL = 120
+WORK_PROBE_BUDGET = 48
+WORK_PREVIEW_PROBE_BUDGET = 24
+_PROBE_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
+_PROBE_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+_PREVIEWS: dict[str, dict[str, Any]] = {}
+
+
+def _probe_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _PROBE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PROBE_LOCKS[loop] = lock
+    return lock
+
+
+async def _probe_cached(hashes: list[str], budget: int = WORK_PROBE_BUDGET) -> dict[str, dict[str, int]]:
+    """跨任务 singleflight + 短缓存；未知（未返回）与 0 做种保持区分。"""
+    now = time.time()
+    out: dict[str, dict[str, int]] = {}
+    missing: list[str] = []
+    for h in dict.fromkeys(hashes):
+        hit = _PROBE_CACHE.get(h)
+        if hit and now - hit[0] <= WORK_PROBE_TTL:
+            out[h] = hit[1]
+        else:
+            missing.append(h)
+    if not missing or budget <= 0:
+        return out
+    async with _probe_lock():
+        now = time.time()
+        still: list[str] = []
+        for h in missing:
+            hit = _PROBE_CACHE.get(h)
+            if hit and now - hit[0] <= WORK_PROBE_TTL:
+                out[h] = hit[1]
+            else:
+                still.append(h)
+        if still:
+            fresh = await selector.live_stats([{"infohash": h} for h in still[:budget]])
+            stamp = time.time()
+            for h in still[:budget]:
+                if h in fresh:
+                    _PROBE_CACHE[h] = (stamp, fresh[h])
+                    out[h] = fresh[h]
+            if len(_PROBE_CACHE) > 2000:
+                cutoff = stamp - WORK_PROBE_TTL
+                for key in [k for k, v in _PROBE_CACHE.items() if v[0] < cutoff][:500]:
+                    _PROBE_CACHE.pop(key, None)
+    return out
+
+
+def _work_enabled_sources() -> list[int]:
+    from . import sources as sources_mod
+    return sorted(int(s["id"]) for s in sources_mod.list_sources(only_enabled=True))
+
+
+def _work_candidate_pool(code_key: str, source_ids: list[int]) -> list[dict[str, Any]]:
+    """本地 DB 聚合：仅已启用且已授权的来源，按 hash 去重，选该 hash 的最佳来源证据。"""
+    allowed = set(int(x) for x in source_ids)
+    if not allowed or not code_key:
+        return []
+    pool: dict[str, dict[str, Any]] = {}
+    for base in selector.version_rows(code_key, limit=1000):
+        infohash = str(base.get("infohash") or "").lower()
+        if not infohash:
+            continue
+        relations = selector.source_relations(infohash)
+        rel_ids = sorted({int(r["source_id"]) for r in relations if int(r["source_id"]) in allowed})
+        if not rel_ids:
+            continue
+        best: dict[str, Any] | None = None
+        for sid in rel_ids:
+            row = repo.apply_source_evidence([dict(base)], sid)[0]
+            row = repo.apply_effective_titles([row], sid)[0]
+            evaluated = selector.evaluate([row], {}, threshold=_min_seeders(), now=_now())[0]
+            if not evaluated.get("eligible"):
+                continue
+            if best is None or (int(row.get("size_bytes") or 0), -sid) > (
+                    int(best["row"].get("size_bytes") or 0), -int(best["source_id"])):
+                best = {"row": row, "source_id": sid, "evaluated": evaluated,
+                        "evidence_rev": str(row.get("evidence_rev") or "")}
+        if best:
+            pool[infohash] = best
+    return list(pool.values())
+
+
+async def work_candidates(code_key: str, source_ids: list[int] | None = None,
+                          *, probe_budget: int = WORK_PREVIEW_PROBE_BUDGET,
+                          now: int | float | None = None) -> dict[str, Any]:
+    at = _now(now)
+    sources_now = _work_enabled_sources()
+    allowed = [s for s in (source_ids if source_ids is not None else sources_now) if s in set(sources_now)]
+    if not allowed:
+        return {"ok": False, "conclusion": "no_enabled_source", "conclusion_label": "没有启用中的来源，无法按番号等待",
+                "candidates": [], "chosen": None, "probed": 0, "reason": "没有启用中的来源"}
+    pool = _work_candidate_pool(code_key, allowed)
+    if not pool:
+        return {"ok": False, "conclusion": "no_candidate", "conclusion_label": "本地库暂无符合来源与 1–10 GiB 条件的候选，等待正常采集刷新",
+                "candidates": [], "chosen": None, "probed": 0, "reason": "本地库没有符合条件的候选"}
+    stats = await _probe_cached([str(c["row"]["infohash"]) for c in pool], budget=probe_budget)
+    evaluated_items: list[dict[str, Any]] = []
+    for cand in pool:
+        row = cand["row"]
+        h = str(row["infohash"]).lower()
+        live = stats.get(h)
+        ev = selector.evaluate([row], {h: live} if live is not None else {},
+                               threshold=_min_seeders(), now=at)[0]
+        item = {
+            "infohash": h,
+            "source_id": int(cand["source_id"]),
+            "evidence_rev": cand["evidence_rev"],
+            "title": str(row.get("title") or ""),
+            "title_zh": row.get("title_zh"),
+            "size_bytes": int(row.get("size_bytes") or 0),
+            "seeders_known": live is not None,
+            "seeders": int((live or {}).get("seeders") or 0),
+            "eligible": bool(ev.get("eligible")),
+            "sendable": bool(ev.get("sendable")),
+            "availability": ev.get("availability"),
+            "reason_text": selector.reason_text(ev),
+            "reasons": ev.get("reasons") or [],
+        }
+        evaluated_items.append(item)
+    sendable = [c for c in evaluated_items if c["sendable"]]
+    # 硬条件 + 实测阈值后：体积 DESC、实测做种 DESC、hash ASC、来源 ASC。
+    sendable.sort(key=lambda c: (-int(c["size_bytes"]), -int(c["seeders"]), c["infohash"], c["source_id"]))
+    chosen = sendable[0] if sendable else None
+    conclusion = "ready" if chosen else "no_live_candidate"
+    label = ("已有可发送候选" if chosen else
+             "本地有候选，但实测做种未知或低于阈值；将继续等待并复检")
+    return {
+        "ok": bool(chosen),
+        "conclusion": conclusion,
+        "conclusion_label": label,
+        "candidates": sorted(evaluated_items, key=lambda c: (-int(c["size_bytes"]), c["infohash"])),
+        "chosen": chosen,
+        "probed": len(stats),
+        "threshold": _min_seeders(),
+        "size_min": selector.MIN_BYTES,
+        "size_max": selector.MAX_BYTES,
+        "reason": "" if chosen else label,
+    }
+
+
+def _preview_token() -> str:
+    token = uuid.uuid4().hex
+    now = time.time()
+    for key in [k for k, v in _PREVIEWS.items() if v.get("expires_at", 0) < now][:100]:
+        _PREVIEWS.pop(key, None)
+    while len(_PREVIEWS) >= WORK_PREVIEW_MAX:
+        _PREVIEWS.pop(next(iter(_PREVIEWS)), None)
+    return token
+
+
+async def preview_work_codes(codes: list[str], *, now: int | float | None = None) -> dict[str, Any]:
+    at = _now(now)
+    normalized: list[str] = []
+    for raw in codes or []:
+        code = str(raw or "").strip().upper()
+        if code and code not in normalized:
+            normalized.append(code)
+    normalized = normalized[:WORK_BATCH_MAX]
+    if not normalized:
+        return {"ok": False, "error": "请提供要预览的番号", "items": [], "counts": {}}
+    sources_now = _work_enabled_sources()
+    items: list[dict[str, Any]] = []
+    for code in normalized:
+        code_key = selector.normalize_query(code) or code
+        existing = _get_work_row(code_key)
+        res = await work_candidates(code_key, sources_now, probe_budget=WORK_PREVIEW_PROBE_BUDGET, now=at)
+        token = _preview_token()
+        chosen = res.get("chosen")
+        expires = int(time.time()) + WORK_PREVIEW_TTL
+        _PREVIEWS[token] = {
+            "code_key": code_key, "code": code, "chosen": chosen, "expires_at": expires,
+            "sources": sources_now,
+        }
+        if existing and str(existing.get("status") or "") in ("sent", "confirmed_present"):
+            conclusion, label = "already_present", "已有已发送/已存在记录，不会重复登记"
+        elif existing and str(existing.get("status") or "") == "authorized_waiting":
+            conclusion, label = "already_authorized", "该番号已有授权等待记录，不会重复登记"
+        else:
+            conclusion, label = res.get("conclusion") or "no_candidate", res.get("conclusion_label") or ""
+        items.append({
+            "code": code,
+            "code_key": code_key,
+            "preview_token": token,
+            "conclusion": conclusion,
+            "conclusion_label": label,
+            "candidates": res.get("candidates") or [],
+            "chosen": chosen,
+            "probed": int(res.get("probed") or 0),
+            "threshold": res.get("threshold"),
+            "size_min": res.get("size_min"),
+            "size_max": res.get("size_max"),
+            "existing": public_item(existing, now=at) if existing else None,
+        })
+    counts: dict[str, int] = {}
+    for item in items:
+        counts[item["conclusion"]] = counts.get(item["conclusion"], 0) + 1
+    return {"ok": True, "items": items, "counts": counts, "total": len(items),
+            "expires_in": WORK_PREVIEW_TTL, "rule_version": WORK_RULE_VERSION}
+
+
+def _get_work_row(code_key: str) -> dict[str, Any] | None:
+    with db.session() as conn:
+        row = conn.execute(
+            """SELECT * FROM deferred_downloads
+                WHERE infohash=? OR (scope='work_code' AND auth_code_key=?) LIMIT 1""",
+            (f"wc:{code_key}", code_key),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _work_key(code_key: str) -> str:
+    return f"wc:{code_key}"
+
+
+async def confirm_work_codes(items: list[dict[str, Any]], *, operator: str = "",
+                             now: int | float | None = None) -> dict[str, Any]:
+    """确认按番号等待。必须带成功预览的 token；候选/证据变化则拒绝。"""
+    at = _now(now)
+    if not _enabled():
+        return {"ok": False, "http": 409, "code": "disabled", "error": "死种候补已禁用，请先在设置中开启"}
+    if not worker_alive():
+        return {"ok": False, "http": 503, "code": "worker_stopped", "error": "后台 worker 未运行，自动复检已暂停"}
+    items = list(items or [])[:WORK_BATCH_MAX]
+    if not items:
+        return {"ok": False, "http": 400, "code": "empty", "error": "请提供要确认的番号"}
+    results: list[dict[str, Any]] = []
+    settings_now = settings_store.get_all()
+    dest_savepath = str(settings_now.get("qbit.savepath") or "")
+    dest_category = str(settings_now.get("qbit.category") or "")
+    sources_now = _work_enabled_sources()
+    for item in items:
+        code = str(item.get("code") or "").strip().upper()
+        code_key = selector.normalize_query(code) or code
+        token = str(item.get("preview_token") or "")
+        preview = _PREVIEWS.get(token)
+        base = {"code": code, "code_key": code_key}
+        if not code_key or not token or not preview or preview.get("code_key") != code_key:
+            results.append({**base, "ok": False, "code": "preview_required",
+                            "error": "确认前需要先成功预览候选"})
+            continue
+        if int(preview.get("expires_at") or 0) < int(time.time()):
+            _PREVIEWS.pop(token, None)
+            results.append({**base, "ok": False, "code": "preview_expired",
+                            "error": "预览已过期，请重新预览当前候选"})
+            continue
+        shown = preview.get("chosen")
+        if not shown:
+            results.append({**base, "ok": False, "code": "no_candidate",
+                            "error": "没有可发送候选，不能确认"})
+            continue
+        async with mutation_lock():
+            existing = _get_work_row(code_key)
+            if existing and str(existing.get("status") or "") in ("sent", "confirmed_present"):
+                results.append({**base, "ok": False, "code": "already_present",
+                                "error": "已有已发送/已存在记录，不会重复登记"})
+                continue
+            if existing and str(existing.get("status") or "") == "authorized_waiting" and str(existing.get("scope") or "") == WORK_CODE_SCOPE:
+                results.append({**base, "ok": False, "code": "already_authorized",
+                                "error": "该番号已有授权等待记录，不会重复登记"})
+                continue
+            if existing and str(existing.get("status") or "") == "authorized_waiting" and str(existing.get("scope") or "") == EXACT_HASH_SCOPE:
+                results.append({**base, "ok": False, "code": "already_authorized",
+                                "error": "该番号已有精确 hash 授权等待记录，请先取消或等待其完成"})
+                continue
+            fresh = await work_candidates(code_key, preview.get("sources") or sources_now,
+                                          probe_budget=WORK_PREVIEW_PROBE_BUDGET, now=at)
+            chosen = fresh.get("chosen")
+            if not chosen or (chosen["infohash"] != shown["infohash"]
+                              or int(chosen["source_id"]) != int(shown["source_id"])
+                              or chosen["evidence_rev"] != shown["evidence_rev"]):
+                results.append({**base, "ok": False, "code": "preview_changed",
+                                "error": "候选或来源证据已变化，请重新预览后再确认"})
+                continue
+            # 授权绑定：来源快照 + 规则版本 + 大小/做种策略 + 到期时间 + qB 目标。
+            expires_at = at + _days() * 86400
+            row = chosen
+            conn = None
+            with db.session() as conn:
+                conn.execute(
+                    """INSERT INTO deferred_downloads(
+                           infohash, code_key, code, title, size_bytes, source_id, payload_key,
+                           seeders, leechers, completed, status, attempts,
+                           first_at, last_at, next_at, sent_at, error,
+                           last_check_at, seeders_known, claim_at, claim_owner, priority,
+                           policy_state, policy_reason,
+                           auth_kind, auth_at, auth_hash, auth_policy_version, auth_savepath,
+                           auth_category, auth_source_id, evidence_rev,
+                           lifecycle_state, scope, auth_code_key, auth_rule_version,
+                           auth_sources_json, auth_size_min, auth_size_max, auth_min_seeders,
+                           auth_expires_at, auth_operator, selected_hash, selected_source_id,
+                           selected_rev, terminal_reason, archive_reason, archived_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?, 'authorized_waiting',0,
+                              ?,?,?,NULL,NULL,?,1,0,NULL,0,'authorized',NULL,
+                              'explicit_work_code',?,?,?,?,?,?,?,
+                              'authorized_waiting','work_code',?,?,
+                              ?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)
+                       ON CONFLICT(infohash) DO UPDATE SET
+                           code_key=excluded.code_key, code=excluded.code,
+                           title=excluded.title, size_bytes=excluded.size_bytes,
+                           source_id=excluded.source_id, status=excluded.status,
+                           lifecycle_state=excluded.lifecycle_state, scope=excluded.scope,
+                           attempts=0, first_at=excluded.first_at, last_at=excluded.last_at,
+                           next_at=excluded.next_at, sent_at=NULL, error=NULL,
+                           claim_at=0, claim_owner=NULL, priority=0,
+                           policy_state=excluded.policy_state, policy_reason=NULL,
+                           auth_kind=excluded.auth_kind, auth_at=excluded.auth_at,
+                           auth_hash=excluded.auth_hash, auth_policy_version=excluded.auth_policy_version,
+                           auth_savepath=excluded.auth_savepath, auth_category=excluded.auth_category,
+                           auth_source_id=excluded.auth_source_id, evidence_rev=excluded.evidence_rev,
+                           auth_code_key=excluded.auth_code_key, auth_rule_version=excluded.auth_rule_version,
+                           auth_sources_json=excluded.auth_sources_json,
+                           auth_size_min=excluded.auth_size_min, auth_size_max=excluded.auth_size_max,
+                           auth_min_seeders=excluded.auth_min_seeders,
+                           auth_expires_at=excluded.auth_expires_at, auth_operator=excluded.auth_operator,
+                           selected_hash=excluded.selected_hash, selected_source_id=excluded.selected_source_id,
+                           selected_rev=excluded.selected_rev, terminal_reason=NULL,
+                           archive_reason=NULL, archived_at=NULL
+                       WHERE deferred_downloads.status IN ('review_required','archived','cancelled','expired')""",
+                    (
+                        _work_key(code_key), code_key, code, _safe_text(row.get("title"), 240),
+                        int(row.get("size_bytes") or 0), int(row.get("source_id") or 0), None,
+                        int(row.get("seeders") or 0), 0, 0,
+                        at, at, at, at,
+                        at, str(chosen["infohash"]), WORK_RULE_VERSION, dest_savepath, dest_category,
+                        int(chosen["source_id"]), str(chosen["evidence_rev"]),
+                        code_key, WORK_RULE_VERSION, json.dumps(preview.get("sources") or sources_now),
+                        selector.MIN_BYTES, selector.MAX_BYTES, _min_seeders(),
+                        expires_at, str(operator or ""), str(chosen["infohash"]),
+                        int(chosen["source_id"]), str(chosen["evidence_rev"]),
+                    ),
+                )
+            _PREVIEWS.pop(token, None)
+            fresh_row = _get_row(_work_key(code_key))
+            results.append({**base, "ok": True, "action": "authorize_work_code",
+                            "selected": chosen,
+                            "item": public_item(fresh_row, now=at) if fresh_row else None})
+    _wake()
+    ok_count = sum(1 for r in results if r.get("ok"))
+    return {"ok": ok_count > 0, "items": results, "total": len(results),
+            "ok_count": ok_count, "failed_count": len(results) - ok_count}
+
+
+def _active_work_code_conflict(code_key: str, except_infohash: str) -> str | None:
+    with db.session() as conn:
+        row = conn.execute(
+            """SELECT infohash FROM deferred_downloads
+                WHERE code_key=? AND infohash<>? AND status IN ('sent','confirmed_present','authorized_waiting')
+                LIMIT 1""",
+            (code_key, except_infohash),
+        ).fetchone()
+    return str(row["infohash"]) if row else None
+
+
+async def archive_rows(infohashes: list[str], *, reason: str = "manual_archive",
+                       now: int | float | None = None) -> dict[str, Any]:
+    at = _now(now)
+    keys = [str(x or "").strip() for x in (infohashes or []) if str(x or "").strip()]
+    keys = list(dict.fromkeys(keys))[:200]
+    if not keys:
+        return {"ok": False, "http": 400, "code": "empty", "error": "请提供要归档的记录"}
+    results: list[dict[str, Any]] = []
+    for key in keys:
+        async with mutation_lock():
+            row = _get_row(key)
+            if not row:
+                results.append({"infohash": key, "ok": False, "code": "not_found", "error": "记录不存在"})
+                continue
+            status = STATUS_ALIASES.get(str(row.get("status") or ""), str(row.get("status") or ""))
+            if status == "archived":
+                results.append({"infohash": key, "ok": True, "already": True,
+                                "item": public_item(row, now=at)})
+                continue
+            if status != "review_required":
+                results.append({"infohash": key, "ok": False, "code": "not_review",
+                                "error": "只有「需确认」记录可以软归档；已授权等待请先取消",
+                                "item": public_item(row, now=at)})
+                continue
+            with db.session() as conn:
+                conn.execute(
+                    """UPDATE deferred_downloads
+                          SET status='archived', lifecycle_state='archived',
+                              archived_at=?, archive_reason=?, terminal_reason='archived',
+                              policy_state='archived', claim_at=0, claim_owner=NULL, priority=0
+                        WHERE infohash=? AND status='review_required'""",
+                    (at, _safe_text(reason, 80), key),
+                )
+            results.append({"infohash": key, "ok": True,
+                            "item": public_item(_get_row(key) or row, now=at)})
+    ok_count = sum(1 for r in results if r.get("ok"))
+    return {"ok": ok_count > 0, "items": results, "total": len(results),
+            "ok_count": ok_count, "failed_count": len(results) - ok_count}
+
+
+async def restore_archived(infohashes: list[str], *, now: int | float | None = None) -> dict[str, Any]:
+    at = _now(now)
+    keys = [str(x or "").strip() for x in (infohashes or []) if str(x or "").strip()]
+    keys = list(dict.fromkeys(keys))[:200]
+    if not keys:
+        return {"ok": False, "http": 400, "code": "empty", "error": "请提供要恢复的记录"}
+    results: list[dict[str, Any]] = []
+    for key in keys:
+        async with mutation_lock():
+            row = _get_row(key)
+            if not row:
+                results.append({"infohash": key, "ok": False, "code": "not_found", "error": "记录不存在"})
+                continue
+            if str(row.get("status") or "") != "archived":
+                results.append({"infohash": key, "ok": False, "code": "not_archived",
+                                "error": "只有已归档记录可以恢复", "item": public_item(row, now=at)})
+                continue
+            with db.session() as conn:
+                conn.execute(
+                    """UPDATE deferred_downloads
+                          SET status='review_required', lifecycle_state='review_required',
+                              archived_at=NULL, archive_reason=NULL, terminal_reason='restored',
+                              policy_state='legacy_review',
+                              policy_reason='已恢复，需重新预览候选后确认', priority=0
+                        WHERE infohash=? AND status='archived'""",
+                    (key,),
+                )
+            results.append({"infohash": key, "ok": True,
+                            "item": public_item(_get_row(key) or row, now=at)})
+    ok_count = sum(1 for r in results if r.get("ok"))
+    return {"ok": ok_count > 0, "items": results, "total": len(results),
+            "ok_count": ok_count, "failed_count": len(results) - ok_count}
+
+
+def auto_archive_review(*, now: int | float | None = None) -> int:
+    """默认 30 天（7–365 可配）自动软归档需确认记录；只改状态，不 DELETE。"""
+    at = _now(now)
+    try:
+        days = int(settings_store.get("qbit.review_archive_days", 30) or 30)
+    except (TypeError, ValueError):
+        days = 30
+    days = max(7, min(days, 365))
+    cutoff = at - days * 86400
+    with db.session() as conn:
+        cur = conn.execute(
+            """UPDATE deferred_downloads
+                  SET status='archived', lifecycle_state='archived', archived_at=?,
+                      archive_reason='auto_aged', terminal_reason='auto_aged',
+                      policy_state='archived', claim_at=0, claim_owner=NULL, priority=0
+                WHERE status='review_required' AND policy_state<>'authorized'
+                  AND first_at<=? AND claim_at=0""",
+            (at, cutoff),
+        )
+        return int(cur.rowcount or 0)
+
+
+async def reconcile_readonly(client: qbit.QbitClient | None = None, *,
+                             now: int | float | None = None) -> dict[str, Any]:
+    """只读对账：qB 已存在同 hash → confirmed_present；同番号已有成功/进行中授权 → 建议归档。"""
+    at = _now(now)
+    own = client is None
+    if client is None:
+        client = qbit.client_from_settings()
+    try:
+        try:
+            existing = {str(r.get("hash") or "").lower() for r in await client.info()}
+        except Exception as exc:  # noqa: BLE001 - 无法确认时不做任何变更
+            return {"ok": False, "error": _safe_error(f"qB 查询失败，未做对账：{exc}")}
+        with db.session() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM deferred_downloads WHERE status IN ('review_required','authorized_waiting','waiting')"
+            ).fetchall()]
+        changed = 0
+        for row in rows:
+            key = str(row.get("infohash") or "")
+            scope = str(row.get("scope") or EXACT_HASH_SCOPE)
+            code_key = str(row.get("code_key") or "")
+            target_hash = (str(row.get("selected_hash") or "").lower()
+                           if scope == WORK_CODE_SCOPE else key.lower())
+            note: str | None = None
+            async with mutation_lock():
+                if target_hash and target_hash in existing:
+                    mark(key, "confirmed_present", error="", now=at)
+                    with db.session() as conn:
+                        conn.execute(
+                            """UPDATE deferred_downloads
+                                  SET lifecycle_state='confirmed_present',
+                                      terminal_reason='qb_present', last_reconcile_at=?,
+                                      last_reconcile_reason='qb_present'
+                                WHERE infohash=?""", (at, key))
+                    changed += 1
+                    continue
+                if not code_key:
+                    note = "unresolvable_code"
+                else:
+                    conflict = _active_work_code_conflict(code_key, key)
+                    if conflict:
+                        note = "duplicate_authorization_suggest_archive"
+                with db.session() as conn:
+                    conn.execute(
+                        "UPDATE deferred_downloads SET last_reconcile_at=?, last_reconcile_reason=? WHERE infohash=?",
+                        (at, note, key),
+                    )
+        return {"ok": True, "checked": len(rows), "confirmed_present": changed}
+    finally:
+        if own:
+            await client.close()
+
+
+def _block_row(infohash: str, reason: str) -> None:
+    with db.session() as conn:
+        conn.execute(
+            """UPDATE deferred_downloads
+                  SET policy_state='blocked', policy_reason=?, claim_at=0,
+                      claim_owner=NULL, priority=0
+                WHERE infohash=? AND status IN ('authorized_waiting','waiting')""",
+            (reason, infohash),
+        )
+
+
+def _mark_uncertain(infohash: str, error: str, at: int) -> None:
+    """发送结果可能已提交但未确认：转入需确认，禁止盲目重试/重复提交。"""
+    mark(infohash, "review_required", error=error, now=at)
+    with db.session() as conn:
+        conn.execute(
+            """UPDATE deferred_downloads
+                  SET policy_state='uncertain', terminal_reason='send_unconfirmed',
+                      policy_reason='发送结果未确认，已停止自动重试；请先只读核对 qBittorrent 后人工处理',
+                      last_check_at=?, next_at=?
+                WHERE infohash=?""",
+            (at, at, infohash),
+        )
 
 
 async def _recover_stale_claims(client: qbit.QbitClient, at: int) -> int:
@@ -868,28 +1593,25 @@ async def _recover_stale_claims(client: qbit.QbitClient, at: int) -> int:
         infohash = str(row.get("infohash") or "").lower()
         async with mutation_lock():
             current = _get_row(infohash)
-            if not current or current.get("status") != "waiting":
+            if not current or str(current.get("status") or "") not in ACTIVE_STATUSES:
                 continue
             if int(current.get("claim_at") or 0) == 0:
                 continue
-            if info_error:
-                reschedule(
-                    infohash,
-                    seeders=int(current.get("seeders") or 0),
-                    leechers=int(current.get("leechers") or 0),
-                    completed=int(current.get("completed") or 0),
-                    error=info_error, now=at, checked=False,
-                )
-            elif infohash in existing:
+            scope = str(current.get("scope") or EXACT_HASH_SCOPE)
+            target = (str(current.get("selected_hash") or "").lower()
+                      if scope == WORK_CODE_SCOPE else infohash)
+            if info_error or not target:
+                _mark_uncertain(infohash, info_error or "上次发送中断，缺少可核对的候选 hash", at)
+            elif target in existing:
+                if scope == WORK_CODE_SCOPE:
+                    with db.session() as conn:
+                        conn.execute(
+                            "UPDATE deferred_downloads SET selected_hash=?, selected_source_id=?, last_reconcile_at=?, last_reconcile_reason='qb_present' WHERE infohash=?",
+                            (target, current.get("selected_source_id"), at, infohash),
+                        )
                 mark(infohash, "sent", error="qB 中已存在（上次发送中断后确认）", now=at)
             else:
-                reschedule(
-                    infohash,
-                    seeders=int(current.get("seeders") or 0),
-                    leechers=int(current.get("leechers") or 0),
-                    completed=int(current.get("completed") or 0),
-                    error="上次发送中断，未确认送达 qB；已延后复检", now=at, checked=False,
-                )
+                _mark_uncertain(infohash, "上次发送中断，未确认送达 qB；已停止自动重试，请先只读核对", at)
             recovered += 1
     return recovered
 
@@ -925,6 +1647,182 @@ async def _send_one(client: qbit.QbitClient, row: dict[str, Any], settings: dict
     return bool(added)
 
 
+async def _tick_work_rows(client: qbit.QbitClient, rows: list[dict[str, Any]], at: int,
+                           sent: int, qbit_error: str | None) -> dict[str, Any]:
+    """按番号授权的到期复检与发送：本地 DB 聚合 + 预算内实测 + 发送前再核验。"""
+    from . import smart as smart_ops
+    if qbit_error:
+        return {"sent": 0, "error": qbit_error}
+    settings = settings_store.get_all()
+    enabled = set(_work_enabled_sources())
+    pools: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    hashes: list[str] = []
+    for row in rows:
+        key = str(row.get("infohash") or "")
+        allowed = [s for s in _auth_sources(row) if s in enabled]
+        if not allowed:
+            _block_row(key, "不符合当前策略：授权的来源均已禁用，保留记录但不发送")
+            continue
+        code_key = str(row.get("auth_code_key") or row.get("code_key") or "")
+        pool = _work_candidate_pool(code_key, allowed)
+        pools.append((row, pool))
+        hashes.extend(str(c["row"]["infohash"]).lower() for c in pool)
+    if not pools:
+        return {"sent": 0, "error": None}
+    try:
+        qb_hashes = {str(r.get("hash") or "").lower() for r in await client.info()}
+    except Exception as exc:  # noqa: BLE001 - 无法确认 qB 状态时不发送
+        error = _safe_error(f"qB 查询失败：{exc}")
+        async with mutation_lock():
+            for row, _pool in pools:
+                reschedule(str(row["infohash"]), seeders=int(row.get("seeders") or 0),
+                           leechers=int(row.get("leechers") or 0),
+                           completed=int(row.get("completed") or 0),
+                           error=error, now=at, checked=False)
+        return {"sent": 0, "error": error}
+    stats = await _probe_cached(list(dict.fromkeys(hashes)), budget=WORK_PROBE_BUDGET)
+    sent_now = 0
+    for row, pool in pools:
+        if sent + sent_now >= MAX_SEND_PER_TICK:
+            break
+        key = str(row["infohash"])
+        code_key = str(row.get("auth_code_key") or row.get("code_key") or "")
+        allowed = [s for s in _auth_sources(row) if s in enabled]
+        candidates: list[dict[str, Any]] = []
+        for cand in pool:
+            h = str(cand["row"]["infohash"]).lower()
+            live = stats.get(h)
+            ev = selector.evaluate([cand["row"]], {h: live} if live is not None else {},
+                                   threshold=_min_seeders(), now=at)[0]
+            candidates.append({**cand, "evaluated": ev, "live": live})
+        sendable = [c for c in candidates if c["evaluated"].get("sendable")]
+        sendable.sort(key=lambda c: (
+            -int(c["row"].get("size_bytes") or 0),
+            -int((c["live"] or {}).get("seeders") or 0),
+            str(c["row"]["infohash"]).lower(), int(c["source_id"])))
+        if not sendable:
+            best = max(candidates, key=lambda c: int(c["row"].get("size_bytes") or 0), default=None)
+            live = (best or {}).get("live")
+            message = ("本地库暂无符合来源与大小条件的候选，等待正常采集刷新" if not pool else
+                       "实测做种未知或低于阈值，继续等待复检")
+            async with mutation_lock():
+                reschedule(key, seeders=int((live or {}).get("seeders") or 0),
+                           leechers=int((live or {}).get("leechers") or 0),
+                           completed=int((live or {}).get("completed") or 0),
+                           error=message, now=at, checked=True, seeders_known=live is not None)
+            continue
+        chosen = sendable[0]
+        chosen_row = chosen["row"]
+        selected_hash = str(chosen_row["infohash"]).lower()
+        selected_source = int(chosen["source_id"])
+        selected_rev = str(chosen.get("evidence_rev") or "")
+        if selected_hash in qb_hashes:
+            async with mutation_lock():
+                with db.session() as conn:
+                    conn.execute(
+                        """UPDATE deferred_downloads
+                              SET selected_hash=?, selected_source_id=?, selected_rev=?,
+                                  last_reconcile_at=?, last_reconcile_reason='qb_present'
+                            WHERE infohash=?""",
+                        (selected_hash, selected_source, selected_rev, at, key),
+                    )
+                mark(key, "confirmed_present", error="qB 中已存在该候选 hash", now=at)
+            continue
+        async with mutation_lock():
+            current = _get_row(key)
+            if not current or str(current.get("status") or "") not in ACTIVE_STATUSES:
+                continue
+            if not _work_auth_valid(current):
+                _block_row(key, "不符合当前策略：按番号授权信息不完整，请重新预览后确认")
+                continue
+            expires_at = int(current.get("auth_expires_at") or 0)
+            if expires_at and at > expires_at:
+                mark(key, "expired", error="按番号等待授权已过期，未发送", now=at)
+                continue
+            if (str(current.get("auth_savepath") or "") != str(settings.get("qbit.savepath") or "")
+                    or str(current.get("auth_category") or "") != str(settings.get("qbit.category") or "")):
+                _block_row(key, "不符合当前策略：目标保存路径或分类已变更，请重新预览后确认")
+                continue
+            # 发送前再核验：候选仍属于授权来源快照、番号一致、证据版本为当前。
+            still_allowed = [s for s in _auth_sources(current) if s in enabled]
+            if selected_source not in still_allowed or not selected_rev:
+                reschedule(key, seeders=int((chosen["live"] or {}).get("seeders") or 0),
+                           leechers=int((chosen["live"] or {}).get("leechers") or 0),
+                           completed=int((chosen["live"] or {}).get("completed") or 0),
+                           error="发送前复检：候选来源不在授权范围或证据版本变化，重新选择",
+                           now=at, checked=True, seeders_known=chosen["live"] is not None)
+                continue
+            fresh = selector.version_rows(code_key, limit=1000)
+            still_exists = any(
+                str(r.get("infohash") or "").lower() == selected_hash
+                and selector.source_relations(selected_hash)
+                and selected_source in {int(x["source_id"]) for x in selector.source_relations(selected_hash)}
+                for r in fresh
+            )
+            if not still_exists:
+                reschedule(key, seeders=0, leechers=0, completed=0,
+                           error="发送前复检：该候选已不在当前来源关系中，重新选择",
+                           now=at, checked=True, seeders_known=False)
+                continue
+            conflict = smart_ops.unresolved_conflict(code_key, selected_hash)
+            if conflict:
+                reschedule(key, seeders=int((chosen["live"] or {}).get("seeders") or 0),
+                           leechers=int((chosen["live"] or {}).get("leechers") or 0),
+                           completed=int((chosen["live"] or {}).get("completed") or 0),
+                           error=(f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
+                                  "请先在发送历史中核对，本次未提交种子"),
+                           now=at, checked=True, seeders_known=chosen["live"] is not None)
+                continue
+            if not _claim(key, at):
+                continue
+            with db.session() as conn:
+                conn.execute(
+                    "UPDATE deferred_downloads SET selected_hash=?, selected_source_id=?, selected_rev=?, evidence_rev=?, auth_hash=? WHERE infohash=?",
+                    (selected_hash, selected_source, selected_rev, selected_rev, selected_hash, key),
+                )
+            send_row = {
+                **chosen_row,
+                "infohash": selected_hash,
+                "title": str(chosen_row.get("title") or selected_hash),
+                "auth_savepath": current.get("auth_savepath"),
+                "auth_category": current.get("auth_category"),
+            }
+            try:
+                added = await _send_one(client, send_row, settings, now=at)
+            except Exception as exc:  # noqa: BLE001 - 发送异常先只读核对，禁止盲目重试
+                logger.warning("deferred work_code send failed %s: %s", key[:8], _safe_error(str(exc)))
+                safe = _safe_error(f"发送结果未确认：{exc}")
+                exists = False
+                try:
+                    after = {str(r.get("hash") or "").lower() for r in await client.info()}
+                    exists = selected_hash in after
+                except Exception:  # noqa: BLE001
+                    exists = False
+                if exists:
+                    try:
+                        repo.log_download(
+                            selected_hash, qbit_hash=selected_hash,
+                            savepath=str(current.get("auth_savepath") if current.get("auth_savepath") is not None
+                                         else (settings.get("qbit.savepath") or "")),
+                            category=str(current.get("auth_category") if current.get("auth_category") is not None
+                                         else (settings.get("qbit.category") or "")),
+                            status="exists", error="发送异常后确认 qB 中已存在",
+                        )
+                        repo.record_code_for(selected_hash, status="exists")
+                    except Exception:  # noqa: BLE001
+                        logger.warning("deferred work_code exists bookkeeping failed %s", selected_hash[:8])
+                    mark(key, "sent", error="发送异常后确认 qB 中已存在", now=at)
+                    sent_now += 1
+                    LAST_SENT = ([selected_hash] + LAST_SENT)[:10]
+                else:
+                    _mark_uncertain(key, safe, at)
+                continue
+            mark(key, "sent", error="" if added else "qB 中已存在", now=at)
+            sent_now += 1
+            LAST_SENT = ([selected_hash] + LAST_SENT)[:10]
+    return {"sent": sent_now, "error": None}
+
+
 async def tick(client: qbit.QbitClient | None = None,
                *, now: int | float | None = None) -> dict[str, Any]:
     """复检一批到期的候补；返回本轮统计。"""
@@ -935,40 +1833,47 @@ async def tick(client: qbit.QbitClient | None = None,
     if not _enabled():
         LAST_ERROR = None
         return {"ok": True, "enabled": False, "checked": 0, "sent": 0}
+    auto_archive_review(now=at)
 
     rows = due(now=at)
     stale = _stale_claims(at)
     valid: list[dict[str, Any]] = []
+    work_rows: list[dict[str, Any]] = []
     for row in rows:
         infohash = str(row["infohash"]).lower()
         # 到期判定也要和手动发送/取消串行：否则「刚送入 qB」可能被旧快照改成 expired。
         async with mutation_lock():
             current = _get_row(infohash)
-            if not current or str(current.get("status") or "") != "waiting":
+            if not current or str(current.get("status") or "") not in ACTIVE_STATUSES:
                 continue
             if str(current.get("policy_state") or "") != "authorized":
                 continue
+            scope = str(current.get("scope") or EXACT_HASH_SCOPE)
+            if scope == WORK_CODE_SCOPE:
+                if not _work_auth_valid(current):
+                    _block_row(infohash, "不符合当前策略：按番号授权信息不完整，请重新预览后确认")
+                    continue
+                expires_at = int(current.get("auth_expires_at") or 0)
+                if expires_at and at > expires_at:
+                    mark(infohash, "expired", error="按番号等待授权已过期，未发送", now=at)
+                    continue
+                settings_check = settings_store.get_all()
+                if (str(current.get("auth_savepath") or "") != str(settings_check.get("qbit.savepath") or "")
+                        or str(current.get("auth_category") or "") != str(settings_check.get("qbit.category") or "")):
+                    _block_row(infohash, "不符合当前策略：目标保存路径或分类已变更，请重新预览后确认")
+                    continue
+                if not [s for s in _auth_sources(current) if s in set(_work_enabled_sources())]:
+                    _block_row(infohash, "不符合当前策略：授权的来源均已禁用，保留记录但不发送")
+                    continue
+                work_rows.append(current)
+                continue
             if not _auth_fields_valid(current):
-                with db.session() as conn:
-                    conn.execute(
-                        """UPDATE deferred_downloads
-                              SET policy_state='blocked', policy_reason=?, claim_at=0,
-                                  claim_owner=NULL, priority=0
-                            WHERE infohash=? AND status='waiting'""",
-                        ("不符合当前策略：授权缺少来源或证据版本，请重新登记，保留记录但不发送", infohash),
-                    )
+                _block_row(infohash, "不符合当前策略：授权缺少来源或证据版本，请重新登记，保留记录但不发送")
                 continue
             settings_check = settings_store.get_all()
             if (str(current.get("auth_savepath") or "") != str(settings_check.get("qbit.savepath") or "")
                     or str(current.get("auth_category") or "") != str(settings_check.get("qbit.category") or "")):
-                with db.session() as conn:
-                    conn.execute(
-                        """UPDATE deferred_downloads
-                              SET policy_state='blocked', policy_reason=?, claim_at=0,
-                                  claim_owner=NULL, priority=0
-                            WHERE infohash=? AND status='waiting'""",
-                        ("不符合当前策略：目标保存路径或分类已变更，请重新登记，保留记录但不发送", infohash),
-                    )
+                _block_row(infohash, "不符合当前策略：目标保存路径或分类已变更，请重新登记，保留记录但不发送")
                 continue
             resolved = selector.resolve_candidate(
                 infohash, current.get("auth_source_id"), current.get("evidence_rev"), {}, now=at
@@ -976,22 +1881,14 @@ async def tick(client: qbit.QbitClient | None = None,
             if not resolved.get("ok") or not resolved.get("evaluated", {}).get("eligible"):
                 reason = (str(resolved.get("error") or "")
                           if not resolved.get("ok") else selector.reason_text(resolved["evaluated"]))
-                with db.session() as conn:
-                    conn.execute(
-                        """UPDATE deferred_downloads
-                              SET policy_state='blocked', policy_reason=?, claim_at=0,
-                                  claim_owner=NULL, priority=0
-                            WHERE infohash=? AND status='waiting'""",
-                        (f"不符合当前策略：{reason or '来源证据不可用'}，保留记录但不发送", infohash),
-                    )
+                _block_row(infohash, f"不符合当前策略：{reason or '来源证据不可用'}，保留记录但不发送")
                 continue
             fresh = resolved["row"]
-            evaluated = resolved["evaluated"]
             if _days() and at - int(current.get("first_at") or at) > _days() * 86400:
                 mark(infohash, "expired", error=f"超过 {_days()} 天仍未活跃", now=at)
                 continue
             valid.append(fresh)
-    if not valid and not stale:
+    if not valid and not work_rows and not stale:
         LAST_ERROR = None
         return {"ok": True, "enabled": True, "checked": len(rows), "sent": 0}
 
@@ -1003,192 +1900,150 @@ async def tick(client: qbit.QbitClient | None = None,
     try:
         if stale:
             await _recover_stale_claims(client, at)
-        if not valid:
-            LAST_ERROR = None
-            return {"ok": True, "enabled": True, "checked": len(rows), "sent": 0}
-
-        live = await selector.live_stats(valid)
-        _record_checks(valid, live, at)
-        try:
-            existing = {str(r.get("hash") or "").lower() for r in await client.info()}
-        except Exception as exc:  # noqa: BLE001 - qB 暂时不可用，下一轮再来
-            qbit_error = _safe_error(f"qB 查询失败：{exc}")
-            async with mutation_lock():
-                for row in valid:
-                    infohash = str(row["infohash"]).lower()
-                    stat = live.get(infohash) or {}
-                    reschedule(
-                        infohash, seeders=int(stat.get("seeders") or 0),
-                        leechers=int(stat.get("leechers") or 0),
-                        completed=int(stat.get("completed") or 0),
-                        error=qbit_error, now=at, checked=True,
-                        seeders_known=infohash in live,
-                    )
-            LAST_ERROR = qbit_error
-            return {"ok": False, "enabled": True, "checked": len(valid),
-                    "sent": 0, "error": qbit_error}
-
         settings = settings_store.get_all()
-        for row in valid:
-            if sent >= MAX_SEND_PER_TICK:
-                break
-            infohash = str(row["infohash"]).lower()
-            stat = live.get(infohash)
-            seeders = int((stat or {}).get("seeders") or 0)
-            leechers = int((stat or {}).get("leechers") or 0)
-            completed = int((stat or {}).get("completed") or 0)
-            if not stat or seeders < _min_seeders():
-                message = (
-                    f"当前 {seeders} 个做种，低于阈值 {_min_seeders()}"
-                    if stat else "未探测到做种信息（tracker 无响应或未返回）"
-                )
+        if valid:
+            live = await selector.live_stats(valid)
+            _record_checks(valid, live, at)
+            try:
+                existing = {str(r.get("hash") or "").lower() for r in await client.info()}
+            except Exception as exc:  # noqa: BLE001 - qB 暂时不可用，下一轮再来
+                qbit_error = _safe_error(f"qB 查询失败：{exc}")
                 async with mutation_lock():
-                    reschedule(
-                        infohash, seeders=seeders, leechers=leechers, completed=completed,
-                        error=message, now=at, checked=True, seeders_known=stat is not None,
-                    )
-                continue
-            if qbit_error:
-                reschedule(
-                    infohash, seeders=seeders, leechers=leechers, completed=completed,
-                    error=qbit_error, now=at, checked=True, seeders_known=True,
-                )
-                continue
-
-            async with mutation_lock():
-                current = _get_row(infohash)
-                if not current or current.get("status") != "waiting":
-                    continue
-                if str(current.get("policy_state") or "") != "authorized":
-                    continue
-                # Final unified revalidation at the exact send moment: same
-                # source-bound authorization, current evidence revision, current
-                # policy, current destination and fresh tracker evidence.
-                if not _auth_fields_valid(current):
-                    with db.session() as conn:
-                        conn.execute(
-                            """UPDATE deferred_downloads
-                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
-                                      claim_owner=NULL, priority=0
-                                WHERE infohash=? AND status='waiting'""",
-                            ("不符合当前策略：授权缺少来源或证据版本，请重新登记，保留记录但不发送", infohash),
-                        )
-                    continue
-                if (str(current.get("auth_savepath") or "") != str(settings.get("qbit.savepath") or "")
-                        or str(current.get("auth_category") or "") != str(settings.get("qbit.category") or "")):
-                    with db.session() as conn:
-                        conn.execute(
-                            """UPDATE deferred_downloads
-                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
-                                      claim_owner=NULL, priority=0
-                                WHERE infohash=? AND status='waiting'""",
-                            ("不符合当前策略：目标保存路径或分类已变更，请重新登记，保留记录但不发送", infohash),
-                        )
-                    continue
-                live_stats = {infohash: stat} if stat else {}
-                resolved = selector.resolve_candidate(
-                    infohash, current.get("auth_source_id"), current.get("evidence_rev"),
-                    live_stats, threshold=_min_seeders(), now=at,
-                )
-                if not resolved.get("ok"):
-                    reason = str(resolved.get("error") or "来源证据不可用")
-                    with db.session() as conn:
-                        conn.execute(
-                            """UPDATE deferred_downloads
-                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
-                                      claim_owner=NULL, priority=0
-                                WHERE infohash=? AND status='waiting'""",
-                            (f"不符合当前策略：{reason}，保留记录但不发送", infohash),
-                        )
-                    continue
-                fresh_row = resolved["row"]
-                evaluated = resolved["evaluated"]
-                if not evaluated.get("eligible"):
-                    with db.session() as conn:
-                        conn.execute(
-                            """UPDATE deferred_downloads
-                                  SET policy_state='blocked', policy_reason=?, claim_at=0,
-                                      claim_owner=NULL, priority=0
-                                WHERE infohash=? AND status='waiting'""",
-                            (f"不符合当前策略：{selector.reason_text(evaluated)}，保留记录但不发送", infohash),
-                        )
-                    continue
-                if not stat or not evaluated.get("sendable"):
-                    reschedule(
-                        infohash, seeders=seeders, leechers=leechers, completed=completed,
-                        error="发送前复检未确认足够做种", now=at, checked=True,
-                        seeders_known=stat is not None,
-                    )
-                    continue
-                try:
-                    qb_hashes = {str(r.get("hash") or "").lower() for r in await client.info()}
-                except Exception as exc:  # noqa: BLE001 - unknown must never fall through to add
-                    qbit_error = _safe_error(f"qB 查询失败：{exc}")
-                    reschedule(
-                        infohash, seeders=seeders, leechers=leechers, completed=completed,
-                        error=qbit_error, now=at, checked=True, seeders_known=True,
-                    )
-                    continue
-                if infohash in qb_hashes:
-                    mark(infohash, "sent", error="qB 中已存在", now=at)
-                    continue
-                from . import smart as smart_ops
-                conflict = smart_ops.unresolved_conflict(
-                    str(current.get("code_key") or fresh_row.get("code_key") or ""), infohash)
-                if conflict:
-                    reschedule(
-                        infohash, seeders=seeders, leechers=leechers, completed=completed,
-                        error=(f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
-                               "请先在发送历史中核对，本次未提交种子"),
-                        now=at, checked=True, seeders_known=True,
-                    )
-                    continue
-                if not _claim(infohash, at):
-                    continue
-                send_row = {
-                    **fresh_row,
-                    "auth_savepath": current.get("auth_savepath"),
-                    "auth_category": current.get("auth_category"),
-                }
-                try:
-                    added = await _send_one(client, send_row, settings, now=at)
-                except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整轮
-                    logger.warning("deferred send failed %s: %s", infohash[:8], _safe_error(str(exc)))
-                    safe = _safe_error(f"发送结果未确认：{exc}")
-                    exists = False
-                    try:
-                        after = {str(r.get("hash") or "").lower() for r in await client.info()}
-                        exists = infohash in after
-                    except Exception:  # noqa: BLE001
-                        exists = False
-                    if exists:
-                        try:
-                            repo.log_download(
-                                infohash, qbit_hash=infohash,
-                                savepath=str(current.get("auth_savepath")
-                                             if current.get("auth_savepath") is not None
-                                             else (settings.get("qbit.savepath") or "")),
-                                category=str(current.get("auth_category")
-                                             if current.get("auth_category") is not None
-                                             else (settings.get("qbit.category") or "")),
-                                status="exists", error="发送异常后确认 qB 中已存在",
-                            )
-                            repo.record_code_for(infohash, status="exists")
-                        except Exception:  # noqa: BLE001
-                            logger.warning("deferred exists bookkeeping failed %s", infohash[:8])
-                        mark(infohash, "sent", error="发送异常后确认 qB 中已存在", now=at)
-                        sent += 1
-                        LAST_SENT = ([infohash] + LAST_SENT)[:10]
-                    else:
+                    for row in valid:
+                        infohash = str(row["infohash"]).lower()
+                        stat = live.get(infohash) or {}
                         reschedule(
-                            infohash, seeders=seeders, leechers=leechers,
-                            completed=completed, error=safe, now=at,
-                            checked=True, seeders_known=True,
+                            infohash, seeders=int(stat.get("seeders") or 0),
+                            leechers=int(stat.get("leechers") or 0),
+                            completed=int(stat.get("completed") or 0),
+                            error=qbit_error, now=at, checked=True,
+                            seeders_known=infohash in live,
+                        )
+                LAST_ERROR = qbit_error
+                return {"ok": False, "enabled": True, "checked": len(valid),
+                        "sent": 0, "error": qbit_error}
+            for row in valid:
+                if sent >= MAX_SEND_PER_TICK:
+                    break
+                infohash = str(row["infohash"]).lower()
+                stat = live.get(infohash)
+                seeders = int((stat or {}).get("seeders") or 0)
+                leechers = int((stat or {}).get("leechers") or 0)
+                completed = int((stat or {}).get("completed") or 0)
+                if not stat or seeders < _min_seeders():
+                    message = (
+                        f"当前 {seeders} 个做种，低于阈值 {_min_seeders()}"
+                        if stat else "未探测到做种信息（tracker 无响应或未返回）"
+                    )
+                    async with mutation_lock():
+                        reschedule(
+                            infohash, seeders=seeders, leechers=leechers, completed=completed,
+                            error=message, now=at, checked=True, seeders_known=stat is not None,
                         )
                     continue
-                mark(infohash, "sent", error="" if added else "qB 中已存在", now=at)
-                sent += 1
-                LAST_SENT = ([infohash] + LAST_SENT)[:10]
+                async with mutation_lock():
+                    current = _get_row(infohash)
+                    if not current or str(current.get("status") or "") not in ACTIVE_STATUSES:
+                        continue
+                    if str(current.get("policy_state") or "") != "authorized":
+                        continue
+                    if not _auth_fields_valid(current):
+                        _block_row(infohash, "不符合当前策略：授权缺少来源或证据版本，请重新登记，保留记录但不发送")
+                        continue
+                    if (str(current.get("auth_savepath") or "") != str(settings.get("qbit.savepath") or "")
+                            or str(current.get("auth_category") or "") != str(settings.get("qbit.category") or "")):
+                        _block_row(infohash, "不符合当前策略：目标保存路径或分类已变更，请重新登记，保留记录但不发送")
+                        continue
+                    live_stats = {infohash: stat} if stat else {}
+                    resolved = selector.resolve_candidate(
+                        infohash, current.get("auth_source_id"), current.get("evidence_rev"),
+                        live_stats, threshold=_min_seeders(), now=at,
+                    )
+                    if not resolved.get("ok"):
+                        reason = str(resolved.get("error") or "来源证据不可用")
+                        _block_row(infohash, f"不符合当前策略：{reason}，保留记录但不发送")
+                        continue
+                    fresh_row = resolved["row"]
+                    evaluated = resolved["evaluated"]
+                    if not evaluated.get("eligible"):
+                        _block_row(infohash, f"不符合当前策略：{selector.reason_text(evaluated)}，保留记录但不发送")
+                        continue
+                    if not stat or not evaluated.get("sendable"):
+                        reschedule(
+                            infohash, seeders=seeders, leechers=leechers, completed=completed,
+                            error="发送前复检未确认足够做种", now=at, checked=True,
+                            seeders_known=stat is not None,
+                        )
+                        continue
+                    try:
+                        qb_hashes = {str(r.get("hash") or "").lower() for r in await client.info()}
+                    except Exception as exc:  # noqa: BLE001 - unknown must never fall through to add
+                        qbit_error = _safe_error(f"qB 查询失败：{exc}")
+                        reschedule(
+                            infohash, seeders=seeders, leechers=leechers, completed=completed,
+                            error=qbit_error, now=at, checked=True, seeders_known=True,
+                        )
+                        continue
+                    if infohash in qb_hashes:
+                        mark(infohash, "sent", error="qB 中已存在", now=at)
+                        continue
+                    from . import smart as smart_ops
+                    conflict = smart_ops.unresolved_conflict(
+                        str(current.get("code_key") or fresh_row.get("code_key") or ""), infohash)
+                    if conflict:
+                        reschedule(
+                            infohash, seeders=seeders, leechers=leechers, completed=completed,
+                            error=(f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
+                                   "请先在发送历史中核对，本次未提交种子"),
+                            now=at, checked=True, seeders_known=True,
+                        )
+                        continue
+                    if not _claim(infohash, at):
+                        continue
+                    send_row = {
+                        **fresh_row,
+                        "auth_savepath": current.get("auth_savepath"),
+                        "auth_category": current.get("auth_category"),
+                    }
+                    try:
+                        added = await _send_one(client, send_row, settings, now=at)
+                    except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整轮
+                        logger.warning("deferred send failed %s: %s", infohash[:8], _safe_error(str(exc)))
+                        safe = _safe_error(f"发送结果未确认：{exc}")
+                        exists = False
+                        try:
+                            after = {str(r.get("hash") or "").lower() for r in await client.info()}
+                            exists = infohash in after
+                        except Exception:  # noqa: BLE001
+                            exists = False
+                        if exists:
+                            try:
+                                repo.log_download(
+                                    infohash, qbit_hash=infohash,
+                                    savepath=str(current.get("auth_savepath")
+                                                 if current.get("auth_savepath") is not None
+                                                 else (settings.get("qbit.savepath") or "")),
+                                    category=str(current.get("auth_category")
+                                                 if current.get("auth_category") is not None
+                                                 else (settings.get("qbit.category") or "")),
+                                    status="exists", error="发送异常后确认 qB 中已存在",
+                                )
+                                repo.record_code_for(infohash, status="exists")
+                            except Exception:  # noqa: BLE001
+                                logger.warning("deferred exists bookkeeping failed %s", infohash[:8])
+                            mark(infohash, "sent", error="发送异常后确认 qB 中已存在", now=at)
+                            sent += 1
+                            LAST_SENT = ([infohash] + LAST_SENT)[:10]
+                        else:
+                            _mark_uncertain(infohash, safe, at)
+                        continue
+                    mark(infohash, "sent", error="" if added else "qB 中已存在", now=at)
+                    sent += 1
+                    LAST_SENT = ([infohash] + LAST_SENT)[:10]
+        if work_rows and sent < MAX_SEND_PER_TICK:
+            result = await _tick_work_rows(client, work_rows, at, sent, qbit_error)
+            sent += int(result.get("sent") or 0)
+            qbit_error = qbit_error or result.get("error")
     finally:
         if own:
             await client.close()
@@ -1196,7 +2051,7 @@ async def tick(client: qbit.QbitClient | None = None,
     return {
         "ok": not bool(qbit_error),
         "enabled": True,
-        "checked": len(valid),
+        "checked": len(valid) + len(work_rows),
         "sent": sent,
         **({"error": qbit_error} if qbit_error else {}),
     }
@@ -1211,6 +2066,13 @@ async def loop() -> None:
                 result = await tick()
                 if result.get("sent"):
                     logger.info("deferred: 自动补发 %s 条", result["sent"])
+                global _RECONCILE_TICKS
+                _RECONCILE_TICKS += 1
+                if _RECONCILE_TICKS % 10 == 0:
+                    try:
+                        await reconcile_readonly()
+                    except Exception as exc:  # noqa: BLE001 - 只读对账失败不影响补发循环
+                        logger.warning("deferred reconcile failed: %s", _safe_error(str(exc)))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 后台循环必须活下去

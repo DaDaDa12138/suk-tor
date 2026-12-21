@@ -779,6 +779,176 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "ON smart_operations(status, code_key, selected_infohash)"
     )
 
+    # ---- v2026-12-21c：按来源翻译队列、全局中文优先迁移、候补生命周期拆分 ----
+    si_cols = {row["name"] for row in conn.execute("PRAGMA table_info(source_items)")}
+    need_tr_backfill = "tr_updated_at" not in si_cols
+    for name, ddl in (
+        ("tr_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("tr_src_hash", "TEXT NOT NULL DEFAULT ''"),
+        ("tr_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("tr_next_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("tr_updated_at", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in si_cols:
+            conn.execute(f"ALTER TABLE source_items ADD COLUMN {name} {ddl}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_si_translation "
+        "ON source_items(source_id, tr_status, tr_next_at, first_at, infohash)"
+    )
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS source_items_tr_ai AFTER INSERT ON source_items BEGIN
+             UPDATE source_items SET tr_status='pending', tr_src_hash='', tr_attempts=0,
+                    tr_next_at=0, tr_updated_at=0
+              WHERE source_id=NEW.source_id AND infohash=NEW.infohash;
+           END"""
+    )
+    conn.execute("DROP TRIGGER IF EXISTS source_items_tr_au")
+    conn.execute(
+        """CREATE TRIGGER source_items_tr_au AFTER UPDATE OF title ON source_items
+           WHEN COALESCE(NEW.title,'') <> COALESCE(OLD.title,'') BEGIN
+             UPDATE source_items SET
+                    tr_status=CASE WHEN COALESCE(OLD.tr_src_hash,'') <> '' OR COALESCE(OLD.tr_status,'')='stale'
+                                   THEN 'stale' ELSE 'pending' END,
+                    tr_attempts=0, tr_next_at=0, tr_updated_at=0
+              WHERE source_id=NEW.source_id AND infohash=NEW.infohash;
+           END"""
+    )
+    if need_tr_backfill:
+        now = int(time.time())
+        for row in conn.execute(
+            """SELECT si.source_id, si.infohash, si.title, st.title_zh, st.status,
+                      st.src_hash, st.attempts, st.updated_at
+                 FROM source_items si
+                 LEFT JOIN source_translations st
+                   ON st.source_id = si.source_id AND st.infohash = si.infohash"""
+        ).fetchall():
+            current = _sql_title_hash(row["title"])
+            status = (row["status"] or "").strip() or "pending"
+            src_hash = str(row["src_hash"] or "")
+            if status == "ok" and src_hash and current and src_hash != current:
+                status = "stale"
+            if status == "skip":
+                status = "not_needed"
+            conn.execute(
+                """UPDATE source_items SET tr_status=?, tr_src_hash=?, tr_attempts=?,
+                          tr_next_at=0, tr_updated_at=?
+                    WHERE source_id=? AND infohash=?""",
+                (status, src_hash, int(row["attempts"] or 0),
+                 int(row["updated_at"] or now), row["source_id"], row["infohash"]),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.v21c_translation_backfill",
+             json.dumps({"rows": conn.execute("SELECT COUNT(*) AS c FROM source_items").fetchone()["c"]}, ensure_ascii=False),
+             now),
+        )
+
+    # 全局中文优先：已启用来源只要没有显式覆盖标记，就切到 zh 并记录版本。
+    # 迁移本身不发任何外部请求，只改本地配置；显式 original 覆盖保持不动。
+    policy_done = conn.execute(
+        "SELECT value FROM settings WHERE key='migration.v21c_title_policy'"
+    ).fetchone()
+    if not policy_done:
+        changed = 0
+        for row in conn.execute("SELECT id, enabled, params FROM sources").fetchall():
+            try:
+                params = json.loads(row["params"] or "{}")
+            except (TypeError, ValueError):
+                params = {}
+            if not isinstance(params, dict):
+                params = {}
+            explicit = bool(params.get("title_language_explicit"))
+            if int(row["enabled"] or 0) and not explicit:
+                params["title_language"] = "zh"
+                params["title_language_explicit"] = True
+                params["title_language_config_version"] = 1
+                changed += 1
+                conn.execute(
+                    "UPDATE sources SET params=? WHERE id=?",
+                    (json.dumps(params, ensure_ascii=False, sort_keys=True), row["id"]),
+                )
+            elif explicit:
+                params.setdefault("title_language_config_version", 1)
+                conn.execute(
+                    "UPDATE sources SET params=? WHERE id=?",
+                    (json.dumps(params, ensure_ascii=False, sort_keys=True), row["id"]),
+                )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.v21c_title_policy",
+             json.dumps({"version": 1, "changed": changed}, ensure_ascii=False),
+             int(time.time())),
+        )
+
+    # 候补生命周期拆分：旧 waiting 里只有「有效 exact_hash 授权」才留在
+    # authorized_waiting；其余全部进入 review_required（不再自动发送）。
+    dd_cols = {row["name"] for row in conn.execute("PRAGMA table_info(deferred_downloads)")}
+    for name, ddl in (
+        ("lifecycle_state", "TEXT NOT NULL DEFAULT ''"),
+        ("scope", "TEXT NOT NULL DEFAULT 'exact_hash'"),
+        ("auth_code_key", "TEXT"),
+        ("auth_rule_version", "TEXT"),
+        ("auth_sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("auth_size_min", "INTEGER"),
+        ("auth_size_max", "INTEGER"),
+        ("auth_min_seeders", "INTEGER"),
+        ("auth_expires_at", "INTEGER"),
+        ("auth_operator", "TEXT"),
+        ("archived_at", "INTEGER"),
+        ("archive_reason", "TEXT"),
+        ("terminal_reason", "TEXT"),
+        ("last_reconcile_at", "INTEGER"),
+        ("last_reconcile_reason", "TEXT"),
+        ("selected_hash", "TEXT"),
+        ("selected_source_id", "INTEGER"),
+        ("selected_rev", "TEXT"),
+        ("preview_token", "TEXT"),
+    ):
+        if name not in dd_cols:
+            conn.execute(f"ALTER TABLE deferred_downloads ADD COLUMN {name} {ddl}")
+    legacy_rows = conn.execute(
+        "SELECT * FROM deferred_downloads WHERE COALESCE(lifecycle_state,'')=''"
+    ).fetchall()
+    moved = {"authorized_waiting": 0, "review_required": 0, "sent": 0,
+             "cancelled": 0, "expired": 0}
+    for row in legacy_rows:
+        status = str(row["status"] or "waiting")
+        if status == "waiting":
+            authorized = (
+                str(row["policy_state"] or "") == "authorized"
+                and str(row["auth_kind"] or "") in ("explicit_wait", "explicit_requeue")
+                and row["auth_source_id"] is not None
+                and bool(str(row["evidence_rev"] or "").strip())
+                and str(row["auth_hash"] or "") == str(row["infohash"] or "")
+            )
+            new_status = "authorized_waiting" if authorized else "review_required"
+            terminal = "" if authorized else "legacy_unauthorized"
+        elif status in ("sent", "cancelled", "expired"):
+            new_status = status
+            terminal = "" if status == "sent" else status
+        else:
+            new_status = "review_required"
+            terminal = "unknown_legacy_state"
+        sources_json = "[]"
+        if row["auth_source_id"] is not None:
+            sources_json = json.dumps([int(row["auth_source_id"])])
+        conn.execute(
+            """UPDATE deferred_downloads
+                  SET status=?, lifecycle_state=?, terminal_reason=COALESCE(terminal_reason, ?),
+                      scope='exact_hash',
+                      auth_sources_json=CASE WHEN auth_sources_json='[]' THEN ? ELSE auth_sources_json END
+                WHERE infohash=?""",
+            (new_status, new_status, terminal or None, sources_json, row["infohash"]),
+        )
+        moved[new_status] = moved.get(new_status, 0) + 1
+    if legacy_rows:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.v21c_deferred_lifecycle",
+             json.dumps({"moved": moved, "total": len(legacy_rows)}, ensure_ascii=False),
+             int(time.time())),
+        )
+
     # 早期版本建过一张空的分词表 t_fts，代码从来不读它，白占 schema。
     conn.execute("DROP TABLE IF EXISTS t_fts")
 

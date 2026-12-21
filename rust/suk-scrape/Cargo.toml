@@ -1,0 +1,18 @@
+[package]
+name = "suk-scrape"
+description = "Read-only bounded bencode tracker scrape parser (R1a shadow)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "suk_scrape"
+path = "src/lib.rs"
+
+[[bin]]
+name = "suk-scrape"
+path = "src/main.rs"
+
+[lints]
+workspace = true

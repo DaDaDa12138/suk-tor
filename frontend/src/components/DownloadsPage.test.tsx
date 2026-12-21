@@ -273,16 +273,16 @@ describe("DownloadsPage workbench", () => {
       terminal_at: NOW - 30,
     });
     deferred.mockImplementation((params: { status?: string }) => {
-      if (params?.status === "sent") {
+      if (params?.status === "sent_all") {
         return Promise.resolve(deferredResponse([sent], {
           stats: stats({ waiting: 1, sent: 1 }),
-          status: "sent",
+          status: "sent_all",
         }));
       }
-      if (params?.status === "cancelled") {
+      if (params?.status === "archived_terminal") {
         return Promise.resolve(deferredResponse([cancelled], {
           stats: stats({ waiting: 1, cancelled: 1 }),
-          status: "cancelled",
+          status: "archived_terminal",
         }));
       }
       return Promise.resolve(deferredResponse([deferredItem()], {
@@ -300,7 +300,7 @@ describe("DownloadsPage workbench", () => {
     expect(screen.getByText(/10 分 0 秒/)).toBeInTheDocument();
     expect(screen.getByText(/已复检 1 次/)).toBeInTheDocument();
     expect(deferred).toHaveBeenCalledWith({
-      status: "waiting",
+      status: "authorized_waiting",
       limit: 50,
       offset: 0,
       q: "",
@@ -311,13 +311,12 @@ describe("DownloadsPage workbench", () => {
     expect(retryDeferred).toHaveBeenCalledWith(HASH_D, "retry");
     expect(await screen.findByText("已安排立即复检")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /^已确认在 qB/ }));
+    await user.click(screen.getByRole("button", { name: /^已发送/ }));
     expect(await screen.findByText("Echo 已送入")).toBeInTheDocument();
-    expect(screen.getByText("已确认存在于 qB，不等于下载完成")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "安排复检" })).toBeNull();
-    expect(screen.getByText("已确认存在于 qB（不等于下载完成），不能重试或取消；下载进度请在只读任务页或 qB 中查看。")).toBeInTheDocument();
+    expect(screen.getByText(/已确认存在于 qB（不等于下载完成），不会重复提交/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /^已取消/ }));
+    await user.click(screen.getByRole("button", { name: /^已归档或已终止/ }));
     expect(await screen.findByText("Foxtrot 已取消")).toBeInTheDocument();
     torrent.mockResolvedValue({
       infohash: "f".repeat(40),
