@@ -12,6 +12,31 @@ from typing import Any
 
 from . import collect_reasons as cr, db, feed, redact, repo, repo_list, sites, sources
 
+_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+CACHE_TTL_SEC = 35.0
+
+
+def snapshot_cached(now: float | None = None) -> dict[str, Any]:
+    """Short-TTL cached snapshot for the polling UI; exposes cache age."""
+    now = time.time() if now is None else now
+    data = _CACHE.get("data")
+    age = now - float(_CACHE.get("at") or 0.0)
+    if data is not None and 0 <= age < CACHE_TTL_SEC:
+        out = dict(data)
+        out["cache"] = {"ttl_sec": CACHE_TTL_SEC, "age_sec": round(age, 2), "hit": True}
+        return out
+    out = snapshot(now)
+    _CACHE["at"] = now
+    _CACHE["data"] = out
+    out["cache"] = {"ttl_sec": CACHE_TTL_SEC, "age_sec": 0.0, "hit": False}
+    return out
+
+
+def clear_cache() -> None:
+    _CACHE["at"] = 0.0
+    _CACHE["data"] = None
+
+
 STATUS_LABELS = {
     "disabled": "已禁用",
     "running": "正在抓取",
@@ -99,11 +124,14 @@ def _status_for(
     rate_limit_wait: int,
     partial_error: bool = False,
     gate_reason: str | None = None,
+    metadata_only: bool = False,
 ) -> str:
     if not enabled:
         return "disabled"
     if running:
         return "running"
+    if metadata_only:
+        return "metadata_only"
     if gate_reason:
         return "rate_limited" if gate_reason == "rate_limited" else "auth"
     # JavDB 的正常刷新间隔不算「被限流」：成功抓取后等待下一轮时仍是正常状态，
@@ -242,6 +270,23 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "rating_schema_changed": _stat(stats, "rating_schema_changed"),
             "rating_unknown_votes": _stat(stats, "rating_unknown_votes"),
         },
+        "parser": {
+            "entries_seen": _stat(stats, "feed_entries_seen"),
+            "items_kept": _stat(stats, "feed_items_kept"),
+            "items_dropped": _stat(stats, "feed_items_dropped"),
+            "seeders_provided": _stat(stats, "feed_seeders_provided"),
+            "seeders_zero": _stat(stats, "feed_seeders_zero"),
+            "seeders_missing": _stat(stats, "feed_seeders_missing"),
+            "seeders_conflict": _stat(stats, "feed_seeders_conflict"),
+            "seeders_attr": _stat(stats, "feed_seeders_attr"),
+            "seeders_field": _stat(stats, "feed_seeders_field"),
+            "seeders_description": _stat(stats, "feed_seeders_description"),
+            "time_source_published": _stat(stats, "feed_time_source_published"),
+            "time_article_only": _stat(stats, "feed_time_article_only"),
+            "time_both": _stat(stats, "feed_time_both"),
+            "time_unknown": _stat(stats, "feed_time_unknown"),
+            "time_exact_midnight": _stat(stats, "feed_time_exact_midnight"),
+        },
     }
 
 
@@ -331,6 +376,30 @@ def _recent_rounds(source_id: int, limit: int = 5) -> list[dict[str, Any]]:
     return [_round_public(row) for row in rows]
 
 
+def _recent_rounds_many(source_ids: list[int], limit: int = 5) -> dict[int, list[dict[str, Any]]]:
+    """One query for every source's recent rounds instead of N queries."""
+    ids = [int(x) for x in dict.fromkeys(source_ids)]
+    out: dict[int, list[dict[str, Any]]] = {sid: [] for sid in ids}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    try:
+        with db.session() as conn:
+            rows = conn.execute(
+                f"SELECT source_id, id, at, ok, stats FROM source_rounds "
+                f"WHERE source_id IN ({marks}) ORDER BY id DESC",
+                ids,
+            ).fetchall()
+    except Exception:  # noqa: BLE001
+        return out
+    for row in rows:
+        sid = int(row["source_id"])
+        bucket = out.get(sid)
+        if bucket is not None and len(bucket) < limit:
+            bucket.append(_round_public(row))
+    return out
+
+
 def rounds_for_source(source_id: int, limit: int = 20, offset: int = 0) -> dict[str, Any]:
     """Read-only paged round evidence for one source, newest first."""
     limit = max(1, min(int(limit or 20), 50))
@@ -387,6 +456,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - old DB/read failure stays unknown
         tr_stats_by_source = {}
 
+    rounds_by_source = _recent_rounds_many([int(src["id"]) for src in source_rows])
     for source in source_rows:
         sid = int(source["id"])
         kind = source.get("kind") or "nyaa"
@@ -411,6 +481,14 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 coverage["plan"] = None
         else:
             coverage["plan"] = None
+        rounds = rounds_by_source.get(sid) or []
+        actual_round = next(
+            (r for r in rounds if not int((r.get("stats") or {}).get("gate_blocked") or 0)),
+            None,
+        )
+        last_attempt_at = actual_round["at"] if actual_round else (last_run if not rounds else None)
+        gate_blocked_now = bool(rounds and int((rounds[0].get("stats") or {}).get("gate_blocked") or 0))
+        gate_blocked_at = rounds[0]["at"] if gate_blocked_now else None
         raw_error = source.get("last_error")
         safe_error = redact.sanitize_error(raw_error) if raw_error else None
         running = running_id is not None and int(running_id) == sid
@@ -431,7 +509,9 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             last_new=last_new,
             rate_limit_wait=rate_limit_wait,
             partial_error=bool(safe_stats.get("partial_error")) or bool(safe_stats.get("feed_partial")),
-            gate_reason=gate_reason,
+            gate_reason=gate_reason if (actual_round and not actual_round.get("ok")
+                                        and actual_round.get("stop_reason") == gate_reason) else None,
+            metadata_only=bool(safe_stats.get("feed_metadata_only")),
         )
         block = feed.retry_block_reason(source, now)
         next_run_at = None
@@ -444,7 +524,6 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         # 源名默认取自 URL；万一 URL 里带凭据，健康面板也不能原样展示。
         raw_name = source.get("name") or f"源 #{sid}"
         safe_name = redact.sanitize_error(raw_name, limit=80)
-        rounds = _recent_rounds(sid)
         src_params = source.get("params") if isinstance(source.get("params"), dict) else {}
         title_language = str(src_params.get("title_language") or "zh").lower()
         title_pref = "original" if title_language == "original" else "zh"
@@ -480,7 +559,10 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "status_label": STATUS_LABELS[status],
                 "result_kind": result_kind,
                 "result_kind_label": RESULT_KIND_LABELS.get(result_kind, result_kind),
-                "last_attempt_at": last_run,
+                "last_attempt_at": last_attempt_at,
+                "last_recorded_run_at": last_run,
+                "gate_blocked": gate_blocked_now,
+                "gate_blocked_at": gate_blocked_at,
                 "last_ok_at": last_ok,
                 "last_result": _last_result(raw_error, last_ok, bool(safe_stats.get("partial_error"))),
                 "last_count": last_count,
@@ -628,7 +710,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         "enabled": sum(1 for item in items if item["enabled"]),
         "healthy": counts["ok"] + counts["ok_empty"],
         "attention": (counts["failed"] + counts["partial"] + counts["auth"]
-                      + counts["rate_limited"] + counts["unknown"]),
+                      + counts["rate_limited"] + counts["unknown"]
+                      + counts.get("metadata_only", 0)),
         "stat_participants": scanned_n,
         "gated": sum(1 for item in items if item.get("gate")),
         "pending_known": pending_known,
@@ -657,6 +740,119 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     summary["identity_pending"] = sum(
         1 for item in items if item.get("result_kind") == "identity_pending"
     )
+
+    # ---- 数据质量与覆盖摘要（单位不同，禁止相加或互算百分比）----
+    cutoff = int(now - 7 * 86400)
+    try:
+        with db.session() as conn:
+            rec_total = conn.execute("SELECT COUNT(*) AS c FROM torrents").fetchone()["c"]
+            rec_7d = conn.execute(
+                "SELECT COUNT(*) AS c FROM torrents WHERE first_seen >= ?", (cutoff,)
+            ).fetchone()["c"]
+            rel_total = conn.execute("SELECT COUNT(*) AS c FROM source_items").fetchone()["c"]
+            rel_7d = conn.execute(
+                "SELECT COUNT(*) AS c FROM source_items WHERE first_at >= ?", (cutoff,)
+            ).fetchone()["c"]
+        records = {
+            "available": True,
+            "known_records": int(rec_total or 0),
+            "known_records_7d": int(rec_7d or 0),
+            "known_relations": int(rel_total or 0),
+            "relation_events_7d": int(rel_7d or 0),
+            "window_days": 7,
+            "since": cutoff,
+            "basis": "本地入库记录：torrents.first_seen；来源关系观测：source_items.first_at；无事件日志，不代表站点全部变化",
+        }
+    except Exception:  # noqa: BLE001
+        records = {"available": False, "known_records": None, "known_records_7d": None,
+                   "known_relations": None, "relation_events_7d": None, "window_days": 7,
+                   "since": cutoff, "basis": "本地数据不可读，暂无统计"}
+
+    unknown_keys = ("quality_unknown", "unknown_size", "unknown_time",
+                    "quality_conflict", "size_conflict", "time_conflict")
+    unknown_parts = {k: evidence_summary[k] for k in unknown_keys}
+    unknown_vals = [v["sum"] for v in unknown_parts.values() if v["sum"] is not None]
+
+    groups: dict[str, dict[str, Any]] = {}
+    for item in items:
+        g = groups.setdefault(item["kind"], {
+            "kind": item["kind"], "kind_label": item["kind_label"],
+            "total": 0, "enabled": 0, "healthy": 0, "attention": 0,
+            "gate_reason": None, "gate_label": None, "gate_remaining": 0,
+            "gate_until": None, "gate_reason_label": None, "source_ids": [],
+        })
+        g["total"] += 1
+        if item["enabled"]:
+            g["enabled"] += 1
+        if item["status"] in ("ok", "ok_empty"):
+            g["healthy"] += 1
+        elif item["status"] not in ("disabled", "running"):
+            g["attention"] += 1
+        g["source_ids"].append(item["id"])
+        if item.get("gate"):
+            gate_obj = item["gate"]
+            g["gate_reason"] = gate_obj.get("reason")
+            g["gate_label"] = gate_obj.get("label")
+            g["gate_reason_label"] = cr.REASON_LABELS.get(gate_obj.get("reason"), gate_obj.get("reason"))
+            g["gate_remaining"] = int(gate_obj.get("remaining") or 0)
+            g["gate_until"] = gate_obj.get("until")
+    shared_gates = [g for g in groups.values() if g.get("gate_reason")]
+
+    tr_totals = {"total": 0, "complete": 0, "ok": 0, "not_needed": 0,
+                 "pending": 0, "stale": 0, "failed": 0, "giveup": 0}
+    tr_sources = 0
+    for item in items:
+        if not item["enabled"]:
+            continue
+        counts = (item.get("translation") or {}).get("counts")
+        if not isinstance(counts, dict):
+            continue
+        tr_sources += 1
+        for k in tr_totals:
+            tr_totals[k] += int(counts.get(k) or 0)
+    tr_totals["complete"] = tr_totals["ok"] + tr_totals["not_needed"]
+    tr_totals["coverage_pct"] = (round(tr_totals["complete"] * 100.0 / tr_totals["total"], 1)
+                                  if tr_totals["total"] else None)
+    tr_totals["sources"] = tr_sources
+    tr_totals["exceptions"] = tr_totals["stale"] + tr_totals["failed"] + tr_totals["giveup"]
+    try:
+        from . import translate_worker
+        pause_left = max(0, int(float(translate_worker.PAUSED_UNTIL or 0) - now))
+        tr_totals["provider_rate_limited"] = pause_left > 0
+        tr_totals["provider_pause_remaining"] = pause_left
+    except Exception:  # noqa: BLE001
+        tr_totals["provider_rate_limited"] = None
+        tr_totals["provider_pause_remaining"] = None
+
+    actual_counts: dict[str, int] = {}
+    for item in items:
+        actual_counts[item["status"]] = actual_counts.get(item["status"], 0) + 1
+    quality = {
+        "units_note": "独立来源=来源条数；已知记录=本地种子记录条数；未知证据=最近轮次版本证据计数；翻译=可翻译标题关系条数。单位不同，不可相加或互算百分比。",
+        "independent_sources": {
+            "total": len(items),
+            "enabled": summary["enabled"],
+            "disabled": sum(1 for item in items if not item["enabled"]),
+            "healthy": summary["healthy"],
+            "attention": summary["attention"],
+            "same_site_groups": len(groups),
+        },
+        "groups": list(groups.values()),
+        "records": records,
+        "unknown_evidence": {
+            "sum": sum(unknown_vals) if unknown_vals else None,
+            "parts": unknown_parts,
+            "note": "最近各源轮次计数器汇总（participants 为有该计数的来源数）；不同轮次与字段可能重复，不是独立记录数",
+        },
+        "last_actual": {
+            "counts": actual_counts,
+            "gate_blocked_sources": sum(1 for item in items if item.get("gate_blocked")),
+            "note": "状态按每个来源最近一次真实尝试判定；共享闸门只影响排期与可用性，不把其他来源改写成被限流",
+        },
+        "shared_gates": shared_gates,
+        "translation": tr_totals,
+    }
+    summary["quality"] = quality
     return {
         "generated_at": int(now),
         "items": items,

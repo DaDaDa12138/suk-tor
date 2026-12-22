@@ -24,6 +24,7 @@ export type SourceHealthStatus =
   | "running"
   | "disabled"
   | "partial"
+  | "metadata_only"
   | "auth";
 
 export type SourceHealthItem = {
@@ -37,6 +38,9 @@ export type SourceHealthItem = {
   result_kind?: string;
   result_kind_label?: string;
   last_attempt_at: number | null;
+  last_recorded_run_at?: number | null;
+  gate_blocked?: boolean;
+  gate_blocked_at?: number | null;
   last_ok_at: number | null;
   last_result: "ok" | "failed" | "partial" | null;
   last_count: number | null;
@@ -249,6 +253,38 @@ export type SourceCoverageSummary = {
   evidence?: Partial<Record<keyof SourceEvidenceCounters, { sum: number; participants: number }>>;
 };
 
+export type SourceQualitySummary = {
+  units_note: string;
+  independent_sources: {
+    total: number; enabled: number; disabled: number;
+    healthy: number; attention: number; same_site_groups: number;
+  };
+  groups: {
+    kind: string; kind_label: string; total: number; enabled: number;
+    healthy: number; attention: number; gate_reason: string | null;
+    gate_label: string | null; gate_reason_label: string | null;
+    gate_remaining: number; gate_until: number | null; source_ids: number[];
+  }[];
+  records: {
+    available: boolean; known_records: number | null; known_records_7d: number | null;
+    known_relations: number | null; relation_events_7d: number | null;
+    window_days: number; since: number | null; basis: string;
+  };
+  unknown_evidence: {
+    sum: number | null;
+    parts: Record<string, { sum: number | null; participants: number }>;
+    note: string;
+  };
+  last_actual: { counts: Record<string, number>; gate_blocked_sources: number; note: string };
+  shared_gates: SourceQualitySummary["groups"];
+  translation: {
+    total: number; complete: number; ok: number; not_needed: number; pending: number;
+    stale: number; failed: number; giveup: number; coverage_pct: number | null;
+    sources: number; exceptions: number;
+    provider_rate_limited: boolean | null; provider_pause_remaining: number | null;
+  };
+};
+
 export type SourceHealthSnapshot = {
   generated_at: number;
   items: SourceHealthItem[];
@@ -265,7 +301,9 @@ export type SourceHealthSnapshot = {
     counts: Record<string, number>;
     evidence?: Partial<Record<keyof SourceEvidenceCounters, { sum: number; participants: number }>>;
     identity_pending?: number;
+    quality?: SourceQualitySummary;
   };
+  cache?: { ttl_sec: number; age_sec: number; hit: boolean };
   discovery?: { new_versions: number | null; categories: Record<string, number> | null; since: number | null; anchor: number | null };
   coverage?: SourceCoverageSummary;
   worker: {

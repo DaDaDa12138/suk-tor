@@ -389,6 +389,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     if gate:
         stats["stop_reason"] = gate["reason"]
         stats["stop_stage"] = gate["stage"]
+        stats["gate_blocked"] = 1
         cr.add_reason(stats, gate["reason"], 1)
         msg = f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"
         repo.save_feed_state(url, error=msg, count=0)
@@ -446,6 +447,16 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 ),
                 timeout=budget,
             )
+        if stats.get("feed_metadata_only"):
+            # XML parsed, but entries had no verifiable identity: record the
+            # diagnostic outcome without ingesting anything or marking success.
+            msg = "订阅可解析但条目缺少可验证身份字段（仅文章元数据，未入库）"
+            stats["partial_error"] = 1
+            repo.save_feed_state(url, error=msg, count=0)
+            sources.mark_run(source.get("id"), count=0, error=msg, stats=stats)
+            sources.record_round(source.get("id"), False, stats, outcome="ok_metadata")
+            return {"source": name, "ok": False, "error": msg, "items": 0, "new": 0,
+                    "hashes": [], "stats": stats, "outcome": "ok_metadata"}
         skipped = 0
         # Downloaded-code skip is a DISPLAY/notification filter, never an ingestion
         # filter: newer versions or differently sized releases of a downloaded work
@@ -561,6 +572,9 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             partial_error = "；".join(parts) + (
                 "；本次结果不完整，已保留成功抓取的版本，失败条目将在冷却后重试"
             )
+        if not partial_error and int(stats.get("feed_partial") or 0):
+            partial_error = ("订阅解析不完整（部分条目缺少身份/字段，或列表被截断），"
+                             "已保留可验证条目；请检查来源输出与解析证据")
         if partial_error:
             if stop_reason in cr.BLOCKING_REASONS:
                 cr.set_gate(kind, stop_reason,

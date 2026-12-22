@@ -52,3 +52,16 @@ fn json_is_compact() {
     assert!(text.contains("\"seeders\":5"));
     assert!(text.contains("\"completed\":9"));
 }
+
+#[test]
+fn explicit_zero_and_mixed_invalid_are_preserved() {
+    let out = parse_scrape(&fixture("zero.bin"));
+    assert_eq!(out.len(), 1);
+    let z = out.get(&"d".repeat(40)).expect("zero hash");
+    assert_eq!((z.seeders, z.leechers, z.completed), (0, 0, 0));
+    let mixed = parse_scrape(&fixture("mixed_invalid.bin"));
+    assert_eq!(mixed.len(), 1);
+    assert!(mixed.contains_key(&"d".repeat(40)));
+    assert!(!mixed.contains_key(&"e".repeat(40)));
+    assert!(!mixed.contains_key(&"f".repeat(40)));
+}

@@ -2,6 +2,13 @@
   "deep": {},
   "duplicate_key": {},
   "missing_complete": {},
+  "mixed_invalid": {
+    "dddddddddddddddddddddddddddddddddddddddd": {
+      "completed": 0,
+      "leechers": 0,
+      "seeders": 0
+    }
+  },
   "negative": {},
   "not_dict": {},
   "short_hash": {},
@@ -17,13 +24,7 @@
       "seeders": 7
     }
   },
-  "trailing": {
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
-      "completed": 0,
-      "leechers": 0,
-      "seeders": 1
-    }
-  },
+  "trailing": {},
   "valid": {
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
       "completed": 9,
@@ -31,6 +32,13 @@
       "seeders": 5
     },
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "completed": 0,
+      "leechers": 0,
+      "seeders": 0
+    }
+  },
+  "zero": {
+    "dddddddddddddddddddddddddddddddddddddddd": {
       "completed": 0,
       "leechers": 0,
       "seeders": 0

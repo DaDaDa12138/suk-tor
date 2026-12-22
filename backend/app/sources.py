@@ -186,12 +186,27 @@ _STAT_KEYS = {
     "details_unattempted", "lists_failed", "list_permission_denied",
     "backfill_attempted", "backfill_success", "backfill_failed",
     "metadata_attempted", "metadata_success", "metadata_failed",
+    "gate_blocked",
+    "feed_entries_seen", "feed_items_kept", "feed_items_dropped",
+    "feed_seeders_provided", "feed_seeders_zero", "feed_seeders_missing",
+    "feed_seeders_conflict", "feed_seeders_attr", "feed_seeders_field",
+    "feed_seeders_description", "feed_time_source_published",
+    "feed_time_article_only", "feed_time_both", "feed_time_unknown",
+    "feed_time_exact_midnight", "feed_time_article_date",
 }
 
 ROUND_OUTCOMES = {
     "ok_new", "ok_no_new", "ok_legal_empty", "ok_metadata", "partial",
     "blocked", "failed", "unknown",
 }
+
+
+def _bust_health_cache() -> None:
+    try:
+        from . import source_health
+        source_health.clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _safe_stats(stats: dict[str, Any] | None) -> str | None:
@@ -239,9 +254,11 @@ def record_round(source_id: int | None, ok: bool, stats: dict[str, Any] | None =
                        SELECT id FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 50)""",
                 (int(source_id), int(source_id)),
             )
-            return round_id
+            round_id_out = round_id
     except Exception:  # noqa: BLE001 - coverage history must not fail a scrape
         return None
+    _bust_health_cache()
+    return round_id_out
 
 
 def mark_run(
@@ -268,12 +285,13 @@ def mark_run(
                 "UPDATE sources SET last_run=?, last_count=?, last_error=?, last_stats=? WHERE id=?",
                 (now, count, sanitize_error(error), safe_stats, source_id),
             )
-            return
-        conn.execute(
-            """UPDATE sources SET last_run=?, last_count=?, last_error=NULL,
-                      last_ok=?, last_new=?, last_stats=? WHERE id=?""",
-            (now, count, now, int(new or 0), safe_stats, source_id),
-        )
+        else:
+            conn.execute(
+                """UPDATE sources SET last_run=?, last_count=?, last_error=NULL,
+                          last_ok=?, last_new=?, last_stats=? WHERE id=?""",
+                (now, count, now, int(new or 0), safe_stats, source_id),
+            )
+    _bust_health_cache()
 
 
 def seed_default() -> None:

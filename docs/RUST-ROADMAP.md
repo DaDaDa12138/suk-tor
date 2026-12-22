@@ -1,6 +1,6 @@
 # Rust 路线图（R0–R4）
 
-版本：v2026-12-21b（R0 基线；R1a 见 v2026-12-21c）
+版本：v2026-12-22a（R0 基线；R1a 成熟度更新）
 适用范围：suk 仓库中 `rust/`、`contracts/`、Rust CI 与发布门禁的演进计划。
 
 ## 总原则
@@ -51,6 +51,14 @@
 - 更长番号续接拒绝：声明 `SSIS-858`、标题为 `SSIS-8584 ...` 时，不得按前缀截断为匹配，fixture 期望 `mismatched` / `title_prefix`。
 
 fixture 仅含最小脱敏 HTML 与合成代码：不含 Cookie、URL、账号、代理、会话信息或完整正文；Rust 测试会校验这些约束。
+
+## R1a：只读 scrape 解析 shadow（v2026-12-21c 引入，v2026-12-22a 更新成熟度）
+
+- 范围：`rust/suk-scrape` 只解析 bencode/tracker scrape 字节，fail-closed 校验输入上限、嵌套深度、整数范围、重复 key 与 infohash 长度；Python `peers.parse_scrape` 仍是生产主路径。
+- 开关：`rust.scrape_shadow` 默认关闭；开启时仅以子进程对照并记录计数，二进制缺失、超时、崩溃或结果不一致都回退 Python。Dockerfile 不复制 Rust 二进制，镜像增量不是可运行证据。
+- 一致性：Python 与 Rust 共享 `rust/fixtures/*.bin` 与 `expected.json`；v2026-12-22a 新增 `zero.bin`（明确 0）与 `mixed_invalid.bin`（混合无效条目），并把 Python `peers._decode` 改为拒绝尾随字节，和 Rust 同样 fail-closed。CI 同时运行 Rust fmt/clippy/test 与 Python 对照测试。
+- 实测（隔离合成）：119 字节 `valid.bin` 连续 200 次独立进程调用 p50 0.479ms、p95 0.737ms、max 7.468ms；每次约 0.5ms 的进程启动开销是主要成本。批量/常驻方式理论上可省去这部分开销，但引入状态管理、取消与回退复杂度，当前没有生产 shadow 数据证明净收益，暂不实施。
+- 当前决定：保持默认关闭、Python 主路径与子进程 shadow；无生产证据前不进入 R2。
 
 ## R1：只读 Tracker / 活跃度 Rust shadow
 

@@ -335,7 +335,9 @@ async def _fetch_rss(source: dict[str, Any], limit: int, stats_out: dict[str, An
     except safefetch.SafeFetchError as exc:
         kind = {"access_restricted": "access_denied", "rate_limited": "rate_limited"}.get(exc.code, "network_error")
         raise FeedFetchError(kind, exc.message) from exc
-    result = parse_feed(raw, ctype)
+    import time as _time
+
+    result = parse_feed(raw, ctype, observed_at=int(_time.time()))
     # Typed parser capabilities + counters travel with the result into health.
     stats["feed_entries"] = int(result.entries)
     stats["feed_versions"] = int(result.versions)
@@ -350,6 +352,13 @@ async def _fetch_rss(source: dict[str, Any], limit: int, stats_out: dict[str, An
     stats["feed_partial"] = 1 if result.kind == "partial" else 0
     stats["feed_parse_ok"] = 1 if result.ok else 0
     stats["feed_http_requests"] = 1
+    for key, value in (result.evidence or {}).items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            stats[f"feed_{key}"] = int(value)
+    if result.kind == "metadata_only":
+        # Parsed diagnostics only: no identity was verifiable, so nothing is
+        # ingested and the caller records a non-success outcome.
+        return []
     if not result.ok:
         raise FeedFetchError(result.kind, result.message or "订阅解析失败")
     return result.items[:limit]

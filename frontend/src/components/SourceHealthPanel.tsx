@@ -2,11 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
-import type { SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceRound } from "../types";
+import type { SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
 const ROUND_PAGE = 10;
+
+const QUALITY_STATUS_LABELS: Record<string, string> = {
+  ok: "正常", ok_empty: "正常但无新结果", failed: "失败", rate_limited: "被限流或退避",
+  auth: "认证异常", partial: "部分失败", metadata_only: "仅元数据", unknown: "尚无记录",
+  never: "尚未运行", disabled: "已禁用", running: "正在抓取",
+};
 
 function remaining(seconds: number | null | undefined): string {
   const value = Math.max(0, Math.round(seconds ?? 0));
@@ -43,7 +49,7 @@ function outcomeText(round: SourceRound | null | undefined, item?: SourceHealthI
 function statusRank(item: SourceHealthItem): number {
   if (item.enabled === false || item.status === "disabled") return 9;
   if (["failed", "rate_limited", "auth", "unknown"].includes(item.status)) return 0;
-  if (item.status === "partial") return 1;
+  if (item.status === "partial" || item.status === "metadata_only") return 1;
   if (item.status === "running") return 2;
   if (item.status === "never") return 3;
   if (item.status === "ok" || item.status === "ok_empty") return 4;
@@ -66,6 +72,7 @@ function nextStep(item: SourceHealthItem): string {
   if (item.status === "running") return "正在抓取，请等待本轮结束，无需重复提交。";
   if (item.status === "rate_limited") return "触发限流：等退避或同站冷却结束后再试，不要连续手动检查。";
   if (item.status === "auth") return "需要登录或权限不足：在设置页更新登录态/来源配置后再检查。";
+  if (item.status === "metadata_only") return "订阅只有文章元数据，缺少可验证身份字段，未入库；检查来源输出格式，元数据不能直接发送。";
   if (item.status === "failed") return item.diagnosis_advice || item.last_advice || "先查看当前错误与建议，修复后再手动检查。";
   if (item.status === "never") return item.retry_allowed ? "尚未运行，可立即检查一次。" : item.retry_reason || "等待调度。";
   if (item.diagnosis_advice || item.last_advice) return item.diagnosis_advice || item.last_advice || "";
@@ -431,6 +438,7 @@ export function SourceHealthPanel({
 
         <p className="muted small src-health-meta">
           {lastGoodAt ? `状态获取于 ${dateTime(Math.floor(lastGoodAt / 1000))}` : "正在读取状态"}
+          {data?.cache ? ` · 缓存 ${data.cache.age_sec} 秒（TTL ${data.cache.ttl_sec} 秒）` : ""}
           {" · "}每 30 秒自动刷新（仅页面可见时）
         </p>
 
@@ -443,6 +451,8 @@ export function SourceHealthPanel({
             {worker.retrying ? <span className="muted">手动检查进行中</span> : null}
           </div>
         ) : null}
+
+        {data?.summary.quality ? <QualitySummary quality={data.summary.quality} cache={data.cache} /> : null}
 
         {worker?.error ? <div className="src-health-banner" role="status">最近一轮错误：{worker.error}</div> : null}
         {error ? (
@@ -785,5 +795,60 @@ export function SourceHealthPanel({
         ) : null}
       </div>
     </Modal>
+  );
+}
+function QualitySummary({ quality, cache }: { quality: SourceQualitySummary; cache?: SourceHealthSnapshot["cache"] }) {
+  const src = quality.independent_sources;
+  const rec = quality.records;
+  const tr = quality.translation;
+  const lastCounts = Object.entries(quality.last_actual.counts || {}).filter(([, n]) => n > 0);
+  const recVal = (v: number | null | undefined) => (rec.available && typeof v === "number" ? v.toLocaleString("en-US") : "暂无统计");
+  const [open, setOpen] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 760));
+  return (
+    <section className="src-quality" aria-label="来源覆盖及质量摘要">
+      <button type="button" className="src-quality-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <b>来源覆盖及质量摘要</b>
+        <span className="muted small">{cache ? `缓存 ${cache.age_sec}s / ${cache.ttl_sec}s` : ""} {open ? "收起" : "展开"}</span>
+      </button>
+      {open ? <div className="src-quality-grid">
+        <div className="src-quality-item">
+          <span className="src-quality-label">独立来源</span>
+          <span><b>{src.total}</b> 个来源 · 启用 <b>{src.enabled}</b> · 正常 <b>{src.healthy}</b> · 需关注 <b>{src.attention}</b></span>
+          <span className="muted small">同站分组 {src.same_site_groups} 组 · 共享冷却 {quality.shared_gates.length} 组</span>
+        </div>
+        <div className="src-quality-item">
+          <span className="src-quality-label">已知记录</span>
+          <span>种子记录 <b>{recVal(rec.known_records)}</b> 条 · 近 7 天新记录 <b>{recVal(rec.known_records_7d)}</b></span>
+          <span>来源关系 <b>{recVal(rec.known_relations)}</b> 条 · 近 7 天关系观测 <b>{recVal(rec.relation_events_7d)}</b></span>
+          <span className="muted small">本地入库记录与来源关系是两个口径；无事件日志，不代表站点全部变化。</span>
+        </div>
+        <div className="src-quality-item">
+          <span className="src-quality-label">未知证据</span>
+          <span><b>{quality.unknown_evidence.sum == null ? "尚无记录" : quality.unknown_evidence.sum}</b>（最近轮次计数汇总）</span>
+          <span className="muted small">与来源/记录单位不同，不可相加或互算比例。</span>
+        </div>
+        <div className="src-quality-item">
+          <span className="src-quality-label">最近实际结果</span>
+          <span>{lastCounts.length ? lastCounts.map(([k, n]) => `${QUALITY_STATUS_LABELS[k] ?? k} ${n}`).join(" · ") : "尚无记录"}</span>
+          <span className="muted small">按每源最近一次真实尝试；被共享冷却拦下的排期不计为抓取失败。</span>
+        </div>
+        <div className="src-quality-item">
+          <span className="src-quality-label">标题翻译</span>
+          <span>已完成 <b>{tr.complete}</b> / 可翻译关系 <b>{tr.total}</b>{tr.coverage_pct != null ? `（${tr.coverage_pct}%）` : "（暂无统计）"}</span>
+          <span>等待 <b>{tr.pending}</b> · 异常 <b>{tr.exceptions}</b>（失败 {tr.failed} / 放弃 {tr.giveup} / 过期 {tr.stale}）</span>
+          {tr.provider_rate_limited ? <span className="src-health-warn">翻译服务限流中，约 {remaining(tr.provider_pause_remaining)} 后恢复</span> : null}
+        </div>
+        {quality.shared_gates.length ? (
+          <div className="src-quality-item src-quality-gates">
+            <span className="src-quality-label">同站共享冷却</span>
+            {quality.shared_gates.map((g) => (
+              <span key={g.kind}>{g.kind_label}：{g.gate_reason_label ?? g.gate_reason} · 剩余 {remaining(g.gate_remaining)} · 涉及 {g.total} 个来源</span>
+            ))}
+            <span className="muted small">共享冷却只限制该站排期，不改变各来源最近一次真实结果。</span>
+          </div>
+        ) : null}
+      </div> : null}
+      {open ? <p className="muted small src-quality-note">{quality.units_note}</p> : null}
+    </section>
   );
 }

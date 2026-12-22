@@ -5440,7 +5440,7 @@ section.panel {
   .src-round-item { grid-template-columns: 1fr auto; }
   .src-round-item .muted { grid-column: 1 / -1; }
   .src-master-item, .src-round-item, .src-detail .src-health-actions .ghost-btn, .src-workbench-tools .ghost-btn, .src-round-nav .ghost-btn, .src-health-actions .ghost-btn, .src-detail-head .ghost-btn { min-height: 44px; }
-  .src-health-filters .ghost-btn { min-height: 40px; }
+  .src-health-filters .ghost-btn { min-height: 44px; }
 }
 @media (max-width: 699px) {
   .src-workbench-grid { display: block; }
@@ -5459,7 +5459,7 @@ section.panel {
   .src-round-nav .ghost-btn { min-height: 44px; }
   .src-workbench .src-health-head .ghost-btn { min-height: 44px; }
   .src-health-filters { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; max-width: 100%; }
-  .src-health-filters .ghost-btn { flex: none; min-height: 40px; white-space: nowrap; }
+  .src-health-filters .ghost-btn { flex: none; min-height: 44px; white-space: nowrap; }
   .src-detail .src-health-facts { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 640px) {
@@ -5565,3 +5565,22 @@ section.panel {
 }
 .deferred-title-original,
 .watch-title-original { flex: 1 1 100%; overflow-wrap: anywhere; margin: 0; }
+
+/* v2026-12-22a: 来源覆盖及质量摘要（master-detail 内，非装饰卡片） */
+.src-quality { border: 1px solid var(--line, #2a2a2a); border-radius: 8px; padding: 8px 10px; margin: 6px 0 8px; }
+.src-quality-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.src-quality-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
+.src-quality-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12.5px; line-height: 1.45; }
+.src-quality-label { font-weight: 600; font-size: 12px; opacity: 0.85; }
+.src-quality-gates { grid-column: 1 / -1; }
+.src-quality-note { margin: 4px 0 0; }
+@media (max-width: 760px) {
+  .src-quality-grid { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .src-quality { padding: 6px 8px; margin: 4px 0 6px; }
+  .src-quality-item { font-size: 12px; }
+  .src-quality-note { display: none; }
+}
+
+/* v2026-12-22a quality summary toggle */
+.src-quality-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+@media (max-width: 760px) { .src-quality-head { min-height: 44px; } }

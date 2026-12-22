@@ -61,10 +61,16 @@ class ParseResult:
     missing_fields: dict[str, int] = field(default_factory=dict)
     conflicts: dict[str, int] = field(default_factory=dict)
     capabilities: FeedCapability = field(default_factory=FeedCapability)
+    evidence: dict[str, int] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
-        return self.kind in ("ok", "ok_empty", "partial", "metadata_only")
+        # metadata_only is a parsed diagnostic result, not a successful ingest.
+        return self.kind in ("ok", "ok_empty", "partial")
+
+    @property
+    def complete(self) -> bool:
+        return self.kind == "ok" and not self.truncated
 
 
 class FeedFetchError(RuntimeError):
@@ -112,15 +118,15 @@ def _parse_time(text: str | None) -> tuple[int | None, str, str]:
             # Without an offset the calendar date is observable, but the exact
             # instant is not. Keep day precision instead of assuming UTC midnight.
             return int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp()), "day", "feed_pubdate_no_tz"
-        precision = "second" if (dt.hour or dt.minute or dt.second) else "day"
-        return int(dt.timestamp()), precision, "feed_pubdate"
+        # An explicit timezone makes the instant exact, including 00:00:00.
+        return int(dt.timestamp()), "second", "feed_pubdate"
     except (TypeError, ValueError, OverflowError):
         pass
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             return int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp()), "day", "feed_iso_no_tz"
-        return int(dt.timestamp()), "second" if (dt.hour or dt.minute or dt.second) else "day", "feed_iso"
+        return int(dt.timestamp()), "second", "feed_iso"
     except (TypeError, ValueError, OverflowError):
         return None, "unknown", ""
 
@@ -163,7 +169,8 @@ def decode_xml(raw: bytes, content_type: str = "") -> tuple[str, str]:
         raise
 
 
-def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: str = "") -> ParseResult:
+def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: str = "",
+               observed_at: int | None = None) -> ParseResult:
     text = raw if isinstance(raw, str) else None
     encoding = "unicode" if text is not None else "utf-8"
     if isinstance(raw, (bytes, bytearray)):
@@ -206,7 +213,16 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
         nodes = nodes[:MAX_ENTRIES]
     items: list[dict[str, Any]] = []
     missing = {"title": 0, "hash": 0, "magnet": 0, "size": 0, "published": 0, "seeders": 0}
-    conflicts = {"hash_magnet": 0, "hash_fields": 0, "invalid_magnet": 0}
+    conflicts = {"hash_magnet": 0, "hash_fields": 0, "invalid_magnet": 0, "seeders": 0}
+    evidence = {
+        "entries_seen": 0, "items_kept": 0, "items_dropped": 0,
+        "seeders_provided": 0, "seeders_zero": 0, "seeders_missing": 0,
+        "seeders_conflict": 0, "seeders_attr": 0, "seeders_field": 0,
+        "seeders_description": 0,
+        "time_source_published": 0, "time_article_only": 0, "time_both": 0,
+        "time_unknown": 0, "time_exact_midnight": 0,
+    }
+    observed = int(observed_at or 0)
     seen_entries = 0
     for node in nodes:
         seen_entries += 1
@@ -214,12 +230,16 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
         link_hrefs: list[tuple[str, str, str]] = []  # (rel, type, href)
         enclosures: list[tuple[str, str, str]] = []
         attrs: dict[str, str] = {}
+        seed_attr_values: list[str] = []
+        seed_field_values: list[str] = []
         for child in list(node):
             name = _local(child.tag)
             ns = child.tag.split("}", 1)[0][1:] if "}" in child.tag else ""
             text_val = (child.text or "").strip()
             if name == "attr" and "torznab" in ns.lower() or name == "attr" and child.attrib.get("name"):
                 key = (child.attrib.get("name") or "").lower()
+                if key in ("seeders", "seeds"):
+                    seed_attr_values.append(child.attrib.get("value", ""))
                 if key and key not in attrs:
                     attrs[key] = child.attrib.get("value", "")
             if name == "link":
@@ -239,6 +259,8 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
                 fields["guid"] = text_val
             elif name in ("title", "description", "pubdate", "published", "updated", "date", "guid", "category", "infohash", "magneturi", "magnet", "size", "seeders", "seeds", "peers", "leechers", "language"):
                 key = {"pubdate": "published", "seeds": "seeders"}.get(name, name)
+                if name in ("seeders", "seeds"):
+                    seed_field_values.append(text_val)
                 if key not in fields or (name == "published" and "published" not in fields):
                     fields[key] = text_val
             if child.attrib:
@@ -322,19 +344,38 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
                 size = _parse_size(m.group(0).replace("<size>", "").replace("</size>", ""))
         if not size:
             missing["size"] += 1
-        seeders = 0
-        for key in ("seeders", "seeds"):
-            if attrs.get(key) and str(attrs[key]).strip().isdigit():
-                seeders = int(str(attrs[key]).strip())
-                break
-        if not seeders and fields.get("seeders", "").isdigit():
-            seeders = int(fields["seeders"])
-        if not seeders:
-            m = re.search(r"<(?:torrent:)?seeders>\s*(\d+)\s*</(?:torrent:)?seeders>", blob, re.I)
-            if m:
-                seeders = int(m.group(1))
-        if not seeders:
+        # Seeders are optional feed evidence. A real 0 is preserved; a missing
+        # value stays unknown and conflicting declarations are never resolved
+        # by preferring one source. None of this creates send eligibility.
+        seed_values: list[tuple[int, str]] = []
+        for raw in seed_attr_values:
+            v = str(raw).strip()
+            if v.isdigit():
+                seed_values.append((int(v), "torznab_attr"))
+        for raw in seed_field_values:
+            v = str(raw).strip()
+            if v.isdigit():
+                seed_values.append((int(v), "field"))
+        for m in re.finditer(r"<(?:torrent:)?seeders>\s*(\d+)\s*</(?:torrent:)?seeders>", blob, re.I):
+            seed_values.append((int(m.group(1)), "description"))
+        seeders: int | None = None
+        seeders_status = "missing"
+        seeders_source = ""
+        distinct_seeders = {v for v, _src in seed_values}
+        if len(distinct_seeders) > 1:
+            seeders_status = "conflict"
+            conflicts["seeders"] += 1
+            evidence["seeders_conflict"] += 1
+        elif len(distinct_seeders) == 1:
+            seeders, seeders_source = seed_values[0]
+            seeders_status = "provided"
+            evidence["seeders_provided"] += 1
+            if seeders == 0:
+                evidence["seeders_zero"] += 1
+            evidence["seeders_" + {"torznab_attr": "attr", "field": "field", "description": "description"}[seeders_source]] += 1
+        else:
             missing["seeders"] += 1
+            evidence["seeders_missing"] += 1
         # RSS/Atom <pubDate> is the subscription article date. It is not proof
         # that the torrent was uploaded at that time. Only an explicit Torznab
         # pubdate attr is treated as source publish time.
@@ -343,15 +384,25 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
         if seed_ts:
             ts, precision, time_source = seed_ts, seed_precision, "torznab_pubdate"
             time_kind = "source_published"
+            evidence["time_source_published"] += 1
+            if article_ts:
+                evidence["time_both"] += 1
+            if seed_precision == "second" and (ts % 86400 == 0):
+                evidence["time_exact_midnight"] += 1
         else:
             ts, precision, time_source = None, "unknown", ""
             time_kind = "unknown"
-        if not seed_ts and article_ts is None:
-            missing["published"] += 1
+            if article_ts is None:
+                missing["published"] += 1
+                evidence["time_unknown"] += 1
+            else:
+                evidence["time_article_only"] += 1
+        if article_ts is not None:
+            evidence["time_article_date"] = evidence.get("time_article_date", 0) + 1
         guid = fields.get("guid", "")
         view_url = fields.get("link") or (guid if guid.startswith(("http://", "https://")) else "")
         for k in ("rss", "torznab", "atom", "size", "seeders", "guid", "enclosure", "magnet"):
-            if (k in attrs) or k in fields or (k == "size" and size) or (k == "seeders" and seeders):
+            if (k in attrs) or k in fields or (k == "size" and size) or (k == "seeders" and seeders_status == "provided"):
                 cap.fields.add(k)
         if attrs:
             cap.has_torznab = True
@@ -366,6 +417,10 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
             "category_name": (fields.get("category") or "").strip()[:200] or None,
             "size_bytes": size,
             "seeders": seeders,
+            "seeders_status": seeders_status,
+            "seeders_source": seeders_source,
+            "seeders_observed_at": observed,
+            "time_observed_at": observed,
             "leechers": int(fields.get("leechers") or 0) if str(fields.get("leechers") or "0").isdigit() else 0,
             "completed": 0,
             "published_at": ts or 0,
@@ -380,14 +435,18 @@ def parse_feed(raw: bytes | str, content_type: str = "", *, declared_version: st
             "trusted": False,
             "remake": False,
         })
+    evidence["entries_seen"] = seen_entries
+    evidence["items_kept"] = len(items)
+    evidence["items_dropped"] = max(0, seen_entries - len(items))
     if not items:
         if seen_entries and any(missing.values()):
-            return ParseResult(kind="metadata_only", message="条目存在但缺少可验证 hash/身份字段", root=root_name, version=version, encoding=encoding, entries=seen_entries, truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap)
-        return ParseResult(kind="ok_empty", message="feed 有效但暂无条目", root=root_name, version=version, encoding=encoding, entries=seen_entries, truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap)
-    kind = "ok"
-    if len(items) > 0 and sum(1 for it in items if not it.get("magnet")):
-        kind = "partial" if all(it.get("magnet") is None for it in items) else "ok"
-    return ParseResult(kind=kind, items=items, root=root_name, version=version, encoding=encoding, entries=seen_entries, versions=len(items), truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap)
+            return ParseResult(kind="metadata_only", message="条目存在但缺少可验证 hash/身份字段", root=root_name, version=version, encoding=encoding, entries=seen_entries, truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap, evidence=evidence)
+        return ParseResult(kind="ok_empty", message="feed 有效但暂无条目", root=root_name, version=version, encoding=encoding, entries=seen_entries, truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap, evidence=evidence)
+    # Incomplete identities, dropped entries or a truncated list mean the parsed
+    # result is usable but not a complete feed: never label it plain "ok".
+    partial = bool(truncated or len(items) < seen_entries or any(it.get("magnet") is None for it in items))
+    kind = "partial" if partial else "ok"
+    return ParseResult(kind=kind, items=items, root=root_name, version=version, encoding=encoding, entries=seen_entries, versions=len(items), truncated=truncated, missing_fields=missing, conflicts=conflicts, capabilities=cap, evidence=evidence)
 
 
 async def validate_feed_url(url: str, allow_hosts: list[str] | None = None) -> tuple[bool, str]:

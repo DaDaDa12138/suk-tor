@@ -104,7 +104,9 @@ def test_torznab_duplicate_attrs_do_not_crash():
     assert r.ok
     it = r.items[0]
     assert it["infohash"] == "e" * 40
-    assert it["seeders"] in (5, 9)
+    assert it["seeders"] is None
+    assert it["seeders_status"] == "conflict"
+    assert r.conflicts["seeders"] == 1
     assert "SECRET" not in r.message
 
 

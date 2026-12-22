@@ -53,3 +53,16 @@ def test_shadow_bridge_missing_binary_is_safe(monkeypatch):
     before = dict(rust_scrape.METRICS)
     asyncio.run(rust_scrape.shadow_compare(b"junk", {}))
     assert rust_scrape.METRICS["mismatches"] == before["mismatches"]
+
+
+def test_rust_binary_matches_python_on_all_neutral_fixtures():
+    import subprocess
+    binary = _rust_binary()
+    if not binary:
+        pytest.skip("rust suk-scrape binary not built")
+    expected = json.loads((FIXTURES / "expected.json").read_text())
+    for path in sorted(FIXTURES.glob("*.bin")):
+        out = subprocess.run([binary], input=path.read_bytes(), capture_output=True, timeout=5)
+        assert out.returncode == 0, path.name
+        assert json.loads(out.stdout.decode() or "{}") == expected[path.stem], path.name
+        assert parse_scrape(path.read_bytes()) == expected[path.stem], path.name

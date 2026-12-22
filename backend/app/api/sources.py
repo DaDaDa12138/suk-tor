@@ -40,7 +40,7 @@ async def create_from_preset(key: str) -> dict[str, Any]:
 @router.get("/api/sources/health")
 async def get_source_health() -> dict[str, Any]:
     """一次请求返回所有采集源的健康快照；不含 URL/params 等敏感配置。"""
-    return source_health.snapshot()
+    return source_health.snapshot_cached()
 
 
 @router.get("/api/sources/health/rounds")

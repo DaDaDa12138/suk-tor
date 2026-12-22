@@ -66,7 +66,9 @@ def _decode(data: bytes) -> object:
             return data[start : start + length], start + length
         raise ValueError(f"bad bencode at {i}")
 
-    value, _ = parse(0)
+    value, end = parse(0)
+    if end != len(data):
+        raise ValueError(f"trailing bencode bytes at {end}")
     return value
 
 
