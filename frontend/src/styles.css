@@ -5776,3 +5776,9 @@ section.panel {
 .settings-subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; }
 .settings-subtabs .chip { min-height: 38px; cursor: pointer; }
 .settings-subtabs .chip.active { border-color: var(--accent); color: var(--text); background: var(--panel-2); }
+
+/* v2026-12-23b: 窄屏台账行允许换行，避免 320px 下横向溢出 */
+@media (max-width: 420px) {
+  .rule-head { flex-wrap: wrap; gap: 6px 8px; }
+  .rule-head > .ghost-btn { margin-left: auto; }
+}

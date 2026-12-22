@@ -1,7 +1,7 @@
 # v2026-12-23a 发布说明
 
-状态：已发布
-代码提交：待补充 · 源码 tag：v2026-12-23a（同提交）
+状态：已发布（v2026-12-23b 已替代本版本）
+代码提交：b45a59f33c9321249397a51e503bdb9cbccc093d · 源码 tag：v2026-12-23a（同提交）
 
 ## 新增
 
@@ -33,11 +33,11 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充
-- CI：待补充（backend / frontend / rust）
-- Release workflow：待补充
-- GitHub Release：待补充
-- 镜像 digest：待补充
-- 生产预检：待补充
-- 生产部署与只读验证：待补充
-- 截图：待补充
+- 代码提交：b45a59f33c9321249397a51e503bdb9cbccc093d（main）
+- CI：51159284665 成功（backend / frontend / rust）；Release workflow：51160107002 成功
+- GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-23a（2026-12-22T20:22:17Z）
+- 镜像 digest：index sha256:7fc1e4b3dcc8729da7c3afacd166b923493be78996fb22d042e8d921778ab167；linux/amd64 manifest sha256:ecb45d698f40999f607917b1fb4af13acba8b8e98435e7761a9669ef36a75e1e
+- 生产预检（独立 SQLite 备份副本，--network none，SUK_WORKERS=0）：启动日志确认后台 worker 已禁用；PRAGMA integrity_check ok；torrents 52345、smart_operations 161、code_ratings 16341、source_rounds 550、detail_pending 15、sources 11、source_items 67207、source_translations 42615、deferred_downloads 167、audit_events 0；/api/health ok=true、db total 52345、with_cover 44949。预检容器与目录随后删除。
+- 生产部署：2026-12-23 04:27 +08 升级到 2026-12-23a；.suk-image=2026-12-23a、.suk-previous=2026-12-22d；容器 healthy；镜像 ID sha256:5eb17685d48f89198361bfc091cd3c022ce73fe444fc01109bf96229745d45f6；/api/health ok=true、db total 52346、with_cover 44950。
+- 只读验证：未登录访问 /api/feed、/api/sources/health、/api/external-api/candidate、/api/settings、/api/deferred、/api/downloads 均 401；管理员会话确认 user=nick；/api/external-api/candidate 返回 configured=false、production_enabled=false、summary_line「外部 API：未配置」、can_check=false；/api/settings 不包含 external_api.candidate / token_enc，external_api.token_set=false。来源 11 个全部启用、正常 10、需关注 1（partial 1）；deferred 167（review_required 94、sent 63、expired 10、authorized_waiting 0）；downloads 只读 17；feed total 25303。未写入任何生产业务数据。
+- 生产截图：v2026-12-23a 首次采集 12 张（1440×900、1024×768、834×1194、393×659、320×700；含部署前 834×1194 两张）；发现 320px 台账行在真实数据下横向溢出，已在 v2026-12-23b 修复并重新采集。最终交付截图见 audit-2026-12-23b。
