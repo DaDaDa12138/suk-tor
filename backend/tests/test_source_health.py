@@ -151,10 +151,12 @@ def test_health_backoff_and_next_run(clean) -> None:
     feed.BACKOFF_UNTIL = now + 120
     body = call("GET", "/api/sources/health").json()
     item = body["items"][0]
-    assert item["status"] == "rate_limited"
-    assert item["backoff_remaining"] > 0
+    # 全局后台退避只影响排期，不改写来源自己的最近成功结果。
+    assert item["status"] == "ok"
+    assert item["backoff_remaining"] == 0
     assert item["rate_limit_remaining"] > 0
     assert item["next_run_at"] >= int(now + 600)
+    assert item["retry_allowed"] is False
     assert body["worker"]["backoff_remaining"] > 0
 
 

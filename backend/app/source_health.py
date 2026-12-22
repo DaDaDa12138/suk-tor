@@ -116,7 +116,6 @@ def _status_for(
     *,
     enabled: bool,
     running: bool,
-    backoff_remaining: int,
     last_error: str | None,
     last_run: int | None,
     last_ok: int | None,
@@ -134,9 +133,9 @@ def _status_for(
         return "metadata_only"
     if gate_reason:
         return "rate_limited" if gate_reason == "rate_limited" else "auth"
-    # JavDB 的正常刷新间隔不算「被限流」：成功抓取后等待下一轮时仍是正常状态，
-    # 间隔只体现在 rate_limit_remaining 与 retry_reason 上。
-    if backoff_remaining > 0 or rate_limit_wait > 0:
+    # 只按来源自己的最近结果判定；后台循环的全局退避与同站共享闸门只影响排期，
+    # 由 worker / gate 单独展示，不改写每个来源的实际状态。
+    if rate_limit_wait > 0:
         return "rate_limited"
     if last_error and partial_error:
         return "partial"
@@ -502,7 +501,6 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         status = _status_for(
             enabled=enabled,
             running=running,
-            backoff_remaining=backoff_remaining,
             last_error=raw_error,
             last_run=last_run,
             last_ok=last_ok,
@@ -571,7 +569,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "last_advice": redact.advice_for_error(raw_error) if raw_error else None,
                 "next_run_at": next_run_at,
                 "rate_limit_remaining": jd_remaining,
-                "backoff_remaining": backoff_remaining if status == "rate_limited" else 0,
+                "backoff_remaining": rate_limit_wait if status == "rate_limited" else 0,
                 "retry_allowed": bool(block.get("allowed")),
                 "retry_reason": block.get("reason") or None,
                 "retry_after": int(block.get("retry_after") or 0),

@@ -135,6 +135,28 @@ def test_snapshot_cache_hit_age_and_invalidation() -> None:
     assert third["cache"]["hit"] is False
 
 
+def test_global_worker_backoff_does_not_rewrite_source_status() -> None:
+    db.init_db()
+    with db.session() as conn:
+        for table in ("source_rounds", "sources"):
+            conn.execute(f"DELETE FROM {table}")
+    ok_src = sources.save_source({"name": "OK", "kind": "nyaa", "url": "https://ok.example/rss"})
+    limited = sources.save_source({"name": "Limited", "kind": "nyaa", "url": "https://limit.example/rss"})
+    sources.mark_run(ok_src["id"], count=1, new=1)
+    sources.mark_run(limited["id"], count=0, error="429 Too Many Requests")
+    feed.BACKOFF_UNTIL = time.time() + 120
+    try:
+        snap = source_health.snapshot()
+    finally:
+        feed.BACKOFF_UNTIL = 0.0
+    items = {x["id"]: x for x in snap["items"]}
+    assert items[ok_src["id"]]["status"] == "ok"
+    assert items[ok_src["id"]]["backoff_remaining"] == 0
+    assert items[limited["id"]]["status"] == "rate_limited"
+    assert items[limited["id"]]["backoff_remaining"] > 0
+    assert snap["worker"]["backoff_remaining"] > 0
+
+
 def test_metadata_only_round_is_not_marked_success(monkeypatch) -> None:
     db.init_db()
     with db.session() as conn:

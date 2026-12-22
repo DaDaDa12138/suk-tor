@@ -1,7 +1,7 @@
 # v2026-12-22a 发布说明
 
-状态：待发布
-代码提交：待补充 · 源码 tag：v2026-12-22a（同提交）
+状态：已发布（已被 v2026-12-22b 补丁取代）
+代码提交：c151673d057f90f0a1a939e88afaadd62a7b8f46 · 源码 tag：v2026-12-22a（同提交）
 
 ## 新增
 
@@ -35,11 +35,11 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充
-- CI：待补充
-- Release workflow：待补充
-- GitHub Release：待补充
-- 镜像 digest：待补充
-- 生产预检（SQLite 备份副本、禁网、`SUK_WORKERS=0`）：待补充
-- 生产部署与只读验证：待补充
-- 截图：待补充
+- 代码提交：c151673d057f90f0a1a939e88afaadd62a7b8f46
+- CI：[50951149851](https://github.com/DaDaDa12138/suk-tor/actions/runs/50951149851) 成功（backend / frontend / rust）
+- Release workflow：[50951967258](https://github.com/DaDaDa12138/suk-tor/actions/runs/50951967258) 成功
+- GitHub Release：[v2026-12-22a](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-22a)
+- 镜像 digest：index `sha256:8877856012a9b722b2c5e56306d579b114ccb83816b96dcf213dcc86221489c5`；linux/amd64 manifest `sha256:070eba006ddf43503e819111daffcf36d94bdcb82e5aa9f5e9aca355b4e9c3d0`
+- 生产预检（SQLite 备份副本、禁网、`SUK_WORKERS=0`）：通过；完整性 ok；torrents 50535、sources 11、source_rounds 550、source_items 64219、source_translations 31589、deferred 167（review_required 94 / sent 63 / expired 10）；无同站闸门
+- 生产部署与只读验证：已部署 2026-12-22a（恢复点 `suk-pre-2026-12-22a.db`）；/api/health ok=true、torrents 50552、with_cover 42913；未登录 API 均 401。部署后发现全局 worker 退避被误用于所有来源状态（11 个启用来源全部显示 rate_limited），已在 v2026-12-22b 修正并重新部署
+- 截图：13 张本地合成数据截图（1440x900 / 1024x768 / 834x1194 / 393x659 / 320x700）；生产截图以 v2026-12-22b 为准
