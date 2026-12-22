@@ -5706,3 +5706,48 @@ section.panel {
     font-size: 18px;
   }
 }
+
+/* v2026-12-22d: 来源诊断首屏压缩与可点击状态筛选 */
+.src-health-stats .src-chip-btn {
+  cursor: pointer;
+  background: transparent;
+  font: inherit;
+  line-height: 1.35;
+  min-height: 28px;
+}
+.src-health-stats .src-chip-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-2);
+}
+.src-quality-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  text-align: left;
+}
+.src-quality-compact {
+  font-size: 11.5px;
+  opacity: 0.82;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 699px) {
+  .src-health-stats .src-chip-btn { min-height: 36px; padding: 4px 8px; }
+}
+
+/* v2026-12-22d: 移动端进入来源详情后隐藏列表筛选区，首屏直接显示返回与当前结果 */
+@media (max-width: 699px) {
+  .src-workbench:has(.src-workbench-grid.is-detail) .src-health-head,
+  .src-workbench:has(.src-workbench-grid.is-detail) .src-workbench-tools {
+    display: none;
+  }
+}
+
+@media (max-width: 699px) {
+  .src-workbench:has(.src-workbench-grid.is-detail) > .src-health-meta,
+  .src-workbench:has(.src-workbench-grid.is-detail) > .src-health-worker,
+  .src-workbench:has(.src-workbench-grid.is-detail) > .src-quality {
+    display: none;
+  }
+}

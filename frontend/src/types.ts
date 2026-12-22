@@ -1005,6 +1005,8 @@ export type MaintenanceOverview = {
     available: boolean;
     total: number;
     complete: number;
+    ok: number;
+    not_needed: number;
     remaining: number;
     pending: number;
     stale: number;
@@ -1015,6 +1017,13 @@ export type MaintenanceOverview = {
     worker_alive: boolean;
     queued: number;
     paused: boolean;
+    pause_reason: string | null;
+    paused_until: number | null;
+    provider: string | null;
+    provider_label: string | null;
+    provider_state: string | null;
+    provider_cooling: { provider?: string; seconds?: number }[] | null;
+    last_attempt_at: number | null;
   };
   deferred: {
     available: boolean;
@@ -1024,6 +1033,7 @@ export type MaintenanceOverview = {
     due: number;
     sent: number;
     expired: number;
+    cancelled: number;
     worker_alive: boolean;
   };
   limits: { max_entries: number; max_depth: number; cache_ttl_sec: number };

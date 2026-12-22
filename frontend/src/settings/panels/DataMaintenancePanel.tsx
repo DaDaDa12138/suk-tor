@@ -180,12 +180,19 @@ export function DataMaintenancePanel({ onOpenTranslation }: { onOpenTranslation?
                     <span className="muted small">{translation.complete} / {translation.total} 条已翻译</span>
                   </p>
                   <dl className="dm-kv">
-                    <div><dt>剩余</dt><dd>{translation.remaining}</dd></div>
-                    <div><dt>待翻译</dt><dd>{translation.pending}</dd></div>
+                    <div><dt>成功 / 无需翻译</dt><dd>{translation.ok} / {translation.not_needed}</dd></div>
+                    <div><dt>剩余 / 待翻译</dt><dd>{translation.remaining} / {translation.pending}</dd></div>
                     <div><dt>过期 / 失败 / 放弃</dt><dd>{translation.stale} / {translation.failed} / {translation.giveup}</dd></div>
-                    <div><dt>后台队列</dt><dd>{translation.worker_alive ? `运行中，排队 ${translation.queued}` : `未运行，排队 ${translation.queued}`}</dd></div>
+                    <div><dt>后台队列</dt><dd>{translation.worker_alive ? "运行中，排队 " + translation.queued : "未运行，排队 " + translation.queued}</dd></div>
+                    <div><dt>供应商</dt><dd>{translation.provider_label ?? translation.provider ?? "未配置"} · {translation.provider_state ?? "未知"}</dd></div>
+                    <div><dt>最近尝试</dt><dd>{translation.last_attempt_at ? dateTime(translation.last_attempt_at) : "尚无记录"}</dd></div>
                   </dl>
-                  {translation.paused ? <p className="muted small">翻译队列当前已暂停。</p> : null}
+                  {translation.paused ? (
+                    <p className="muted small">
+                      翻译队列已暂停{translation.paused_until ? "至 " + dateTime(translation.paused_until) : ""}：{translation.pause_reason ?? "原因未记录"}。
+                    </p>
+                  ) : null}
+                  <p className="muted small">统计截至 {dateTime(data.generated_at)}。</p>
                   {onOpenTranslation ? (
                     <button className="ghost-btn" onClick={onOpenTranslation}>打开翻译设置</button>
                   ) : null}
@@ -206,7 +213,7 @@ export function DataMaintenancePanel({ onOpenTranslation }: { onOpenTranslation?
                   <dl className="dm-kv">
                     <div><dt>已授权等待</dt><dd>{deferred.authorized_waiting}</dd></div>
                     <div><dt>到期待复检</dt><dd>{deferred.due}</dd></div>
-                    <div><dt>已发送 / 已过期</dt><dd>{deferred.sent} / {deferred.expired}</dd></div>
+                    <div><dt>已发送 / 已过期 / 已取消</dt><dd>{deferred.sent} / {deferred.expired} / {deferred.cancelled}</dd></div>
                     <div><dt>后台轮询</dt><dd>{deferred.worker_alive ? "运行中" : "未运行"}</dd></div>
                   </dl>
                   <a className="ghost-btn" href="/?tab=downloads">打开下载任务（Suk 待发送）</a>

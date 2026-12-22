@@ -174,7 +174,7 @@ export function SourceHealthPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastGoodAt, setLastGoodAt] = useState<number | null>(null);
-  const [filter, setFilter] = useState<"all" | "attention" | "backlog" | "ok" | "disabled">("all");
+  const [filter, setFilter] = useState<"all" | "attention" | "backlog" | "ok" | "metadata" | "disabled">("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(initialSourceId ?? null);
   const [mobileDetail, setMobileDetail] = useState(initialSourceId != null);
@@ -294,6 +294,7 @@ export function SourceHealthPanel({
     if (filter === "attention" && !ATTENTION.has(item.status)) return false;
     if (filter === "backlog" && itemBacklog(item) <= 0) return false;
     if (filter === "ok" && !(item.status === "ok" || item.status === "ok_empty")) return false;
+    if (filter === "metadata" && item.status !== "metadata_only") return false;
     if (filter === "disabled" && item.enabled) return false;
     const q = query.trim().toLowerCase();
     if (q && !`${item.name} ${item.kind_label}`.toLowerCase().includes(q)) return false;
@@ -303,6 +304,7 @@ export function SourceHealthPanel({
   const attentionCount = items.filter((i) => ATTENTION.has(i.status)).length;
   const backlogCount = items.filter((i) => itemBacklog(i) > 0).length;
   const okCount = items.filter((i) => i.status === "ok" || i.status === "ok_empty").length;
+  const metadataCount = items.filter((i) => i.status === "metadata_only").length;
   const disabledCount = items.filter((i) => !i.enabled).length;
 
   // 首次/数据变化时选一个默认来源（异常优先），但绝不覆盖用户当前选择。
@@ -429,18 +431,39 @@ export function SourceHealthPanel({
   const isPending = selected ? pending.includes(selected.id) : false;
   const canRetry = Boolean(selected?.retry_allowed && !isPending && !isChecking);
 
+  const listScrollRef = useRef(0);
+  const openDetail = (id: number) => {
+    const body = document.querySelector<HTMLElement>(".modal .modal-body");
+    listScrollRef.current = body?.scrollTop ?? 0;
+    setSelectedId(id);
+    setMobileDetail(true);
+    window.requestAnimationFrame(() => {
+      const next = document.querySelector<HTMLElement>(".modal .modal-body");
+      if (next) next.scrollTop = 0;
+    });
+  };
+  const backToList = () => {
+    setMobileDetail(false);
+    window.requestAnimationFrame(() => {
+      const body = document.querySelector<HTMLElement>(".modal .modal-body");
+      if (body) body.scrollTop = listScrollRef.current;
+    });
+  };
+
   return (
     <Modal title="采集源状态" subtitle="每个来源当前结果、失败证据与最近轮次" onClose={onClose} wide fixed>
       <div className="src-health src-workbench">
         <div className="src-health-head">
           <div className="src-health-stats" aria-label="采集源状态汇总">
             <span className="chip">已启用 {data?.summary.enabled ?? 0} / 共 {data?.summary.total ?? 0} 个源</span>
-            <span className="chip src-chip-ok">正常 {data?.summary.healthy ?? 0}</span>
-            <span className="chip src-chip-warn">需关注 {data?.summary.attention ?? 0}</span>
+            <button type="button" className={`chip src-chip-ok src-chip-btn${filter === "ok" ? " is-active" : ""}`} aria-pressed={filter === "ok"} onClick={() => setFilter("ok")}>正常 {data?.summary.healthy ?? 0}</button>
+            <button type="button" className={`chip src-chip-warn src-chip-btn${filter === "attention" ? " is-active" : ""}`} aria-pressed={filter === "attention"} onClick={() => setFilter("attention")}>需关注 {data?.summary.attention ?? 0}</button>
+            <button type="button" className={`chip src-chip-btn${filter === "backlog" ? " is-active" : ""}`} aria-pressed={filter === "backlog"} onClick={() => setFilter("backlog")}>有待复检 {backlogCount}</button>
+            <button type="button" className={`chip src-chip-btn${filter === "metadata" ? " is-active" : ""}`} aria-pressed={filter === "metadata"} onClick={() => setFilter("metadata")}>仅元数据 {metadataCount}</button>
             <span className="chip">正在抓取 {counts.running ?? 0}</span>
-            {counts.partial ? <span className="chip">部分失败 {counts.partial}</span> : null}
+            {counts.partial ? <button type="button" className={`chip src-chip-btn${filter === "attention" ? " is-active" : ""}`} onClick={() => setFilter("attention")}>部分失败 {counts.partial}</button> : null}
             {counts.auth ? <span className="chip">认证异常 {counts.auth}</span> : null}
-            {counts.disabled ? <span className="chip">已禁用 {counts.disabled}</span> : null}
+            {counts.disabled ? <button type="button" className={`chip src-chip-btn${filter === "disabled" ? " is-active" : ""}`} aria-pressed={filter === "disabled"} onClick={() => setFilter("disabled")}>已禁用 {counts.disabled}</button> : null}
             {counts.never ? <span className="chip">尚未运行 {counts.never}</span> : null}
           </div>
           <button className="ghost-btn" onClick={() => { void load(true); if (selectedId != null) void loadRounds(selectedId, 0, false); }} disabled={refreshing || loading}>
@@ -504,6 +527,7 @@ export function SourceHealthPanel({
                   ["attention", `需关注 ${attentionCount}`],
                   ["backlog", `有待复检 ${backlogCount}`],
                   ["ok", `正常 ${okCount}`],
+                  ["metadata", `仅元数据 ${metadataCount}`],
                   ["disabled", `已禁用 ${disabledCount}`],
                 ] as Array<[typeof filter, string]>).map(([key, label]) => (
                   <button key={key} type="button" className={`ghost-btn${filter === key ? " is-active" : ""}`} aria-pressed={filter === key} onClick={() => setFilter(key)}>
@@ -527,7 +551,7 @@ export function SourceHealthPanel({
                       type="button"
                       className={`src-master-item src-health-${item.status}${active ? " is-active" : ""}`}
                       aria-pressed={active}
-                      onClick={() => { setSelectedId(item.id); setMobileDetail(true); }}
+                      onClick={() => openDetail(item.id)}
                     >
                       <span className="src-master-top">
                         <strong>{item.name}</strong>
@@ -550,7 +574,7 @@ export function SourceHealthPanel({
 
               {selected ? (
                 <section className="src-detail" aria-label={`${selected.name} 采集状态`}>
-                  <button type="button" className="ghost-btn src-back" onClick={() => setMobileDetail(false)}>← 返回来源列表</button>
+                  <button type="button" className="ghost-btn src-back" onClick={backToList}>← 返回来源列表</button>
                   <header className="src-detail-head">
                     <div>
                       <h3>{selected.name}</h3>
@@ -835,11 +859,17 @@ function QualitySummary({ quality, cache }: { quality: SourceQualitySummary; cac
   const tr = quality.translation;
   const lastCounts = Object.entries(quality.last_actual.counts || {}).filter(([, n]) => n > 0);
   const recVal = (v: number | null | undefined) => (rec.available && typeof v === "number" ? v.toLocaleString("en-US") : "暂无统计");
-  const [open, setOpen] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 760));
+  const [open, setOpen] = useState(false);
+  const trCompact = tr.coverage_pct != null ? `${tr.coverage_pct}%` : "暂无统计";
   return (
     <section className="src-quality" aria-label="来源覆盖及质量摘要">
       <button type="button" className="src-quality-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <b>来源覆盖及质量摘要</b>
+        <span className="src-quality-title">
+          <b>来源覆盖及质量摘要</b>
+          <span className="src-quality-compact">
+            配置来源 {src.total} · 正常 {src.healthy} · 需关注 {src.attention} · 已知记录 {recVal(rec.known_records)} · 翻译 {trCompact}
+          </span>
+        </span>
         <span className="muted small">{cache ? `缓存 ${cache.age_sec}s / ${cache.ttl_sec}s` : ""} {open ? "收起" : "展开"}</span>
       </button>
       {open ? <div className="src-quality-grid">

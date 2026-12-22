@@ -459,16 +459,41 @@ def record_integrity_check(ok: bool, source: str = "manual") -> None:
 
 def _translation_summary() -> dict[str, Any]:
     try:
-        from . import translate_worker
+        from . import translate_worker, translator
         st = translate_worker.status()
+        ts = translator.status()
         ov = st.get("overview") or {}
         totals = ov.get("totals") or {}
         total = int(totals.get("total") or 0)
         complete = int(totals.get("complete") or 0)
+        last = ts.get("last") or {}
+        cooling = ts.get("cooling") or []
+        paused = bool(st.get("paused") or ts.get("paused"))
+        last_error = str(last.get("error") or st.get("error") or "")
+        if not ts.get("enabled", True):
+            provider_state = "未启用"
+        elif paused:
+            provider_state = "暂停中"
+        elif cooling:
+            provider_state = "冷却中"
+        else:
+            provider_state = "可用"
+        pause_reason = None
+        if paused:
+            if cooling:
+                pause_reason = "供应商冷却中：" + "、".join(
+                    f"{str(c.get('provider') or '')} {int(c.get('seconds') or 0)} 秒" for c in cooling
+                )
+            elif last_error:
+                pause_reason = "连续失败后暂停（详情见翻译设置）"
+            else:
+                pause_reason = "翻译队列已暂停"
         return {
             "available": True,
             "total": total,
             "complete": complete,
+            "ok": int(totals.get("ok") or 0),
+            "not_needed": int(totals.get("not_needed") or 0),
             "remaining": max(0, total - complete),
             "pending": int(totals.get("pending") or 0),
             "stale": int(totals.get("stale") or 0),
@@ -478,13 +503,23 @@ def _translation_summary() -> dict[str, Any]:
             "source_count": int(ov.get("source_count") or 0),
             "worker_alive": bool(st.get("alive")),
             "queued": st.get("queued"),
-            "paused": bool(st.get("paused")),
+            "paused": paused,
+            "pause_reason": pause_reason,
+            "paused_until": ts.get("paused_until"),
+            "provider": ts.get("provider"),
+            "provider_label": ts.get("provider_label"),
+            "provider_state": provider_state,
+            "provider_cooling": cooling,
+            "last_attempt_at": last.get("at") or None,
         }
     except Exception:  # noqa: BLE001
-        return {"available": False, "total": None, "complete": None, "remaining": None,
-                "pending": None, "stale": None, "failed": None, "giveup": None,
-                "coverage_pct": None, "source_count": None, "worker_alive": None,
-                "queued": None, "paused": None}
+        return {"available": False, "total": None, "complete": None, "ok": None,
+                "not_needed": None, "remaining": None, "pending": None, "stale": None,
+                "failed": None, "giveup": None, "coverage_pct": None, "source_count": None,
+                "worker_alive": None, "queued": None, "paused": None, "pause_reason": None,
+                "paused_until": None, "provider": None, "provider_label": None,
+                "provider_state": None, "provider_cooling": None,
+                "last_attempt_at": None}
 
 
 def _deferred_summary() -> dict[str, Any]:
@@ -499,12 +534,13 @@ def _deferred_summary() -> dict[str, Any]:
             "due": int(st.get("due") or 0),
             "sent": int(st.get("sent") or 0),
             "expired": int(st.get("expired") or 0),
+            "cancelled": int(st.get("cancelled") or 0),
             "worker_alive": bool(st.get("worker_alive")),
         }
     except Exception:  # noqa: BLE001
         return {"available": False, "total": None, "review_required": None,
                 "authorized_waiting": None, "due": None, "sent": None, "expired": None,
-                "worker_alive": None}
+                "cancelled": None, "worker_alive": None}
 
 
 def _records_summary() -> dict[str, Any]:

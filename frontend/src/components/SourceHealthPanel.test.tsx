@@ -59,7 +59,8 @@ function snapshot(items: SourceHealthItem[]): SourceHealthSnapshot {
       total: items.length,
       enabled: items.filter((row) => row.enabled).length,
       healthy: (counts.ok ?? 0) + (counts.ok_empty ?? 0),
-      attention: (counts.failed ?? 0) + (counts.rate_limited ?? 0) + (counts.unknown ?? 0),
+      attention: (counts.failed ?? 0) + (counts.rate_limited ?? 0) + (counts.unknown ?? 0)
+        + (counts.partial ?? 0) + (counts.auth ?? 0) + (counts.metadata_only ?? 0),
       counts,
     },
     worker: {
@@ -255,6 +256,7 @@ describe("SourceHealthPanel workbench", () => {
   });
 
   it("主视图展示来源覆盖及质量摘要：单位分开、缓存年龄与共享冷却", async () => {
+    const user = userEvent.setup();
     const q = {
       units_note: "独立来源数、已知记录数与未知证据数是不同单位，不能相加",
       configured_sources: { total: 4, enabled: 3, disabled: 1, healthy: 2, attention: 1, same_site_groups: 2 },
@@ -271,6 +273,8 @@ describe("SourceHealthPanel workbench", () => {
     expect(region.textContent).toContain("配置来源");
     expect(region.textContent).toContain("已知记录");
     expect(region.textContent).toContain("1,234");
+    expect(region.textContent).not.toContain("未知证据");
+    await user.click(within(region).getByRole("button", { name: /展开/ }));
     expect(region.textContent).toContain("未知证据");
     expect(region.textContent).toContain("标题翻译");
     expect(region.textContent).toContain("80");
@@ -278,6 +282,28 @@ describe("SourceHealthPanel workbench", () => {
     expect(region.textContent).toContain("同站共享冷却");
     expect(region.textContent).toContain("JavDB");
     expect(region.textContent).toContain("缓存 3.2s / 10s");
+  });
+
+  it("默认折叠质量摘要，点击状态芯片按同一口径定位来源", async () => {
+    const user = userEvent.setup();
+    const snap = snapshot([
+      ...base.items,
+      item({
+        id: 5,
+        name: "仅元数据源",
+        status: "metadata_only",
+        status_label: "仅元数据",
+        last_result: "partial",
+      }),
+    ]);
+    sourceHealth.mockResolvedValue(snap);
+    renderPanel();
+    const stats = await screen.findByLabelText("采集源状态汇总");
+    const metadataChip = within(stats).getByRole("button", { name: /仅元数据 1/ });
+    await user.click(metadataChip);
+    const master = screen.getByRole("navigation", { name: "采集源列表" });
+    await waitFor(() => expect(within(master).getAllByRole("button")).toHaveLength(1));
+    expect(within(master).getByText("仅元数据源")).toBeInTheDocument();
   });
 
   it("旧轮次缺结构化原因时明确提示证据缺失", async () => {

@@ -230,3 +230,67 @@ def test_integrity_summary_unknown_then_recorded(monkeypatch) -> None:
     assert got["source"] == "preflight"
     maintenance.record_integrity_check(False, "manual")
     assert maintenance._integrity_summary()["status"] == "failed"
+
+
+def test_translation_summary_exposes_ok_and_provider_state(monkeypatch) -> None:
+    from app import translate_worker, translator
+
+    monkeypatch.setattr(
+        translate_worker,
+        "status",
+        lambda: {
+            "overview": {
+                "totals": {
+                    "total": 100, "complete": 88, "ok": 80, "not_needed": 8,
+                    "pending": 12, "stale": 0, "failed": 0, "giveup": 0,
+                    "coverage_pct": 88.0,
+                },
+                "source_count": 3,
+            },
+            "alive": True, "queued": 12, "paused": False,
+        },
+    )
+    monkeypatch.setattr(
+        translator,
+        "status",
+        lambda: {
+            "enabled": True, "provider": "oneshot",
+            "provider_label": "DeepL 免密钥（直连）",
+            "last": {"at": 1_800_000_000}, "cooling": [], "paused": False,
+        },
+    )
+    out = maintenance._translation_summary()
+    assert out["available"] is True
+    assert out["ok"] == 80 and out["not_needed"] == 8
+    assert out["provider_label"] == "DeepL 免密钥（直连）"
+    assert out["provider_state"] == "可用"
+    assert out["last_attempt_at"] == 1_800_000_000
+    assert out["pause_reason"] is None
+
+    monkeypatch.setattr(
+        translator,
+        "status",
+        lambda: {
+            "enabled": True, "provider": "oneshot",
+            "provider_label": "DeepL 免密钥（直连）",
+            "last": {"error": "raw provider detail"},
+            "cooling": [{"provider": "oneshot", "seconds": 30}],
+            "paused": True,
+        },
+    )
+    paused = maintenance._translation_summary()
+    assert paused["paused"] is True
+    assert paused["provider_state"] == "暂停中"
+    assert "供应商冷却中" in paused["pause_reason"]
+    assert "raw provider detail" not in str(paused)
+
+
+def test_deferred_summary_includes_cancelled(monkeypatch) -> None:
+    from app import deferred
+
+    monkeypatch.setattr(deferred, "stats", lambda: {
+        "total": 5, "review_required": 1, "authorized_waiting": 1, "due": 0,
+        "sent": 1, "expired": 1, "cancelled": 1, "worker_alive": True,
+    })
+    out = maintenance._deferred_summary()
+    assert out["cancelled"] == 1

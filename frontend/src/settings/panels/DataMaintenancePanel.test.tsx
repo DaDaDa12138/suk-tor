@@ -61,6 +61,8 @@ function overview(over: Partial<MaintenanceOverview> = {}): MaintenanceOverview 
       available: true,
       total: 100,
       complete: 88,
+      ok: 80,
+      not_needed: 8,
       remaining: 12,
       pending: 12,
       stale: 0,
@@ -71,6 +73,13 @@ function overview(over: Partial<MaintenanceOverview> = {}): MaintenanceOverview 
       worker_alive: true,
       queued: 12,
       paused: false,
+      pause_reason: null,
+      paused_until: null,
+      provider: "oneshot",
+      provider_label: "DeepL 免密钥（直连）",
+      provider_state: "可用",
+      provider_cooling: [],
+      last_attempt_at: NOW - 120,
     },
     deferred: {
       available: true,
@@ -80,6 +89,7 @@ function overview(over: Partial<MaintenanceOverview> = {}): MaintenanceOverview 
       due: 0,
       sent: 63,
       expired: 10,
+      cancelled: 0,
       worker_alive: true,
     },
     limits: { max_entries: 120000, max_depth: 8, cache_ttl_sec: 30 },
@@ -117,6 +127,8 @@ describe("DataMaintenancePanel", () => {
     expect(screen.getByText("88 / 100 条已翻译")).toBeTruthy();
     expect(screen.getByText("94")).toBeTruthy();
     expect(screen.getByText("运行中，排队 12")).toBeTruthy();
+    expect(screen.getByText("80 / 8")).toBeTruthy();
+    expect(screen.getByText("DeepL 免密钥（直连） · 可用")).toBeTruthy();
     expect(screen.getByRole("link", { name: "打开下载任务（Suk 待发送）" }).getAttribute("href")).toBe(
       "/?tab=downloads",
     );
