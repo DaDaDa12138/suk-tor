@@ -37,8 +37,12 @@ function statNum(stats: SourceRound["stats"] | undefined, key: string): number |
 }
 
 function outcomeText(round: SourceRound | null | undefined, item?: SourceHealthItem): string {
-  if (round?.outcome_label) return round.outcome_label;
-  if (round) return round.ok ? "成功" : "失败";
+  if (round) {
+    if (round.legacy || round.outcome === "unknown") return "未知（旧记录缺少结果分类）";
+    if (round.gate_blocked) return "未尝试（闸门拦截）";
+    if (round.outcome_label) return round.outcome_label;
+    return round.ok ? "成功" : "失败";
+  }
   if (item?.outcome_label) return item.outcome_label;
   if (item?.last_result === "failed") return "失败";
   if (item?.last_result === "partial") return "部分失败";
@@ -178,6 +182,7 @@ export function SourceHealthPanel({
   const [rounds, setRounds] = useState<Record<number, { items: SourceRound[]; total: number; loading: boolean; error: string | null }>>({});
   const [roundsLoadingMore, setRoundsLoadingMore] = useState(false);
   const [expiredNotice, setExpiredNotice] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [checking, setChecking] = useState<Record<number, number | null>>({});
   const [pending, setPending] = useState<number[]>([]);
   const aliveRef = useRef(true);
@@ -221,11 +226,18 @@ export function SourceHealthPanel({
     inflightRef.current = true;
     if (manual) setRefreshing(true);
     try {
-      const snapshot = await api.sourceHealth();
+      const snapshot = await api.sourceHealth(undefined, manual);
       if (!aliveRef.current) return;
       setData(snapshot);
       setLastGoodAt(snapshot.generated_at * 1000);
       setError(null);
+      if (manual) {
+        setCacheNotice(snapshot.cache?.refresh_blocked
+          ? `缓存仍在 ${Math.round(snapshot.cache.ttl_remaining_sec)} 秒有效期内，未重新聚合；调度、退避与闸门字段已实时更新。`
+          : snapshot.stale
+            ? "刷新失败，当前显示上次成功数据。"
+            : "已重新聚合最新状态（未触发采集）。");
+      }
       settleChecking(snapshot);
       // 新轮次到了：只把最新一轮并入已加载历史，不重置当前选择。
       const sid = selectedIdRef.current;
@@ -277,7 +289,7 @@ export function SourceHealthPanel({
     const p = item.coverage?.plan;
     return p && typeof p.pending_total === "number" ? p.pending_total : 0;
   };
-  const ATTENTION = new Set(["failed", "partial", "auth", "rate_limited", "unknown"]);
+  const ATTENTION = new Set(["failed", "partial", "auth", "rate_limited", "unknown", "metadata_only"]);
   const filtered = items.filter((item) => {
     if (filter === "attention" && !ATTENTION.has(item.status)) return false;
     if (filter === "backlog" && itemBacklog(item) <= 0) return false;
@@ -438,9 +450,22 @@ export function SourceHealthPanel({
 
         <p className="muted small src-health-meta">
           {lastGoodAt ? `状态获取于 ${dateTime(Math.floor(lastGoodAt / 1000))}` : "正在读取状态"}
-          {data?.cache ? ` · 缓存 ${data.cache.age_sec} 秒（TTL ${data.cache.ttl_sec} 秒）` : ""}
-          {" · "}每 30 秒自动刷新（仅页面可见时）
+          {data?.cache ? ` · 缓存 ${data.cache.age_sec} 秒（TTL ${data.cache.ttl_sec} 秒，版本 ${data.cache.version}）` : ""}
+          {data?.data_as_of ? ` · 聚合于 ${dateTime(data.data_as_of)}` : ""}
+          {" · "}调度字段实时重算 · 每 30 秒自动刷新（仅页面可见时）
         </p>
+        {cacheNotice ? (
+          <div className="src-health-banner" role="status">
+            <span>{cacheNotice}</span>
+            <button className="ghost-btn" onClick={() => setCacheNotice(null)}>知道了</button>
+          </div>
+        ) : null}
+        {data?.stale ? (
+          <div className="src-health-banner is-error" role="alert">
+            当前显示上次成功聚合的数据（版本 {data.cache?.version ?? "—"}，聚合于 {data.data_as_of ? dateTime(data.data_as_of) : "未知"}）。
+            {data.stale_error ? ` 上次刷新失败：${data.stale_error}` : ""}
+          </div>
+        ) : null}
 
         {worker ? (
           <div className="src-health-worker">
@@ -556,6 +581,10 @@ export function SourceHealthPanel({
                     <dl className="src-health-facts">
                       <div><dt>当前状态</dt><dd>{selected.status_label}</dd></div>
                       <div><dt>最近结果</dt><dd>{outcomeText(roundList[0] ?? selected.latest_round, selected)}</dd></div>
+                      <div><dt>最近轮次类型</dt><dd>{selected.latest_record_kind_label ?? (roundList[0]?.record_kind_label ?? "尚无记录")}</dd></div>
+                      <div><dt>最近真实尝试</dt><dd>{selected.last_attempt_round
+                        ? `${dateTime(selected.last_attempt_round.at)} · ${outcomeText(selected.last_attempt_round)}`
+                        : (selected.last_attempt_at ? `${dateTime(selected.last_attempt_at)}（仅有旧运行时间，无结构化轮次）` : "尚无记录")}</dd></div>
                       <div><dt>阶段</dt><dd>{selected.stop_stage_label ?? "无（未在失败阶段停止）"}</dd></div>
                       <div><dt>原因</dt><dd>{selected.stop_reason_label ?? (selected.reasons?.length ? selected.reasons.map((r) => r.label).join("、") : "尚无明确失败原因")}</dd></div>
                       <div><dt>上次尝试</dt><dd>{selected.last_attempt_at ? dateTime(selected.last_attempt_at) : "尚未运行"}</dd></div>
@@ -620,6 +649,9 @@ export function SourceHealthPanel({
                             >
                               <span>{dateTime(round.at)}</span>
                               <span className={round.ok ? "src-round-ok" : "src-round-fail"}>{outcomeText(round)}</span>
+                              {round.record_kind && round.record_kind !== "actual" ? (
+                                <span className="chip">{round.record_kind_label ?? (round.gate_blocked ? "未尝试·闸门拦截" : "旧记录")}</span>
+                              ) : null}
                               <span className="muted">
                                 {round.stop_stage_label ? `${round.stop_stage_label} · ` : ""}
                                 {round.stop_reason_label ?? (round.reasons?.length ? round.reasons.map((r) => r.label).join("、") : "无停止原因")}
@@ -798,7 +830,7 @@ export function SourceHealthPanel({
   );
 }
 function QualitySummary({ quality, cache }: { quality: SourceQualitySummary; cache?: SourceHealthSnapshot["cache"] }) {
-  const src = quality.independent_sources;
+  const src = quality.configured_sources;
   const rec = quality.records;
   const tr = quality.translation;
   const lastCounts = Object.entries(quality.last_actual.counts || {}).filter(([, n]) => n > 0);
@@ -812,9 +844,9 @@ function QualitySummary({ quality, cache }: { quality: SourceQualitySummary; cac
       </button>
       {open ? <div className="src-quality-grid">
         <div className="src-quality-item">
-          <span className="src-quality-label">独立来源</span>
+          <span className="src-quality-label">配置来源</span>
           <span><b>{src.total}</b> 个来源 · 启用 <b>{src.enabled}</b> · 正常 <b>{src.healthy}</b> · 需关注 <b>{src.attention}</b></span>
-          <span className="muted small">同站分组 {src.same_site_groups} 组 · 共享冷却 {quality.shared_gates.length} 组</span>
+          <span className="muted small">配置来源=已配置的来源条数，不是独立站点数 · 同站分组 {src.same_site_groups} 组 · 共享冷却 {quality.shared_gates.length} 组</span>
         </div>
         <div className="src-quality-item">
           <span className="src-quality-label">已知记录</span>

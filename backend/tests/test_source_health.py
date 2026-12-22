@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import time
 
@@ -343,3 +344,120 @@ def test_schedulable_pending_rows_skips_cooldown_and_unknown_prefix(clean) -> No
     with db.session() as conn:
         rows = sites_javdb._schedulable_pending_rows(conn, src["id"], now, limit=2000)
     assert [r["detail_key"] for r in rows] == ["action"]
+
+
+def test_recent_actual_attempt_survives_gate_blocked_rounds(clean) -> None:
+    """连续闸门拦截的轮次不能遮住更早的真实尝试。"""
+    from app import source_health
+
+    src = sources.save_source(
+        {"name": "JavDB 合成", "kind": "javdb", "url": "javdb://default", "params": {"scope": "censored"}}
+    )
+    now = int(time.time())
+    with db.session() as conn:
+        actual_id = conn.execute(
+            "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
+            (src["id"], now - 900, 1, json.dumps({"outcome": "ok_no_new"})),
+        ).lastrowid
+        for i in range(7):
+            conn.execute(
+                "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
+                (src["id"], now - 700 + i * 10, 0,
+                 json.dumps({"gate_blocked": 1, "stop_reason": "rate_limited"})),
+            )
+    body = source_health.snapshot(now)
+    item = next(row for row in body["items"] if row["id"] == src["id"])
+    assert item["last_attempt_at"] == now - 900
+    assert item["last_attempt_round"]["id"] == actual_id
+    assert item["last_attempt_round"]["outcome"] == "ok_no_new"
+    assert item["last_attempt_ok"] is True
+    assert item["latest_record_kind"] == "gate_blocked"
+    assert item["latest_record_kind_label"] == "未尝试·闸门拦截"
+    assert item["gate_blocked"] is True
+    assert item["gate_blocked_at"] == now - 700 + 6 * 10
+    assert len(item["rounds"]) == 5
+    assert all(round_row["record_kind"] == "gate_blocked" for round_row in item["rounds"])
+
+
+def test_legacy_round_without_outcome_is_reported_unknown(clean) -> None:
+    """旧轮次缺少结果分类时不再伪造成功/失败结论。"""
+    from app import source_health
+
+    src = sources.save_source({"name": "旧记录", "url": "https://legacy.example/rss"})
+    now = int(time.time())
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
+            (src["id"], now - 60, 1, json.dumps({"details_planned": 5})),
+        )
+    body = source_health.snapshot(now)
+    item = next(row for row in body["items"] if row["id"] == src["id"])
+    assert item["latest_record_kind"] == "unknown"
+    assert item["latest_round"]["outcome"] == "unknown"
+    assert item["latest_round"]["legacy"] is True
+    assert item["latest_round"]["record_kind_label"] == "未知（旧记录缺少结果分类）"
+    assert item["last_attempt_round"]["id"] == item["latest_round"]["id"]
+
+
+def test_snapshot_cache_ttl_refresh_and_fingerprint(clean, monkeypatch) -> None:
+    from app import source_health
+
+    source_health.clear_cache()
+    calls: list[float | None] = []
+
+    def fake_snapshot(now=None):
+        calls.append(now)
+        return {"generated_at": int(now or time.time()), "items": [], "summary": {}, "worker": {}}
+
+    monkeypatch.setattr(source_health, "snapshot", fake_snapshot)
+    t = 1_800_000_000.0
+    try:
+        first = source_health.snapshot_cached(t)
+        assert first["cache"]["hit"] is False
+        assert first["cache"]["ttl_sec"] == source_health.CACHE_TTL_SEC
+        second = source_health.snapshot_cached(t + 1, refresh=True)
+        assert second["cache"]["hit"] is True
+        assert second["cache"]["refresh_requested"] is True
+        assert second["cache"]["refresh_blocked"] is True
+        assert len(calls) == 1
+        sources.save_source({"name": "新来源", "url": "https://new.example/rss"})
+        third = source_health.snapshot_cached(t + 2)
+        assert third["cache"]["hit"] is False
+        assert third["cache"]["refresh_blocked"] is False
+        assert len(calls) == 2
+        fourth = source_health.snapshot_cached(t + source_health.CACHE_TTL_SEC + 5)
+        assert fourth["cache"]["hit"] is False
+        assert len(calls) == 3
+    finally:
+        source_health.clear_cache()
+
+
+def test_snapshot_cache_returns_stale_on_refresh_failure(clean, monkeypatch) -> None:
+    from app import source_health
+
+    source_health.clear_cache()
+    t = 1_800_000_000.0
+
+    def ok_snapshot(now=None):
+        return {"generated_at": int(now or t), "items": [], "summary": {}, "worker": {}}
+
+    monkeypatch.setattr(source_health, "snapshot", ok_snapshot)
+    created = sources.save_source({"name": "原始来源", "url": "https://stale.example/rss"})
+    try:
+        source_health.snapshot_cached(t)
+        with db.session() as conn:
+            conn.execute("UPDATE sources SET name=? WHERE id=?", ("变更来源", created["id"]))
+
+        def bad_snapshot(now=None):
+            raise RuntimeError("boom https://user:pass@proxy.example/sub?token=abc123 Cookie: sid=secret")
+
+        monkeypatch.setattr(source_health, "snapshot", bad_snapshot)
+        stale = source_health.snapshot_cached(t + 5)
+        assert stale["stale"] is True
+        assert stale["cache"]["stale"] is True
+        assert stale["cache"]["hit"] is True
+        assert "token" not in stale["stale_error"]
+        assert "secret" not in stale["stale_error"]
+        assert "http" not in stale["stale_error"]
+    finally:
+        source_health.clear_cache()

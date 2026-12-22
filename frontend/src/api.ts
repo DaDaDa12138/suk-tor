@@ -17,6 +17,7 @@ import type {
   ProbeResult,
   MaintenanceResult,
   MaintenanceStats,
+  MaintenanceOverview,
   SettingsMap,
   Source,
   SourcePreflight,
@@ -639,8 +640,11 @@ export const api = {
   testSource(id: number) {
     return req<SourcePreflight>(`/api/sources/${id}/test`, { method: "POST" });
   },
-  sourceHealth(signal?: AbortSignal) {
-    return req<SourceHealthSnapshot>("/api/sources/health", signal ? { signal } : undefined);
+  sourceHealth(signal?: AbortSignal, refresh = false) {
+    return req<SourceHealthSnapshot>(
+      `/api/sources/health${refresh ? "?refresh=1" : ""}`,
+      signal ? { signal } : undefined,
+    );
   },
   sourceRounds(sourceId: number, limit = 10, offset = 0, signal?: AbortSignal) {
     return req<SourceRoundsResponse>(
@@ -662,6 +666,11 @@ export const api = {
   },
   maintenance() {
     return req<MaintenanceStats>("/api/maintenance");
+  },
+  maintenanceOverview(refresh = false) {
+    return req<MaintenanceOverview>(
+      `/api/maintenance/overview${refresh ? "?refresh=1" : ""}`,
+    );
   },
   runMaintenance(body: { retain_days?: number; vacuum?: boolean; dry_run?: boolean }) {
     return req<MaintenanceResult>("/api/maintenance/run", {

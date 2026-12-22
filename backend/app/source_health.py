@@ -6,35 +6,312 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import threading
 import time
 from typing import Any
 
 from . import collect_reasons as cr, db, feed, redact, repo, repo_list, sites, sources
 
-_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_CACHE: dict[str, Any] = {"at": 0.0, "data": None, "fp": None, "version": 0, "lock": threading.Lock()}
 CACHE_TTL_SEC = 35.0
 
 
-def snapshot_cached(now: float | None = None) -> dict[str, Any]:
-    """Short-TTL cached snapshot for the polling UI; exposes cache age."""
-    now = time.time() if now is None else now
-    data = _CACHE.get("data")
-    age = now - float(_CACHE.get("at") or 0.0)
-    if data is not None and 0 <= age < CACHE_TTL_SEC:
-        out = dict(data)
-        out["cache"] = {"ttl_sec": CACHE_TTL_SEC, "age_sec": round(age, 2), "hit": True}
+def _sources_fp(rows: list[dict[str, Any]]) -> str:
+    """Cheap change fingerprint for source rows; avoids stale cache after edits/rounds."""
+    slim = [
+        {
+            k: row.get(k)
+            for k in ("id", "name", "kind", "url", "enabled", "params", "last_run", "last_ok",
+                      "last_new", "last_count", "last_error", "last_stats")
+        }
+        for row in rows
+    ]
+    slim.sort(key=lambda x: int(x.get("id") or 0))
+    return json.dumps(slim, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _load_sources_for_cache() -> list[dict[str, Any]] | None:
+    """Cheap source-row read for cache validation (never counts torrents)."""
+    try:
+        with db.session() as conn:
+            rows = conn.execute(
+                "SELECT id, name, kind, url, enabled, params, last_run, last_ok, last_new, "
+                "last_count, last_error, last_stats FROM sources ORDER BY id"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            data = dict(row)
+            data["enabled"] = bool(data.get("enabled"))
+            data["kind"] = data.get("kind") or "nyaa"
+            try:
+                data["params"] = json.loads(data.get("params") or "{}")
+            except (TypeError, ValueError):
+                data["params"] = {}
+            out.append(data)
         return out
-    out = snapshot(now)
-    _CACHE["at"] = now
-    _CACHE["data"] = out
-    out["cache"] = {"ttl_sec": CACHE_TTL_SEC, "age_sec": 0.0, "hit": False}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _next_allowed_at(now: float, block: dict[str, Any], gate: dict[str, Any] | None,
+                     worker: dict[str, Any]) -> int | None:
+    """Absolute earliest retry time from authoritative backend constraints."""
+    if block.get("allowed"):
+        return None
+    values: list[int] = []
+    if gate and gate.get("until"):
+        values.append(int(gate["until"]))
+    if worker.get("backoff_until"):
+        values.append(int(worker["backoff_until"]))
+    retry_after = int(block.get("retry_after") or 0)
+    if retry_after > 0:
+        values.append(int(now) + retry_after)
+    return max(values) if values else None
+
+
+def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Recompute cheap scheduling/runtime fields without re-running heavy aggregation.
+
+    Heavy counters (rounds, pending plans, translation, discovery) stay cached;
+    worker state, gates, cooldowns, remaining seconds and retry permissions are
+    always evaluated against the current server clock. The client never decides
+    whether retry is allowed.
+    """
+    # Copy only the containers this function mutates; deep-copying the whole
+    # snapshot on every poll was the hot-path cost.
+    out = dict(base)
+    out["items"] = [dict(item) for item in (base.get("items") or [])]
+    out["summary"] = copy.deepcopy(base.get("summary") or {})
+    worker = feed.status()
+    by_id = {int(r["id"]): r for r in (rows or [])}
+    running_id = worker.get("running_source_id")
+    javdb_interval = feed._javdb_interval()
+    counts = {key: 0 for key in STATUS_LABELS}
+    actual_counts: dict[str, int] = {}
+    for item in out.get("items") or []:
+        sid = int(item["id"])
+        source = by_id.get(sid)
+        if source is None:
+            counts[item.get("status", "unknown")] = counts.get(item.get("status", "unknown"), 0) + 1
+            actual_counts[item.get("status", "unknown")] = actual_counts.get(item.get("status", "unknown"), 0) + 1
+            continue
+        kind = source.get("kind") or item.get("kind") or "nyaa"
+        enabled = bool(source.get("enabled"))
+        last_run = int(source["last_run"]) if source.get("last_run") else None
+        last_ok = int(source["last_ok"]) if source.get("last_ok") else None
+        last_new = int(source["last_new"]) if source.get("last_new") is not None else None
+        raw_error = source.get("last_error")
+        running = running_id is not None and int(running_id) == sid
+        jd_remaining = feed._javdb_rate_limit_remaining(source, now)
+        rate_limit_wait = _recent_rate_limit_wait(raw_error, last_run, now)
+        gate = cr.get_gate(kind, now)
+        gate_reason = gate["reason"] if gate else None
+        block = feed.retry_block_reason(source, now)
+        safe_stats = item.get("last_stats") if isinstance(item.get("last_stats"), dict) else {}
+        actual_ok = item.get("last_attempt_ok")
+        actual_stop = item.get("last_attempt_stop_reason")
+        gate_cond = gate_reason if (item.get("last_attempt_at") and actual_ok is False
+                                    and actual_stop == gate_reason) else None
+        status = _status_for(
+            enabled=enabled,
+            running=running,
+            last_error=raw_error,
+            last_run=last_run,
+            last_ok=last_ok,
+            last_new=last_new,
+            rate_limit_wait=rate_limit_wait,
+            partial_error=bool(safe_stats.get("partial_error")) or bool(safe_stats.get("feed_partial")),
+            gate_reason=gate_cond,
+            metadata_only=bool(safe_stats.get("feed_metadata_only")),
+        )
+        item["enabled"] = enabled
+        item["status"] = status
+        item["status_label"] = STATUS_LABELS[status]
+        item["last_recorded_run_at"] = last_run
+        item["last_ok_at"] = last_ok
+        item["last_success_at"] = last_ok
+        item["last_count"] = int(source["last_count"]) if source.get("last_count") is not None else None
+        item["last_new"] = last_new
+        raw_safe = redact.sanitize_error(raw_error) if raw_error else None
+        item["last_error"] = raw_safe
+        item["last_advice"] = redact.advice_for_error(raw_error) if raw_error else None
+        item["last_result"] = _last_result(raw_error, last_ok, bool(safe_stats.get("partial_error")))
+        item["gate"] = gate
+        item["gate_reason"] = gate_reason
+        item["gate_remaining"] = gate["remaining"] if gate else 0
+        item["rate_limit_remaining"] = jd_remaining
+        item["backoff_remaining"] = rate_limit_wait if status == "rate_limited" else 0
+        next_run_at = None
+        if enabled and not running and worker.get("alive") and worker.get("next_run_at"):
+            next_run_at = int(worker["next_run_at"])
+            if kind == "javdb" and last_run:
+                next_run_at = max(next_run_at, int(last_run + javdb_interval))
+            if gate:
+                next_run_at = max(next_run_at, int(gate["until"]))
+        next_allowed_at = _next_allowed_at(now, block, gate, worker)
+        item["next_run_at"] = next_run_at
+        item["next_allowed_at"] = next_allowed_at
+        item["retry_allowed"] = bool(block.get("allowed"))
+        item["retry_reason"] = block.get("reason") or None
+        item["retry_after"] = int(block.get("retry_after") or 0)
+        item["schedule"] = {
+            "next_run_at": next_run_at,
+            "next_allowed_at": next_allowed_at,
+            "retry_allowed": bool(block.get("allowed")),
+            "retry_reason": block.get("reason") or None,
+            "retry_after": int(block.get("retry_after") or 0),
+            "source_rate_limit_remaining": jd_remaining,
+            "backoff_remaining": rate_limit_wait,
+            "shared_gate": gate,
+            "worker_backoff_remaining": int(worker.get("backoff_remaining") or 0),
+            "worker_backoff_until": worker.get("backoff_until"),
+            "worker_running": running,
+        }
+        counts[status] = counts.get(status, 0) + 1
+        actual_counts[status] = actual_counts.get(status, 0) + 1
+    summary = out.get("summary") or {}
+    items = out.get("items") or []
+    summary["enabled"] = sum(1 for item in items if item.get("enabled"))
+    summary["healthy"] = counts.get("ok", 0) + counts.get("ok_empty", 0)
+    summary["attention"] = (counts.get("failed", 0) + counts.get("partial", 0)
+                            + counts.get("auth", 0) + counts.get("rate_limited", 0)
+                            + counts.get("unknown", 0) + counts.get("metadata_only", 0))
+    summary["gated"] = sum(1 for item in items if item.get("gate"))
+    summary["counts"] = counts
+    quality = summary.get("quality")
+    if isinstance(quality, dict):
+        quality["last_actual"] = {
+            "counts": actual_counts,
+            "gate_blocked_sources": sum(1 for item in items if item.get("gate_blocked")),
+            "note": "状态按每个来源最近一次真实尝试判定；共享闸门只影响排期与可用性，不把其他来源改写成被限流",
+        }
+        for key in ("configured_sources", "independent_sources"):
+            block = quality.get(key)
+            if isinstance(block, dict):
+                block["enabled"] = summary["enabled"]
+                block["healthy"] = summary["healthy"]
+                block["attention"] = summary["attention"]
+        groups: dict[str, dict[str, Any]] = {}
+        for item in items:
+            g = groups.setdefault(item["kind"], {
+                "kind": item["kind"], "kind_label": item.get("kind_label"),
+                "total": 0, "enabled": 0, "healthy": 0, "attention": 0,
+                "gate_reason": None, "gate_label": None, "gate_remaining": 0,
+                "gate_until": None, "gate_reason_label": None, "source_ids": [],
+            })
+            g["total"] += 1
+            if item.get("enabled"):
+                g["enabled"] += 1
+            if item.get("status") in ("ok", "ok_empty"):
+                g["healthy"] += 1
+            elif item.get("status") not in ("disabled", "running"):
+                g["attention"] += 1
+            g["source_ids"].append(item["id"])
+            gate_obj = item.get("gate")
+            if gate_obj:
+                g["gate_reason"] = gate_obj.get("reason")
+                g["gate_label"] = gate_obj.get("label")
+                g["gate_reason_label"] = cr.REASON_LABELS.get(gate_obj.get("reason"), gate_obj.get("reason"))
+                g["gate_remaining"] = int(gate_obj.get("remaining") or 0)
+                g["gate_until"] = gate_obj.get("until")
+        quality["groups"] = list(groups.values())
+        quality["shared_gates"] = [g for g in groups.values() if g.get("gate_reason")]
+    out["worker"] = {
+        "alive": bool(worker.get("alive")),
+        "tick_age": worker.get("tick_age"),
+        "last_run": worker.get("last_run"),
+        "next_run_at": worker.get("next_run_at"),
+        "backoff_remaining": int(worker.get("backoff_remaining") or 0),
+        "backoff_until": worker.get("backoff_until"),
+        "running_source_id": running_id,
+        "running_source_name": (
+            redact.sanitize_error(worker.get("running_source_name"), limit=80)
+            if worker.get("running_source_name") else None
+        ),
+        "running_since": worker.get("running_since"),
+        "retrying": bool(worker.get("retrying")),
+        "error": worker.get("error"),
+    }
+    out["checked_at"] = int(now)
     return out
 
 
+def _cache_view(base: dict[str, Any], at: float, now: float, rows: list[dict[str, Any]] | None, *,
+                hit: bool, refresh_requested: bool, refresh_blocked: bool,
+                stale: bool = False, error: str | None = None) -> dict[str, Any]:
+    out = _apply_live(base, now, rows)
+    age = max(0.0, now - float(at or 0.0))
+    version = int(_CACHE.get("version") or 0)
+    out["stale"] = stale
+    out["data_as_of"] = int(base.get("generated_at") or 0)
+    out["data_version"] = version
+    if error:
+        out["stale_error"] = error
+    out["cache"] = {
+        "ttl_sec": CACHE_TTL_SEC,
+        "age_sec": round(age, 2),
+        "ttl_remaining_sec": round(max(0.0, CACHE_TTL_SEC - age), 2),
+        "hit": hit,
+        "stale": stale,
+        "refresh_requested": refresh_requested,
+        "refresh_blocked": refresh_blocked,
+        "version": version,
+        "data_as_of": int(base.get("generated_at") or 0),
+    }
+    return out
+
+
+def snapshot_cached(now: float | None = None, refresh: bool = False) -> dict[str, Any]:
+    """Cached read-only diagnostic snapshot with single-flight refresh.
+
+    refresh=True never bypasses the TTL and never triggers collection; it only
+    reports that the current data version is still inside the TTL window. On a
+    refresh failure the last successful snapshot is returned marked stale.
+    """
+    now = time.time() if now is None else now
+    cached = _CACHE.get("data")
+    at = float(_CACHE.get("at") or 0.0)
+    rows = _load_sources_for_cache()
+    age = now - at
+    if cached is not None and 0 <= age < CACHE_TTL_SEC:
+        fp = _sources_fp(rows) if rows is not None else _CACHE.get("fp")
+        if rows is None or fp == _CACHE.get("fp"):
+            return _cache_view(cached, at, now, rows, hit=True,
+                               refresh_requested=refresh, refresh_blocked=refresh)
+    lock = _CACHE["lock"]
+    with lock:
+        cached = _CACHE.get("data")
+        at = float(_CACHE.get("at") or 0.0)
+        age = now - at
+        rows = _load_sources_for_cache()
+        if cached is not None and 0 <= age < CACHE_TTL_SEC:
+            fp = _sources_fp(rows) if rows is not None else _CACHE.get("fp")
+            if rows is None or fp == _CACHE.get("fp"):
+                return _cache_view(cached, at, now, rows, hit=True,
+                                   refresh_requested=refresh, refresh_blocked=refresh)
+        try:
+            out = snapshot(now)
+        except Exception as exc:  # noqa: BLE001
+            if cached is not None:
+                return _cache_view(cached, at, now, rows, hit=True,
+                                   refresh_requested=refresh, refresh_blocked=False,
+                                   stale=True, error=redact.sanitize_error(str(exc), limit=160))
+            raise
+        _CACHE["at"] = now
+        _CACHE["data"] = out
+        _CACHE["fp"] = _sources_fp(rows) if rows is not None else None
+        _CACHE["version"] = int(_CACHE.get("version") or 0) + 1
+        return _cache_view(out, now, now, rows, hit=False,
+                           refresh_requested=refresh, refresh_blocked=False)
+
+
 def clear_cache() -> None:
-    _CACHE["at"] = 0.0
-    _CACHE["data"] = None
+    with _CACHE["lock"]:
+        _CACHE["at"] = 0.0
+        _CACHE["data"] = None
+        _CACHE["fp"] = None
 
 
 STATUS_LABELS = {
@@ -181,9 +458,19 @@ def _safe_stats(raw: Any) -> dict[str, Any]:
     return out
 
 
+RECORD_KIND_LABELS = {
+    "actual": "实际尝试",
+    "gate_blocked": "未尝试·闸门拦截",
+    "unknown": "未知（旧记录缺少结果分类）",
+}
+
+
 def _round_public(row: Any) -> dict[str, Any]:
     stats = _safe_stats(row["stats"])
-    outcome = str(stats.get("outcome") or ("ok_no_new" if row["ok"] else "failed"))
+    has_outcome = isinstance(stats.get("outcome"), str) and stats.get("outcome") in sources.ROUND_OUTCOMES
+    outcome = str(stats.get("outcome")) if has_outcome else "unknown"
+    gate_blocked = bool(int(stats.get("gate_blocked") or 0))
+    record_kind = "gate_blocked" if gate_blocked else ("actual" if has_outcome else "unknown")
     stop_reason = stats.get("stop_reason")
     stop_stage = stats.get("stop_stage")
     return {
@@ -192,6 +479,10 @@ def _round_public(row: Any) -> dict[str, Any]:
         "ok": bool(row["ok"]),
         "outcome": outcome,
         "outcome_label": OUTCOME_LABELS.get(outcome, outcome),
+        "record_kind": record_kind,
+        "record_kind_label": RECORD_KIND_LABELS[record_kind],
+        "gate_blocked": gate_blocked,
+        "legacy": not has_outcome,
         "stop_reason": stop_reason,
         "stop_reason_label": cr.REASON_LABELS.get(stop_reason, stop_reason) if stop_reason else None,
         "stop_stage": stop_stage,
@@ -199,6 +490,16 @@ def _round_public(row: Any) -> dict[str, Any]:
         "reasons": cr.reasons_list(stats),
         "stats": stats,
     }
+
+
+def _round_brief(round_public: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not round_public:
+        return None
+    return {k: round_public.get(k) for k in (
+        "id", "at", "ok", "outcome", "outcome_label", "record_kind", "record_kind_label",
+        "gate_blocked", "legacy", "stop_reason", "stop_reason_label", "stop_stage",
+        "stop_stage_label", "reasons",
+    )}
 
 
 def _stat(stats: dict[str, int], *keys: str) -> int | None:
@@ -375,8 +676,12 @@ def _recent_rounds(source_id: int, limit: int = 5) -> list[dict[str, Any]]:
     return [_round_public(row) for row in rows]
 
 
+_GATE_SQL = ("CASE WHEN json_valid(stats) THEN "
+             "COALESCE(json_extract(stats, '$.gate_blocked'), 0) ELSE 0 END")
+
+
 def _recent_rounds_many(source_ids: list[int], limit: int = 5) -> dict[int, list[dict[str, Any]]]:
-    """One query for every source's recent rounds instead of N queries."""
+    """SQL-bounded latest N rows per source (window function, no fetch-all)."""
     ids = [int(x) for x in dict.fromkeys(source_ids)]
     out: dict[int, list[dict[str, Any]]] = {sid: [] for sid in ids}
     if not ids:
@@ -385,17 +690,46 @@ def _recent_rounds_many(source_ids: list[int], limit: int = 5) -> dict[int, list
     try:
         with db.session() as conn:
             rows = conn.execute(
-                f"SELECT source_id, id, at, ok, stats FROM source_rounds "
-                f"WHERE source_id IN ({marks}) ORDER BY id DESC",
-                ids,
+                f"SELECT source_id, id, at, ok, stats FROM ("
+                f"  SELECT source_id, id, at, ok, stats, "
+                f"         ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY id DESC) AS rn "
+                f"  FROM source_rounds WHERE source_id IN ({marks})"
+                f") WHERE rn <= ? ORDER BY source_id, id DESC",
+                (*ids, int(limit)),
             ).fetchall()
     except Exception:  # noqa: BLE001
         return out
     for row in rows:
         sid = int(row["source_id"])
         bucket = out.get(sid)
-        if bucket is not None and len(bucket) < limit:
+        if bucket is not None:
             bucket.append(_round_public(row))
+    return out
+
+
+def _actual_rounds_many(source_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Latest non-gate-blocked round per source, independent of the display limit."""
+    ids = [int(x) for x in dict.fromkeys(source_ids)]
+    out: dict[int, dict[str, Any]] = {}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    try:
+        with db.session() as conn:
+            rows = conn.execute(
+                f"SELECT source_id, id, at, ok, stats FROM ("
+                f"  SELECT source_id, id, at, ok, stats, "
+                f"         ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY id DESC) AS rn "
+                f"  FROM source_rounds WHERE source_id IN ({marks}) "
+                f"    AND NOT (CASE WHEN json_valid(stats) THEN "
+                f"      COALESCE(json_extract(stats, '$.gate_blocked'), 0) ELSE 0 END <> 0)"
+                f") WHERE rn = 1",
+                ids,
+            ).fetchall()
+    except Exception:  # noqa: BLE001
+        return out
+    for row in rows:
+        out[int(row["source_id"])] = _round_public(row)
     return out
 
 
@@ -455,7 +789,9 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - old DB/read failure stays unknown
         tr_stats_by_source = {}
 
-    rounds_by_source = _recent_rounds_many([int(src["id"]) for src in source_rows])
+    source_ids = [int(src["id"]) for src in source_rows]
+    rounds_by_source = _recent_rounds_many(source_ids)
+    actual_rounds_by_source = _actual_rounds_many(source_ids)
     for source in source_rows:
         sid = int(source["id"])
         kind = source.get("kind") or "nyaa"
@@ -481,11 +817,9 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         else:
             coverage["plan"] = None
         rounds = rounds_by_source.get(sid) or []
-        actual_round = next(
-            (r for r in rounds if not int((r.get("stats") or {}).get("gate_blocked") or 0)),
-            None,
-        )
-        last_attempt_at = actual_round["at"] if actual_round else (last_run if not rounds else None)
+        actual_round = actual_rounds_by_source.get(sid)
+        last_attempt_at = (actual_round["at"] if actual_round
+                           else (last_run if not rounds else None))
         gate_blocked_now = bool(rounds and int((rounds[0].get("stats") or {}).get("gate_blocked") or 0))
         gate_blocked_at = rounds[0]["at"] if gate_blocked_now else None
         raw_error = source.get("last_error")
@@ -543,9 +877,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             evidence_quality = "recorded"
         else:
             evidence_quality = "missing"
-        next_allowed_at = None
-        if int(block.get("retry_after") or 0) > 0:
-            next_allowed_at = int(now) + int(block["retry_after"])
+        next_allowed_at = _next_allowed_at(now, block, gate, worker)
+        actual_round_brief = _round_brief(actual_round)
         items.append(
             {
                 "id": sid,
@@ -558,9 +891,15 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "result_kind": result_kind,
                 "result_kind_label": RESULT_KIND_LABELS.get(result_kind, result_kind),
                 "last_attempt_at": last_attempt_at,
+                "last_attempt_round": actual_round_brief,
+                "last_attempt_ok": (bool(actual_round["ok"]) if actual_round else None),
+                "last_attempt_stop_reason": (actual_round.get("stop_reason") if actual_round else None),
+                "last_success_at": last_ok,
                 "last_recorded_run_at": last_run,
                 "gate_blocked": gate_blocked_now,
                 "gate_blocked_at": gate_blocked_at,
+                "latest_record_kind": (rounds[0].get("record_kind") if rounds else None),
+                "latest_record_kind_label": (rounds[0].get("record_kind_label") if rounds else None),
                 "last_ok_at": last_ok,
                 "last_result": _last_result(raw_error, last_ok, bool(safe_stats.get("partial_error"))),
                 "last_count": last_count,
@@ -580,6 +919,19 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "latest_round_id": rounds[0]["id"] if rounds else None,
                 "last_valid_commit_at": last_ok,
                 "next_allowed_at": next_allowed_at,
+                "schedule": {
+                    "next_run_at": next_run_at,
+                    "next_allowed_at": next_allowed_at,
+                    "retry_allowed": bool(block.get("allowed")),
+                    "retry_reason": block.get("reason") or None,
+                    "retry_after": int(block.get("retry_after") or 0),
+                    "source_rate_limit_remaining": jd_remaining,
+                    "backoff_remaining": rate_limit_wait,
+                    "shared_gate": gate,
+                    "worker_backoff_remaining": backoff_remaining,
+                    "worker_backoff_until": worker.get("backoff_until"),
+                    "worker_running": running,
+                },
                 "evidence_quality": evidence_quality,
                 "outcome": rounds[0]["outcome"] if rounds else None,
                 "outcome_label": rounds[0]["outcome_label"] if rounds else None,
@@ -826,8 +1178,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     for item in items:
         actual_counts[item["status"]] = actual_counts.get(item["status"], 0) + 1
     quality = {
-        "units_note": "独立来源=来源条数；已知记录=本地种子记录条数；未知证据=最近轮次版本证据计数；翻译=可翻译标题关系条数。单位不同，不可相加或互算百分比。",
-        "independent_sources": {
+        "units_note": "配置来源=已配置的来源条数（不是独立站点数）；已知记录=本地种子记录条数；未知证据=最近轮次版本证据计数；翻译=可翻译标题关系条数。单位不同，不可相加或互算百分比。",
+        "configured_sources": {
             "total": len(items),
             "enabled": summary["enabled"],
             "disabled": sum(1 for item in items if not item["enabled"]),

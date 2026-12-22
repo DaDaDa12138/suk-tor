@@ -15,6 +15,12 @@ async def get_stats() -> dict[str, Any]:
     return await asyncio.to_thread(maintenance.stats)
 
 
+@router.get("/api/maintenance/overview")
+async def get_overview(refresh: bool = False) -> dict[str, Any]:
+    """Read-only data & maintenance workbench snapshot (bounded cache)."""
+    return await asyncio.to_thread(maintenance.overview, None, refresh)
+
+
 @router.post("/api/maintenance/run")
 async def run_now(body: dict[str, Any] | None = None) -> dict[str, Any]:
     body = body or {}

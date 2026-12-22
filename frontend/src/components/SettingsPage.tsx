@@ -17,7 +17,7 @@ import { TranslatePanel } from "../settings/panels/TranslatePanel";
 import { SecurityPanel } from "../settings/panels/SecurityPanel";
 import { UiPanel } from "../settings/panels/UiPanel";
 import { NotifyPanel } from "../settings/panels/NotifyPanel";
-import { DiskPanel } from "../settings/panels/DiskPanel";
+import { DataMaintenancePanel } from "../settings/panels/DataMaintenancePanel";
 
 const GROUP_KEYS: Record<SettingsGroupId, (keyof Form)[]> = {
   download: [
@@ -235,7 +235,7 @@ export function SettingsPage({
           ) : null}
           {group === "maintenance" ? (
             <>
-              <DiskPanel />
+              <DataMaintenancePanel onOpenTranslation={() => setGroup("intelligence")} />
               <MaintenancePanel
                 toast={toast}
                 retainDays={form.retainDays}

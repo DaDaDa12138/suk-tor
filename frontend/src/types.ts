@@ -38,7 +38,13 @@ export type SourceHealthItem = {
   result_kind?: string;
   result_kind_label?: string;
   last_attempt_at: number | null;
+  last_attempt_round?: SourceRound | null;
+  last_attempt_ok?: boolean | null;
+  last_attempt_stop_reason?: string | null;
+  last_success_at?: number | null;
   last_recorded_run_at?: number | null;
+  latest_record_kind?: string | null;
+  latest_record_kind_label?: string | null;
   gate_blocked?: boolean;
   gate_blocked_at?: number | null;
   last_ok_at: number | null;
@@ -60,6 +66,19 @@ export type SourceHealthItem = {
   latest_round_id?: number | null;
   last_valid_commit_at?: number | null;
   next_allowed_at?: number | null;
+  schedule?: {
+    next_run_at: number | null;
+    next_allowed_at: number | null;
+    retry_allowed: boolean;
+    retry_reason: string | null;
+    retry_after: number;
+    source_rate_limit_remaining: number;
+    backoff_remaining: number;
+    shared_gate: SourceGate | null;
+    worker_backoff_remaining: number;
+    worker_backoff_until: number | null;
+    worker_running: boolean;
+  };
   evidence_quality?: "recorded" | "missing" | "not_applicable";
   outcome?: string;
   outcome_label?: string;
@@ -176,6 +195,10 @@ export type SourceRound = {
   ok: boolean;
   outcome?: string;
   outcome_label?: string;
+  record_kind?: "actual" | "gate_blocked" | "unknown" | string;
+  record_kind_label?: string;
+  gate_blocked?: boolean;
+  legacy?: boolean;
   stop_reason?: string | null;
   stop_reason_label?: string | null;
   stop_stage?: string | null;
@@ -255,7 +278,7 @@ export type SourceCoverageSummary = {
 
 export type SourceQualitySummary = {
   units_note: string;
-  independent_sources: {
+  configured_sources: {
     total: number; enabled: number; disabled: number;
     healthy: number; attention: number; same_site_groups: number;
   };
@@ -303,7 +326,15 @@ export type SourceHealthSnapshot = {
     identity_pending?: number;
     quality?: SourceQualitySummary;
   };
-  cache?: { ttl_sec: number; age_sec: number; hit: boolean };
+  cache?: {
+    ttl_sec: number; age_sec: number; ttl_remaining_sec: number;
+    hit: boolean; stale: boolean; refresh_requested: boolean;
+    refresh_blocked: boolean; version: number; data_as_of: number;
+  };
+  stale?: boolean;
+  stale_error?: string;
+  data_as_of?: number;
+  data_version?: number;
   discovery?: { new_versions: number | null; categories: Record<string, number> | null; since: number | null; anchor: number | null };
   coverage?: SourceCoverageSummary;
   worker: {
@@ -924,7 +955,6 @@ export type MaintenanceStats = {
   log_bytes: number;
   log_files: number;
   data_bytes: number;
-  data_path: string;
   retain_days: number;
   last_run: number | null;
   last_result: {
@@ -936,6 +966,77 @@ export type MaintenanceStats = {
     skipped?: string;
     dry_run?: boolean;
   } | null;
+};
+
+
+export type MaintenanceOverview = {
+  generated_at: number;
+  usage: {
+    available: boolean;
+    complete: boolean;
+    truncated: boolean;
+    skipped_links: number;
+    skipped_mounts: number;
+    total_bytes: number;
+    total_files: number;
+    categories: { key: string; label: string; bytes: number; files: number }[];
+    note: string;
+  };
+  records: { available: boolean; rows: number; with_cover: number };
+  backups: {
+    available: boolean;
+    count: number;
+    total_bytes: number;
+    latest: { at: number; bytes: number; media: boolean } | null;
+    last_recorded_at: number | null;
+    keep: number;
+    hours: number;
+    note: string;
+  };
+  restore_points: { available: boolean; managed: string; latest: unknown; note: string };
+  integrity: {
+    status: string;
+    checked_at: number | null;
+    ok: boolean | null;
+    source: string | null;
+    note: string;
+  };
+  translation: {
+    available: boolean;
+    total: number;
+    complete: number;
+    remaining: number;
+    pending: number;
+    stale: number;
+    failed: number;
+    giveup: number;
+    coverage_pct: number;
+    source_count: number;
+    worker_alive: boolean;
+    queued: number;
+    paused: boolean;
+  };
+  deferred: {
+    available: boolean;
+    total: number;
+    review_required: number;
+    authorized_waiting: number;
+    due: number;
+    sent: number;
+    expired: number;
+    worker_alive: boolean;
+  };
+  limits: { max_entries: number; max_depth: number; cache_ttl_sec: number };
+  cache: {
+    ttl_sec: number;
+    age_sec: number;
+    ttl_remaining_sec: number;
+    hit: boolean;
+    refresh_requested: boolean;
+    refresh_blocked: boolean;
+    version: number;
+    data_as_of: number;
+  };
 };
 
 export type MaintenanceResult = {

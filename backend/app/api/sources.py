@@ -38,9 +38,13 @@ async def create_from_preset(key: str) -> dict[str, Any]:
 
 
 @router.get("/api/sources/health")
-async def get_source_health() -> dict[str, Any]:
-    """一次请求返回所有采集源的健康快照；不含 URL/params 等敏感配置。"""
-    return source_health.snapshot_cached()
+async def get_source_health(refresh: bool = False) -> dict[str, Any]:
+    """一次请求返回所有采集源的健康快照；不含 URL/params 等敏感配置。
+
+    refresh 只请求在 TTL 允许时重新聚合，不触发采集、不绕过任何退避或闸门；
+    TTL 内会返回 refresh_blocked=true 并附缓存版本，前端据此提示。
+    """
+    return source_health.snapshot_cached(refresh=refresh)
 
 
 @router.get("/api/sources/health/rounds")

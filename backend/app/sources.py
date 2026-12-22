@@ -143,6 +143,7 @@ def save_source(payload: dict[str, Any], source_id: int | None = None, *, preser
             )
     result = get_source(int(source_id))
     assert result is not None
+    _bust_health_cache()
     return result
 
 
@@ -151,6 +152,7 @@ def delete_source(source_id: int) -> None:
         cur = conn.execute("DELETE FROM sources WHERE id=?", (source_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="source not found")
+    _bust_health_cache()
 
 
 _STAT_KEYS = {

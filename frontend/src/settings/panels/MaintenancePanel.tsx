@@ -46,7 +46,7 @@ export function MaintenancePanel({
     <section className="panel">
       <header className="panel-head">
         <div>
-          <h2>数据维护</h2>
+          <h2>清理与保留</h2>
           <p className="muted small">
             按保留期清理老种子，同时删掉对应封面并压缩数据库。下过的种子永不自动删。
           </p>

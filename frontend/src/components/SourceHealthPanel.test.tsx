@@ -257,7 +257,7 @@ describe("SourceHealthPanel workbench", () => {
   it("主视图展示来源覆盖及质量摘要：单位分开、缓存年龄与共享冷却", async () => {
     const q = {
       units_note: "独立来源数、已知记录数与未知证据数是不同单位，不能相加",
-      independent_sources: { total: 4, enabled: 3, disabled: 1, healthy: 2, attention: 1, same_site_groups: 2 },
+      configured_sources: { total: 4, enabled: 3, disabled: 1, healthy: 2, attention: 1, same_site_groups: 2 },
       groups: [{ kind: "javdb", kind_label: "JavDB", total: 1, enabled: 1, healthy: 1, attention: 0, gate_reason: null, gate_label: null, gate_reason_label: null, gate_remaining: 0, gate_until: null, source_ids: [2] }],
       records: { available: true, basis: "local_db", known_records: 1234, known_records_7d: 12, known_relations: 5678, relation_events_7d: 34, window_days: 7, since: NOW - 604800 },
       unknown_evidence: { sum: 9, parts: { unknown_size: { sum: 4, participants: 2 }, unknown_time: { sum: 5, participants: 2 } }, note: "不同字段计数" },
@@ -265,10 +265,10 @@ describe("SourceHealthPanel workbench", () => {
       shared_gates: [{ kind: "javdb", kind_label: "JavDB", total: 1, enabled: 1, healthy: 1, attention: 0, gate_reason: "rate_limited", gate_label: "被限流", gate_reason_label: "被限流", gate_remaining: 600, gate_until: NOW + 600, source_ids: [2] }],
       translation: { total: 100, complete: 80, ok: 70, not_needed: 10, pending: 12, stale: 0, failed: 3, giveup: 5, coverage_pct: 80, sources: 3, exceptions: 8, provider_rate_limited: false, provider_pause_remaining: 0 },
     };
-    sourceHealth.mockResolvedValue({ ...base, cache: { ttl_sec: 10, age_sec: 3.2, hit: true }, summary: { ...base.summary, quality: q } });
+    sourceHealth.mockResolvedValue({ ...base, cache: { ttl_sec: 10, age_sec: 3.2, ttl_remaining_sec: 6.8, hit: true, stale: false, refresh_requested: false, refresh_blocked: false, version: 1, data_as_of: NOW }, summary: { ...base.summary, quality: q } });
     renderPanel();
     const region = await screen.findByRole("region", { name: "来源覆盖及质量摘要" });
-    expect(region.textContent).toContain("独立来源");
+    expect(region.textContent).toContain("配置来源");
     expect(region.textContent).toContain("已知记录");
     expect(region.textContent).toContain("1,234");
     expect(region.textContent).toContain("未知证据");

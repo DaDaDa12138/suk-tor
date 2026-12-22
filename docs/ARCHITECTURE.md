@@ -226,3 +226,12 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 
 - `source_health._status_for` 不再读取 worker 的全局 `backoff_remaining`；来源状态只按该来源最近一次真实尝试（`_recent_rate_limit_wait` 基于来源自己的最近错误与 `last_run`）判定。后台采集循环的全局退避只影响 `retry_allowed/next_run_at` 与 worker 区域显示，同站共享闸门继续只影响排期与可用性。
 - 来源条目 `backoff_remaining` 改为来源自身的限流等待；全局退避在 `worker.backoff_remaining` 单独暴露。回归测试覆盖「全局退避存在时最近成功来源保持正常」与「来源自身 429 仍为被限流」。
+
+
+## 14. v2026-12-22c 数据与维护总览、来源健康缓存指纹与实时调度
+
+- **只读数据与维护总览**：新增 `GET /api/maintenance/overview?refresh=` 与 `maintenance.overview()`，30 秒缓存。聚合数据目录分类用量（有界扫描：最多 120000 条目、深度 8，跳过符号链接与跨挂载点，不返回路径/文件名）、最近 200 份备份摘要、外部恢复点说明、持久化完整性记录（无记录时明确 unknown）、翻译覆盖与待确认候补；刷新请求遵守 TTL，TTL 内返回 `refresh_blocked=true` 与剩余时间，不触发清理、备份写入或删除。
+- **来源健康缓存**：`source_health._CACHE` 增加变更指纹、版本号与锁。`_load_sources_for_cache()` 只读 sources 行（不再调用 `repo.source_counts()` 全库计数）；`_sources_fp()` 对来源关键字段生成指纹，来源保存/删除通过 `sources._bust_health_cache()` 清缓存。`_apply_live()` 只复制 items/summary 并基于当前时钟实时重算状态、调度、退避、同站闸门与重试许可；轮次历史、待复检计划、翻译/发现等重活计数继续复用缓存。`snapshot_cached(refresh)` 永不绕过 TTL；单飞锁避免并发重算；重算失败时返回上次成功快照并标 `stale/stale_error`；`_cache_view()` 暴露 `cache{ttl_sec,age_sec,ttl_remaining_sec,hit,stale,refresh_requested,refresh_blocked,version,data_as_of}`。
+- **前端**：新增 `DataMaintenancePanel.tsx`（设置页「数据与维护」组），页面可见时每 30 秒读取总览，失败保留上次成功数据与时间戳；刷新按钮只读。`SourceHealthPanel` 显示缓存版本/聚合时间与 TTL 提示，刷新被 TTL 拦截时明确提示；新增旧记录/闸门拦截轮次类型与「最近真实尝试」展示；质量摘要将「配置来源」与独立站点口径分开说明。
+- **性能**：本地 37k/50k 及 10 倍轮次夹具（TestClient，15 样本）冷请求 p95 相对基线均在 +10% 内（37k -0.6%，50k +2.8%，37k-x10 +3.4%，50k-x10 -11.5%）；热请求 p95 4.1–5.9ms（基线 2.8–4.2ms，均为个位数毫秒）。`_load_sources_for_cache` 从约 11ms 降到 <1ms，`_apply_live` 从全量 deepcopy 改为选择性复制。
+- **迁移**：无数据库结构变更、无数据回填、无新配置项；沿用已有 `db.integrity_*` 设置键（仅测试/外部记录写入，当前没有自动完整性扫描）。

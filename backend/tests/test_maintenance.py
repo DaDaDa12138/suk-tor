@@ -106,7 +106,7 @@ def test_stats_shape(clean, monkeypatch) -> None:
     assert data["data_bytes"] >= data["db_bytes"] + data["cover_bytes"]
     assert data["gallery_bytes"] >= 0
     assert data["log_bytes"] >= 0
-    assert data["data_path"] == str(config.DATA_DIR)
+    assert "data_path" not in data
 
 
 def test_never_deletes_outside_cover_dir(clean, monkeypatch, tmp_path) -> None:
@@ -139,3 +139,94 @@ def test_keeps_numbering_site_rows_with_old_release_dates(clean, monkeypatch) ->
     result = maintenance.run(retain_days=15, vacuum=False)
     assert result["deleted"] == 0
     assert repo.get(infohash) is not None
+
+
+def test_overview_usage_skips_symlinks_and_leaks_no_names(tmp_path, monkeypatch) -> None:
+    import json
+
+    root = tmp_path / "data"
+    for name in ("covers", "logs", "backups"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    (root / "suk.db").write_bytes(b"d" * 1000)
+    (root / "covers" / "a.webp").write_bytes(b"c" * 2048)
+    (root / "logs" / "run.log").write_bytes(b"l" * 100)
+    (root / "backups" / "suk-2026-12-22-000000.tar.gz").write_bytes(b"b" * 1234)
+    (root / "other.bin").write_bytes(b"o" * 50)
+    outside = tmp_path / "outside-secret"
+    outside.mkdir()
+    (outside / "leak.bin").write_bytes(b"x" * 100000)
+    (root / "covers" / "link").symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(maintenance, "_records_summary", lambda: {"available": True, "rows": 0, "with_cover": 0})
+    monkeypatch.setattr(maintenance, "_translation_summary", lambda: {"available": False})
+    monkeypatch.setattr(maintenance, "_deferred_summary", lambda: {"available": False})
+    maintenance.clear_overview_cache()
+    try:
+        out = maintenance.overview(now=1_800_000_000.0)
+    finally:
+        maintenance.clear_overview_cache()
+
+    usage = out["usage"]
+    assert usage["available"] is True
+    assert usage["complete"] is False
+    assert usage["skipped_links"] == 1
+    assert usage["total_bytes"] == 1000 + 2048 + 100 + 1234 + 50
+    by_key = {cat["key"]: cat for cat in usage["categories"]}
+    assert by_key["database"]["bytes"] == 1000
+    assert by_key["covers"]["bytes"] == 2048
+    assert by_key["logs"]["bytes"] == 100
+    assert by_key["backups"]["bytes"] == 1234
+    assert by_key["other"]["bytes"] == 50
+    assert out["backups"]["count"] == 1
+    assert out["backups"]["latest"]["bytes"] == 1234
+    text = json.dumps(out, ensure_ascii=False)
+    for needle in ("leak.bin", "a.webp", "run.log", "suk-2026-12-22", str(root), "outside-secret"):
+        assert needle not in text
+    assert "data_path" not in text
+
+
+def test_overview_cache_ttl_and_refresh(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    calls: list[Path] = []
+
+    def fake_scan(root):
+        calls.append(root)
+        return {
+            "available": True, "complete": True, "truncated": False,
+            "skipped_links": 0, "skipped_mounts": 0,
+            "total_bytes": 0, "total_files": 0, "categories": {},
+        }
+
+    monkeypatch.setattr(maintenance, "_scan_data_dir", fake_scan)
+    for name in ("_records_summary", "_latest_backup_summary", "_integrity_summary",
+                 "_translation_summary", "_deferred_summary"):
+        monkeypatch.setattr(maintenance, name, lambda: {"available": True})
+    maintenance.clear_overview_cache()
+    try:
+        first = maintenance.overview(1_800_000_000.0)
+        assert first["cache"]["hit"] is False
+        second = maintenance.overview(1_800_000_001.0, refresh=True)
+        assert second["cache"]["hit"] is True
+        assert second["cache"]["refresh_requested"] is True
+        assert second["cache"]["refresh_blocked"] is True
+        assert len(calls) == 1
+        third = maintenance.overview(1_800_000_001.0 + maintenance.OVERVIEW_TTL_SEC)
+        assert third["cache"]["hit"] is False
+        assert len(calls) == 2
+    finally:
+        maintenance.clear_overview_cache()
+
+
+def test_integrity_summary_unknown_then_recorded(monkeypatch) -> None:
+    values: dict[str, object] = {}
+    monkeypatch.setattr(settings_store, "get", lambda key, default=None: values.get(key, default))
+    monkeypatch.setattr(settings_store, "set_many", lambda vals: values.update(vals))
+    assert maintenance._integrity_summary()["status"] == "unknown"
+    maintenance.record_integrity_check(True, "preflight")
+    got = maintenance._integrity_summary()
+    assert got["status"] == "ok"
+    assert got["ok"] is True
+    assert got["source"] == "preflight"
+    maintenance.record_integrity_check(False, "manual")
+    assert maintenance._integrity_summary()["status"] == "failed"

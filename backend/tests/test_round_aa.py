@@ -107,8 +107,8 @@ def test_quality_summary_units_gate_and_translation(monkeypatch) -> None:
     assert items[a["id"]]["gate_blocked"] is False
     assert items[b["id"]]["gate_blocked"] is True
     q = snap["summary"]["quality"]
-    assert q["independent_sources"]["total"] == 3
-    assert q["independent_sources"]["same_site_groups"] == 2
+    assert q["configured_sources"]["total"] == 3
+    assert q["configured_sources"]["same_site_groups"] == 2
     assert q["records"]["available"] is True
     assert isinstance(q["records"]["known_records"], int)
     assert isinstance(q["unknown_evidence"]["sum"], (int, type(None)))

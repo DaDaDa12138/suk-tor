@@ -5584,3 +5584,125 @@ section.panel {
 /* v2026-12-22a quality summary toggle */
 .src-quality-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; }
 @media (max-width: 760px) { .src-quality-head { min-height: 44px; } }
+
+/* v2026-12-22c 数据与维护工作台 */
+.data-maintenance .dm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.data-maintenance .dm-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--panel-2);
+  min-width: 0;
+}
+.data-maintenance .dm-card h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+.data-maintenance .dm-card h4 {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+.data-maintenance .dm-total {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 8px;
+  flex-wrap: wrap;
+}
+.data-maintenance .dm-total strong {
+  font-size: 20px;
+  line-height: 1.2;
+}
+.data-maintenance .dm-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.data-maintenance .dm-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 13px;
+}
+.data-maintenance .dm-kv {
+  margin: 0 0 8px;
+  display: grid;
+  gap: 4px;
+}
+.data-maintenance .dm-kv div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.data-maintenance .dm-kv dt {
+  color: var(--muted);
+}
+.data-maintenance .dm-kv dd {
+  margin: 0;
+  text-align: right;
+  min-width: 0;
+}
+.data-maintenance .dm-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--chip-bg, rgba(127, 127, 127, .16));
+  font-size: 12px;
+}
+.data-maintenance .dm-badge.is-ok {
+  color: #1c7c4a;
+}
+.data-maintenance .dm-badge.is-bad {
+  color: #b42318;
+}
+.data-maintenance .dm-sub {
+  border-top: 1px dashed var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.data-maintenance .dm-notice,
+.data-maintenance .dm-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.data-maintenance .dm-notice {
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.data-maintenance .dm-error {
+  border: 1px solid rgba(180, 35, 24, .35);
+  color: #b42318;
+}
+.data-maintenance .dm-foot {
+  margin: 10px 0 0;
+}
+.data-maintenance .dm-card .ghost-btn {
+  margin-top: 4px;
+}
+@media (max-width: 900px) {
+  .data-maintenance .dm-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 640px) {
+  .data-maintenance .dm-card {
+    padding: 10px 12px;
+  }
+  .data-maintenance .dm-total strong {
+    font-size: 18px;
+  }
+}

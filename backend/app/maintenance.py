@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -85,7 +86,6 @@ def stats() -> dict[str, Any]:
         "log_bytes": log_bytes,
         "log_files": log_files,
         "data_bytes": data_bytes,
-        "data_path": str(Path(config.DATA_DIR)),
         "retain_days": int(settings_store.get("db.retain_days") or 0),
         "last_run": int(LAST_RUN) if LAST_RUN else None,
         "last_result": LAST_RESULT,
@@ -316,3 +316,297 @@ async def backup_loop(interval: int = 1800) -> None:
         except Exception as exc:  # noqa: BLE001
             logger.warning("backup loop failed: %s", exc)
         await asyncio.sleep(interval)
+
+# ---- 数据与维护工作台（只读、有界、不暴露路径/文件名）----
+
+OVERVIEW_TTL_SEC = 30.0
+_OVERVIEW_CACHE: dict[str, Any] = {"at": 0.0, "data": None, "version": 0, "lock": threading.Lock()}
+_OVERVIEW_MAX_ENTRIES = 120000
+_OVERVIEW_MAX_DEPTH = 8
+
+_CATEGORY_LABELS = [
+    ("database", "数据库"),
+    ("covers", "封面"),
+    ("gallery", "画廊"),
+    ("logs", "日志"),
+    ("backups", "备份包"),
+    ("downloads", "下载"),
+    ("other", "其他文件"),
+]
+
+
+def _category_for(rel: str) -> str:
+    if rel in ("suk.db", "suk.db-wal", "suk.db-shm", "suk.db-journal"):
+        return "database"
+    top = rel.split("/", 1)[0]
+    if top in ("covers", "gallery", "logs", "backups", "downloads"):
+        return top
+    return "other"
+
+
+def _scan_data_dir(root: Path) -> dict[str, Any]:
+    """Bounded, symlink-safe, single-mount directory usage.
+
+    Returns None bytes when the directory is unreadable; never fabricates a
+    zero for an unknown category. No path, filename, or content leaves here.
+    """
+    out: dict[str, Any] = {
+        "available": False, "complete": False, "truncated": False,
+        "skipped_links": 0, "skipped_mounts": 0,
+        "total_bytes": None, "total_files": None,
+        "categories": {key: {"bytes": 0, "files": 0} for key, _ in _CATEGORY_LABELS},
+    }
+    try:
+        root_stat = os.stat(root)
+        root_dev = root_stat.st_dev
+    except OSError:
+        return out
+    out["complete"] = True
+    seen = 0
+    total_bytes = 0
+    total_files = 0
+    stack: list[tuple[str, int]] = [("", 0)]
+    while stack:
+        rel_dir, depth = stack.pop()
+        current = root if not rel_dir else root / rel_dir
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            out["complete"] = False
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > _OVERVIEW_MAX_ENTRIES:
+                out["truncated"] = True
+                out["complete"] = False
+                stack.clear()
+                break
+            rel = entry.name if not rel_dir else f"{rel_dir}/{entry.name}"
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                out["complete"] = False
+                continue
+            if entry.is_symlink():
+                out["skipped_links"] += 1
+                out["complete"] = False
+                continue
+            if st.st_dev != root_dev:
+                out["skipped_mounts"] += 1
+                out["complete"] = False
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if depth + 1 > _OVERVIEW_MAX_DEPTH:
+                    out["complete"] = False
+                    continue
+                stack.append((rel, depth + 1))
+                continue
+            if entry.is_file(follow_symlinks=False):
+                total_bytes += st.st_size
+                total_files += 1
+                cat = _category_for(rel)
+                bucket = out["categories"].setdefault(cat, {"bytes": 0, "files": 0})
+                bucket["bytes"] += st.st_size
+                bucket["files"] += 1
+    out["available"] = True
+    out["complete"] = bool(out["complete"])
+    out["total_bytes"] = total_bytes
+    out["total_files"] = total_files
+    return out
+
+
+def _latest_backup_summary() -> dict[str, Any]:
+    try:
+        listing = backup_list(limit=200)
+    except Exception:  # noqa: BLE001
+        return {"available": False, "count": None, "total_bytes": None,
+                "latest": None, "note": "备份目录暂不可读"}
+    items = listing.get("items") or []
+    latest = items[0] if items else None
+    return {
+        "available": True,
+        "count": listing.get("count"),
+        "total_bytes": listing.get("bytes"),
+        "latest": ({"at": latest.get("at"), "bytes": latest.get("bytes"),
+                    "media": bool(latest.get("media"))} if latest else None),
+        "last_recorded_at": listing.get("last_backup"),
+        "keep": listing.get("keep"),
+        "hours": listing.get("hours"),
+        "note": "只列出备份时间、体积与是否含媒体，不返回文件名或路径",
+    }
+
+
+def _integrity_summary() -> dict[str, Any]:
+    at = settings_store.get("db.integrity_checked_at")
+    ok = settings_store.get("db.integrity_ok")
+    source = settings_store.get("db.integrity_source")
+    if not at or ok is None:
+        return {"status": "unknown", "checked_at": None, "ok": None, "source": None,
+                "note": "尚无持久化的完整性校验记录（未验证，不代表数据库损坏）"}
+    return {"status": "ok" if bool(ok) else "failed", "checked_at": int(at),
+            "ok": bool(ok), "source": str(source or "")[:40] or None,
+            "note": "来自持久化校验记录"}
+
+
+def record_integrity_check(ok: bool, source: str = "manual") -> None:
+    """Persist the outcome of a bounded integrity verification (no paths)."""
+    settings_store.set_many({
+        "db.integrity_checked_at": int(time.time()),
+        "db.integrity_ok": 1 if ok else 0,
+        "db.integrity_source": str(source)[:40],
+    })
+
+
+def _translation_summary() -> dict[str, Any]:
+    try:
+        from . import translate_worker
+        st = translate_worker.status()
+        ov = st.get("overview") or {}
+        totals = ov.get("totals") or {}
+        total = int(totals.get("total") or 0)
+        complete = int(totals.get("complete") or 0)
+        return {
+            "available": True,
+            "total": total,
+            "complete": complete,
+            "remaining": max(0, total - complete),
+            "pending": int(totals.get("pending") or 0),
+            "stale": int(totals.get("stale") or 0),
+            "failed": int(totals.get("failed") or 0),
+            "giveup": int(totals.get("giveup") or 0),
+            "coverage_pct": float(totals.get("coverage_pct") or 0.0),
+            "source_count": int(ov.get("source_count") or 0),
+            "worker_alive": bool(st.get("alive")),
+            "queued": st.get("queued"),
+            "paused": bool(st.get("paused")),
+        }
+    except Exception:  # noqa: BLE001
+        return {"available": False, "total": None, "complete": None, "remaining": None,
+                "pending": None, "stale": None, "failed": None, "giveup": None,
+                "coverage_pct": None, "source_count": None, "worker_alive": None,
+                "queued": None, "paused": None}
+
+
+def _deferred_summary() -> dict[str, Any]:
+    try:
+        from . import deferred
+        st = deferred.stats()
+        return {
+            "available": True,
+            "total": int(st.get("total") or 0),
+            "review_required": int(st.get("review_required") or 0),
+            "authorized_waiting": int(st.get("authorized_waiting") or 0),
+            "due": int(st.get("due") or 0),
+            "sent": int(st.get("sent") or 0),
+            "expired": int(st.get("expired") or 0),
+            "worker_alive": bool(st.get("worker_alive")),
+        }
+    except Exception:  # noqa: BLE001
+        return {"available": False, "total": None, "review_required": None,
+                "authorized_waiting": None, "due": None, "sent": None, "expired": None,
+                "worker_alive": None}
+
+
+def _records_summary() -> dict[str, Any]:
+    try:
+        with db.session() as conn:
+            rows = conn.execute("SELECT COUNT(*) AS c FROM torrents").fetchone()["c"]
+            covers = conn.execute(
+                "SELECT COUNT(*) AS c FROM torrents WHERE cover_status='ok'"
+            ).fetchone()["c"]
+        return {"available": True, "rows": int(rows or 0), "with_cover": int(covers or 0)}
+    except Exception:  # noqa: BLE001
+        return {"available": False, "rows": None, "with_cover": None}
+
+
+def overview(now: float | None = None, refresh: bool = False) -> dict[str, Any]:
+    """Read-only data-maintenance workbench snapshot.
+
+    The heavy directory scan is cached; refresh never bypasses the TTL, never
+    deletes or rewrites anything, and reports the same cache semantics as the
+    source health panel. No paths, filenames, secrets, URLs or accounts.
+    """
+    now = time.time() if now is None else now
+    cached = _OVERVIEW_CACHE.get("data")
+    age = now - float(_OVERVIEW_CACHE.get("at") or 0.0)
+    if cached is not None and 0 <= age < OVERVIEW_TTL_SEC:
+        out = dict(cached)
+        out["cache"] = {
+            "ttl_sec": OVERVIEW_TTL_SEC, "age_sec": round(age, 2),
+            "ttl_remaining_sec": round(max(0.0, OVERVIEW_TTL_SEC - age), 2),
+            "hit": True, "refresh_requested": bool(refresh),
+            "refresh_blocked": bool(refresh),
+            "version": int(_OVERVIEW_CACHE.get("version") or 0),
+            "data_as_of": int(cached.get("generated_at") or 0),
+        }
+        return out
+    lock = _OVERVIEW_CACHE["lock"]
+    with lock:
+        cached = _OVERVIEW_CACHE.get("data")
+        age = now - float(_OVERVIEW_CACHE.get("at") or 0.0)
+        if cached is not None and 0 <= age < OVERVIEW_TTL_SEC:
+            out = dict(cached)
+            out["cache"] = {
+                "ttl_sec": OVERVIEW_TTL_SEC, "age_sec": round(age, 2),
+                "ttl_remaining_sec": round(max(0.0, OVERVIEW_TTL_SEC - age), 2),
+                "hit": True, "refresh_requested": bool(refresh),
+                "refresh_blocked": bool(refresh),
+                "version": int(_OVERVIEW_CACHE.get("version") or 0),
+                "data_as_of": int(cached.get("generated_at") or 0),
+            }
+            return out
+        usage = _scan_data_dir(Path(config.DATA_DIR))
+        categories = [
+            {"key": key, "label": label,
+             "bytes": (usage["categories"].get(key, {}).get("bytes") if usage["available"] else None),
+             "files": (usage["categories"].get(key, {}).get("files") if usage["available"] else None)}
+            for key, label in _CATEGORY_LABELS
+        ]
+        data = {
+            "generated_at": int(now),
+            "usage": {
+                "available": bool(usage["available"]),
+                "complete": bool(usage["complete"]),
+                "truncated": bool(usage["truncated"]),
+                "skipped_links": usage["skipped_links"],
+                "skipped_mounts": usage["skipped_mounts"],
+                "total_bytes": usage["total_bytes"],
+                "total_files": usage["total_files"],
+                "categories": categories,
+                "note": "仅统计应用数据目录；不跟随符号链接、不跨挂载点；complete=false 表示有不可读或跳过项",
+            },
+            "records": _records_summary(),
+            "backups": _latest_backup_summary(),
+            "restore_points": {
+                "available": False,
+                "managed": "external",
+                "latest": None,
+                "note": "宿主恢复点由部署流程在数据目录外管理，应用不读取、不枚举",
+            },
+            "integrity": _integrity_summary(),
+            "translation": _translation_summary(),
+            "deferred": _deferred_summary(),
+            "limits": {
+                "max_entries": _OVERVIEW_MAX_ENTRIES,
+                "max_depth": _OVERVIEW_MAX_DEPTH,
+                "cache_ttl_sec": OVERVIEW_TTL_SEC,
+            },
+        }
+        _OVERVIEW_CACHE["at"] = now
+        _OVERVIEW_CACHE["data"] = data
+        _OVERVIEW_CACHE["version"] = int(_OVERVIEW_CACHE.get("version") or 0) + 1
+        out = dict(data)
+        out["cache"] = {
+            "ttl_sec": OVERVIEW_TTL_SEC, "age_sec": 0.0,
+            "ttl_remaining_sec": OVERVIEW_TTL_SEC, "hit": False,
+            "refresh_requested": bool(refresh), "refresh_blocked": False,
+            "version": int(_OVERVIEW_CACHE.get("version") or 0),
+            "data_as_of": int(data["generated_at"]),
+        }
+        return out
+
+
+def clear_overview_cache() -> None:
+    with _OVERVIEW_CACHE["lock"]:
+        _OVERVIEW_CACHE["at"] = 0.0
+        _OVERVIEW_CACHE["data"] = None
