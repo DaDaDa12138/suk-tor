@@ -220,3 +220,9 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **真实尝试与共享闸门分离**：`source_health.snapshot` 从最近轮次中取第一条非 `gate_blocked` 的轮次作为上次真实尝试；共享闸门只影响排期与可用性，不再覆盖每个来源自己的最近结果。`_status_for` 仅在真实尝试因该闸门失败时返回 `rate_limited/auth`；新增 `metadata_only` 状态并计入需关注。
 - **质量摘要与缓存**：`summary.quality` 返回独立来源/同站组、已知记录（torrents.first_seen 与 source_items.first_at 的 7 天窗口）、未知证据（最近轮次证据计数，明确不是独立记录数）、上次实际结果、共享冷却组与翻译覆盖/异常/供应商限流。`snapshot_cached` 使用 35 秒短缓存并暴露 `cache {ttl_sec,age_sec,hit}`，`mark_run/record_round` 提交后清缓存；`_recent_rounds_many` 把每源 N 次查询合并为一次。`SourceHealthPanel` 主从布局新增「来源覆盖及质量摘要」，移动端默认折叠、桌面/平板展开，缓存年龄可见。
 - **Rust R1a 成熟度**：`suk-scrape` 仍为默认关闭的只读 shadow；新增 `zero.bin`/`mixed_invalid.bin` 中性 fixture，Python `peers._decode` 改为拒绝尾随字节以与 Rust fail-closed 对齐。子进程单次调用基准 p95 0.737ms，批量/常驻方案因状态与回退成本暂无净收益证据，不进入生产路径。
+
+
+## 13. v2026-12-22b 来源状态与全局退避分离
+
+- `source_health._status_for` 不再读取 worker 的全局 `backoff_remaining`；来源状态只按该来源最近一次真实尝试（`_recent_rate_limit_wait` 基于来源自己的最近错误与 `last_run`）判定。后台采集循环的全局退避只影响 `retry_allowed/next_run_at` 与 worker 区域显示，同站共享闸门继续只影响排期与可用性。
+- 来源条目 `backoff_remaining` 改为来源自身的限流等待；全局退避在 `worker.backoff_remaining` 单独暴露。回归测试覆盖「全局退避存在时最近成功来源保持正常」与「来源自身 429 仍为被限流」。

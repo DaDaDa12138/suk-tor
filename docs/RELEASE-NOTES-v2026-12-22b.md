@@ -1,7 +1,7 @@
 # v2026-12-22b 发布说明
 
-状态：待发布
-代码提交：待补充 · 源码 tag：v2026-12-22b（同提交）
+状态：已发布
+代码提交：5770c020efd2d50470ede5b0f40b9f92388c57b5 · 源码 tag：v2026-12-22b（同提交）
 
 ## 新增
 
@@ -24,11 +24,11 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充
-- CI：待补充
-- Release workflow：待补充
-- GitHub Release：待补充
-- 镜像 digest：待补充
-- 生产预检（SQLite 备份副本、禁网、`SUK_WORKERS=0`）：待补充
-- 生产部署与只读验证：待补充
-- 截图：待补充
+- 代码提交：5770c020efd2d50470ede5b0f40b9f92388c57b5
+- CI：[50960493658](https://github.com/DaDaDa12138/suk-tor/actions/runs/50960493658) 成功（backend / frontend / rust）
+- Release workflow：[50960955382](https://github.com/DaDaDa12138/suk-tor/actions/runs/50960955382) 成功
+- GitHub Release：[v2026-12-22b](https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-22b)（2026-12-22T03:14:51Z）
+- 镜像 digest：index `sha256:2484cdfb5eafe2f3761cbbeb5d4a483333fd17525a8ab80cc96440b6f1c5cd7d`；linux/amd64 manifest `sha256:2bf19b525c6169c8a83990c205fde392949eb578845f040fc68cb10068687d8b`
+- 生产预检（SQLite 备份副本、禁网、`SUK_WORKERS=0`）：通过；日志确认后台 worker 已禁用；完整性 ok；health `ok=true`、torrents 50646、with_cover 43383、pending_cover 0；torrents 50646、smart_operations 126、code_ratings 16272、source_rounds 550、detail_pending 36、sources 11、source_items 64649、source_translations 34774、deferred_downloads 167
+- 生产部署与只读验证：恢复点 `/opt/suk/restore-points/suk-pre-2026-12-22b.db`（321M）；部署 2026-12-22b 后 `.suk-image=2026-12-22b`、`.suk-previous=2026-12-22a`，容器 healthy，镜像 ID `sha256:33bd7780e846614f98a276095f10c3f1f88b1970e0f6d834daa2f5df918fe48c`；未登录 `/api/feed`、`/api/sources/health`、`/api/deferred`、`/api/downloads` 均 401；只读认证快照显示 11 个启用来源中 10 正常、1 部分失败（JavDB · 今日新种，详情页失败 1/40），被限流 0；worker 全局退避 0；deferred 167（review_required 94 / sent 63 / expired 10，due 0）；downloads 只读 17；feed 25046；未执行生产发送、批量确认、手动重试或评分写入
+- 截图：6 张生产只读截图（桌面 1440x900：种子库、采集源状态、采集源状态滚动；手机 393x659：种子库、采集源状态、采集源状态列表）；另有 13 张本地合成数据截图（含 1024x768、834x1194、320x700），全部在交付包 `screenshots.zip` 中，敏感字段使用 CSS blur 遮挡
