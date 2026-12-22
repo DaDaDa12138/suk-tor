@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
+import { ExternalApiCandidateBar } from "./ExternalApiCandidate";
 import type { SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
@@ -477,6 +478,7 @@ export function SourceHealthPanel({
           {data?.data_as_of ? ` · 聚合于 ${dateTime(data.data_as_of)}` : ""}
           {" · "}调度字段实时重算 · 每 30 秒自动刷新（仅页面可见时）
         </p>
+        <ExternalApiCandidateBar />
         {cacheNotice ? (
           <div className="src-health-banner" role="status">
             <span>{cacheNotice}</span>

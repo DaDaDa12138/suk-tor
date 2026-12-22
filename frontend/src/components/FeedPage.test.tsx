@@ -23,6 +23,9 @@ vi.mock("../api", () => ({
     smartDownload: (...args: unknown[]) => smartDownload(...args),
     smartOperations: (...args: unknown[]) => smartOperations(...args),
     retrySource: vi.fn(),
+    externalApiCandidate: vi.fn().mockResolvedValue({
+      configured: false, summary_line: "外部 API：未配置", production_enabled: false, credential_set: false,
+    }),
     refresh: vi.fn(),
   },
 }));

@@ -24,6 +24,7 @@ from . import (auth, config, covers, db, deferred, feed, gallery, javdb_auth, ma
                sources, translate_worker, translator)
 from .api import bootstrap as bootstrap_api
 from .api import auth as auth_api
+from .api import external_api as external_api_api
 from .api import javdb as javdb_api, watch as watch_api
 from .api import categories as categories_api
 from .api import codes as codes_api
@@ -197,6 +198,7 @@ app.include_router(downloads_api.router)
 app.include_router(smart_api.router)
 app.include_router(settings_api.router)
 app.include_router(rules_api.router)
+app.include_router(external_api_api.router)
 app.include_router(sources_api.router)
 app.include_router(maintenance_api.router)
 app.include_router(bootstrap_api.router)

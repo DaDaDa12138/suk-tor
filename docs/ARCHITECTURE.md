@@ -242,3 +242,13 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - 移动端（<=699px）进入来源详情时隐藏列表汇总、worker、质量摘要与筛选工具条，首屏直接显示返回按钮与当前结果；打开详情滚动到顶部，返回时恢复列表滚动位置。
 - 维护总览翻译卡读取 translate_worker.status() 与 translator.status()：补充 ok/not_needed、供应商与状态、暂停原因与时间、统计截至；不返回原始异常文本。候补卡补充 cancelled。
 - 无数据库迁移、无新后台任务、无抓取/发送/候补逻辑变化。
+
+## 16. v2026-12-23a 外部 API 候选连接与平板设置
+
+- **候选连接隔离**：`backend/app/external_api.py` 只管理 `external_api.candidate` 与加密令牌 `external_api.token_enc`，不注册 `sites.KINDS`、不写 `sources`/`torrents`/`source_items`，不参与采集循环、来源健康统计或 qB 发送。候选角色仅 `candidate_only`/`authorized_metadata`，授权状态 `unknown`/`verified`/`revoked`；`production_enabled` 在 API 与 Rust 类型中恒为 `false`，没有资源、磁力或封面抓取适配器。
+- **管理员手动健康检查**：`POST /api/external-api/candidate/check` 需要管理员会话；仅当存在令牌且 `health_contract=metadata_health_v1` 时允许。检查只请求精确源站的 `/healthz`，`safefetch` 以 `https_only=True`、`allow_redirects=False`、`accept=application/json`、64 KiB 上限与 8 秒超时执行；401/403、429、302、5xx、HTML、超时、不可达、地址拒绝与响应过大均映射为固定类型与中文建议，原始异常文本不落库。`_parse_health` 只接受 JSON、布尔 `ok`、长度受限的 `service`/`version` 与限定枚举的授权字段；未知字段在 Rust 解析器中拒绝。
+- **并发与缓存**：候选状态读取缓存 10 秒，不触发网络；检查使用进程内 single-flight 与 10 秒冷却。无后台轮询、无自动检查、无外部请求队列。`/api/settings` 只暴露 `external_api.token_set`，候选配置与令牌不会下发到通用设置响应；保存时留空保留令牌，轮换会重置最近检查并递增凭据版本，清除需要显式确认。
+- **审计**：新增 `audit_events` 表（actor/action/target/result/detail）与时间索引；保存、清除令牌、清除候选、健康检查写入固定动作与短结果，不包含源站地址、令牌、Cookie、原始响应或异常栈。
+- **前端与平板布局**：设置页「采集与筛选」加入 `ExternalApiCandidatePanel`（查看/配置/编辑/清除/检查）；来源健康工作台加入只读 `ExternalApiCandidateBar`，显示「外部 API：候选／未验证／授权待确认」并可跳转设置，不参与来源计数。761–900px 设置导航由纵向五条改为可换行紧凑分段（834×1194 下导航高度 228→44px）；「数据与维护」拆为「只读总览 / 维护设置」，只读总览不渲染全局保存栏并移除重复标题，切换子页签保留其它分组未保存修改。
+- **Rust 契约**：`suk-core::external_api` 严格反序列化角色、授权状态、健康契约与检查结果；未知字段、未知枚举与超长字段失败，错误不回显输入值；`contracts/external-api-fixtures/health-cases.json` 为 Python/Rust 共用中性夹具。
+- **迁移与限制**：`db.init_db` 幂等创建 `audit_events` 及索引，无数据回填、无既有表修改；未验证真实自建 API，未接入真实数据，也未做性能基准。

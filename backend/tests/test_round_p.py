@@ -90,10 +90,10 @@ def test_preflight_redirect_is_validated_before_next_hop(monkeypatch) -> None:
         return ["93.184.216.34"]
     monkeypatch.setattr(safefetch, "resolve", fake_resolve)
     real_validate = safefetch.validate
-    def fake_validate(u, allowed, ips=None):
+    def fake_validate(u, allowed, ips=None, **kwargs):
         if "127.0.0.1" in u:
             raise safefetch.SafeFetchError("blocked_address", "blocked")
-        return real_validate(u, allowed, ["93.184.216.34"])
+        return real_validate(u, allowed, ["93.184.216.34"], **kwargs)
     monkeypatch.setattr(safefetch, "validate", fake_validate)
     with pytest.raises(preflight.PreflightError) as exc:
         import asyncio

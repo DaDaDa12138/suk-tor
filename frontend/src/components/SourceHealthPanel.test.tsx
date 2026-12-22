@@ -9,6 +9,7 @@ const sourceHealth = vi.fn();
 const retrySource = vi.fn();
 const sourceRounds = vi.fn();
 const sourceRound = vi.fn();
+const externalApiCandidate = vi.fn();
 
 vi.mock("../api", () => ({
   api: {
@@ -16,6 +17,7 @@ vi.mock("../api", () => ({
     retrySource: (...args: unknown[]) => retrySource(...args),
     sourceRounds: (...args: unknown[]) => sourceRounds(...args),
     sourceRound: (...args: unknown[]) => sourceRound(...args),
+    externalApiCandidate: (...args: unknown[]) => externalApiCandidate(...args),
   },
 }));
 
@@ -192,6 +194,9 @@ describe("SourceHealthPanel workbench", () => {
     retrySource.mockReset().mockResolvedValue({ ok: true });
     sourceRounds.mockReset().mockResolvedValue({ source_id: 2, total: 3, limit: 10, offset: 0, items: [ROUND_LATEST, ROUND_OLDER, ROUND_LEGACY] });
     sourceRound.mockReset().mockRejectedValue(new Error("not found"));
+    externalApiCandidate.mockReset().mockResolvedValue({
+      configured: false, summary_line: "外部 API：未配置", production_enabled: false, credential_set: false,
+    });
   });
 
   afterEach(() => {

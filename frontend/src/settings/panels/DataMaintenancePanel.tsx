@@ -64,7 +64,6 @@ export function DataMaintenancePanel({ onOpenTranslation }: { onOpenTranslation?
     <section className="panel data-maintenance" aria-label="数据与维护工作台">
       <header className="panel-head">
         <div>
-          <h2>数据与维护</h2>
           <p className="muted small">
             只读总览：数据目录分类用量、最近备份、完整性验证、翻译覆盖与待确认候补。
             不跟随符号链接、不跨挂载点，不显示主机路径或文件名。

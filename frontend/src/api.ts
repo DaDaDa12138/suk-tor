@@ -42,6 +42,8 @@ import type {
   NetSweep,
   NetSlot,
   SmartResult,
+  ExternalApiCandidate,
+  ExternalApiCandidateInput,
   SmartOperation,
   SmartOperationsResponse,
   SmartVerifyResult,
@@ -662,6 +664,33 @@ export const api = {
     return req<SourceRetryResponse>(`/api/sources/${id}/retry`, {
       method: "POST",
       body: JSON.stringify({}),
+    });
+  },
+  externalApiCandidate() {
+    return req<ExternalApiCandidate>("/api/external-api/candidate");
+  },
+  saveExternalApiCandidate(payload: ExternalApiCandidateInput) {
+    return req<ExternalApiCandidate>("/api/external-api/candidate", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+  clearExternalApiCredential(confirm: boolean) {
+    return req<ExternalApiCandidate>("/api/external-api/candidate/credential", {
+      method: "DELETE",
+      body: JSON.stringify({ confirm }),
+    });
+  },
+  clearExternalApiCandidate(confirm: boolean) {
+    return req<ExternalApiCandidate>("/api/external-api/candidate", {
+      method: "DELETE",
+      body: JSON.stringify({ confirm }),
+    });
+  },
+  checkExternalApiCandidate() {
+    return req<ExternalApiCandidate>("/api/external-api/candidate/check", {
+      method: "POST",
+      body: "{}",
     });
   },
   maintenance() {

@@ -87,6 +87,7 @@ export function SettingsPage({
   const [apiKeySet, setApiKeySet] = useState(false);
   const [account, setAccount] = useState("admin");
   const [group, setGroup] = useState<SettingsGroupId>(() => pickGroupFromLocation());
+  const [maintenanceView, setMaintenanceView] = useState<"overview" | "settings">("overview");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -235,33 +236,56 @@ export function SettingsPage({
           ) : null}
           {group === "maintenance" ? (
             <>
-              <DataMaintenancePanel onOpenTranslation={() => setGroup("intelligence")} />
-              <MaintenancePanel
-                toast={toast}
-                retainDays={form.retainDays}
-                onRetainDays={(value) => set("retainDays", value)}
-                galleryOn={form.galleryOn}
-                galleryMax={form.galleryMax}
-                onGalleryOn={(value) => set("galleryOn", value)}
-                onGalleryMax={(value) => set("galleryMax", value)}
-              />
-              <NotifyPanel form={form} set={set} />
+              <div className="settings-subtabs" role="tablist" aria-label="数据与维护视图">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={maintenanceView === "overview"}
+                  className={"chip" + (maintenanceView === "overview" ? " active" : "")}
+                  onClick={() => setMaintenanceView("overview")}
+                >只读总览</button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={maintenanceView === "settings"}
+                  className={"chip" + (maintenanceView === "settings" ? " active" : "")}
+                  onClick={() => setMaintenanceView("settings")}
+                >维护设置</button>
+              </div>
+              {maintenanceView === "overview" ? (
+                <DataMaintenancePanel onOpenTranslation={() => setGroup("intelligence")} />
+              ) : (
+                <>
+                  <MaintenancePanel
+                    toast={toast}
+                    retainDays={form.retainDays}
+                    onRetainDays={(value) => set("retainDays", value)}
+                    galleryOn={form.galleryOn}
+                    galleryMax={form.galleryMax}
+                    onGalleryOn={(value) => set("galleryOn", value)}
+                    onGalleryMax={(value) => set("galleryMax", value)}
+                  />
+                  <NotifyPanel form={form} set={set} />
+                </>
+              )}
             </>
           ) : null}
           {group === "security" ? <SecurityPanel toast={toast} username={account} /> : null}
         </div>
       </div>
 
-      <div className={`save-bar${dirty ? " dirty" : ""}`}>
-        <span className="hint">
-          {dirty
-            ? `有未保存的修改（${SETTINGS_GROUPS.filter((g) => dirtyByGroup[g.id]).map((g) => g.label).join("、")}），离开这一页会丢失。`
-            : "配置保存在本地 SQLite，密码加密后落盘；保存后立即生效。"}
-        </span>
-        <button className="primary-btn" onClick={save} disabled={saving || !dirty}>
-          {saving ? "保存中…" : dirty ? "保存修改" : "已保存"}
-        </button>
-      </div>
+      {group !== "maintenance" || maintenanceView === "settings" ? (
+        <div className={`save-bar${dirty ? " dirty" : ""}`}>
+          <span className="hint">
+            {dirty
+              ? `有未保存的修改（${SETTINGS_GROUPS.filter((g) => dirtyByGroup[g.id]).map((g) => g.label).join("、")}），离开这一页会丢失。`
+              : "配置保存在本地 SQLite，密码加密后落盘；保存后立即生效。"}
+          </span>
+          <button className="primary-btn" onClick={save} disabled={saving || !dirty}>
+            {saving ? "保存中…" : dirty ? "保存修改" : "已保存"}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

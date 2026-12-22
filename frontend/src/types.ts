@@ -1714,3 +1714,62 @@ export type WatchFollowResponse = {
   code_key: string;
   state?: WatchState;
 };
+
+export type ExternalApiCheck = {
+  at: number;
+  result: string;
+  result_label: string;
+  transport_status: string;
+  transport_label: string;
+  auth_status: string;
+  auth_label: string;
+  scope_status: string;
+  scope_label: string;
+  http_status: number | null;
+  message: string;
+  advice: string;
+  duration_ms: number | null;
+};
+
+export type ExternalApiCandidate = {
+  configured: boolean;
+  name: string;
+  service_type: string;
+  service_type_label: string;
+  service_version: string | null;
+  origin: string;
+  role: "candidate_only" | "authorized_metadata";
+  role_label: string;
+  authorization_status: "unknown" | "verified" | "revoked";
+  authorization_label: string;
+  authorization_verified_at: number | null;
+  health_contract: "none" | "metadata_health_v1";
+  health_contract_label: string;
+  credential_set: boolean;
+  credential_revision: number;
+  evidence_version: number;
+  production_enabled: false;
+  service_instance: string;
+  upstream_identity: null;
+  updated_at: number | null;
+  last_check: ExternalApiCheck;
+  summary_line: string;
+  next_step: string;
+  can_check: boolean;
+  check_blocked_reason: string | null;
+  cooldown_remaining: number;
+  limits: string;
+};
+
+export type ExternalApiCandidateInput = {
+  name: string;
+  service_type: string;
+  service_version: string;
+  origin: string;
+  role: string;
+  authorization_status: string;
+  health_contract: string;
+  token?: string;
+  clear_token?: boolean;
+  confirm_clear?: boolean;
+};

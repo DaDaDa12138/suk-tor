@@ -151,6 +151,10 @@ def public_settings() -> dict[str, Any]:
     # 代理内核的控制面密钥只在后端用，浏览器只需要知道「有没有生成」
     core_secret = data.pop("net.core_secret", "")
     data["net.core_secret_set"] = bool(core_secret)
+    # 外部 API 候选连接：元数据走独立接口，令牌只回「有没有设置」
+    data.pop("external_api.candidate", None)
+    ext_token = str(data.pop("external_api.token_enc", "") or "")
+    data["external_api.token_set"] = bool(ext_token)
     return data
 
 

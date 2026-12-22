@@ -5135,19 +5135,21 @@ section.panel {
   .modal-foot .ghost-btn, .modal-foot .primary-btn { flex: 1 1 100%; }
 }
 
-/* v2026-12-19b: 设置页 768–900 竖屏用单列导航，全部条目可达；避免窄栏里横向滚动 */
+/* v2026-12-23a: 761–900 竖屏设置导航改为紧凑单/双行分段，避免五条竖排占掉首屏 */
 @media (min-width: 761px) and (max-width: 900px) {
   .settings-layout { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
   .settings-nav {
     position: static;
-    flex-direction: column;
-    gap: 2px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
     max-height: none;
     overflow: visible;
-    padding: 0;
+    padding: 2px 0;
     background: none;
   }
-  .settings-nav .cat-chip { width: 100%; min-height: 44px; }
+  .settings-nav .cat-chip { width: auto; flex: 0 0 auto; min-height: 40px; padding: 0 12px; }
+  .settings-nav .settings-dirty-dot { margin-left: 2px; }
 }
 
 /* 订阅源管理：我的来源优先、单条展开 */
@@ -5751,3 +5753,26 @@ section.panel {
     display: none;
   }
 }
+
+
+/* v2026-12-23a: 外部 API 候选连接（独立于采集源） */
+.external-api-panel { display: grid; gap: 10px; }
+.ext-api-head { display: flex; gap: 10px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+.ext-api-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; }
+.ext-api-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.ext-api-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px 12px; }
+.ext-api-meta > div { display: grid; gap: 2px; min-width: 0; }
+.ext-api-origin { overflow-wrap: anywhere; }
+.ext-api-detail { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-soft); }
+.ext-api-advice { color: var(--warn); }
+.ext-api-editor { display: grid; gap: 10px; }
+.ext-api-error { padding: 8px 10px; border: 1px solid var(--danger); border-radius: 8px; color: var(--danger); }
+.ext-api-bar { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 8px 10px; margin: 8px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-soft); }
+.ext-api-bar-text { display: grid; gap: 2px; min-width: 0; }
+.ext-api-bar-text b { overflow-wrap: anywhere; }
+.ext-tone-ok { color: var(--ok); border-color: var(--ok); }
+.ext-tone-warn { color: var(--warn); border-color: var(--warn); }
+.ext-tone-muted { color: var(--muted); }
+.settings-subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; }
+.settings-subtabs .chip { min-height: 38px; cursor: pointer; }
+.settings-subtabs .chip.active { border-color: var(--accent); color: var(--text); background: var(--panel-2); }

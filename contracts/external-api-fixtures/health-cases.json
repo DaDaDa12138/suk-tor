@@ -1,0 +1,26 @@
+{
+  "contract": "metadata_health_v1",
+  "note": "Neutral synthetic responses only; no URL, credential, cookie, token, or resource content.",
+  "cases": [
+    {
+      "name": "ok_verified",
+      "raw": "{\"ok\":true,\"service\":\"synthetic-api\",\"version\":\"0.0.0-neutral\",\"authorization\":{\"auth_status\":\"verified\",\"scope_status\":\"verified\"}}",
+      "result": "ok"
+    },
+    {
+      "name": "auth_denied",
+      "raw": "{\"ok\":true,\"service\":\"synthetic-api\",\"authorization\":{\"auth_status\":\"denied\"}}",
+      "result": "auth_denied"
+    },
+    {
+      "name": "service_unavailable",
+      "raw": "{\"ok\":false,\"service\":\"synthetic-api\"}",
+      "result": "service_unavailable"
+    },
+    {
+      "name": "missing_authorization",
+      "raw": "{\"ok\":true,\"service\":\"synthetic-api\"}",
+      "result": "ok"
+    }
+  ]
+}

@@ -292,3 +292,6 @@ impl SubmitDisposition {
     /// Every disposition in canonical order.
     pub const ALL: [Self; 3] = [Self::Eligible, Self::Deferred, Self::Blocked];
 }
+
+mod external_api;
+pub use external_api::*;

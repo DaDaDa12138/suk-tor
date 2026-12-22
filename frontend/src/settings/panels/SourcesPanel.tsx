@@ -11,6 +11,7 @@ import type {
   SourcePreset,
 } from "../../types";
 import { Modal } from "../../ui";
+import { ExternalApiCandidatePanel } from "../../components/ExternalApiCandidate";
 import type { ToastFn } from "../types";
 
 /** 从订阅源地址里解析站点分类 / 过滤 / 关键词；非 sukebei 地址返回 null。 */
@@ -475,6 +476,8 @@ export function SourcesPanel({
           <button className="primary-btn" onClick={() => { setWizard(true); setPreflight(null); setAuthOk(false); }}>添加订阅源</button>
         </div>
       </header>
+
+      <ExternalApiCandidatePanel />
 
       <div className="source-filters" role="tablist" aria-label="来源筛选">
         {[

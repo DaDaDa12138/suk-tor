@@ -51,7 +51,7 @@ def _check_ip(ip: str, host: str, allowed: set[str]) -> None:
             raise SafeFetchError("blocked_address", "目标地址指向内网、回环、链路本地或保留地址，已拒绝访问")
 
 
-def validate(url: str, allowed: set[str], ips: list[str] | None = None) -> tuple[str, str, int, str, str]:
+def validate(url: str, allowed: set[str], ips: list[str] | None = None, *, https_only: bool = False) -> tuple[str, str, int, str, str]:
     value = (url or "").strip()
     if not value or len(value) > 2048:
         raise SafeFetchError("invalid_url", "订阅地址为空或过长")
@@ -61,6 +61,8 @@ def validate(url: str, allowed: set[str], ips: list[str] | None = None) -> tuple
         raise SafeFetchError("invalid_url", "订阅地址格式无法解析") from exc
     if parts.scheme not in ("http", "https"):
         raise SafeFetchError("invalid_scheme", "只支持 http:// 或 https:// 订阅地址")
+    if https_only and parts.scheme != "https":
+        raise SafeFetchError("invalid_scheme", "外部 API 只允许 HTTPS")
     if parts.username or parts.password:
         raise SafeFetchError("credentials_in_url", "订阅地址不能内嵌用户名或密码")
     host = (parts.hostname or "").strip().lower()
@@ -77,6 +79,8 @@ def validate(url: str, allowed: set[str], ips: list[str] | None = None) -> tuple
         raise SafeFetchError("invalid_port", "订阅地址端口无效") from exc
     if port not in (80, 443):
         raise SafeFetchError("blocked_port", "只允许 80/443 端口")
+    if https_only and port != 443:
+        raise SafeFetchError("blocked_port", "外部 API 只允许 443 端口")
     if host in ("localhost", "localhost.localdomain") and host not in allowed:
         raise SafeFetchError("blocked_address", "不允许访问本机地址")
     resolved = ips if ips is not None else [host]
@@ -113,7 +117,9 @@ def connect_url(scheme: str, ip: str, port: int, path: str) -> str:
 
 async def fetch(url: str, *, settings_getter: Any, headers: dict[str, str] | None = None,
                 max_bytes: int = MAX_BYTES, timeout: float = TIMEOUT,
-                user_agent: str = "SukTor/1.0", on_dns: Any = None) -> tuple[bytes, str, str]:
+                user_agent: str = "SukTor/1.0", on_dns: Any = None,
+                allow_redirects: bool = True, accept: str | None = None,
+                https_only: bool = False) -> tuple[bytes, str, str]:
     """Bounded GET with per-hop validation and pinned connection IP.
 
     Returns (body, content_type, original_final_url). The URL fragment is never
@@ -131,11 +137,11 @@ async def fetch(url: str, *, settings_getter: Any, headers: dict[str, str] | Non
         except ValueError as exc:
             raise SafeFetchError("invalid_url", "订阅地址格式无法解析") from exc
         ips = await resolve(host0, port0) if host0 else []
-        original, host, port, ip, path = validate(current, allowed, ips)
+        original, host, port, ip, path = validate(current, allowed, ips, https_only=https_only)
         scheme = urlsplit(original).scheme
         h = {"Host": host if port in (80, 443) else f"{host}:{port}",
              "User-Agent": user_agent,
-             "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1"}
+             "Accept": accept or "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1"}
         if headers:
             h.update(headers)
         extensions = {"sni_hostname": host} if scheme == "https" else {}
@@ -146,6 +152,8 @@ async def fetch(url: str, *, settings_getter: Any, headers: dict[str, str] | Non
                                          extensions=extensions) as resp:
                     status = resp.status_code
                     if status in (301, 302, 303, 307, 308):
+                        if not allow_redirects:
+                            raise SafeFetchError("redirect_blocked", "外部 API 不允许重定向", status=status)
                         location = resp.headers.get("location") or ""
                         if not location:
                             raise SafeFetchError("redirect_invalid", "来源返回了没有目标地址的重定向")

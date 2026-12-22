@@ -470,6 +470,17 @@ CREATE TABLE IF NOT EXISTS work_watchlist (
     PRIMARY KEY (user, code_key)
 );
 CREATE INDEX IF NOT EXISTS idx_watch_code ON work_watchlist(code_key);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    result TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_at ON audit_events(at DESC);
 """
 
 # v2：标题与中文译名一起进索引，搜「巨乳」和搜 SSIS-858 都能命中。
