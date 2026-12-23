@@ -573,7 +573,8 @@ async def get_code(
     def _work() -> dict[str, Any]:
         from ..numbering import normalize_query
 
-        key = normalize_query(code_key) or code_key.strip().upper()
+        raw_key = code_key.strip().upper()
+        key = raw_key
         from .. import selector
 
         d_days, d_anchor, d_start = discovery.window(days or 7, window_anchor or int(time.time()))
@@ -586,6 +587,16 @@ async def get_code(
             rel_start=d_start if disc else None,
             rel_anchor=d_anchor if disc else None,
         )
+        if not rows:
+            normalized = normalize_query(code_key)
+            if normalized and normalized != key:
+                rows = repo.versions(
+                    normalized, source_id=source_id or None,
+                    rel_start=d_start if disc else None,
+                    rel_anchor=d_anchor if disc else None,
+                )
+                if rows:
+                    key = normalized
         if not rows:
             raise HTTPException(status_code=404, detail="code not found")
         now = int(time.time())

@@ -103,3 +103,20 @@ def test_coverage_api_selects_requested_view() -> None:
 
     data = asyncio.run(get(f"/api/sources/{sid}/coverage?preferred=all"))
     assert data["views"]["selected"] == data["views"]["total"] == 1
+
+
+def test_code_versions_accept_hyphenated_code_key() -> None:
+    """The versions modal sends the stored code_key (e.g. ABF-409) verbatim."""
+    sid = _source()
+    infohash = _hash()
+    repo.upsert_items([_item(infohash, "ABF-409", 6 * GIB, seeders=3)], source_id=sid)
+
+    async def run() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://suk.test") as client:
+            return await client.get("/api/codes/ABF-409")
+
+    resp = asyncio.run(run())
+    assert resp.status_code == 200
+    assert resp.json()["code"] == "ABF-409"
+    assert [row["infohash"] for row in resp.json()["items"]] == [infohash]
