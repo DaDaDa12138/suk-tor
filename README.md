@@ -98,13 +98,13 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23e**（JavBus API 正式源生命周期；新增 `feed.javbus_interval_sec` 与 `sources.external_*` 迁移。）
+当前正式版本：**v2026-12-23f**（JavBus 授权确认后的下一步文案修复；JavBus API 正式源已按授权启用并参与采集。）
 
 ```bash
-TAG=2026-12-23e PUSH=1 scripts/release.sh 2026-12-23e   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-23e     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-23f PUSH=1 scripts/release.sh 2026-12-23f   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-23f     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-23e               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-23f               # 本地冒烟
 ```
 
 镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23d` / `v2026-12-23d`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。

@@ -29,7 +29,7 @@
 
 - `sources` 表新增 `external_api`、`external_origin`、`external_contract`、`external_auth_status`、`external_auth_scope`、`external_auth_evidence`、`external_auth_verified_at`、`external_credential_revision`、`external_evidence_version`、`external_service_instance`、`external_upstream_identity`、`external_connection_result`、`external_connection_at`、`external_connection_http`、`external_connection_message`、`external_connection_credential_revision`、`external_enabled_at`，由启动迁移幂等补齐，无数据回填。
 - 新增设置 `feed.javbus_interval_sec`，默认 21600，范围 1800–86400。
-- 生产数据授权未确认：不创建/启用正式源，不抓取或持久化真实内容；生产仅保留候选连接与连接检查。
+- 发布时生产数据授权未确认：不创建/启用正式源，不抓取或持久化真实内容；生产仅保留候选连接与连接检查。发布后用户于 2026-12-23 明确授权，正式源 id 14 已创建并启用，详见 v2026-12-23f 发布说明。
 
 ## 验证与镜像
 
