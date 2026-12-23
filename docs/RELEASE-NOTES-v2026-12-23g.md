@@ -41,11 +41,11 @@
 
 - 代码提交：1293478、e504e1a
 - 源码 tag：v2026-12-23g
-- 镜像：nick404/suk:2026-12-23g、latest；digest `sha256:74c5e74303ed70ed3f225205afcfeca65a4a77a206495c739220bb69c6680f37`
-- 生产部署：`.suk-image=2026-12-23g`，`.suk-previous=2026-12-23f`；`suk` 容器 healthy，`suk-oneshot` 运行；`/api/health` ok=true，时区 Asia/Shanghai，数据库 total=56277、with_cover=48871。
-- 迁移验证：`torrents.seeders_known=0` 2456 行、`=1` 53821 行；来源 14 共 32 条来源关系，其中 17 条活跃度未知（15 条为其他来源已知活跃度）。
+- 镜像：nick404/suk:2026-12-23g、latest；GitHub Release 构建 digest `sha256:a245403d88c17c13cda0e02ecbff697f5d37fc1f85537af46dff6a8a85a3a135`（生产已拉取该 digest；本地预发布中间 digest `74c5e743...` 已被取代）
+- 生产部署：`.suk-image=2026-12-23g`；首次从 v2026-12-23f 升级，修复后同版本重部署并拉取 GitHub Release 镜像，当前 `.suk-previous=2026-12-23g`（同版本）；`suk` 容器 healthy，`suk-oneshot` 运行；`/api/health` ok=true，时区 Asia/Shanghai，数据库 total=56289、with_cover=48883（快照会随 worker 变化）。
+- 迁移验证：`torrents.seeders_known=0` 2402 行、`=1` 53887 行（快照）；来源 14 共 32 条来源关系，其中 17 条活跃度未知（15 条为其他来源已知活跃度）。
 - 覆盖接口验证（来源 14）：relations=32、distinct_hashes=32、groups=5、missing=0、identity_issue=0；size in_range=32、conflict=0、unknown=0、out_of_range=0；time trusted=32、unknown=0；availability unknown=17、known=15；views default=4、total=4、preferred=4、excluded=0。
 - 版本接口验证：`GET /api/codes/ABF-409?source_id=14` 返回 200，版本弹窗显示 9 个符合 1–10 GiB、9 个独立 infohash、仅当前来源。
-- 刷新验证：来源 14 最近真实尝试/成功为 2026-12-23 21:20:20，下一轮计划 2026-12-24 03:20:20；手动刷新被既有间隔闸门拒绝（约 12061 秒后再试），未绕过闸门、未额外请求上游。
+- 刷新验证：来源 14 最近真实尝试/成功为 2026-12-23 21:20:20，按 21600 秒间隔下一轮允许时间约 2026-12-24 03:20:20；手动刷新被既有间隔闸门拒绝，未绕过闸门、未额外请求上游。
 - 真实截图：`screenshots/` 20 张，覆盖 1440×900、1024×768、834×1194、393×659、320×700 的种子库、来源工作台、覆盖漏斗与版本弹窗；标题与封面已遮罩。
 - 详细交付见 `/opt/projects/suk-deliverables/audit-2026-12-23g/`。
