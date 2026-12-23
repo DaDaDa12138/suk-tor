@@ -1,8 +1,9 @@
 # v2026-12-23c 发布说明
 
 状态：已发布
-代码提交：待补充 · 源码 tag：v2026-12-23c（同提交）
+代码提交：e42c32e09b8b1ae5b9152c387379df516a406557 · 源码 tag：v2026-12-23c（发布说明提交 4e11161）
 上一版本：v2026-12-23b
+后续补丁：v2026-12-23d（修复候选编辑表单窄屏横向溢出）
 
 ## 新增
 
@@ -29,11 +30,11 @@
 
 ## 验证与镜像
 
-- 代码提交：待补充
-- CI：待补充（backend / frontend / rust）
-- Release workflow：待补充
-- GitHub Release：待补充
-- 镜像 digest：待补充
-- 生产预检：待补充
-- 生产部署与只读验证：待补充
-- 截图：待补充（如本版本需要）
+- 代码提交：e42c32e09b8b1ae5b9152c387379df516a406557（tag v2026-12-23c 指向发布说明提交 4e11161884c94ca7142139b51b38d78684d85d76）
+- CI：https://github.com/DaDaDa12138/suk-tor/actions/runs/51230563944（backend / frontend / rust 全部通过）
+- Release workflow：https://github.com/DaDaDa12138/suk-tor/actions/runs/51231613246（成功）
+- GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-23c（2026-12-23T02:51:20Z）
+- 镜像 digest：sha256:3e855fa99599bf7c5f9bb50430caa5a48cf31f38366913d4c68e0a4249c78ae5（nick404/suk:2026-12-23c 与 latest）
+- 生产预检：`/data/backups/suk-2026-12-23c-precheck-1797995126.db`（352296960 bytes，PRAGMA integrity_check=ok）；部署前 sources 11、torrents 52454、source_items 67346。
+- 生产部署与只读验证：升级到 2026-12-23c，`.suk-image=2026-12-23c`、`.suk-previous=2026-12-23b`；容器 healthy，镜像 ID `sha256:a42f879f16d75e8668ba7de843c0d1dd103abff9c69e50121995387f14c7e120`；`/api/health` ok=true；sources 11、torrents 52506、source_items 67398（正常采集 +52）、candidate_source_rows=0、candidate_settings=2、integrity_check=ok。候选连接已配置为 JavBus API（candidate_only，production_enabled=false），真实列表检查 HTTP 200、30 条、1194ms，未访问详情/磁力/封面接口；未新增采集源、未写种子库。
+- 截图：生产截图 4 张（桌面/移动候选只读与编辑）；移动端 393px 编辑表单发现 5px 横向溢出，已在 v2026-12-23d 修复并重拍。
