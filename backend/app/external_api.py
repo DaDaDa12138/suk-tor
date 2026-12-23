@@ -217,6 +217,9 @@ def _next_step(meta: dict[str, Any], configured: bool, has_token: bool) -> str:
         if result == "not_checked":
             return "可手动检查 JavBus API 列表接口（固定 /api/movies）；只验证连接与令牌，不抓取详情、磁力或种子。"
         if result == "ok":
+            if (str(meta.get("authorization_status") or "") == "verified"
+                    and str(meta.get("role") or "") == "authorized_metadata"):
+                return "JavBus API 连接与令牌检查已通过，授权已确认；候选不会自动参与采集，请在正式采集源中显式启用。"
             return "JavBus API 连接与令牌检查已通过；候选不会自动参与采集，数据授权仍待确认。"
         return str(check.get("advice") or "检查未通过；请按提示修正后由管理员手动重试。")
     if result == "not_checked":

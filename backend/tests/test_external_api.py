@@ -78,6 +78,19 @@ def test_origin_validation_rejects_unsafe_forms() -> None:
     assert external_api.public_state(refresh=True)["configured"] is False
 
 
+def test_next_step_reflects_confirmed_authorization() -> None:
+    _save(health_contract="javbus_api_v1")
+    meta = external_api._load_meta()
+    meta["last_check"] = {"result": "ok"}
+    assert "数据授权仍待确认" in external_api._next_step(meta, True, True)
+    _save(role="authorized_metadata", authorization_status="verified",
+          health_contract="javbus_api_v1", authorization_scope="仅测试",
+          authorization_evidence="测试夹具")
+    meta = external_api._load_meta()
+    meta["last_check"] = {"result": "ok"}
+    assert "请在正式采集源中显式启用" in external_api._next_step(meta, True, True)
+
+
 def test_save_hides_secret_blank_preserves_and_rotation_invalidates(monkeypatch) -> None:
     state = _save()
     assert state["configured"] is True
