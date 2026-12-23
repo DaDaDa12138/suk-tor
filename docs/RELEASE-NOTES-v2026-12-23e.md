@@ -1,7 +1,7 @@
 # v2026-12-23e 发布说明
 
-状态：待发布
-代码提交：待填（功能）· 源码 tag：v2026-12-23e → 待填（含发布说明文档）
+状态：已发布
+代码提交：a256869（功能，含发布说明）· 源码 tag：v2026-12-23e → a256869d6aab826b74913affc2fbf078bfe43539
 上一版本：v2026-12-23d
 
 ## 新增
@@ -33,11 +33,11 @@
 
 ## 验证与镜像
 
-- 代码提交：待填
-- 源码 tag：待填
-- CI：待填
-- Release workflow：待填
-- GitHub Release：待填
-- 镜像 digest：待填
+- 代码提交：a256869d6aab826b74913affc2fbf078bfe43539
+- 源码 tag：v2026-12-23e
+- CI：https://github.com/DaDaDa12138/suk-tor/actions/runs/51331442467
+- Release workflow：https://github.com/DaDaDa12138/suk-tor/actions/runs/51332120137
+- GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-23e
+- 镜像 digest：sha256:849c1898db531c34d86694a8138065890e80b49bfb5546e84889b0e3499fab5f（nick404/suk:2026-12-23e、latest）
 - 本地验证：显式标注的合成授权与临时数据目录完成候选检查 → 创建默认停用正式源 → 启用 → 采集；真实 API 列表检查通过，端到端测试入库 15 条，未访问未授权内容。
-- 生产验证：待填
+- 生产验证：已部署 2026-12-23e（.suk-image=2026-12-23e，.suk-previous=2026-12-23d，容器镜像 ID sha256:ba9299517c5fc9e0ddb510a94c4948ba9552b6138037da489376fbc5c3ece2fb）；/api/health ok=true，sources 11，sources 表 17 个 external_* 列已迁移。候选连接检查 HTTP 200、1192ms、30 条列表；发布时生产无正式源、授权待确认。发布后用户于 2026-12-23 明确授权，正式源已创建并启用（id 14，max_pages=3、max_details=30），详见 v2026-12-23f 发布说明。
