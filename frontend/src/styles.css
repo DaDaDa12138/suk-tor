@@ -5756,7 +5756,8 @@ section.panel {
 
 
 /* v2026-12-23a: 外部 API 候选连接（独立于采集源） */
-.external-api-panel { display: grid; gap: 10px; }
+.external-api-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.external-api-panel > * { min-width: 0; }
 .ext-api-head { display: flex; gap: 10px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
 .ext-api-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; }
 .ext-api-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -5765,7 +5766,11 @@ section.panel {
 .ext-api-origin { overflow-wrap: anywhere; }
 .ext-api-detail { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-soft); }
 .ext-api-advice { color: var(--warn); }
-.ext-api-editor { display: grid; gap: 10px; }
+/* v2026-12-23d: 窄屏下长契约选项会抬高 grid 最小内容宽度，显式允许收缩。 */
+.ext-api-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.ext-api-editor .form-grid,
+.ext-api-editor .form-grid label { min-width: 0; }
+.ext-api-editor select { width: 100%; min-width: 0; max-width: 100%; }
 .ext-api-error { padding: 8px 10px; border: 1px solid var(--danger); border-radius: 8px; color: var(--danger); }
 .ext-api-bar { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 8px 10px; margin: 8px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-soft); }
 .ext-api-bar-text { display: grid; gap: 2px; min-width: 0; }
