@@ -23,14 +23,17 @@ ROLES = ("candidate_only", "authorized_metadata")
 ROLE_LABELS = {"candidate_only": "候选", "authorized_metadata": "授权元数据"}
 AUTH_STATUSES = ("unknown", "verified", "revoked")
 AUTH_LABELS = {"unknown": "授权待确认", "verified": "授权已确认", "revoked": "授权已撤销"}
-CONTRACTS = ("none", "metadata_health_v1")
+CONTRACTS = ("none", "metadata_health_v1", "javbus_api_v1")
 CONTRACT_LABELS = {
     "none": "未提供受保护的健康检查",
     "metadata_health_v1": "元数据健康检查 v1（仅固定 /healthz）",
+    "javbus_api_v1": "JavBus API 列表检查 v1（仅固定 /api/movies）",
 }
 
 HEALTH_PATH = "/healthz"
+JAVBUS_MOVIES_PATH = "/api/movies?page=1&magnet=all"
 HEALTH_MAX_BYTES = 64 * 1024
+JAVBUS_MAX_BYTES = 256 * 1024
 HEALTH_TIMEOUT = 8.0
 CACHE_TTL = 10.0
 CHECK_COOLDOWN = 10.0
@@ -44,7 +47,7 @@ RESULT_LABELS = {
     "service_unavailable": "服务不可用",
     "timeout": "连接超时",
     "unreachable": "无法连接",
-    "response_invalid": "响应不符合健康契约",
+    "response_invalid": "响应不符合接口契约",
     "blocked": "目标地址或协议被拒绝",
 }
 
@@ -74,7 +77,7 @@ def _empty_last_check() -> dict[str, Any]:
         "scope_status": "unknown",
         "scope_label": _SCOPE_LABELS["unknown"],
         "http_status": None,
-        "message": "尚未执行健康检查",
+        "message": "尚未执行连接检查",
         "advice": "",
         "duration_ms": None,
     }
@@ -204,9 +207,15 @@ def _next_step(meta: dict[str, Any], configured: bool, has_token: bool) -> str:
     if contract not in CONTRACTS or contract == "none":
         return "未提供受保护的健康检查，未验证；不会访问任何资源接口。"
     if not has_token:
-        return "先设置访问令牌，再由管理员手动执行一次非内容健康检查。"
+        return "先设置访问令牌，再由管理员手动执行一次连接检查。"
     check = meta.get("last_check") or {}
     result = str(check.get("result") or "not_checked")
+    if contract == "javbus_api_v1":
+        if result == "not_checked":
+            return "可手动检查 JavBus API 列表接口（固定 /api/movies）；只验证连接与令牌，不抓取详情、磁力或种子。"
+        if result == "ok":
+            return "JavBus API 连接与令牌检查已通过；候选不会自动参与采集，数据授权仍待确认。"
+        return str(check.get("advice") or "检查未通过；请按提示修正后由管理员手动重试。")
     if result == "not_checked":
         return "可手动检查非内容健康状态；检查不会抓取资源或写入种子库。"
     if result == "ok":
@@ -437,6 +446,64 @@ def _parse_health(body: bytes, content_type: str) -> dict[str, Any]:
     }
 
 
+def _parse_javbus_movies(body: bytes, content_type: str) -> dict[str, Any]:
+    """Validate only the fixed non-content JavBus movie list shape.
+
+    Returns aggregate fields (never titles, ids, URLs or tags) so callers can
+    report a sanitized result without persisting upstream content.
+    """
+    ctype = (content_type or "").lower()
+    if "json" not in ctype:
+        raise ValueError("响应不是 JSON 列表契约")
+    if len(body) > JAVBUS_MAX_BYTES:
+        raise ValueError("列表响应超过大小上限")
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("列表响应不是有效 JSON") from exc
+    if not isinstance(data, dict):
+        raise ValueError("列表响应必须是 JSON 对象")
+    movies = data.get("movies")
+    if not isinstance(movies, list):
+        raise ValueError("列表响应缺少 movies 数组")
+    if len(movies) > 100:
+        raise ValueError("movies 条目超过上限")
+    for movie in movies:
+        if not isinstance(movie, dict):
+            raise ValueError("movies 条目必须是对象")
+        movie_id = movie.get("id")
+        if not isinstance(movie_id, str) or not movie_id.strip() or len(movie_id) > 64:
+            raise ValueError("movies 条目缺少有效 id")
+        title = movie.get("title")
+        if not isinstance(title, str) or len(title) > 1000:
+            raise ValueError("movies 条目缺少有效 title")
+        date = movie.get("date")
+        if not isinstance(date, str) or len(date) > 32:
+            raise ValueError("movies 条目缺少有效 date")
+        tags = movie.get("tags")
+        if tags is not None:
+            if (not isinstance(tags, list) or len(tags) > 20
+                    or any(not isinstance(tag, str) or len(tag) > 40 for tag in tags)):
+                raise ValueError("movies 条目 tags 无效")
+    pagination = data.get("pagination")
+    if not isinstance(pagination, dict):
+        raise ValueError("列表响应缺少 pagination 对象")
+    current_page = pagination.get("currentPage")
+    if isinstance(current_page, bool) or not isinstance(current_page, int) or current_page < 1:
+        raise ValueError("pagination.currentPage 无效")
+    has_next = pagination.get("hasNextPage")
+    if not isinstance(has_next, bool):
+        raise ValueError("pagination.hasNextPage 无效")
+    next_page = pagination.get("nextPage")
+    if next_page is not None and (isinstance(next_page, bool) or not isinstance(next_page, int) or next_page < 1):
+        raise ValueError("pagination.nextPage 无效")
+    pages = pagination.get("pages")
+    if (not isinstance(pages, list) or len(pages) > 200
+            or any(isinstance(page, bool) or not isinstance(page, int) or page < 1 for page in pages)):
+        raise ValueError("pagination.pages 无效")
+    return {"movie_count": len(movies), "current_page": current_page, "has_next": has_next}
+
+
 def _fail_result(code: str, message: str, *, http_status: int | None = None,
                  transport: str = "unknown", auth: str = "unknown", scope: str = "unknown",
                  advice: str = "") -> dict[str, Any]:
@@ -464,7 +531,7 @@ async def check_candidate(actor: str = "system") -> dict[str, Any]:
     if not str(meta.get("origin") or "").strip():
         raise ValueError("尚未配置候选连接")
     contract = str(meta.get("health_contract") or "none")
-    if contract != "metadata_health_v1":
+    if contract not in ("metadata_health_v1", "javbus_api_v1"):
         raise ValueError("未提供受保护的健康检查，未验证")
     token = _token()
     if not token:
@@ -479,84 +546,152 @@ async def check_candidate(actor: str = "system") -> dict[str, Any]:
         _last_attempt = now_mono
         started = time.monotonic()
         origin = str(meta.get("origin"))
-        url = origin + HEALTH_PATH
+        is_javbus = contract == "javbus_api_v1"
+        if is_javbus:
+            url = origin + JAVBUS_MOVIES_PATH
+            headers = {"j-auth-token": token, "Accept": "application/json"}
+            max_bytes = JAVBUS_MAX_BYTES
+            user_agent = "SukTor/1.0 (candidate-javbus)"
+        else:
+            url = origin + HEALTH_PATH
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            max_bytes = HEALTH_MAX_BYTES
+            user_agent = "SukTor/1.0 (candidate-health)"
         result: dict[str, Any]
         try:
             body, ctype, _final = await safefetch.fetch(
                 url,
                 settings_getter=settings_store.get,
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-                max_bytes=HEALTH_MAX_BYTES,
+                headers=headers,
+                max_bytes=max_bytes,
                 timeout=HEALTH_TIMEOUT,
-                user_agent="SukTor/1.0 (candidate-health)",
+                user_agent=user_agent,
                 allow_redirects=False,
                 accept="application/json",
                 https_only=True,
             )
-            parsed = _parse_health(body, ctype)
-            auth = parsed["auth_status"]
-            scope = parsed["scope_status"]
-            if auth == "denied":
-                result = _fail_result("auth_denied", "健康契约明确返回鉴权被拒绝", transport="available", auth="denied", scope=scope,
-                                      advice="检查访问令牌权限与授权范围；不要改用资源接口或代理轮换。")
-            elif not parsed["ok"]:
-                result = _fail_result("service_unavailable", "服务报告当前不可用", transport="available", auth=auth, scope=scope,
-                                      advice="等待服务恢复后由管理员手动重试；不要连续检查。")
-            else:
+            if is_javbus:
+                parsed = _parse_javbus_movies(body, ctype)
                 result = {
                     "at": _now(), "result": "ok", "result_label": RESULT_LABELS["ok"],
                     "transport_status": "available", "transport_label": _TRANSPORT_LABELS["available"],
-                    "auth_status": auth, "auth_label": _AUTH_LABELS.get(auth, auth),
-                    "scope_status": scope, "scope_label": _SCOPE_LABELS.get(scope, scope),
-                    "http_status": 200, "message": "健康契约响应有效；未访问资源接口",
+                    "auth_status": "verified", "auth_label": _AUTH_LABELS["verified"],
+                    "scope_status": "unknown", "scope_label": _SCOPE_LABELS["unknown"],
+                    "http_status": 200,
+                    "message": (f"JavBus API 列表响应有效（第 {parsed['current_page']} 页，"
+                                f"{parsed['movie_count']} 条）；未访问详情或磁力接口"),
                     "advice": "", "duration_ms": int((time.monotonic() - started) * 1000),
                 }
+            else:
+                parsed = _parse_health(body, ctype)
+                auth = parsed["auth_status"]
+                scope = parsed["scope_status"]
+                if auth == "denied":
+                    result = _fail_result("auth_denied", "健康契约明确返回鉴权被拒绝", transport="available", auth="denied", scope=scope,
+                                          advice="检查访问令牌权限与授权范围；不要改用资源接口或代理轮换。")
+                elif not parsed["ok"]:
+                    result = _fail_result("service_unavailable", "服务报告当前不可用", transport="available", auth=auth, scope=scope,
+                                          advice="等待服务恢复后由管理员手动重试；不要连续检查。")
+                else:
+                    result = {
+                        "at": _now(), "result": "ok", "result_label": RESULT_LABELS["ok"],
+                        "transport_status": "available", "transport_label": _TRANSPORT_LABELS["available"],
+                        "auth_status": auth, "auth_label": _AUTH_LABELS.get(auth, auth),
+                        "scope_status": scope, "scope_label": _SCOPE_LABELS.get(scope, scope),
+                        "http_status": 200, "message": "健康契约响应有效；未访问资源接口",
+                        "advice": "", "duration_ms": int((time.monotonic() - started) * 1000),
+                    }
+        except ValueError as exc:
+            advice = ("确认服务实现符合 JavBus API 的 /api/movies 列表契约。"
+                      if is_javbus else "确认服务实现符合 metadata_health_v1 非内容健康契约。")
+            result = _fail_result("response_invalid", str(exc), transport="available", advice=advice)
+        except safefetch.SafeFetchError as exc:
+            code = exc.code
+            if is_javbus:
+                if code == "access_restricted" and exc.status in (401, 403):
+                    result = _fail_result("auth_denied", "JavBus API 拒绝访问（HTTP 401/403）", http_status=exc.status, transport="available", auth="denied",
+                                          advice="检查访问令牌是否正确、是否过期，并确认请求头为 j-auth-token；不要绕过访问限制。")
+                elif code == "rate_limited":
+                    result = _fail_result("rate_limited", "JavBus API 检查被限流", http_status=429, transport="available",
+                                          advice="等待冷却结束后再由管理员手动重试，不要连续检查。")
+                elif code == "redirect_blocked":
+                    result = _fail_result("auth_denied", "JavBus API 返回登录跳转；令牌未被接受", http_status=exc.status, transport="available", auth="denied",
+                                          advice="检查访问令牌是否正确、是否过期，并确认请求头为 j-auth-token；不要绕过登录。")
+                elif code == "timeout":
+                    result = _fail_result("timeout", "JavBus API 检查超时", advice="检查网络与源站可用性后再手动重试。")
+                elif code == "network_error" or code == "dns_error":
+                    result = _fail_result("unreachable", "无法连接到 JavBus API 源站", transport="offline",
+                                          advice="检查域名解析、TLS 与网络；不要通过代理轮换绕过。")
+                elif code in ("blocked_address", "blocked_port", "invalid_scheme", "credentials_in_url", "invalid_url", "invalid_port"):
+                    result = _fail_result("blocked", "源站地址或协议未通过安全校验",
+                                          advice="仅允许 HTTPS/443 的公网源站；内网、回环、保留地址与非法端口会被拒绝。")
+                elif code == "too_large":
+                    result = _fail_result("response_invalid", "JavBus API 列表响应超过大小上限", transport="available",
+                                          advice="列表响应应保持在 256 KiB 以内。")
+                elif code in ("http_error", "redirect_invalid", "redirect_limit"):
+                    status = exc.status
+                    if status and status >= 500:
+                        result = _fail_result("service_unavailable", "JavBus API 返回 5xx", http_status=status, transport="available",
+                                              advice="等待服务恢复后由管理员手动重试。")
+                    elif status == 404:
+                        result = _fail_result("response_invalid", "JavBus API 列表路径不存在（HTTP 404）", http_status=404, transport="available",
+                                              advice="确认源站是 JavBus API 且实现了 /api/movies。")
+                    else:
+                        result = _fail_result("response_invalid", "JavBus API 返回非成功状态", http_status=status, transport="available",
+                                              advice="确认 JavBus API 列表路径与令牌；不要尝试详情或磁力接口。")
+                else:
+                    result = _fail_result("response_invalid", "JavBus API 检查失败", http_status=exc.status, transport="unknown",
+                                          advice="确认 JavBus API 列表契约与网络配置。")
+            else:
+                if code == "access_restricted" and exc.status in (401, 403):
+                    result = _fail_result("auth_denied", "健康检查被拒绝（HTTP 401/403）", http_status=exc.status, transport="available", auth="denied",
+                                          advice="检查访问令牌权限与授权范围；不要绕过访问限制。")
+                elif code == "rate_limited":
+                    result = _fail_result("rate_limited", "健康检查被限流", http_status=429, transport="available",
+                                          advice="等待冷却结束后再由管理员手动重试，不要连续检查。")
+                elif code == "redirect_blocked":
+                    result = _fail_result("response_invalid", "健康检查返回了跳转；未跟随", transport="available",
+                                          advice="外部 API 不允许跳转；确认源站与健康路径正确。")
+                elif code == "timeout":
+                    result = _fail_result("timeout", "健康检查超时", advice="检查网络与源站可用性后再手动重试。")
+                elif code == "network_error" or code == "dns_error":
+                    result = _fail_result("unreachable", "无法连接到源站", transport="offline",
+                                          advice="检查域名解析、TLS 与网络；不要通过代理轮换绕过。")
+                elif code in ("blocked_address", "blocked_port", "invalid_scheme", "credentials_in_url", "invalid_url", "invalid_port"):
+                    result = _fail_result("blocked", "源站地址或协议未通过安全校验",
+                                          advice="仅允许 HTTPS/443 的公网源站；内网、回环、保留地址与非法端口会被拒绝。")
+                elif code == "too_large":
+                    result = _fail_result("response_invalid", "健康响应超过大小上限", transport="available",
+                                          advice="健康契约响应应保持在 64 KiB 以内。")
+                elif code in ("http_error", "redirect_invalid", "redirect_limit"):
+                    status = exc.status
+                    if status and status >= 500:
+                        result = _fail_result("service_unavailable", "源站返回 5xx", http_status=status, transport="available",
+                                              advice="等待服务恢复后由管理员手动重试。")
+                    else:
+                        result = _fail_result("response_invalid", "健康检查返回非成功状态", http_status=status, transport="available",
+                                              advice="确认健康检查路径与契约实现；不要尝试资源接口。")
+                else:
+                    result = _fail_result("response_invalid", "健康检查失败", http_status=exc.status, transport="unknown",
+                                          advice="确认健康检查契约与网络配置。")
+        except Exception:  # noqa: BLE001 - never persist raw exception text
+            message = "JavBus API 检查失败" if is_javbus else "健康检查失败"
+            advice = ("确认 JavBus API 列表契约与网络配置。" if is_javbus else "确认健康检查契约与网络配置。")
+            result = _fail_result("response_invalid", message, advice=advice)
+        if result.get("duration_ms") is None:
+            result["duration_ms"] = int((time.monotonic() - started) * 1000)
+        if is_javbus:
+            if result.get("auth_status") == "denied":
+                meta["authorization_status"] = "unknown"
+                meta["authorization_verified_at"] = 0
+        else:
+            scope = str(result.get("scope_status") or "unknown")
             if scope in ("verified", "revoked"):
                 meta["authorization_status"] = "verified" if scope == "verified" else "revoked"
                 meta["authorization_verified_at"] = _now() if scope == "verified" else 0
-            elif auth == "denied":
+            elif result.get("auth_status") == "denied":
                 meta["authorization_status"] = "unknown"
                 meta["authorization_verified_at"] = 0
-        except ValueError as exc:
-            result = _fail_result("response_invalid", str(exc), transport="available",
-                                  advice="确认服务实现符合 metadata_health_v1 非内容健康契约。")
-        except safefetch.SafeFetchError as exc:
-            code = exc.code
-            if code == "access_restricted" and exc.status in (401, 403):
-                result = _fail_result("auth_denied", "健康检查被拒绝（HTTP 401/403）", http_status=exc.status, transport="available", auth="denied",
-                                      advice="检查访问令牌权限与授权范围；不要绕过访问限制。")
-            elif code == "rate_limited":
-                result = _fail_result("rate_limited", "健康检查被限流", http_status=429, transport="available",
-                                      advice="等待冷却结束后再由管理员手动重试，不要连续检查。")
-            elif code == "redirect_blocked":
-                result = _fail_result("response_invalid", "健康检查返回了跳转；未跟随", transport="available",
-                                      advice="外部 API 不允许跳转；确认源站与健康路径正确。")
-            elif code == "timeout":
-                result = _fail_result("timeout", "健康检查超时", advice="检查网络与源站可用性后再手动重试。")
-            elif code == "network_error" or code == "dns_error":
-                result = _fail_result("unreachable", "无法连接到源站", transport="offline",
-                                      advice="检查域名解析、TLS 与网络；不要通过代理轮换绕过。")
-            elif code in ("blocked_address", "blocked_port", "invalid_scheme", "credentials_in_url", "invalid_url", "invalid_port"):
-                result = _fail_result("blocked", "源站地址或协议未通过安全校验",
-                                      advice="仅允许 HTTPS/443 的公网源站；内网、回环、保留地址与非法端口会被拒绝。")
-            elif code == "too_large":
-                result = _fail_result("response_invalid", "健康响应超过大小上限", transport="available",
-                                      advice="健康契约响应应保持在 64 KiB 以内。")
-            elif code in ("http_error", "redirect_invalid", "redirect_limit"):
-                status = exc.status
-                if status and status >= 500:
-                    result = _fail_result("service_unavailable", "源站返回 5xx", http_status=status, transport="available",
-                                          advice="等待服务恢复后由管理员手动重试。")
-                else:
-                    result = _fail_result("response_invalid", "健康检查返回非成功状态", http_status=status, transport="available",
-                                          advice="确认健康检查路径与契约实现；不要尝试资源接口。")
-            else:
-                result = _fail_result("response_invalid", "健康检查失败", http_status=exc.status, transport="unknown",
-                                      advice="确认健康检查契约与网络配置。")
-        except Exception:  # noqa: BLE001 - never persist raw exception text
-            result = _fail_result("response_invalid", "健康检查失败", advice="确认健康检查契约与网络配置。")
-        if result.get("duration_ms") is None:
-            result["duration_ms"] = int((time.monotonic() - started) * 1000)
         meta["last_check"] = result
         meta["evidence_version"] = int(meta.get("evidence_version") or 0) + 1
         meta["updated_at"] = _now()

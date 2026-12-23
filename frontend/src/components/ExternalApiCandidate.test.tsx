@@ -49,7 +49,7 @@ function candidate(over: Partial<ExternalApiCandidate> = {}): ExternalApiCandida
       transport_status: "unknown", transport_label: "连接未验证",
       auth_status: "unknown", auth_label: "鉴权未验证",
       scope_status: "unknown", scope_label: "授权范围未验证",
-      http_status: null, message: "尚未执行健康检查", advice: "", duration_ms: null,
+      http_status: null, message: "尚未执行连接检查", advice: "", duration_ms: null,
     },
     summary_line: "外部 API：候选／未验证／授权待确认",
     next_step: "可手动检查非内容健康状态",
@@ -105,6 +105,24 @@ describe("ExternalApiCandidatePanel", () => {
     expect(await screen.findByText(/健康契约响应有效/)).toBeInTheDocument();
     expect(screen.getByText(/不参与调度、不计入可用来源/)).toBeInTheDocument();
     expect(getCandidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("JavBus 契约使用连接检查入口，不改变候选隔离", async () => {
+    const initial = candidate({
+      health_contract: "javbus_api_v1",
+      health_contract_label: "JavBus API 列表检查 v1（仅固定 /api/movies）",
+      next_step: "可手动检查 JavBus API 列表接口（固定 /api/movies）",
+    });
+    getCandidate.mockResolvedValue(initial);
+    checkCandidate.mockResolvedValue(candidate({ ...initial, last_check: { ...initial.last_check, result: "ok", result_label: "连接可用", transport_status: "available", transport_label: "连接可用", auth_status: "verified", auth_label: "鉴权已验证", http_status: 200, message: "JavBus API 列表响应有效（第 1 页，30 条）；未访问详情或磁力接口" } }));
+    const user = userEvent.setup();
+    renderPanel();
+    expect(await screen.findByText("JavBus API 列表检查 v1（仅固定 /api/movies）")).toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "检查连接" });
+    expect(button).toBeEnabled();
+    await user.click(button);
+    await waitFor(() => expect(checkCandidate).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/JavBus API 列表响应有效/)).toBeInTheDocument();
   });
 
   it("检查被阻止时按钮禁用并显示原因；清除凭据需确认", async () => {

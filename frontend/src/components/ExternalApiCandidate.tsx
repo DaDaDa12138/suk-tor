@@ -16,6 +16,7 @@ const AUTH_OPTIONS = [
 const CONTRACT_OPTIONS = [
   { value: "none", label: "未提供受保护的健康检查" },
   { value: "metadata_health_v1", label: "元数据健康检查 v1（仅固定 /healthz）" },
+  { value: "javbus_api_v1", label: "JavBus API 列表检查 v1（仅固定 /api/movies）" },
 ];
 
 type Draft = {
@@ -123,7 +124,7 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
     try {
       const state = await api.checkExternalApiCandidate();
       setData(state);
-      if (state.last_check.result === "ok") toast("ok", "健康检查通过；仅验证非内容健康状态");
+      if (state.last_check.result === "ok") toast("ok", state.health_contract === "javbus_api_v1" ? "JavBus API 连接检查通过；未抓取资源" : "健康检查通过；仅验证非内容健康状态");
       else toast("err", "健康检查未通过：" + state.last_check.result_label);
     } catch (err) {
       const message = err instanceof Error ? err.message : "健康检查失败";
@@ -206,9 +207,9 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
               className="primary-btn"
               onClick={() => void check()}
               disabled={!data.can_check || checking}
-              title={data.check_blocked_reason || "仅检查非内容健康状态，不访问资源接口"}
+              title={data.check_blocked_reason || (data.health_contract === "javbus_api_v1" ? "仅检查 JavBus API 列表连接与令牌，不访问详情或磁力接口" : "仅检查非内容健康状态，不访问资源接口")}
             >
-              {checking ? "检查中…" : "检查健康状态"}
+              {checking ? "检查中…" : data.health_contract === "javbus_api_v1" ? "检查连接" : "检查健康状态"}
             </button>
           ) : null}
         </div>
@@ -278,7 +279,7 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
               </select>
             </label>
             <label className="span-2">
-              <span>非内容健康检查契约</span>
+              <span>连接检查契约</span>
               <select value={draft.health_contract} onChange={(e) => setField("health_contract", e.target.value)}>
                 {CONTRACT_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
               </select>

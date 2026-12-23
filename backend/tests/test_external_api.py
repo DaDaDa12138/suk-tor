@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -282,3 +283,135 @@ def test_candidate_api_requires_admin_and_never_echoes_token() -> None:
     assert "secret-token-123" not in call("GET", "/api/settings", cookies={auth.SESSION_COOKIE: cookie}).text
     with db.session() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM audit_events").fetchone()["n"] >= 1
+
+
+def _javbus_body(movies=None, *, current=1, has_next=True, next_page=2, pages=None):
+    if movies is None:
+        movies = [{
+            "date": "2022-05-20",
+            "id": "SSIS-406",
+            "img": "https://example.test/cover.jpg",
+            "title": "private-title-xyz",
+            "tags": ["高清", "字幕"],
+        }]
+    return json.dumps({
+        "movies": movies,
+        "pagination": {
+            "currentPage": current,
+            "hasNextPage": has_next,
+            "nextPage": next_page,
+            "pages": pages if pages is not None else [1, 2],
+        },
+    }).encode()
+
+
+def test_javbus_check_uses_fixed_list_and_never_persists_content(monkeypatch) -> None:
+    _save(health_contract="javbus_api_v1")
+    seen = {}
+
+    async def fake_fetch(url, **kwargs):
+        seen["url"] = url
+        seen.update(kwargs)
+        return (_javbus_body(), "application/json", url)
+
+    monkeypatch.setattr(safefetch, "fetch", fake_fetch)
+    with db.session() as conn:
+        before_sources = conn.execute("SELECT COUNT(*) AS n FROM sources").fetchone()["n"]
+        before_torrents = conn.execute("SELECT COUNT(*) AS n FROM torrents").fetchone()["n"]
+    state = asyncio.run(external_api.check_candidate("tester"))
+    assert state["last_check"]["result"] == "ok"
+    assert state["last_check"]["transport_status"] == "available"
+    assert state["last_check"]["auth_status"] == "verified"
+    assert state["last_check"]["scope_status"] == "unknown"
+    assert state["authorization_status"] == "unknown"
+    assert "第 1 页，1 条" in state["last_check"]["message"]
+    assert "SSIS-406" not in str(state)
+    assert "private-title-xyz" not in str(state)
+    assert seen["url"] == "https://api.example.test/api/movies?page=1&magnet=all"
+    assert seen["headers"]["j-auth-token"] == "secret-token-123"
+    assert "Authorization" not in seen["headers"]
+    assert seen["max_bytes"] == 256 * 1024
+    assert seen["allow_redirects"] is False
+    assert seen["https_only"] is True
+    with db.session() as conn:
+        after_sources = conn.execute("SELECT COUNT(*) AS n FROM sources").fetchone()["n"]
+        after_torrents = conn.execute("SELECT COUNT(*) AS n FROM torrents").fetchone()["n"]
+        audit_blob = " ".join(str(r["detail"]) for r in conn.execute("SELECT detail FROM audit_events").fetchall())
+    assert after_sources == before_sources
+    assert after_torrents == before_torrents
+    assert "private-title-xyz" not in audit_blob
+    assert "SSIS-406" not in audit_blob
+    assert "secret-token-123" not in audit_blob
+
+
+@pytest.mark.parametrize("exc", [
+    safefetch.SafeFetchError("redirect_blocked", "login", status=302),
+    safefetch.SafeFetchError("access_restricted", "denied", status=401),
+])
+def test_javbus_login_redirect_or_401_is_auth_denied(monkeypatch, exc) -> None:
+    _save(health_contract="javbus_api_v1")
+
+    async def fake_fetch(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(safefetch, "fetch", fake_fetch)
+    state = asyncio.run(external_api.check_candidate("tester"))
+    assert state["last_check"]["result"] == "auth_denied"
+    assert state["last_check"]["auth_status"] == "denied"
+    assert state["authorization_status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "exc,expected",
+    [
+        (safefetch.SafeFetchError("rate_limited", "slow", status=429), "rate_limited"),
+        (safefetch.SafeFetchError("http_error", "bad", status=500), "service_unavailable"),
+        (safefetch.SafeFetchError("http_error", "missing", status=404), "response_invalid"),
+        (safefetch.SafeFetchError("timeout", "timeout"), "timeout"),
+        (safefetch.SafeFetchError("network_error", "network"), "unreachable"),
+        (safefetch.SafeFetchError("too_large", "large"), "response_invalid"),
+        (safefetch.SafeFetchError("blocked_address", "private"), "blocked"),
+    ],
+)
+def test_javbus_maps_typed_failures(monkeypatch, exc, expected) -> None:
+    _save(health_contract="javbus_api_v1")
+
+    async def fake_fetch(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(safefetch, "fetch", fake_fetch)
+    state = asyncio.run(external_api.check_candidate("tester"))
+    assert state["last_check"]["result"] == expected
+    assert state["last_check"]["result"] != "ok"
+
+
+def test_javbus_bad_schema_and_html_are_rejected(monkeypatch) -> None:
+    _save(health_contract="javbus_api_v1")
+
+    async def html_fetch(*args, **kwargs):
+        return (b"<html><body>login</body></html>", "text/html", "https://api.example.test/api/movies?page=1&magnet=all")
+
+    monkeypatch.setattr(safefetch, "fetch", html_fetch)
+    state = asyncio.run(external_api.check_candidate("tester"))
+    assert state["last_check"]["result"] == "response_invalid"
+    assert state["authorization_status"] == "unknown"
+
+    async def missing_pagination(*args, **kwargs):
+        return (json.dumps({"movies": []}).encode(), "application/json", "https://api.example.test/api/movies?page=1&magnet=all")
+
+    monkeypatch.setattr(safefetch, "fetch", missing_pagination)
+    external_api.reset_runtime_state()
+    state = asyncio.run(external_api.check_candidate("tester"))
+    assert state["last_check"]["result"] == "response_invalid"
+
+
+def test_javbus_empty_page_with_valid_pagination_is_ok(monkeypatch) -> None:
+    _save(health_contract="javbus_api_v1")
+
+    async def empty_fetch(*args, **kwargs):
+        return (_javbus_body([], current=3, has_next=False, next_page=None, pages=[]), "application/json", "https://api.example.test/api/movies?page=1&magnet=all")
+
+    monkeypatch.setattr(safefetch, "fetch", empty_fetch)
+    state = asyncio.run(external_api.check_candidate("tester"))
+    assert state["last_check"]["result"] == "ok"
+    assert "第 3 页，0 条" in state["last_check"]["message"]

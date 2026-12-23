@@ -252,3 +252,12 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **前端与平板布局**：设置页「采集与筛选」加入 `ExternalApiCandidatePanel`（查看/配置/编辑/清除/检查）；来源健康工作台加入只读 `ExternalApiCandidateBar`，显示「外部 API：候选／未验证／授权待确认」并可跳转设置，不参与来源计数。761–900px 设置导航由纵向五条改为可换行紧凑分段（834×1194 下导航高度 228→44px）；「数据与维护」拆为「只读总览 / 维护设置」，只读总览不渲染全局保存栏并移除重复标题，切换子页签保留其它分组未保存修改。
 - **Rust 契约**：`suk-core::external_api` 严格反序列化角色、授权状态、健康契约与检查结果；未知字段、未知枚举与超长字段失败，错误不回显输入值；`contracts/external-api-fixtures/health-cases.json` 为 Python/Rust 共用中性夹具。
 - **迁移与限制**：`db.init_db` 幂等创建 `audit_events` 及索引，无数据回填、无既有表修改；未验证真实自建 API，未接入真实数据，也未做性能基准。
+
+## 17. v2026-12-23c JavBus API 列表连接检查
+
+- **契约**：`backend/app/external_api.py` 新增 `javbus_api_v1`，与 `metadata_health_v1` 并列；仍只属于 `candidate_only` 候选连接，不注册 `sites.KINDS`、不写 `sources`/`torrents`/`source_items`，不参与调度或 qB 发送。
+- **固定请求**：管理员手动检查只请求精确源站的 `GET /api/movies?page=1&magnet=all`，使用 `j-auth-token` 请求头（不发送 Bearer、Cookie 或查询参数令牌）；`safefetch` 以 `https_only=True`、`allow_redirects=False`、`accept=application/json`、256 KiB 上限与 8 秒超时执行。
+- **响应校验**：`_parse_javbus_movies` 要求 JSON 对象、`movies` 数组（每条含受限 id/title/date 与可选 tags）和 `pagination` 对象（currentPage/hasNextPage/nextPage/pages）；只返回页数与条数聚合，不保存 id、标题、图片、标签或 URL。
+- **结果映射**：200 且结构有效 -> 连接可用、鉴权已验证、授权范围未验证；302 登录跳转、401/403 -> 鉴权被拒绝；429、5xx、404、超时、不可达、地址拒绝、过大与结构不符均映射为固定类型和中文建议。`authorization_status` 不因接口鉴权通过而变成「授权已确认」。
+- **并发与前端**：沿用 10 秒状态缓存、single-flight 与 10 秒冷却；设置页契约下拉新增 JavBus 选项，按钮显示「检查连接」，来源健康工作台只读候选条不变。Rust `HealthContract` 同步增加 `JavbusApiV1`，`allows_manual_check` 允许两种固定非内容契约。
+- **验证与限制**：2026-12-23 对用户提供的真实 JavBus API 实例执行一次列表检查，HTTP 200、30 条，未访问详情/磁力/封面接口；令牌与源站不写入仓库、文档、日志或审计。仍无采集适配器、无资源写入、无自动调度，数据授权待确认。

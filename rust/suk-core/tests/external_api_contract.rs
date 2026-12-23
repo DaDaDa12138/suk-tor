@@ -174,6 +174,7 @@ fn enum_wire_values_are_strict_and_complete() {
         );
     }
     assert!(HealthContract::MetadataHealthV1.allows_manual_check());
+    assert!(HealthContract::JavbusApiV1.allows_manual_check());
     assert!(!HealthContract::None.allows_manual_check());
     assert!(serde_json::from_str::<AuthStatus>("\"maybe\"").is_err());
     assert!(serde_json::from_str::<ScopeStatus>("\"Verified\"").is_err());

@@ -1743,7 +1743,7 @@ export type ExternalApiCandidate = {
   authorization_status: "unknown" | "verified" | "revoked";
   authorization_label: string;
   authorization_verified_at: number | null;
-  health_contract: "none" | "metadata_health_v1";
+  health_contract: "none" | "metadata_health_v1" | "javbus_api_v1";
   health_contract_label: string;
   credential_set: boolean;
   credential_revision: number;

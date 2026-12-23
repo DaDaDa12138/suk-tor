@@ -58,19 +58,21 @@ impl AuthorizationStatus {
 pub enum HealthContract {
     None,
     MetadataHealthV1,
+    JavbusApiV1,
 }
 
 impl_contract_enum!(HealthContract, "HealthContract", {
     None => "none",
     MetadataHealthV1 => "metadata_health_v1",
+    JavbusApiV1 => "javbus_api_v1",
 });
 
 impl HealthContract {
-    pub const ALL: [Self; 2] = [Self::None, Self::MetadataHealthV1];
+    pub const ALL: [Self; 3] = [Self::None, Self::MetadataHealthV1, Self::JavbusApiV1];
 
-    /// Only the fixed non-content health contract can be checked.
+    /// Only fixed non-content contracts can be checked.
     pub const fn allows_manual_check(self) -> bool {
-        matches!(self, Self::MetadataHealthV1)
+        matches!(self, Self::MetadataHealthV1 | Self::JavbusApiV1)
     }
 }
 
