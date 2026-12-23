@@ -155,7 +155,7 @@ def upsert_items(
             exists = conn.execute(
                 """SELECT title, source_id, time_kind, time_precision, time_source,
                           torrent_posted_at, source_published_at, version_tags,
-                          size_bytes, magnet, seeders, leechers, completed, work_title,
+                          size_bytes, magnet, seeders, leechers, completed, seeders_known, work_title,
                           code_key, version_title_raw, quality_evidence,
                           quality_conflict, time_conflict, time_raw, size_raw
                      FROM torrents WHERE infohash=?""",
@@ -209,13 +209,20 @@ def upsert_items(
             item_conflict = 1 if item.get("time_conflict") else 0
             size_raw = str(item.get("size_raw") or "")[:120]
             time_raw = str(item.get("time_raw") or "")[:120]
+            incoming_known = item.get("seeders_known")
+            if incoming_known is None:
+                # JavDB/JavBus never reported peer counts; a missing flag on those
+                # kinds means unknown, not a measured zero. An explicit positive
+                # value (legacy callers/tests) is still a measured count.
+                incoming_known = (1 if int(item.get("seeders") or 0) > 0 else 0) if kind == "javdb" else 1
+            incoming_known = 1 if incoming_known else 0
 
             if not exists:
                 new_hashes.append(item["infohash"])
                 conn.execute(
                     """INSERT INTO torrents (
                         infohash, title, work_title, view_url, torrent_url, magnet, category_id, category_name,
-                        code, code_key, size_bytes, seeders, leechers, completed, published_at,
+                        code, code_key, size_bytes, seeders, leechers, completed, seeders_known, published_at,
                         source_posted_at, torrent_posted_at, source_published_at, version_tags,
                         version_title_raw, quality_evidence, quality_conflict, time_conflict,
                         size_raw, time_raw,
@@ -223,13 +230,13 @@ def upsert_items(
                         trusted, remake, first_seen, last_seen, source_id,
                         desc_text, tags, maker, samples, title_src_hash, title_zh_status,
                         site_rank, site_rank_at, payload_key, primary_key, sort_added, source_scope)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         item["infohash"], item["title"], item.get("work_title"), item["view_url"], item.get("torrent_url"),
                         item.get("magnet"), item.get("category_id"), item.get("category_name"),
                         code, code_key,
                         item.get("size_bytes", 0), item.get("seeders", 0), item.get("leechers", 0),
-                        item.get("completed", 0), item.get("published_at") or 0,
+                        item.get("completed", 0), incoming_known, item.get("published_at") or 0,
                         legacy_posted, t_post, s_pub, version_tags,
                         version_title_raw, quality_evidence, quality_conflict, item_conflict,
                         size_raw, time_raw,
@@ -293,23 +300,20 @@ def upsert_items(
                 # Size is only filled when unknown; conflicting evidence is never
                 # auto-adopted (larger/newer is not automatically more correct).
                 in_size = int(item.get("size_bytes") or 0)
-                if kind == "javdb":
-                    peer_sql = (
-                        "seeders=CASE WHEN ? > 0 THEN ? ELSE seeders END, "
-                        "leechers=CASE WHEN ? > 0 THEN ? ELSE leechers END, "
-                        "completed=CASE WHEN ? > 0 THEN ? ELSE completed END, "
-                    )
+                if incoming_known:
+                    peer_sql = "seeders=?, leechers=?, completed=?, seeders_known=1, "
                     peer_args: tuple[Any, ...] = (
-                        int(item.get("seeders") or 0), int(item.get("seeders") or 0),
-                        int(item.get("leechers") or 0), int(item.get("leechers") or 0),
-                        int(item.get("completed") or 0), int(item.get("completed") or 0),
-                    )
-                else:
-                    peer_sql = "seeders=?, leechers=?, completed=?, "
-                    peer_args = (
                         int(item.get("seeders") or 0), int(item.get("leechers") or 0),
                         int(item.get("completed") or 0),
                     )
+                else:
+                    # Unknown availability never overwrites a measured value and
+                    # never turns an unknown row into a fake measured zero.
+                    peer_sql = (
+                        "seeders=seeders, leechers=leechers, completed=completed, "
+                        "seeders_known=COALESCE(seeders_known,0), "
+                    )
+                    peer_args = ()
                 conn.execute(
                     f"""UPDATE torrents SET
                            {peer_sql}
@@ -397,12 +401,11 @@ def upsert_items(
                     changed = True
                 if adopt_time:
                     changed = True
-                if kind != "javdb":
-                    if (int(item.get("seeders") or 0) != int(exists["seeders"] or 0)
-                            or int(item.get("leechers") or 0) != int(exists["leechers"] or 0)
-                            or int(item.get("completed") or 0) != int(exists["completed"] or 0)):
-                        changed = True
-                elif int(item.get("seeders") or 0) > 0:
+                if incoming_known and (
+                        int(item.get("seeders") or 0) != int(exists["seeders"] or 0)
+                        or int(item.get("leechers") or 0) != int(exists["leechers"] or 0)
+                        or int(item.get("completed") or 0) != int(exists["completed"] or 0)
+                        or int(exists.get("seeders_known") or 0) != 1):
                     changed = True
                 if code_key and code_key != (exists["code_key"] or ""):
                     changed = True
@@ -459,6 +462,7 @@ def upsert_items(
                 si_q_ev_json = evidence.dumps(si_q_ev)
                 si_q_conflict = 1 if (item.get("quality_conflict") or si_q_ev.get("conflict")) else 0
                 si_t_conflict = 1 if item.get("time_conflict") else 0
+                si_size_conflict = 1 if item.get("size_conflict") else 0
                 posted, si_kind, si_prec, si_src, si_t_conflict, si_time_raw = reconcile_time(
                     existing_time.get(str(item["infohash"])),
                     posted, si_kind, si_prec, si_src, si_t_conflict, str(item.get("time_raw") or ""),
@@ -471,6 +475,7 @@ def upsert_items(
                     si_tags, item.get("work_title"),
                     si_vtitle, si_q_ev_json, si_q_conflict, si_t_conflict,
                     str(item.get("size_raw") or "")[:120], si_time_raw,
+                    si_size_conflict,
                 ))
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
@@ -478,16 +483,19 @@ def upsert_items(
                                             size_bytes, magnet, version_tags, work_title,
                                             version_title_raw, quality_evidence, quality_conflict,
                                             time_conflict, size_raw, time_raw, size_conflict)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url),
                      size_bytes = CASE WHEN COALESCE(source_items.size_bytes,0)=0 AND excluded.size_bytes > 0
                                        THEN excluded.size_bytes ELSE source_items.size_bytes END,
-                     size_conflict = CASE WHEN COALESCE(source_items.size_bytes,0)>0
+                     size_conflict = CASE WHEN COALESCE(source_items.size_conflict,0)=1
+                                                OR COALESCE(excluded.size_conflict,0)=1
+                                          THEN 1
+                                          WHEN COALESCE(source_items.size_bytes,0)>0
                                                AND excluded.size_bytes>0
                                                AND source_items.size_bytes<>excluded.size_bytes
-                                          THEN 1 ELSE COALESCE(source_items.size_conflict,0) END,
+                                          THEN 1 ELSE 0 END,
                      magnet = COALESCE(excluded.magnet, source_items.magnet),
                      version_tags = COALESCE(excluded.version_tags, source_items.version_tags),
                      work_title = COALESCE(excluded.work_title, source_items.work_title),
@@ -513,6 +521,7 @@ def upsert_items(
                       OR COALESCE(source_items.work_title, '') <> COALESCE(excluded.work_title, source_items.work_title, '')
                       OR COALESCE(source_items.version_title_raw, '') <> COALESCE(excluded.version_title_raw, source_items.version_title_raw, '')
                       OR COALESCE(source_items.quality_evidence, '') <> COALESCE(excluded.quality_evidence, source_items.quality_evidence, '')
+                      OR COALESCE(source_items.size_conflict,0) <> COALESCE(excluded.size_conflict,0)
                       OR (COALESCE(source_items.size_bytes,0)>0 AND excluded.size_bytes>0
                           AND source_items.size_bytes<>excluded.size_bytes AND COALESCE(source_items.size_conflict,0)=0)
                       OR COALESCE(source_items.posted_at,0) <> COALESCE(excluded.posted_at,0)
@@ -1870,7 +1879,7 @@ def set_peers_many(items: Iterable[tuple[str, int, int, int]]) -> int:
     hashes = [row[-1] for row in rows]
     with db.session() as conn:
         conn.executemany(
-            "UPDATE torrents SET seeders = ?, leechers = ?, completed = MAX(COALESCE(completed, 0), ?), peers_at = ? WHERE infohash = ?",
+            "UPDATE torrents SET seeders = ?, leechers = ?, completed = MAX(COALESCE(completed, 0), ?), seeders_known = 1, peers_at = ? WHERE infohash = ?",
             rows,
         )
         marks = ",".join("?" * len(hashes))

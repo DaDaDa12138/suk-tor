@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from .. import config, feed, net, preflight as preflight_mod, redact, sites, source_health, sources
+from .. import config, feed, net, preflight as preflight_mod, redact, repo_list, sites, source_health, sources
 
 router = APIRouter()
 
@@ -61,6 +61,48 @@ async def get_source_round(round_id: int, source_id: int | None = None) -> dict[
     if row is None or (source_id is not None and row.get("source_id") != int(source_id)):
         raise HTTPException(status_code=404, detail="round not found")
     return row
+
+
+@router.get("/api/sources/{source_id}/coverage")
+async def get_source_coverage(
+    source_id: int,
+    q: str = "",
+    sort: str = "date",
+    category: str = "",
+    scope: str = "",
+    min_seeders: int = 0,
+    cover: str = "any",
+    min_size: int = Query(0, ge=0),
+    max_size: int = Query(0, ge=0),
+    days: int = Query(0, ge=0, le=365),
+    tag: str = "",
+    maker: str = "",
+    min_rating: float = Query(0, ge=0, le=5),
+    max_rating: float = Query(0, ge=0, le=5),
+    unrated: bool = False,
+    lang: str = "",
+    hide_downloaded: bool = False,
+    hide_viewed: bool = False,
+    include_downloaded: bool = False,
+    all_versions: bool = False,
+    min_year: int = Query(0, ge=0, le=2100),
+    preferred: str = "",
+) -> dict[str, Any]:
+    """Read-only coverage for one source under the current feed filters."""
+    if not sources.get_source(source_id):
+        raise HTTPException(status_code=404, detail="source not found")
+    cov = repo_list.source_coverage(
+        source_id, query=q, sort=sort, category=category, scope=scope,
+        min_seeders=min_seeders, cover=cover, min_size=min_size, max_size=max_size,
+        days=days, tag=tag, maker=maker, min_rating=min_rating, max_rating=max_rating,
+        unrated=unrated, lang=lang, hide_downloaded=hide_downloaded,
+        hide_viewed=hide_viewed, include_downloaded=include_downloaded,
+        all_versions=all_versions, min_year=min_year,
+    )
+    key = "preferred" if preferred == "preferred" else "excluded" if preferred == "excluded" else "total"
+    cov["views"]["selected"] = cov["views"][key]
+    cov["filters"]["preferred"] = preferred
+    return cov
 
 
 @router.get("/api/sources")

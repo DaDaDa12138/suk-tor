@@ -10,5 +10,8 @@
   "detail_structure_unknown",
   "detail_partial",
   "persist_failed",
+  "authorization_revoked",
+  "address_rejected",
+  "contract_mismatch",
   "unknown_result"
 ]

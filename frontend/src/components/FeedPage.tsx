@@ -888,6 +888,18 @@ export function FeedPage({
       {healthOpen ? (
         <SourceHealthPanel
           initialSourceId={healthSourceId}
+          coverageFilters={feedQueryFrom(
+            { ...feedFilters, q: debounced },
+            { page: 1, limit: pageSize, hideBefore: hideBeforeRef.current, scopeIsCat: isJavdb },
+          )}
+          onViewSource={(sid) => {
+            setHealthOpen(false);
+            const target = sources.find((item) => item.id === sid);
+            if (target && (target.kind ?? "nyaa") !== "nyaa") setCat("");
+            setTag("");
+            setSourceId(sid);
+          }}
+          onCoveragePreferred={(value) => applyFilterPatch({ pref: value })}
           onClose={() => {
             setHealthOpen(false);
             if (new URLSearchParams(window.location.search).has("source_health")) {

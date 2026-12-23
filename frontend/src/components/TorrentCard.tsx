@@ -218,11 +218,14 @@ export function TorrentCard({
   const displaySize = allVersions ? item.size_bytes : rec?.size_bytes || item.size_bytes;
   const displaySeeders = !allVersions && rec && typeof rec.seeders === "number" ? rec.seeders : item.seeders;
   const displayLeechers = !allVersions && rec && typeof rec.leechers === "number" ? rec.leechers : item.leechers;
+  const displaySeedersKnown = rec && typeof rec.seeders_known === "boolean"
+    ? rec.seeders_known
+    : item.seeders_known !== false;
   const seedTitle = rec
     ? "候选版本的存储做种数（历史记录，非本次实测）"
-    : item.seeders === 0
-      ? "tracker 没报做种数（番号站入库时也没有），不代表一定下不动"
-      : "存储的做种 / 下载中（历史记录，非本次实测）";
+    : displaySeedersKnown
+      ? "存储的做种 / 下载中（历史记录，非本次实测）"
+      : "来源未提供做种数（未知），不代表 0，也不代表一定下不动";
   const versionCount = item.version_count ?? 0;
   const recText = allVersions
     ? ""
@@ -440,15 +443,21 @@ export function TorrentCard({
               {bytes(displaySize)}
             </span>
           )}
-          <span
-            className={`chip chip-seed${displaySeeders === 0 ? " dead" : ""}`}
-            title={seedTitle}
-          >
-            ▲ {displaySeeders}
-            <span className="leech">
-              <i>/</i>▼ {displayLeechers}
+          {displaySeedersKnown ? (
+            <span
+              className={`chip chip-seed${displaySeeders === 0 ? " dead" : ""}`}
+              title={seedTitle}
+            >
+              ▲ {displaySeeders}
+              <span className="leech">
+                <i>/</i>▼ {displayLeechers}
+              </span>
             </span>
-          </span>
+          ) : (
+            <span className="chip chip-seed unknown" title={seedTitle}>
+              活跃度未知
+            </span>
+          )}
           {!item.rating ? (
             <span className="chip chip-rating-state" title={ratingStateTitle(item)}>
               {ratingStateLabel(item)}

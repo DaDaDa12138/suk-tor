@@ -1,0 +1,324 @@
+{
+  "contract": "javbus_api_v1",
+  "note": "Neutral synthetic payloads only; no real site data, credentials, or identifiers.",
+  "cases": [
+    {
+      "name": "structured_metadata_consistent_size",
+      "movie": {
+        "id": "SYN-0001",
+        "title": "Synthetic Work 001",
+        "date": "2022-05-20",
+        "tags": [
+          "Synthetic Tag"
+        ],
+        "img": null
+      },
+      "detail": {
+        "id": "SYN-0001",
+        "title": "Synthetic Work 001",
+        "date": "2022-05-20",
+        "director": {
+          "id": "d1",
+          "name": "Synthetic Director"
+        },
+        "producer": {
+          "id": "p1",
+          "name": "Synthetic Studio"
+        },
+        "publisher": null,
+        "series": null,
+        "genres": [
+          {
+            "id": "g1",
+            "name": "Synthetic Genre"
+          }
+        ],
+        "stars": [
+          {
+            "id": "s1",
+            "name": "Synthetic Performer"
+          }
+        ]
+      },
+      "magnet": {
+        "id": "m1",
+        "link": "magnet:?xt=urn:btih:00112233445566778899aabbccddeeff00112233&dn=Synthetic",
+        "isHD": true,
+        "title": "Synthetic Work 001 1080p",
+        "size": "7 GB",
+        "numberSize": 7516192768,
+        "shareDate": "2022-05-21 12:00:00",
+        "hasSubtitle": true
+      },
+      "expected": {
+        "infohash": "00112233445566778899aabbccddeeff00112233",
+        "title": "Synthetic Work 001",
+        "code": "SYN-0001",
+        "maker": "Synthetic Studio",
+        "tags": [
+          "Synthetic Tag",
+          "Synthetic Genre"
+        ],
+        "version_tags": [
+          "HD",
+          "字幕"
+        ],
+        "desc_text": "导演：Synthetic Director\n制作：Synthetic Studio\n演员：Synthetic Performer",
+        "size": {
+          "kind": "known",
+          "bytes": 7516192768,
+          "source": "both"
+        },
+        "share_time": {
+          "timestamp": 1653105600,
+          "precision": "second",
+          "status": "ok"
+        },
+        "release_date": {
+          "timestamp": 1652976000,
+          "status": "ok"
+        },
+        "peers": {
+          "kind": "unknown"
+        },
+        "time_kind": "source_published",
+        "published_at": 1652976000,
+        "source_published_at": 1653105600,
+        "meta": {
+          "ok": 4,
+          "invalid": 0,
+          "missing": 2,
+          "legacy": 0
+        }
+      }
+    },
+    {
+      "name": "legacy_strings_base32_and_number_only",
+      "movie": {
+        "id": "SYN-0002",
+        "title": "Synthetic Work 002",
+        "date": "2022-06-01",
+        "tags": []
+      },
+      "detail": {
+        "id": "SYN-0002",
+        "title": "Synthetic Work 002",
+        "date": "2022-06-01",
+        "director": "Legacy Director",
+        "producer": "",
+        "publisher": null,
+        "series": "Legacy Series",
+        "genres": [
+          "Legacy Genre",
+          {
+            "id": "g2",
+            "name": "Structured Genre"
+          }
+        ],
+        "stars": []
+      },
+      "magnet": {
+        "id": "m2",
+        "link": "magnet:?xt=urn:btih:AAISEM2EKVTHPCEZVK54ZXPO74ABCIRT",
+        "isHD": false,
+        "title": "Synthetic Work 002",
+        "size": null,
+        "numberSize": 1073741824,
+        "shareDate": null,
+        "hasSubtitle": false
+      },
+      "expected": {
+        "infohash": "00112233445566778899aabbccddeeff00112233",
+        "title": "Synthetic Work 002",
+        "code": "SYN-0002",
+        "maker": "Legacy Director",
+        "tags": [
+          "Legacy Genre",
+          "Structured Genre"
+        ],
+        "version_tags": [],
+        "desc_text": "导演：Legacy Director\n系列：Legacy Series",
+        "size": {
+          "kind": "known",
+          "bytes": 1073741824,
+          "source": "number_only"
+        },
+        "share_time": {
+          "timestamp": null,
+          "precision": "unknown",
+          "status": "missing"
+        },
+        "release_date": {
+          "timestamp": 1654012800,
+          "status": "ok"
+        },
+        "peers": {
+          "kind": "unknown"
+        },
+        "time_kind": "unknown",
+        "published_at": 1654012800,
+        "source_published_at": 0,
+        "meta": {
+          "ok": 1,
+          "invalid": 1,
+          "missing": 1,
+          "legacy": 3
+        }
+      }
+    },
+    {
+      "name": "size_conflict_invalid_metadata_iso_time",
+      "movie": {
+        "id": "SYN-0003",
+        "title": "Synthetic Work 003",
+        "date": "not-a-date",
+        "tags": [
+          "Synthetic Tag"
+        ]
+      },
+      "detail": {
+        "id": "SYN-0003",
+        "title": "Synthetic Work 003",
+        "date": "not-a-date",
+        "director": {
+          "name": 123
+        },
+        "producer": {
+          "id": "p3",
+          "name": "Producer Three"
+        },
+        "publisher": null,
+        "series": null,
+        "genres": "not-an-array",
+        "stars": [
+          {
+            "id": "s3",
+            "name": "Performer Three"
+          }
+        ]
+      },
+      "magnet": {
+        "id": "m3",
+        "link": "magnet:?xt=urn:btih:00112233445566778899aabbccddeeff00112234",
+        "isHD": true,
+        "title": "Synthetic Work 003",
+        "size": "7 GB",
+        "numberSize": 8000000000,
+        "shareDate": "2022-05-21T12:00:00+08:00",
+        "hasSubtitle": false
+      },
+      "expected": {
+        "infohash": "00112233445566778899aabbccddeeff00112234",
+        "title": "Synthetic Work 003",
+        "code": "SYN-0003",
+        "maker": "Producer Three",
+        "tags": [
+          "Synthetic Tag"
+        ],
+        "version_tags": [
+          "HD"
+        ],
+        "desc_text": "制作：Producer Three\n演员：Performer Three",
+        "size": {
+          "kind": "conflict",
+          "text_bytes": 7516192768,
+          "number_bytes": 8000000000
+        },
+        "share_time": {
+          "timestamp": 1653105600,
+          "precision": "second",
+          "status": "ok"
+        },
+        "release_date": {
+          "timestamp": null,
+          "status": "invalid"
+        },
+        "peers": {
+          "kind": "unknown"
+        },
+        "time_kind": "source_published",
+        "published_at": 0,
+        "source_published_at": 1653105600,
+        "meta": {
+          "ok": 2,
+          "invalid": 2,
+          "missing": 2,
+          "legacy": 0
+        }
+      }
+    },
+    {
+      "name": "invalid_share_time_text_only_size_missing_meta",
+      "movie": {
+        "id": "SYN-0004",
+        "title": "Synthetic Work 004",
+        "date": "2022-07-01",
+        "tags": [
+          "Tag A",
+          "Tag A",
+          ""
+        ]
+      },
+      "detail": {
+        "id": "SYN-0004",
+        "title": "Synthetic Work 004",
+        "date": null,
+        "director": null,
+        "producer": null,
+        "publisher": null,
+        "series": null,
+        "genres": [],
+        "stars": null
+      },
+      "magnet": {
+        "id": "m4",
+        "link": "magnet:?xt=urn:btih:00112233445566778899aabbccddeeff00112235",
+        "isHD": false,
+        "title": "Synthetic Work 004",
+        "size": "1536 MB",
+        "numberSize": null,
+        "shareDate": "2022-05-21 25:99:00",
+        "hasSubtitle": true
+      },
+      "expected": {
+        "infohash": "00112233445566778899aabbccddeeff00112235",
+        "title": "Synthetic Work 004",
+        "code": "SYN-0004",
+        "maker": null,
+        "tags": [
+          "Tag A"
+        ],
+        "version_tags": [
+          "字幕"
+        ],
+        "desc_text": "",
+        "size": {
+          "kind": "known",
+          "bytes": 1610612736,
+          "source": "text_only"
+        },
+        "share_time": {
+          "timestamp": null,
+          "precision": "unknown",
+          "status": "invalid"
+        },
+        "release_date": {
+          "timestamp": 1656604800,
+          "status": "ok"
+        },
+        "peers": {
+          "kind": "unknown"
+        },
+        "time_kind": "unknown",
+        "published_at": 1656604800,
+        "source_published_at": 0,
+        "meta": {
+          "ok": 0,
+          "invalid": 0,
+          "missing": 5,
+          "legacy": 0
+        }
+      }
+    }
+  ]
+}

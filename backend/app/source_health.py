@@ -534,6 +534,12 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
     # Older rounds initialized details_committed=0 before writing the real
     # detail_state_committed; prefer the truthful legacy key when both exist.
     persisted = _stat(stats, "detail_state_committed", "details_committed")
+    if kind == "javbus":
+        scanned = _stat(stats, "javbus_movies")
+        ok = _stat(stats, "javbus_details_ok")
+        failed = _stat(stats, "javbus_details_failed")
+        attempted = (ok + failed) if ok is not None and failed is not None else None
+        persisted = _stat(stats, "javbus_items")
     round_pending = _stat(stats, "pending_total")
     # Keep the legacy field for old clients, but no same-basis ratio exists.
     ratio = None
@@ -589,6 +595,37 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "magnets": _stat(stats, "javbus_magnets"),
             "magnets_rejected": _stat(stats, "javbus_magnets_rejected"),
             "items": _stat(stats, "javbus_items"),
+            "pages_read": _stat(stats, "javbus_pages_read"),
+            "movies_rejected": _stat(stats, "javbus_movies_rejected"),
+            "details_attempted": _stat(stats, "javbus_details_attempted"),
+            "magnets_failed": _stat(stats, "javbus_magnets_failed"),
+            "seeders_unknown": _stat(stats, "javbus_seeders_unknown"),
+            "cursor_hit": _stat(stats, "javbus_cursor_hit"),
+            "cursor_reset": _stat(stats, "javbus_cursor_reset"),
+            "cursor_wrapped": _stat(stats, "javbus_cursor_wrapped"),
+            "cursor_save_failed": _stat(stats, "javbus_cursor_save_failed"),
+            "size_text_ok": _stat(stats, "javbus_size_text_ok"),
+            "size_text_invalid": _stat(stats, "javbus_size_text_invalid"),
+            "size_missing": _stat(stats, "javbus_size_missing"),
+            "size_number_invalid": _stat(stats, "javbus_size_number_invalid"),
+            "size_consistent": _stat(stats, "javbus_size_consistent"),
+            "size_mismatch": _stat(stats, "javbus_size_mismatch"),
+            "size_text_only": _stat(stats, "javbus_size_text_only"),
+            "size_number_only": _stat(stats, "javbus_size_number_only"),
+            "size_unknown": _stat(stats, "javbus_size_unknown"),
+            "time_ok": _stat(stats, "javbus_time_ok"),
+            "time_unknown": _stat(stats, "javbus_time_unknown"),
+            "time_invalid": _stat(stats, "javbus_time_invalid"),
+            "time_day": _stat(stats, "javbus_time_day"),
+            "time_minute": _stat(stats, "javbus_time_minute"),
+            "time_second": _stat(stats, "javbus_time_second"),
+            "date_ok": _stat(stats, "javbus_date_ok"),
+            "date_unknown": _stat(stats, "javbus_date_unknown"),
+            "date_invalid": _stat(stats, "javbus_date_invalid"),
+            "meta_ok": _stat(stats, "javbus_meta_ok"),
+            "meta_invalid": _stat(stats, "javbus_meta_invalid"),
+            "meta_missing": _stat(stats, "javbus_meta_missing"),
+            "meta_legacy": _stat(stats, "javbus_meta_legacy"),
         },
         "parser": {
             "entries_seen": _stat(stats, "feed_entries_seen"),
@@ -1105,7 +1142,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     try:
         disc = repo_list.discover_counts(days=1)
         discovery = {
-            "new_versions": disc["hashes"],
+            "new_hashes": disc["hashes"],
+            "new_versions": disc["categories"].get("new_version", 0),
             "categories": disc["categories"],
             "since": disc["since"],
             "anchor": disc["anchor"],
@@ -1113,6 +1151,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     except Exception:
         discovery = None
     discovery = discovery or {
+        "new_hashes": None,
         "new_versions": None,
         "categories": None,
         "since": None,

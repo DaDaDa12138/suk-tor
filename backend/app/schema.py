@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS torrents (
     seeders        INTEGER DEFAULT 0,
     leechers       INTEGER DEFAULT 0,
     completed      INTEGER DEFAULT 0,
+    -- 0 = 来源没有提供可信活跃度（未知），1 = 实测/来源上报（含真 0）
+    seeders_known  INTEGER NOT NULL DEFAULT 1,
     published_at   INTEGER NOT NULL,
     -- 源站「发帖/上架」时间：nyaa 是 RSS pubDate；番号站没有精确发帖时间，
     -- 用本源第一次看到它的时刻（first_seen）近似，绝不能用番号发售日。

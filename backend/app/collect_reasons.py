@@ -22,6 +22,9 @@ REASONS = (
     "detail_structure_unknown",
     "detail_partial",
     "persist_failed",
+    "authorization_revoked",
+    "address_rejected",
+    "contract_mismatch",
     "unknown_result",
 )
 REASON_LABELS = {
@@ -36,20 +39,28 @@ REASON_LABELS = {
     "detail_structure_unknown": "详情页结构未知",
     "detail_partial": "详情页结果不完整",
     "persist_failed": "写入数据库失败",
+    "authorization_revoked": "授权已撤销",
+    "address_rejected": "地址被安全策略拒绝",
+    "contract_mismatch": "上游契约不符",
     "unknown_result": "未知失败",
 }
-STAGES = ("list", "detail", "metadata-rating", "persist")
+STAGES = ("list", "detail", "metadata-rating", "persist", "auth", "config", "parse", "magnet")
 STAGE_LABELS = {
     "list": "列表页",
     "detail": "详情页",
     "metadata-rating": "元数据/评分",
     "persist": "持久化",
+    "auth": "认证/授权",
+    "config": "配置/地址校验",
+    "parse": "解析",
+    "magnet": "磁力",
 }
-BLOCKING_REASONS = frozenset({"rate_limited", "auth_fail", "detail_permission_denied"})
+BLOCKING_REASONS = frozenset({"rate_limited", "auth_fail", "detail_permission_denied", "authorization_revoked"})
 DEFAULT_GATE_SEC = {
     "rate_limited": 60,
     "auth_fail": 300,
     "detail_permission_denied": 300,
+    "authorization_revoked": 300,
 }
 GATE_SETTING = "collect.site_gates"
 

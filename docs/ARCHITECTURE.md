@@ -273,3 +273,16 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **前端**：设置页集中管理候选与正式源（显式授权确认、创建默认停用、逐源检查/启用/停用/撤销、授权重新确认）；来源健康面板显示正式源与外部覆盖；来源管理对正式源隐藏通用编辑/删除并引导到外部 API 管理。
 - **Rust 契约**：`suk-core::external_api` 新增 `FormalSourceState` / `FormalAction` / `FormalSourceMetadata` 状态机，测试锁定「连接通过 ≠ 已启用 ≠ 可合法使用资源」、撤销后不可用、旧凭据与未知状态拒绝。
 - **验证与限制**：后端 720 passed；前端 156 passed（tsc/build 通过）；Rust fmt/clippy/test 通过（21 个测试）。本地真实 API 端到端验证使用临时目录、公共 DNS 解析覆盖与显式合成授权记录，产出 15 条测试入库；生产数据授权未确认，不启用真实采集。
+
+
+## 19. v2026-12-23g JavBus 数据契约、来源覆盖与可恢复游标
+
+- **上游字段分层**：`sites_javbus.py` 将上游 DTO 与来源证据分开处理。`Property{id,name}` 提取 `name` 与稳定 `id`；旧字符串格式按 legacy 计数；`null` 为空值；错误类型、空名称或超长值拒绝并计入 `javbus_meta_invalid`，不再把整个对象转成字符串。
+- **体积证据**：同时解析磁力 `size` 文本（1024 进制）与 `numberSize`；两者在 0.5% 容差内采用 `numberSize`，不一致记 `size_conflict=1` 且不择优，仅文本/仅数值分别采用，缺失保持未知。超过 1 TiB 视为不可信。
+- **时间证据**：`shareDate` 按秒/分/日/ISO/时区完整解析，不再截取前 10 字符；非法或缺失保留条目并标为 `time_kind=unknown`，由现有浏览/发送规则处理。作品发售日期仅接受 `YYYY-MM-DD` / `YYYY/MM/DD`，与来源发布时间独立。
+- **活跃度未知**：上游没有 peer 计数；`torrents` 新增 `seeders_known`，JavBus 入库写 0，API 序列化输出 `seeders_known`，卡片/详情/版本弹窗显示「活跃度未知」而非 0。旧库中正式源全 0 且无 `peers_at` 的行做有界回填为未知；不覆盖其他来源或实测真 0。
+- **可恢复检查点**：JavBus 批次游标存入 settings（`javbus.cursor.v2.<source_id>`），指纹含来源、源站、凭据修订、授权状态、契约与上限；只在 `upsert_items` 事务成功后提交，失败保留旧游标。详情失败继续前进，磁力失败停在当前作品并下轮重试；达到 limit 时停在该作品页内偏移。
+- **覆盖与漏斗**：新增 `GET /api/sources/{id}/coverage` 与 `repo_list.source_coverage`，同一快照返回来源关系、distinct hash、作品组、缺种子行/身份问题、体积互斥桶（冲突>未知>区间外>区间内）、时间桶、活跃度未知/已知，以及默认/全部/优选/未入选作品组计数；前端「数据覆盖」使用服务端过滤并保留当前来源。
+- **发现与翻译口径**：`source_health.discovery` 拆分 `new_hashes`、`new_versions`（已有作品新版本）、`new_relation`、`new_work`；技术统计新增 `ingest_new_hashes/ingest_new_relations/ingest_existing_relations/ingest_updated/ingest_unchanged` 与 JavBus 全部计数器，翻译待处理=等待+原文更新待重译+失败。
+- **Rust 契约**：`suk-core::javbus` 提供 `parse_work` 纯解析（不联网/不写库），类型覆盖可空 `Property`、`SizeEvidence::{Known,Conflict,Unknown}`、`TimeEvidence`、`PeerEvidence::Unknown`、`MetaStats`；`contracts/javbus-fixtures/work-cases.json` 为 Python/Rust 共用中性夹具；`CollectorReason` 同步新增授权撤销/地址拒绝/契约不符三项。
+- **验证**：后端 728 passed，前端 158 passed（24 文件），Rust fmt/clippy/test 通过；CI 三 job 覆盖新增测试与 fixture。

@@ -169,6 +169,12 @@ describe("TorrentCard 时间与推荐", () => {
     expect(btn.title).toContain("无番号");
   });
 
+  it("未知活跃度显示活跃度未知，不显示实测 0", () => {
+    renderCard(torrent({ seeders: 0, leechers: 0, seeders_known: false }));
+    expect(screen.getAllByText("活跃度未知").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/▲ 0/)).toBeNull();
+  });
+
   it("候补登记按钮为立即检查", () => {
     const onDownload = vi.fn();
     render(

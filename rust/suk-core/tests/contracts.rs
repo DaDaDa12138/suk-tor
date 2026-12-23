@@ -382,7 +382,7 @@ fn collector_reasons_match_python_source_and_shared_fixture() {
         .map(|reason| reason.as_str().to_owned())
         .collect();
 
-    assert_eq!(python.len(), 12, "Python REASONS must contain 12 codes");
+    assert_eq!(python.len(), 15, "Python REASONS must contain 15 codes");
     assert_eq!(
         fixture, python,
         "contracts/collector-reasons.json drifted from backend/app/collect_reasons.py"
@@ -391,7 +391,7 @@ fn collector_reasons_match_python_source_and_shared_fixture() {
         rust, python,
         "CollectorReason enum drifted from backend/app/collect_reasons.py"
     );
-    assert_eq!(CollectorReason::ALL.len(), 12);
+    assert_eq!(CollectorReason::ALL.len(), 15);
 
     let unique: HashSet<&str> = fixture.iter().map(String::as_str).collect();
     assert_eq!(

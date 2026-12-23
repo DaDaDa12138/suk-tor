@@ -996,3 +996,78 @@ def list_torrents(
         "sql_ms": round(LAST_MS, 3),
     }
     return [dict(r) for r in rows], int(total)
+
+
+def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
+    """Real source coverage + funnel for one source.
+
+    Units are kept separate: source relations, distinct hashes, work groups and
+    the currently filtered view. Evidence dimensions are independent (size,
+    time, availability); the size bucket is a mutually exclusive primary reason.
+    """
+    from .selector import MAX_BYTES, MIN_BYTES
+
+    sid = int(source_id)
+    with db.session() as conn:
+        row = conn.execute(
+            """
+            SELECT
+              COUNT(*) AS relations,
+              COUNT(DISTINCT si.infohash) AS distinct_hashes,
+              COUNT(DISTINCT COALESCE(NULLIF(t.code_key,''), 'h:' || si.infohash)) AS groups,
+              SUM(CASE WHEN t.infohash IS NULL THEN 1 ELSE 0 END) AS missing_torrents,
+              SUM(CASE WHEN t.infohash IS NOT NULL AND (t.code_key IS NULL OR t.code_key='' OR t.code_key LIKE 'h:%') THEN 1 ELSE 0 END) AS identity_issue,
+              SUM(CASE WHEN COALESCE(si.size_conflict,0)=1 THEN 1 ELSE 0 END) AS size_conflict,
+              SUM(CASE WHEN COALESCE(si.size_conflict,0)=0 AND (si.size_bytes IS NULL OR si.size_bytes<=0) THEN 1 ELSE 0 END) AS size_unknown,
+              SUM(CASE WHEN COALESCE(si.size_conflict,0)=0 AND si.size_bytes>0 AND (si.size_bytes<? OR si.size_bytes>=?) THEN 1 ELSE 0 END) AS size_out_of_range,
+              SUM(CASE WHEN COALESCE(si.size_conflict,0)=0 AND si.size_bytes>=? AND si.size_bytes<? THEN 1 ELSE 0 END) AS size_in_range,
+              SUM(CASE WHEN COALESCE(si.time_conflict,0)=1 THEN 1 ELSE 0 END) AS time_conflict,
+              SUM(CASE WHEN COALESCE(si.time_conflict,0)=0 AND COALESCE(si.time_kind,'')='source_published' AND COALESCE(si.posted_at,0)>0 THEN 1 ELSE 0 END) AS time_trusted,
+              SUM(CASE WHEN COALESCE(si.time_conflict,0)=0 AND NOT (COALESCE(si.time_kind,'')='source_published' AND COALESCE(si.posted_at,0)>0) THEN 1 ELSE 0 END) AS time_unknown,
+              SUM(CASE WHEN t.infohash IS NOT NULL AND COALESCE(t.seeders_known,1)=0 THEN 1 ELSE 0 END) AS availability_unknown,
+              SUM(CASE WHEN t.infohash IS NOT NULL AND COALESCE(t.seeders_known,1)=1 THEN 1 ELSE 0 END) AS availability_known
+            FROM source_items si
+            LEFT JOIN torrents t ON t.infohash = si.infohash
+            WHERE si.source_id = ?
+            """,
+            (MIN_BYTES, MAX_BYTES, MIN_BYTES, MAX_BYTES, sid),
+        ).fetchone()
+    base = {k: int(row[k] or 0) for k in row.keys()}
+    clean = {k: v for k, v in filters.items()
+             if k not in ("source_id", "count_only", "limit", "page", "preferred")}
+    _, default_view = list_torrents(source_id=sid, count_only=True, limit=1)
+    _, view_total = list_torrents(source_id=sid, count_only=True, limit=1, **clean)
+    _, view_preferred = list_torrents(source_id=sid, count_only=True, limit=1,
+                                      preferred="preferred", **clean)
+    _, view_excluded = list_torrents(source_id=sid, count_only=True, limit=1,
+                                     preferred="excluded", **clean)
+    return {
+        "source_id": sid,
+        "relations": base["relations"],
+        "distinct_hashes": base["distinct_hashes"],
+        "groups": base["groups"],
+        "missing_torrents": base["missing_torrents"],
+        "identity_issue": base["identity_issue"],
+        "size": {
+            "conflict": base["size_conflict"],
+            "unknown": base["size_unknown"],
+            "out_of_range": base["size_out_of_range"],
+            "in_range": base["size_in_range"],
+        },
+        "time": {
+            "conflict": base["time_conflict"],
+            "trusted": base["time_trusted"],
+            "unknown": base["time_unknown"],
+        },
+        "availability": {
+            "unknown": base["availability_unknown"],
+            "known": base["availability_known"],
+        },
+        "views": {
+            "default": int(default_view),
+            "total": int(view_total),
+            "preferred": int(view_preferred),
+            "excluded": int(view_excluded),
+        },
+        "filters": {k: v for k, v in clean.items() if v not in (None, "", 0, False)},
+    }

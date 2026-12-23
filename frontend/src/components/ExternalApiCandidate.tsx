@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import { dateTime } from "../format";
 import type {
@@ -578,17 +578,34 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
 }
 
 /** 采集源状态工作台里的紧凑入口；只读缓存，不发起外部请求。 */
-export function ExternalApiCandidateBar() {
+export function ExternalApiCandidateBar({ refreshKey = 0 }: { refreshKey?: number }) {
   const [data, setData] = useState<ExternalApiCandidate | null>(null);
   const [error, setError] = useState("");
 
-  useEffect(() => {
+  const load = useCallback(() => {
     let alive = true;
     api.externalApiCandidate()
-      .then((state) => { if (alive) setData(state); })
+      .then((state) => { if (alive) { setData(state); setError(""); } })
       .catch((err) => { if (alive) setError(err instanceof Error ? err.message : "读取失败"); });
     return () => { alive = false; };
   }, []);
+
+  useEffect(() => {
+    // Read-only cached state: never triggers an upstream check.
+    const cancel = load();
+    const timer = window.setInterval(load, 30_000);
+    const onVisible = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancel();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [load]);
+
+  useEffect(() => {
+    if (refreshKey) load();
+  }, [refreshKey, load]);
 
   const openSettings = () => {
     window.location.assign("/?tab=settings&group=sources");

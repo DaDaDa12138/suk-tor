@@ -3,7 +3,7 @@ import { api } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 import { ExternalApiCandidateBar } from "./ExternalApiCandidate";
-import type { SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound } from "../types";
+import type { SourceCoverageReport, SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
@@ -132,6 +132,29 @@ const TECHNICAL_STATS: Array<[string, string]> = [
   ["identity_matched", "身份一致"], ["identity_mismatched", "身份不一致"], ["identity_unreadable", "身份无法确认"],
   ["identity_evidence_panel_label", "证据：番号面板"], ["identity_evidence_title_prefix", "证据：标题前缀"],
   ["identity_evidence_canonical", "证据：Canonical"], ["identity_evidence_structured_attribute", "证据：结构化属性"],
+  ["ingest_new_hashes", "入库：新 hash"], ["ingest_new_relations", "入库：已有 hash 新来源关系"],
+  ["ingest_existing_relations", "入库：已有来源关系"], ["ingest_updated", "入库：更新"],
+  ["ingest_unchanged", "入库：重复/无变化"],
+  ["javbus_lists", "JavBus 列表"], ["javbus_pages_read", "JavBus 已读页"], ["javbus_movies", "JavBus 作品"],
+  ["javbus_movies_rejected", "JavBus 作品被拒"], ["javbus_details_attempted", "JavBus 详情尝试"],
+  ["javbus_details_ok", "JavBus 详情成功"], ["javbus_details_failed", "JavBus 详情失败"],
+  ["javbus_magnets", "JavBus 磁力"], ["javbus_magnets_rejected", "JavBus 磁力被拒"],
+  ["javbus_magnets_failed", "JavBus 磁力失败"], ["javbus_items", "JavBus 入库条目"],
+  ["javbus_cursor_hit", "JavBus 续跑命中"], ["javbus_cursor_reset", "JavBus 游标重置"],
+  ["javbus_cursor_wrapped", "JavBus 回绕"], ["javbus_cursor_save_failed", "JavBus 游标保存失败"],
+  ["javbus_size_text_ok", "JavBus 文本体积可解析"], ["javbus_size_text_invalid", "JavBus 文本体积非法"],
+  ["javbus_size_missing", "JavBus 体积缺失"], ["javbus_size_number_invalid", "JavBus numberSize 非法"],
+  ["javbus_size_consistent", "JavBus 体积一致"], ["javbus_size_mismatch", "JavBus 体积冲突"],
+  ["javbus_size_text_only", "JavBus 仅文本体积"], ["javbus_size_number_only", "JavBus 仅 numberSize"],
+  ["javbus_size_unknown", "JavBus 体积未知"],
+  ["javbus_time_ok", "JavBus 时间可解析"], ["javbus_time_unknown", "JavBus 时间缺失"],
+  ["javbus_time_invalid", "JavBus 时间非法"], ["javbus_time_day", "JavBus 日精度"],
+  ["javbus_time_minute", "JavBus 分钟精度"], ["javbus_time_second", "JavBus 秒精度"],
+  ["javbus_date_ok", "JavBus 作品日期可解析"], ["javbus_date_unknown", "JavBus 作品日期缺失"],
+  ["javbus_date_invalid", "JavBus 作品日期非法"],
+  ["javbus_meta_ok", "JavBus 元数据可解析"], ["javbus_meta_invalid", "JavBus 元数据非法"],
+  ["javbus_meta_missing", "JavBus 元数据缺失"], ["javbus_meta_legacy", "JavBus 旧字符串元数据"],
+  ["javbus_seeders_unknown", "JavBus 活跃度未知"],
 ];
 
 function identitySummary(round: SourceRound | null | undefined) {
@@ -163,10 +186,16 @@ function identitySummary(round: SourceRound | null | undefined) {
 export function SourceHealthPanel({
   onClose,
   onViewDiscover,
+  onViewSource,
+  onCoveragePreferred,
+  coverageFilters,
   initialSourceId,
 }: {
   onClose: () => void;
   onViewDiscover?: (sourceId: number) => void;
+  onViewSource?: (sourceId: number) => void;
+  onCoveragePreferred?: (value: "preferred" | "all" | "excluded") => void;
+  coverageFilters?: Record<string, string | number | boolean | undefined>;
   initialSourceId?: number | null;
 }) {
   const toast = useToast();
@@ -182,6 +211,8 @@ export function SourceHealthPanel({
   const [selectedRoundId, setSelectedRoundId] = useState<number | null>(null);
   const [rounds, setRounds] = useState<Record<number, { items: SourceRound[]; total: number; loading: boolean; error: string | null }>>({});
   const [roundsLoadingMore, setRoundsLoadingMore] = useState(false);
+  const [coverage, setCoverage] = useState<SourceCoverageReport | null>(null);
+  const [coverageLoading, setCoverageLoading] = useState(false);
   const [expiredNotice, setExpiredNotice] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [checking, setChecking] = useState<Record<number, number | null>>({});
@@ -317,6 +348,20 @@ export function SourceHealthPanel({
   }, [data, items, filtered]);
 
   const selected = data?.items.find((x) => x.id === selectedId) ?? null;
+  const coverageKey = JSON.stringify(coverageFilters ?? {});
+  useEffect(() => {
+    if (!selected) { setCoverage(null); return; }
+    let alive = true;
+    setCoverageLoading(true);
+    api.sourceCoverage(selected.id, coverageFilters ?? {})
+      .then((report) => { if (alive) setCoverage(report); })
+      .catch(() => { if (alive) setCoverage(null); })
+      .finally(() => { if (alive) setCoverageLoading(false); });
+    return () => { alive = false; };
+  }, [selected?.id, coverageKey]);
+  const currentPref = coverageFilters?.preferred === "preferred"
+    ? "preferred"
+    : coverageFilters?.preferred === "excluded" ? "excluded" : "all";
 
   const loadRounds = useCallback(async (sourceId: number, offset = 0, append = false) => {
     if (!append) roundsAbortRef.current?.abort();
@@ -468,7 +513,7 @@ export function SourceHealthPanel({
             {counts.never ? <span className="chip">尚未运行 {counts.never}</span> : null}
           </div>
           <button className="ghost-btn" onClick={() => { void load(true); if (selectedId != null) void loadRounds(selectedId, 0, false); }} disabled={refreshing || loading}>
-            {refreshing ? "刷新中…" : "刷新"}
+            {refreshing ? "刷新中…" : "刷新状态"}
           </button>
         </div>
 
@@ -478,7 +523,7 @@ export function SourceHealthPanel({
           {data?.data_as_of ? ` · 聚合于 ${dateTime(data.data_as_of)}` : ""}
           {" · "}调度字段实时重算 · 每 30 秒自动刷新（仅页面可见时）
         </p>
-        <ExternalApiCandidateBar />
+        <ExternalApiCandidateBar refreshKey={data?.generated_at ?? 0} />
         {cacheNotice ? (
           <div className="src-health-banner" role="status">
             <span>{cacheNotice}</span>
@@ -588,6 +633,7 @@ export function SourceHealthPanel({
                       </div>
                     </div>
                     <div className="src-health-actions">
+                      {onViewSource ? <button className="ghost-btn" onClick={() => onViewSource(selected.id)}>查看该来源</button> : null}
                       {onViewDiscover ? <button className="ghost-btn" onClick={() => onViewDiscover(selected.id)}>查看新增</button> : null}
                       <button className="ghost-btn" onClick={() => window.location.assign(`/?tab=settings&group=sources&source=${selected.id}`)}>编辑来源</button>
                       <button
@@ -596,7 +642,7 @@ export function SourceHealthPanel({
                         disabled={!canRetry}
                         title={canRetry ? "只检查这个源，不绕过退避、同站冷却与刷新间隔" : selected.retry_reason ?? selected.status_label}
                       >
-                        {isPending ? "提交中…" : isChecking ? "检查中…" : "立即检查"}
+                        {isPending ? "提交中…" : isChecking ? "刷新中…" : "刷新"}
                       </button>
                     </div>
                   </header>
@@ -635,6 +681,60 @@ export function SourceHealthPanel({
                         {selected.last_advice ? <p className="muted small">{selected.last_advice}</p> : null}
                       </div>
                     ) : null}
+                  </div>
+
+                  <div className="src-detail-coverage" role="group" aria-label="数据覆盖">
+                    <div className="src-rounds-head">
+                      <h4>数据覆盖</h4>
+                      <span className="muted small">来源关系 / 独立版本 / 作品组 / 当前筛选命中，分开计数</span>
+                    </div>
+                    {coverageLoading && !coverage ? <p className="muted small">正在读取覆盖数据…</p> : coverage ? (
+                      <>
+                        <div className="src-health-coverage-item">
+                          <span>来源关系 <b>{num(coverage.relations)}</b></span>
+                          <span>独立版本 <b>{num(coverage.distinct_hashes)}</b></span>
+                          <span>作品组 <b>{num(coverage.groups)}</b></span>
+                          <span>当前筛选命中 <b>{num(coverage.views.selected)}</b></span>
+                        </div>
+                        <div className="src-coverage-pref">
+                          {(["preferred", "all", "excluded"] as const).map((value) => (
+                            <button
+                              key={value}
+                              type="button"
+                              className={"ghost-btn" + (currentPref === value ? " on" : "")}
+                              aria-pressed={currentPref === value}
+                              onClick={() => onCoveragePreferred?.(value)}
+                            >
+                              {value === "preferred" ? "优选" : value === "all" ? "全部" : "未入选"}
+                            </button>
+                          ))}
+                          <span className="muted small">同一快照由服务端过滤，切换后保留当前来源</span>
+                        </div>
+                        <details className="src-coverage-funnel">
+                          <summary>展开证据与过滤漏斗</summary>
+                          <div className="src-health-coverage-item">
+                            <span>体积区间内 <b>{num(coverage.size.in_range)}</b></span>
+                            <span>区间外 <b>{num(coverage.size.out_of_range)}</b></span>
+                            <span>体积未知 <b>{num(coverage.size.unknown)}</b></span>
+                            <span>体积冲突 <b>{num(coverage.size.conflict)}</b></span>
+                          </div>
+                          <div className="src-health-coverage-item">
+                            <span>时间可信 <b>{num(coverage.time.trusted)}</b></span>
+                            <span>时间未知 <b>{num(coverage.time.unknown)}</b></span>
+                            <span>时间冲突 <b>{num(coverage.time.conflict)}</b></span>
+                            <span>活跃度未知 <b>{num(coverage.availability.unknown)}</b></span>
+                          </div>
+                          <div className="src-health-coverage-item">
+                            <span>缺种子行 <b>{num(coverage.missing_torrents)}</b></span>
+                            <span>身份问题 <b>{num(coverage.identity_issue)}</b></span>
+                            <span>默认视图 <b>{num(coverage.views.default)}</b></span>
+                            <span>全部 <b>{num(coverage.views.total)}</b></span>
+                            <span>优选 <b>{num(coverage.views.preferred)}</b></span>
+                            <span>未入选 <b>{num(coverage.views.excluded)}</b></span>
+                          </div>
+                        </details>
+                      </>
+                    ) : <p className="muted small">覆盖数据暂不可用（只读查询失败，不影响采集状态）。</p>}
                   </div>
 
                   <div className="src-detail-rounds" role="group" aria-label="最近抓取轮次">
@@ -837,11 +937,13 @@ export function SourceHealthPanel({
                 <div className="src-health-coverage">
                   <div className="src-health-coverage-item">
                     <span className="chip">近 24 小时（本库收录时间）</span>
-                    <span>新增不同版本 <b>{data.discovery?.new_versions == null ? "未知" : data.discovery.new_versions}</b></span>
-                    <span>新来源关系 <b>{data.discovery?.categories ? (data.discovery.categories.new_relation ?? 0) : "未知"}</b></span>
-                    <span>身份待核实源 <b>{num(data.summary.identity_pending)}</b></span>
+                    <span>新增 hash <b>{data.discovery?.new_hashes == null ? "未知" : data.discovery.new_hashes}</b></span>
                     <span>独立新作品 <b>{data.discovery?.categories ? (data.discovery.categories.new_work ?? 0) : "未知"}</b></span>
-                    <span className="muted">按本库首次收录时间统计，不是来源发布时间；同 hash 多来源全局只算一次。</span>
+                    <span>已有作品新版本 <b>{data.discovery?.new_versions == null ? "未知" : data.discovery.new_versions}</b></span>
+                    <span>已有 hash 新来源 <b>{data.discovery?.categories ? (data.discovery.categories.new_relation ?? 0) : "未知"}</b></span>
+                    <span>翻译待处理 <b>{data.summary.quality?.translation ? ((data.summary.quality.translation.pending ?? 0) + (data.summary.quality.translation.stale ?? 0) + (data.summary.quality.translation.failed ?? 0)) : "未知"}</b></span>
+                    <span>身份待核实源 <b>{num(data.summary.identity_pending)}</b></span>
+                    <span className="muted">按本库首次收录时间统计，不是来源发布时间；同 hash 多来源全局只算一次。翻译待处理=等待+原文更新待重译+失败。</span>
                   </div>
                   <div className="src-health-coverage-item">
                     <span className="chip">采集可用性（源站/抓取）</span>

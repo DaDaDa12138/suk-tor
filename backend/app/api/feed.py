@@ -115,6 +115,9 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "seeders": row.get("seeders") or 0,
         "leechers": row.get("leechers") or 0,
         "completed": row.get("completed") or 0,
+        # false = source never reported peer counts (unknown), true = measured
+        # or source-reported (including a real zero).
+        "seeders_known": bool(row.get("seeders_known", 1)),
         "published_at": row.get("published_at") or 0,
         # Explicit time dimensions. torrent_posted_at/source_published_at are only
         # real source timestamps (NULL = unknown); first_seen is our first sighting

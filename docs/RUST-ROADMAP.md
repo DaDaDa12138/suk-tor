@@ -52,6 +52,13 @@
 
 fixture 仅含最小脱敏 HTML 与合成代码：不含 Cookie、URL、账号、代理、会话信息或完整正文；Rust 测试会校验这些约束。
 
+## R0 JavBus 解析契约（v2026-12-23g）
+
+- 范围：`rust/suk-core/src/javbus.rs` 只做上游 DTO 到来源证据的纯解析，不联网、不写库、不参与调度或发送。
+- 覆盖：`Property{id,name}` 与旧字符串兼容、空值/错误类型/超长拒绝；体积文本 1024 进制与 `numberSize` 0.5% 容差、冲突不择优；`shareDate` 秒/分/日/ISO/时区解析，失败保留 unknown/invalid；作品日期与来源发布时间独立；peer 恒 `Unknown`。
+- 类型：`SizeEvidence::{Known,Conflict,Unknown}`、`TimeEvidence`、`PeerEvidence`、`MetaStats`、`JavbusWork`、`JavbusError`；未知与实测 0 分开表达。
+- 夹具：`contracts/javbus-fixtures/work-cases.json` 为 Python/Rust 共用中性合成样本，CI 同时跑两侧断言；不包含真实站点数据、令牌或原始响应。
+
 ## R1a：只读 scrape 解析 shadow（v2026-12-21c 引入，v2026-12-22a 更新成熟度）
 
 - 范围：`rust/suk-scrape` 只解析 bencode/tracker scrape 字节，fail-closed 校验输入上限、嵌套深度、整数范围、重复 key 与 infohash 长度；Python `peers.parse_scrape` 仍是生产主路径。

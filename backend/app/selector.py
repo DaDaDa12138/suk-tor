@@ -433,6 +433,7 @@ def static_best(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
         "eligible": True,
         "seeders": int(best.get("seeders") or 0),
         "leechers": int(best.get("leechers") or 0),
+        "seeders_known": bool(best.get("seeders_known", 1)),
         "source_id": best.get("source_id"),
         "evidence_source": best.get("evidence_source"),
         "evidence_rev": best.get("evidence_rev"),

@@ -110,6 +110,20 @@ export type SourceHealthItem = {
   };
 };
 
+export type SourceCoverageReport = {
+  source_id: number;
+  relations: number;
+  distinct_hashes: number;
+  groups: number;
+  missing_torrents: number;
+  identity_issue: number;
+  size: { conflict: number; unknown: number; out_of_range: number; in_range: number };
+  time: { conflict: number; trusted: number; unknown: number };
+  availability: { unknown: number; known: number };
+  views: { default: number; total: number; preferred: number; excluded: number; selected?: number };
+  filters: Record<string, unknown>;
+};
+
 export type SourcePlan = {
   pending_first: number | null;
   pending_changed: number | null;
@@ -348,7 +362,7 @@ export type SourceHealthSnapshot = {
   stale_error?: string;
   data_as_of?: number;
   data_version?: number;
-  discovery?: { new_versions: number | null; categories: Record<string, number> | null; since: number | null; anchor: number | null };
+  discovery?: { new_hashes?: number | null; new_versions: number | null; categories: Record<string, number> | null; since: number | null; anchor: number | null };
   coverage?: SourceCoverageSummary;
   worker: {
     alive: boolean;
@@ -428,6 +442,7 @@ export type RecommendedVersion = {
   eligible: boolean;
   seeders?: number;
   leechers?: number;
+  seeders_known?: boolean;
   source_id?: number | null;
   evidence_source?: string;
   evidence_rev?: string;
@@ -490,6 +505,8 @@ export type Torrent = {
   seeders: number;
   leechers: number;
   completed: number;
+  /** false = 来源未提供可信活跃度（未知），0 不等于没有做种 */
+  seeders_known?: boolean;
   published_at: number;
   /** 兼容字段：可信种子发布时间；没有时回退到已标注的首次发现时间 */
   posted_at?: number;

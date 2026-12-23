@@ -230,6 +230,12 @@ pub enum CollectorReason {
     DetailPartial,
     /// Persisting to the database failed.
     PersistFailed,
+    /// The source authorization was revoked.
+    AuthorizationRevoked,
+    /// The address was rejected by the safety policy.
+    AddressRejected,
+    /// The upstream contract did not match.
+    ContractMismatch,
     /// Failure reason could not be classified.
     UnknownResult,
 }
@@ -246,12 +252,15 @@ impl_contract_enum!(CollectorReason, "CollectorReason", {
     DetailStructureUnknown => "detail_structure_unknown",
     DetailPartial => "detail_partial",
     PersistFailed => "persist_failed",
+    AuthorizationRevoked => "authorization_revoked",
+    AddressRejected => "address_rejected",
+    ContractMismatch => "contract_mismatch",
     UnknownResult => "unknown_result",
 });
 
 impl CollectorReason {
     /// Every collector reason in the same order as Python's `REASONS`.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::RateLimited,
         Self::AuthFail,
         Self::DetailPermissionDenied,
@@ -263,6 +272,9 @@ impl CollectorReason {
         Self::DetailStructureUnknown,
         Self::DetailPartial,
         Self::PersistFailed,
+        Self::AuthorizationRevoked,
+        Self::AddressRejected,
+        Self::ContractMismatch,
         Self::UnknownResult,
     ];
 }
@@ -294,4 +306,6 @@ impl SubmitDisposition {
 }
 
 mod external_api;
+mod javbus;
 pub use external_api::*;
+pub use javbus::*;

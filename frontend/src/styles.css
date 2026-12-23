@@ -3226,6 +3226,13 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   white-space: nowrap;
 }
 
+.chip-seed.unknown {
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+  font-size: 11px;
+}
+
 .chip-seed.dead {
   color: #8a8a95;
   background: rgba(255, 255, 255, 0.04);
@@ -5405,6 +5412,12 @@ section.panel {
 .src-detail-next { margin: 8px 0 0; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .src-detail .src-health-error { margin-top: 8px; }
 .src-detail-rounds { border-top: 1px solid var(--line); padding-top: 10px; }
+.src-detail-coverage { border-top: 1px solid var(--line); padding-top: 10px; }
+.src-detail-coverage h4 { margin: 0 0 6px; font-size: 13px; }
+.src-coverage-pref { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+.src-coverage-pref .ghost-btn { min-height: 32px; padding: 0 10px; font-size: 12px; }
+.src-coverage-pref .ghost-btn.on { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.src-coverage-funnel summary { cursor: pointer; font-size: 12px; color: var(--muted); }
 .src-rounds-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
 .src-rounds-head h4 { margin: 0; }
 .src-round-nav { display: flex; flex-wrap: wrap; gap: 6px; }

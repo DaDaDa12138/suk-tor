@@ -795,7 +795,7 @@ export function VersionsModal({
                     <tr>
                       <th>收录做种</th>
                       {compareRows.map((item) => (
-                        <td key={item.infohash}>{item.collectedSeeders ?? "—"}</td>
+                        <td key={item.infohash}>{item.seeders_known === false ? "未知" : item.collectedSeeders ?? "—"}</td>
                       ))}
                     </tr>
                     <tr>

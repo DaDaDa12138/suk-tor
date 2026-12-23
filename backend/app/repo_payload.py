@@ -44,7 +44,7 @@ def _group_rows(code_key: str, rows: list[dict[str, Any]]) -> list[list[dict[str
 
 
 def duplicate_codes(limit: int = 50, query: str = "") -> list[dict[str, Any]]:
-    sql = """SELECT infohash, code_key, code, size_bytes, seeders, published_at
+    sql = """SELECT infohash, code_key, code, size_bytes, seeders, seeders_known, published_at
              FROM torrents WHERE code_key IS NOT NULL AND COALESCE(size_bytes,0) > 0"""
     params: list[Any] = []
     if query:
@@ -67,7 +67,9 @@ def duplicate_codes(limit: int = 50, query: str = "") -> list[dict[str, Any]]:
             "rows": len(group_rows),
             "payloads": len(groups),
             "bytes": sum(int(r.get("size_bytes") or 0) for r in group_rows),
-            "seeders": max(int(r.get("seeders") or 0) for r in group_rows),
+            "seeders": max((int(r.get("seeders") or 0) for r in group_rows
+                            if int(r.get("seeders_known", 1) or 0) == 1), default=0),
+            "seeders_known": any(int(r.get("seeders_known", 1) or 0) == 1 for r in group_rows),
             "last_at": max((r.get("published_at") or 0) for r in group_rows),
         })
     out.sort(key=lambda x: (x["rows"], x["bytes"]), reverse=True)
@@ -131,12 +133,14 @@ def _sibling_rows(infohash: str, columns: str) -> tuple[dict[str, Any] | None, l
 
 def payload_sibling_cover(payload_key: str | None, infohash: str) -> dict[str, Any] | None:
     _anchor, rows = _sibling_rows(
-        infohash, "cover_path, cover_url, cover_w, cover_h, cover_hash, cover_status, seeders"
+        infohash, "cover_path, cover_url, cover_w, cover_h, cover_hash, cover_status, seeders, seeders_known"
     )
     good = [r for r in rows if r.get("cover_status") == "ok" and r.get("cover_path")]
     if not good:
         return None
-    best = max(good, key=lambda r: (int(r.get("seeders") or 0), int(r.get("size_bytes") or 0)))
+    best = max(good, key=lambda r: (int(r.get("seeders_known", 1) or 0),
+                                     int(r.get("seeders") or 0),
+                                     int(r.get("size_bytes") or 0)))
     return {k: best.get(k) for k in ("infohash", "cover_path", "cover_url", "cover_w", "cover_h", "cover_hash")}
 
 
@@ -155,6 +159,7 @@ def payload_sibling_translation(
 
 
 def payload_siblings(payload_key: str | None, infohash: str) -> list[dict[str, Any]]:
-    _anchor, rows = _sibling_rows(infohash, "code, title, seeders")
-    rows.sort(key=lambda r: int(r.get("seeders") or 0), reverse=True)
+    _anchor, rows = _sibling_rows(infohash, "code, title, seeders, seeders_known")
+    rows.sort(key=lambda r: (int(r.get("seeders_known", 1) or 0),
+                             int(r.get("seeders") or 0)), reverse=True)
     return [{"infohash": r["infohash"], "code": r.get("code"), "title": r.get("title")} for r in rows]

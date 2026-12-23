@@ -484,14 +484,16 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 stats["partial_error"] = 1
         if kind == "javbus":
             jb_failed = int(stats.get("javbus_details_failed") or 0)
+            jb_mag_failed = int(stats.get("javbus_magnets_failed") or 0)
             jb_ok = int(stats.get("javbus_details_ok") or 0)
-            if jb_failed and not items:
+            if (jb_failed or jb_mag_failed) and not items:
                 raise cr.CollectorStop(
-                    "detail_partial", stage="detail",
+                    "detail_partial", stage="magnet" if jb_mag_failed and not jb_failed else "detail",
                     message=(f"JavBus API 已尝试 {jb_ok + jb_failed} 个作品，"
-                             f"详情/磁力失败 {jb_failed} 个，本次未得到可用磁力"),
+                             f"详情失败 {jb_failed} 个、磁力失败 {jb_mag_failed} 个，"
+                             f"本次未得到可用磁力"),
                 )
-            if jb_failed:
+            if jb_failed or jb_mag_failed:
                 stats["partial_error"] = 1
         oversize = 0
         # Out-of-range/unknown-size versions are stored with exclusion reasons instead of
@@ -521,6 +523,14 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             raise cr.CollectorStop("persist_failed", stage="persist",
                                    message="写入数据库失败，本轮结果未提交") from exc
+        if kind == "javbus":
+            # The cursor is only advanced after the items transaction committed;
+            # a failed persist leaves the previous checkpoint intact.
+            cursor = stats.pop("_javbus_cursor", None)
+            if cursor:
+                from . import sites_javbus
+                if not sites_javbus.commit_cursor(cursor):
+                    stats["javbus_cursor_save_failed"] = 1
         if kind == "javdb":
             # The standard counter is only published after the transaction committed;
             # detail_state_committed stays for compatibility with old source_rounds.
@@ -583,10 +593,13 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             partial_error = "；".join(parts) + (
                 "；本次结果不完整，已保留成功抓取的版本，失败条目将在冷却后重试"
             )
-        if not partial_error and kind == "javbus" and int(stats.get("javbus_details_failed") or 0) > 0:
-            partial_error = ("JavBus API 部分详情/磁力请求失败（"
-                             f"{int(stats.get('javbus_details_failed') or 0)} 条），"
-                             "已保留成功解析的版本；失败条目将在下一轮重试")
+        if not partial_error and kind == "javbus" and (
+                int(stats.get("javbus_details_failed") or 0) > 0
+                or int(stats.get("javbus_magnets_failed") or 0) > 0):
+            partial_error = ("JavBus API 部分请求失败（"
+                             f"详情 {int(stats.get('javbus_details_failed') or 0)} 条、"
+                             f"磁力 {int(stats.get('javbus_magnets_failed') or 0)} 条），"
+                             "已保留成功解析的版本；失败条目将在后续轮次重试")
         if not partial_error and int(stats.get("feed_partial") or 0):
             partial_error = ("订阅解析不完整（部分条目缺少身份/字段，或列表被截断），"
                              "已保留可验证条目；请检查来源输出与解析证据")

@@ -432,15 +432,15 @@ export function DetailModal({
             </div>
             <div>
               <dt>做种</dt>
-              <dd className="up">{item.seeders}</dd>
+              <dd className="up">{item.seeders_known === false ? "未知" : item.seeders}</dd>
             </div>
             <div>
               <dt>下载</dt>
-              <dd className="down">{item.leechers}</dd>
+              <dd className="down">{item.seeders_known === false ? "未知" : item.leechers}</dd>
             </div>
             <div>
               <dt>完成</dt>
-              <dd>{item.completed}</dd>
+              <dd>{item.seeders_known === false ? "未知" : item.completed}</dd>
             </div>
             <div>
               <dt>评分</dt>

@@ -207,6 +207,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_cover_hash ON torrents(cover_hash)")
     if "peers_at" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN peers_at INTEGER")
+    if "seeders_known" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN seeders_known INTEGER NOT NULL DEFAULT 1")
+        # 有界兼容修复：只把从未实测（peers_at IS NULL）且来自 JavDB/JavBus 的
+        # 旧占位 0 标为未知；实测过 0、其他来源、非零记录一律不动。
+        conn.execute(
+            """UPDATE torrents SET seeders_known=0
+                WHERE COALESCE(seeders,0)=0 AND COALESCE(leechers,0)=0
+                  AND COALESCE(completed,0)=0 AND peers_at IS NULL
+                  AND (
+                    EXISTS (SELECT 1 FROM sources s
+                             WHERE s.id=torrents.source_id AND s.kind IN ('javdb','javbus'))
+                    OR EXISTS (SELECT 1 FROM source_items si JOIN sources s ON s.id=si.source_id
+                                WHERE si.infohash=torrents.infohash
+                                  AND s.kind IN ('javdb','javbus'))
+                  )"""
+        )
     if "source_id" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN source_id INTEGER")
     if "gallery_json" not in cols:

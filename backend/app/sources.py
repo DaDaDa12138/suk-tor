@@ -206,8 +206,19 @@ _STAT_KEYS = {
     "feed_seeders_description", "feed_time_source_published",
     "feed_time_article_only", "feed_time_both", "feed_time_unknown",
     "feed_time_exact_midnight", "feed_time_article_date",
-    "javbus_lists", "javbus_movies", "javbus_details_ok", "javbus_details_failed",
-    "javbus_magnets", "javbus_magnets_rejected", "javbus_items",
+    "javbus_lists", "javbus_pages_read", "javbus_movies", "javbus_movies_rejected",
+    "javbus_details_attempted", "javbus_details_ok", "javbus_details_failed",
+    "javbus_magnets", "javbus_magnets_rejected", "javbus_magnets_failed", "javbus_items",
+    "javbus_cursor_hit", "javbus_cursor_reset", "javbus_cursor_wrapped",
+    "javbus_cursor_save_failed",
+    "javbus_size_text_ok", "javbus_size_text_invalid", "javbus_size_missing",
+    "javbus_size_number_invalid", "javbus_size_consistent", "javbus_size_mismatch",
+    "javbus_size_text_only", "javbus_size_number_only", "javbus_size_unknown",
+    "javbus_time_ok", "javbus_time_unknown", "javbus_time_invalid",
+    "javbus_time_day", "javbus_time_minute", "javbus_time_second",
+    "javbus_date_ok", "javbus_date_unknown", "javbus_date_invalid",
+    "javbus_meta_ok", "javbus_meta_invalid", "javbus_meta_missing", "javbus_meta_legacy",
+    "javbus_seeders_unknown",
 }
 
 ROUND_OUTCOMES = {

@@ -6,6 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
+- **JavBus 数据契约、来源覆盖与可恢复游标（v2026-12-23g）**：修复 JavBus 正式源把 `Property{id,name}` 当字符串导致的元数据丢失；同时核验磁力 `size` 文本与 `numberSize`（1024 进制、0.5% 容差），不一致记录体积冲突且不择优；`shareDate` 按完整格式解析，非法/缺失保留为时间未知而非丢弃条目；`seeders/leechers/completed` 改为未知证据（`seeders_known=0`），不再写成实测 0。新增批次持久化游标（绑定来源、凭据修订、授权状态与配置，只在入库事务成功后提交），来源详情新增「数据覆盖」：来源关系、独立版本、作品组与当前筛选命中分单位显示，可切换优选/全部/未入选并展开体积、时间、活跃度证据漏斗；发现口径拆分为新增 hash、独立新作品、已有作品新版本、已有 hash 新来源与翻译待处理。Rust `suk-core` 新增 JavBus 纯解析契约，Python/Rust 共用中性 fixture；迁移仅新增 `torrents.seeders_known` 并有界回填旧正式源未知行。
 - **JavBus 授权确认文案修正（v2026-12-23f）**：候选连接在「授权已确认 + 当前凭据连接检查通过」后，下一步提示不再显示「数据授权仍待确认」，改为提示授权已确认、候选不自动参与采集，并请在正式采集源中显式启用；新增回归测试锁定两种状态文案。本版本无迁移与配置变更。
 - **JavBus API 正式源生命周期（v2026-12-23e）**：外部 API 候选连接新增正式源流程：候选需显式填写授权范围与依据、确认授权并通过当前凭据版本的连接检查，才能创建默认停用的 `javbus` 正式源；启用需再次通过当前连接检查，停用、撤销、凭据轮换、源站/契约变化或授权范围缩小都会使旧检查失效或降级。适配器只访问固定 `/api/movies`、`/api/movies/{id}`、`/api/magnets/{id}`，每轮最多 3 页 / 30 条详情 / 20 条磁力，使用 `j-auth-token` 鉴权；只有真实磁力、体积与 shareDate 齐全的条目才可入库，不编造做种或评分。设置页集中管理候选与正式源，来源健康工作台显示正式源授权/凭据版本/最近连接与外部覆盖计数；新增 `feed.javbus_interval_sec`（默认 21600，范围 1800–86400）与 `sources.external_*` 迁移；Rust 增加正式源状态机契约。2026-12-23 用户已在对话中明确确认生产采集授权，正式源已创建并启用，按调度参与采集。
 - **多源索引**：Sukebei RSS、JavDB（有码 / 无码 / 榜单 / 标签 / FC2）、Knaben、The Pirate Bay、任意标准 RSS。
@@ -98,13 +99,13 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23f**（JavBus 授权确认后的下一步文案修复；JavBus API 正式源已按授权启用并参与采集。）
+当前正式版本：**v2026-12-23g**（JavBus 数据契约、来源覆盖与可恢复游标；JavBus API 正式源继续按授权参与采集。）
 
 ```bash
-TAG=2026-12-23f PUSH=1 scripts/release.sh 2026-12-23f   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-23f     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-23g PUSH=1 scripts/release.sh 2026-12-23g   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-23g     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-23f               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-23g               # 本地冒烟
 ```
 
 镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23d` / `v2026-12-23d`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
@@ -126,6 +127,7 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-23g 发布说明](docs/RELEASE-NOTES-v2026-12-23g.md)：JavBus 数据契约、来源覆盖与可恢复游标、Rust 解析契约。
 - [v2026-12-23f 发布说明](docs/RELEASE-NOTES-v2026-12-23f.md)：JavBus 授权确认后的下一步文案修复。
 - [v2026-12-23e 发布说明](docs/RELEASE-NOTES-v2026-12-23e.md)：JavBus API 正式源生命周期、来源健康与授权边界。
 - [v2026-12-23d 发布说明](docs/RELEASE-NOTES-v2026-12-23d.md)：候选编辑表单窄屏横向溢出修复。

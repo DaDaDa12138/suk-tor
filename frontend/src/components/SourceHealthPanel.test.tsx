@@ -10,6 +10,7 @@ const retrySource = vi.fn();
 const sourceRounds = vi.fn();
 const sourceRound = vi.fn();
 const externalApiCandidate = vi.fn();
+const sourceCoverage = vi.fn();
 
 vi.mock("../api", () => ({
   api: {
@@ -18,6 +19,7 @@ vi.mock("../api", () => ({
     sourceRounds: (...args: unknown[]) => sourceRounds(...args),
     sourceRound: (...args: unknown[]) => sourceRound(...args),
     externalApiCandidate: (...args: unknown[]) => externalApiCandidate(...args),
+    sourceCoverage: (...args: unknown[]) => sourceCoverage(...args),
   },
 }));
 
@@ -197,6 +199,14 @@ describe("SourceHealthPanel workbench", () => {
     externalApiCandidate.mockReset().mockResolvedValue({
       configured: false, summary_line: "外部 API：未配置", production_enabled: false, credential_set: false,
     });
+    sourceCoverage.mockReset().mockResolvedValue({
+      source_id: 1, relations: 0, distinct_hashes: 0, groups: 0, missing_torrents: 0, identity_issue: 0,
+      size: { conflict: 0, unknown: 0, out_of_range: 0, in_range: 0 },
+      time: { conflict: 0, trusted: 0, unknown: 0 },
+      availability: { unknown: 0, known: 0 },
+      views: { default: 0, total: 0, preferred: 0, excluded: 0, selected: 0 },
+      filters: {},
+    });
   });
 
   afterEach(() => {
@@ -221,7 +231,7 @@ describe("SourceHealthPanel workbench", () => {
     await waitFor(() => expect(detail.textContent).toContain("被限流（429） × 1"));
     expect(detail.textContent).toContain("建议下一步：");
     expect(detail.textContent).toContain("同站冷却剩余");
-    const retryBtn = within(detail).getByRole("button", { name: "立即检查" });
+    const retryBtn = within(detail).getByRole("button", { name: "刷新" });
     expect(retryBtn).toBeDisabled();
     expect(retryBtn).toHaveAttribute("title", "同站访问限制冷却中（被限流），约 600 秒后再试");
     expect(detail.textContent).toContain("同站访问限制冷却中（被限流），约 600 秒后再试");
@@ -348,7 +358,7 @@ describe("SourceHealthPanel workbench", () => {
 
     // 手动刷新时轮次被清理：明确提示并回到最新
     sourceRounds.mockResolvedValue({ source_id: 2, total: 1, limit: 10, offset: 0, items: [ROUND_LATEST] });
-    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
     await waitFor(() => expect(screen.getByRole("region", { name: "JavDB 有码 采集状态" }).textContent).toContain("所选历史轮次已过期或被清理"));
     expect(screen.getByRole("region", { name: "JavDB 有码 采集状态" }).textContent).not.toContain("查看历史轮次（非当前状态）");
   });
@@ -369,12 +379,12 @@ describe("SourceHealthPanel workbench", () => {
     await screen.findByText("JavDB 有码");
 
     const disabledDetail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
-    expect(within(disabledDetail).getByRole("button", { name: "立即检查" })).toBeDisabled();
+    expect(within(disabledDetail).getByRole("button", { name: "刷新" })).toBeDisabled();
 
     await user.click(within(screen.getByRole("navigation", { name: "采集源列表" })).getByRole("button", { name: /新订阅源/ }));
     const detail = screen.getByRole("region", { name: "新订阅源 采集状态" });
     expect(detail.textContent).toContain("尚未运行");
-    const btn = within(detail).getByRole("button", { name: "立即检查" });
+    const btn = within(detail).getByRole("button", { name: "刷新" });
     expect(btn).toBeEnabled();
     await user.click(btn);
     expect(retrySource).toHaveBeenCalledTimes(1);
@@ -386,6 +396,29 @@ describe("SourceHealthPanel workbench", () => {
     await waitFor(() => expect(sourceHealth.mock.calls.length).toBeGreaterThanOrEqual(2));
   });
 
+  it("数据覆盖按来源关系、独立版本、作品组与当前命中分单位显示", async () => {
+    const user = userEvent.setup();
+    const onPref = vi.fn();
+    sourceCoverage.mockResolvedValue({
+      source_id: 2, relations: 32, distinct_hashes: 28, groups: 12, missing_torrents: 0, identity_issue: 0,
+      size: { conflict: 1, unknown: 2, out_of_range: 3, in_range: 26 },
+      time: { conflict: 0, trusted: 20, unknown: 12 },
+      availability: { unknown: 28, known: 4 },
+      views: { default: 12, total: 12, preferred: 8, excluded: 4, selected: 8 },
+      filters: { preferred: "preferred" },
+    });
+    render(<ToastHost><SourceHealthPanel onClose={() => undefined} coverageFilters={{ preferred: "preferred" }} onCoveragePreferred={onPref} /></ToastHost>);
+    const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    await waitFor(() => expect(detail.textContent).toContain("来源关系 32"));
+    expect(detail.textContent).toContain("独立版本 28");
+    expect(detail.textContent).toContain("作品组 12");
+    expect(detail.textContent).toContain("当前筛选命中 8");
+    const preferred = within(detail).getByRole("button", { name: "优选" });
+    expect(preferred).toHaveAttribute("aria-pressed", "true");
+    await user.click(within(detail).getByRole("button", { name: "未入选" }));
+    expect(onPref).toHaveBeenCalledWith("excluded");
+  });
+
   it("只读失败时保留上次成功数据和获取时间", async () => {
     const user = userEvent.setup();
     sourceHealth.mockReset();
@@ -394,7 +427,7 @@ describe("SourceHealthPanel workbench", () => {
     expect(await screen.findByText("JavDB 有码")).toBeInTheDocument();
     expect(document.querySelector(".src-health-meta")?.textContent).toContain(`状态获取于 ${dateTime(NOW)}`);
 
-    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("network down");
     expect(alert).toHaveTextContent("下方保留上次成功获取的数据");

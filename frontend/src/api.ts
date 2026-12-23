@@ -21,6 +21,7 @@ import type {
   SettingsMap,
   Source,
   SourcePreflight,
+  SourceCoverageReport,
   SourceHealthSnapshot,
   SourceRoundsResponse,
   SourceRound,
@@ -649,6 +650,15 @@ export const api = {
       `/api/sources/health${refresh ? "?refresh=1" : ""}`,
       signal ? { signal } : undefined,
     );
+  },
+  sourceCoverage(sourceId: number, filters: Record<string, string | number | boolean | undefined> = {}) {
+    const qs = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value === undefined || value === "" || value === false || value === 0) continue;
+      qs.set(key, String(value));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req<SourceCoverageReport>(`/api/sources/${sourceId}/coverage${suffix}`);
   },
   sourceRounds(sourceId: number, limit = 10, offset = 0, signal?: AbortSignal) {
     return req<SourceRoundsResponse>(
