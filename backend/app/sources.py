@@ -69,10 +69,18 @@ def _clean_url(url: str) -> str:
     return value
 
 
-def save_source(payload: dict[str, Any], source_id: int | None = None, *, preserve_blank_cookie: bool = True) -> dict[str, Any]:
+def save_source(payload: dict[str, Any], source_id: int | None = None, *, preserve_blank_cookie: bool = True,
+                allow_formal: bool = False) -> dict[str, Any]:
     kind = str(payload.get("kind") or "nyaa").strip()
     if kind not in sites.KINDS:
         raise HTTPException(status_code=400, detail=f"不支持的源类型：{kind}")
+    if kind == "javbus" and not allow_formal:
+        raise HTTPException(status_code=400, detail="JavBus API 只能通过外部 API 正式来源授权流程创建")
+    if source_id is not None:
+        with db.session() as conn:
+            existing = conn.execute("SELECT external_api FROM sources WHERE id=?", (source_id,)).fetchone()
+        if existing is not None and int(existing["external_api"] or 0) == 1:
+            raise HTTPException(status_code=400, detail="正式 API 来源由授权流程管理，不能在此直接修改")
     params = dict(payload.get("params") or {})
     if not isinstance(payload.get("params") or {}, dict):
         raise HTTPException(status_code=400, detail="params 必须是对象")
@@ -149,6 +157,9 @@ def save_source(payload: dict[str, Any], source_id: int | None = None, *, preser
 
 def delete_source(source_id: int) -> None:
     with db.session() as conn:
+        row = conn.execute("SELECT external_api FROM sources WHERE id=?", (source_id,)).fetchone()
+        if row is not None and int(row["external_api"] or 0) == 1:
+            raise HTTPException(status_code=400, detail="正式 API 来源需先撤销授权，不能直接删除")
         cur = conn.execute("DELETE FROM sources WHERE id=?", (source_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="source not found")
@@ -195,6 +206,8 @@ _STAT_KEYS = {
     "feed_seeders_description", "feed_time_source_published",
     "feed_time_article_only", "feed_time_both", "feed_time_unknown",
     "feed_time_exact_midnight", "feed_time_article_date",
+    "javbus_lists", "javbus_movies", "javbus_details_ok", "javbus_details_failed",
+    "javbus_magnets", "javbus_magnets_rejected", "javbus_items",
 }
 
 ROUND_OUTCOMES = {

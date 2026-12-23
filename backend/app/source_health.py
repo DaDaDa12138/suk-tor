@@ -24,7 +24,10 @@ def _sources_fp(rows: list[dict[str, Any]]) -> str:
         {
             k: row.get(k)
             for k in ("id", "name", "kind", "url", "enabled", "params", "last_run", "last_ok",
-                      "last_new", "last_count", "last_error", "last_stats")
+                      "last_new", "last_count", "last_error", "last_stats",
+                      "external_api", "external_origin", "external_contract", "external_auth_status",
+                      "external_credential_revision", "external_connection_result",
+                      "external_connection_credential_revision")
         }
         for row in rows
     ]
@@ -38,7 +41,9 @@ def _load_sources_for_cache() -> list[dict[str, Any]] | None:
         with db.session() as conn:
             rows = conn.execute(
                 "SELECT id, name, kind, url, enabled, params, last_run, last_ok, last_new, "
-                "last_count, last_error, last_stats FROM sources ORDER BY id"
+                "last_count, last_error, last_stats, external_api, external_origin, external_contract, "
+                "external_auth_status, external_credential_revision, external_connection_result, "
+                "external_connection_credential_revision FROM sources ORDER BY id"
             ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
@@ -88,6 +93,7 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
     by_id = {int(r["id"]): r for r in (rows or [])}
     running_id = worker.get("running_source_id")
     javdb_interval = feed._javdb_interval()
+    javbus_interval = feed._javbus_interval()
     counts = {key: 0 for key in STATUS_LABELS}
     actual_counts: dict[str, int] = {}
     for item in out.get("items") or []:
@@ -105,6 +111,8 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
         raw_error = source.get("last_error")
         running = running_id is not None and int(running_id) == sid
         jd_remaining = feed._javdb_rate_limit_remaining(source, now)
+        jb_remaining = feed._javbus_rate_limit_remaining(source, now)
+        source_remaining = jb_remaining if kind == "javbus" else jd_remaining
         rate_limit_wait = _recent_rate_limit_wait(raw_error, last_run, now)
         gate = cr.get_gate(kind, now)
         gate_reason = gate["reason"] if gate else None
@@ -141,13 +149,15 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
         item["gate"] = gate
         item["gate_reason"] = gate_reason
         item["gate_remaining"] = gate["remaining"] if gate else 0
-        item["rate_limit_remaining"] = jd_remaining
+        item["rate_limit_remaining"] = source_remaining
         item["backoff_remaining"] = rate_limit_wait if status == "rate_limited" else 0
         next_run_at = None
         if enabled and not running and worker.get("alive") and worker.get("next_run_at"):
             next_run_at = int(worker["next_run_at"])
             if kind == "javdb" and last_run:
                 next_run_at = max(next_run_at, int(last_run + javdb_interval))
+            if kind == "javbus" and last_run:
+                next_run_at = max(next_run_at, int(last_run + javbus_interval))
             if gate:
                 next_run_at = max(next_run_at, int(gate["until"]))
         next_allowed_at = _next_allowed_at(now, block, gate, worker)
@@ -162,7 +172,7 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
             "retry_allowed": bool(block.get("allowed")),
             "retry_reason": block.get("reason") or None,
             "retry_after": int(block.get("retry_after") or 0),
-            "source_rate_limit_remaining": jd_remaining,
+            "source_rate_limit_remaining": source_remaining,
             "backoff_remaining": rate_limit_wait,
             "shared_gate": gate,
             "worker_backoff_remaining": int(worker.get("backoff_remaining") or 0),
@@ -570,6 +580,16 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "rating_schema_changed": _stat(stats, "rating_schema_changed"),
             "rating_unknown_votes": _stat(stats, "rating_unknown_votes"),
         },
+        "external": {
+            "applicable": kind == "javbus",
+            "lists": _stat(stats, "javbus_lists"),
+            "movies": _stat(stats, "javbus_movies"),
+            "details_ok": _stat(stats, "javbus_details_ok"),
+            "details_failed": _stat(stats, "javbus_details_failed"),
+            "magnets": _stat(stats, "javbus_magnets"),
+            "magnets_rejected": _stat(stats, "javbus_magnets_rejected"),
+            "items": _stat(stats, "javbus_items"),
+        },
         "parser": {
             "entries_seen": _stat(stats, "feed_entries_seen"),
             "items_kept": _stat(stats, "feed_items_kept"),
@@ -777,6 +797,12 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     running_id = worker.get("running_source_id")
     backoff_remaining = int(worker.get("backoff_remaining") or 0)
     javdb_interval = feed._javdb_interval()
+    javbus_interval = feed._javbus_interval()
+    try:
+        from . import external_api
+        formal_by_id = {int(x["id"]): x for x in external_api._formal_public_list()}
+    except Exception:  # noqa: BLE001
+        formal_by_id = {}
     items: list[dict[str, Any]] = []
     counts = {key: 0 for key in STATUS_LABELS}
     result_counts = {key: 0 for key in RESULT_KIND_LABELS}
@@ -826,6 +852,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         safe_error = redact.sanitize_error(raw_error) if raw_error else None
         running = running_id is not None and int(running_id) == sid
         jd_remaining = feed._javdb_rate_limit_remaining(source, now)
+        jb_remaining = feed._javbus_rate_limit_remaining(source, now)
+        source_remaining = jb_remaining if kind == "javbus" else jd_remaining
         rate_limit_wait = _recent_rate_limit_wait(raw_error, last_run, now)
         gate = cr.get_gate(kind, now)
         gate_reason = gate["reason"] if gate else None
@@ -851,6 +879,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             next_run_at = int(worker["next_run_at"])
             if kind == "javdb" and last_run:
                 next_run_at = max(next_run_at, int(last_run + javdb_interval))
+            if kind == "javbus" and last_run:
+                next_run_at = max(next_run_at, int(last_run + javbus_interval))
             if gate:
                 next_run_at = max(next_run_at, int(gate["until"]))
         # 源名默认取自 URL；万一 URL 里带凭据，健康面板也不能原样展示。
@@ -907,12 +937,13 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "last_error": safe_error,
                 "last_advice": redact.advice_for_error(raw_error) if raw_error else None,
                 "next_run_at": next_run_at,
-                "rate_limit_remaining": jd_remaining,
+                "rate_limit_remaining": source_remaining,
                 "backoff_remaining": rate_limit_wait if status == "rate_limited" else 0,
                 "retry_allowed": bool(block.get("allowed")),
                 "retry_reason": block.get("reason") or None,
                 "retry_after": int(block.get("retry_after") or 0),
                 "last_stats": safe_stats,
+                "formal": formal_by_id.get(sid),
                 "coverage": coverage,
                 "rounds": rounds,
                 "latest_round": rounds[0] if rounds else None,
@@ -925,7 +956,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                     "retry_allowed": bool(block.get("allowed")),
                     "retry_reason": block.get("reason") or None,
                     "retry_after": int(block.get("retry_after") or 0),
-                    "source_rate_limit_remaining": jd_remaining,
+                    "source_rate_limit_remaining": source_remaining,
                     "backoff_remaining": rate_limit_wait,
                     "shared_gate": gate,
                     "worker_backoff_remaining": backoff_remaining,

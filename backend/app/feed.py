@@ -412,7 +412,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             from . import sites
 
             # 番号站要逐条进详情页拿磁力，200 条的量级需要几分钟，单独给一笔预算
-            budget = 900 if kind == "javdb" else config.HTTP_TIMEOUT * 2 + 20
+            budget = 900 if kind in ("javdb", "javbus") else config.HTTP_TIMEOUT * 2 + 20
             from . import javdb_auth
 
             scope = str((source.get("params") or {}).get("scope") or "censored")
@@ -481,6 +481,17 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                     ),
                 )
             if failed or stats.get("stop_reason"):
+                stats["partial_error"] = 1
+        if kind == "javbus":
+            jb_failed = int(stats.get("javbus_details_failed") or 0)
+            jb_ok = int(stats.get("javbus_details_ok") or 0)
+            if jb_failed and not items:
+                raise cr.CollectorStop(
+                    "detail_partial", stage="detail",
+                    message=(f"JavBus API 已尝试 {jb_ok + jb_failed} 个作品，"
+                             f"详情/磁力失败 {jb_failed} 个，本次未得到可用磁力"),
+                )
+            if jb_failed:
                 stats["partial_error"] = 1
         oversize = 0
         # Out-of-range/unknown-size versions are stored with exclusion reasons instead of
@@ -572,6 +583,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             partial_error = "；".join(parts) + (
                 "；本次结果不完整，已保留成功抓取的版本，失败条目将在冷却后重试"
             )
+        if not partial_error and kind == "javbus" and int(stats.get("javbus_details_failed") or 0) > 0:
+            partial_error = ("JavBus API 部分详情/磁力请求失败（"
+                             f"{int(stats.get('javbus_details_failed') or 0)} 条），"
+                             "已保留成功解析的版本；失败条目将在下一轮重试")
         if not partial_error and int(stats.get("feed_partial") or 0):
             partial_error = ("订阅解析不完整（部分条目缺少身份/字段，或列表被截断），"
                              "已保留可验证条目；请检查来源输出与解析证据")
@@ -690,8 +705,8 @@ async def refresh_all() -> dict[str, Any]:
                 continue
             # 番号站按自己的节奏刷新（默认 3 小时）：JavDB 翻页 + 详情很重，
             # 跟着 10 分钟的 RSS 轮询跑等于持续高频抓取，容易被风控。
-            if (source.get("kind") or "nyaa") == "javdb":
-                gap = _javdb_interval()
+            if (source.get("kind") or "nyaa") in ("javdb", "javbus"):
+                gap = _javdb_interval() if (source.get("kind") or "nyaa") == "javdb" else _javbus_interval()
                 last = int(source.get("last_run") or 0)
                 if last and time.time() - last < gap:
                     results.append(
@@ -757,6 +772,24 @@ def _javdb_rate_limit_remaining(source: dict[str, Any], now: float | None = None
     return max(0, int(last + _javdb_interval() - now))
 
 
+def _javbus_interval() -> int:
+    try:
+        return max(1800, min(86400, int(settings_store.get("feed.javbus_interval_sec") or 21600)))
+    except (TypeError, ValueError):
+        return 21600
+
+
+def _javbus_rate_limit_remaining(source: dict[str, Any], now: float | None = None) -> int:
+    """JavBus API 正式源距下一次允许刷新还有多久；其它源为 0。"""
+    if (source.get("kind") or "nyaa") != "javbus":
+        return 0
+    last = int(source.get("last_run") or 0)
+    if not last:
+        return 0
+    now = time.time() if now is None else now
+    return max(0, int(last + _javbus_interval() - now))
+
+
 def _manual_cooldown_remaining(source_id: int, now: float | None = None) -> int:
     last = _LAST_MANUAL_RETRY.get(source_id, 0.0)
     if not last:
@@ -808,6 +841,14 @@ def retry_block_reason(source: dict[str, Any], now: float | None = None) -> dict
             "code": "rate_limited",
             "reason": f"JavDB 刷新间隔未到，约 {jd} 秒后再试",
             "retry_after": jd,
+        }
+    jb = _javbus_rate_limit_remaining(source, now)
+    if jb > 0:
+        return {
+            "allowed": False,
+            "code": "rate_limited",
+            "reason": f"JavBus API 刷新间隔未到，约 {jb} 秒后再试",
+            "retry_after": jb,
         }
     from .redact import is_rate_limit_error
 

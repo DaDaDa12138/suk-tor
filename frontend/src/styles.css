@@ -5778,6 +5778,28 @@ section.panel {
 .ext-tone-ok { color: var(--ok); border-color: var(--ok); }
 .ext-tone-warn { color: var(--warn); border-color: var(--warn); }
 .ext-tone-muted { color: var(--muted); }
+/* v2026-12-23e: 正式 JavBus API 采集源管理 */
+.ext-formal { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--line); }
+.ext-formal > * { min-width: 0; }
+.ext-formal-head { display: flex; gap: 10px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+.ext-formal-head > div { min-width: 0; }
+.ext-formal-card,
+.ext-formal-activate { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-soft); }
+.ext-formal-title { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.ext-formal-title b { overflow-wrap: anywhere; }
+.ext-formal-activate .form-grid { min-width: 0; }
+.ext-formal-activate .form-grid label,
+.ext-formal-activate input { min-width: 0; max-width: 100%; }
+.ext-formal-confirm { display: flex; gap: 8px; align-items: flex-start; line-height: 1.45; }
+.ext-formal-confirm input { flex: 0 0 auto; margin-top: 3px; }
+.ext-formal .ext-api-actions .ghost-btn,
+.ext-formal .ext-api-actions .primary-btn { min-height: 38px; }
+.ext-danger-btn { color: var(--danger); border-color: var(--danger); }
+@media (max-width: 420px) {
+  .ext-formal-head { align-items: stretch; }
+  .ext-formal-head > .ghost-btn { width: 100%; }
+  .ext-formal .ext-api-actions > button { flex: 1 1 100%; }
+}
 .settings-subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; }
 .settings-subtabs .chip { min-height: 38px; cursor: pointer; }
 .settings-subtabs .chip.active { border-color: var(--accent); color: var(--text); background: var(--panel-2); }

@@ -756,6 +756,35 @@ export function SourceHealthPanel({
                     ) : null}
                   </div>
 
+                  {selected.formal ? (
+                    <div className="src-detail-backlog">
+                      <h4>正式 API 授权与连接</h4>
+                      <div className="src-health-coverage-item">
+                        <span>状态 <b>{selected.formal.state_label}</b></span>
+                        <span>授权 <b>{selected.formal.auth_label}</b></span>
+                        <span>连接 <b>{selected.formal.connection.label}</b></span>
+                        <span className="muted">凭据版本 {selected.formal.credential_revision}</span>
+                        <span className="muted">每轮上限 {selected.formal.max_pages} 页 / {selected.formal.max_details} 详情</span>
+                      </div>
+                      <p className="muted small">{selected.formal.next_step}</p>
+                    </div>
+                  ) : null}
+
+                  {selected.coverage?.external?.applicable ? (
+                    <div className="src-detail-backlog">
+                      <h4>最近一轮 JavBus API 采集</h4>
+                      <div className="src-health-coverage-item">
+                        <span>列表页 <b>{num(selected.coverage.external.lists)}</b></span>
+                        <span>列表作品 <b>{num(selected.coverage.external.movies)}</b></span>
+                        <span>详情成功 <b>{num(selected.coverage.external.details_ok)}</b></span>
+                        <span>详情失败 <b>{num(selected.coverage.external.details_failed)}</b></span>
+                        <span>磁力 <b>{num(selected.coverage.external.magnets)}</b></span>
+                        <span>拒绝磁力 <b>{num(selected.coverage.external.magnets_rejected)}</b></span>
+                        <span>可入库条目 <b>{num(selected.coverage.external.items)}</b></span>
+                      </div>
+                    </div>
+                  ) : null}
+
                   <div className="src-detail-backlog">
                     <h4>当前待复检积压（实时，不是历史轮次）</h4>
                     {selected.coverage?.applicable === false ? (

@@ -44,6 +44,8 @@ import type {
   SmartResult,
   ExternalApiCandidate,
   ExternalApiCandidateInput,
+  ExternalApiFormalActivateInput,
+  ExternalApiFormalResult,
   SmartOperation,
   SmartOperationsResponse,
   SmartVerifyResult,
@@ -691,6 +693,30 @@ export const api = {
     return req<ExternalApiCandidate>("/api/external-api/candidate/check", {
       method: "POST",
       body: "{}",
+    });
+  },
+  activateExternalApiFormal(payload: ExternalApiFormalActivateInput) {
+    return req<ExternalApiFormalResult>("/api/external-api/formal/activate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  checkExternalApiFormal(id: number) {
+    return req<ExternalApiFormalResult>(`/api/external-api/formal/${id}/check`, {
+      method: "POST",
+      body: "{}",
+    });
+  },
+  setExternalApiFormalEnabled(id: number, enabled: boolean) {
+    return req<ExternalApiFormalResult>(`/api/external-api/formal/${id}/enable`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+  revokeExternalApiFormal(id: number, confirm: boolean) {
+    return req<ExternalApiFormalResult>(`/api/external-api/formal/${id}/revoke`, {
+      method: "POST",
+      body: JSON.stringify({ confirm }),
     });
   },
   maintenance() {

@@ -115,7 +115,25 @@ CREATE TABLE IF NOT EXISTS sources (
     last_error       TEXT,
     last_ok          INTEGER,
     last_new         INTEGER,
-    last_stats       TEXT
+    last_stats       TEXT,
+    -- v2026-12-23e: formal external source binding (never contains credentials)
+    external_api     INTEGER NOT NULL DEFAULT 0,
+    external_origin  TEXT,
+    external_contract TEXT,
+    external_auth_status TEXT DEFAULT 'unknown',
+    external_auth_scope TEXT,
+    external_auth_evidence TEXT,
+    external_auth_verified_at INTEGER,
+    external_credential_revision INTEGER DEFAULT 0,
+    external_evidence_version INTEGER DEFAULT 0,
+    external_service_instance TEXT,
+    external_upstream_identity TEXT,
+    external_connection_result TEXT,
+    external_connection_at INTEGER,
+    external_connection_http INTEGER,
+    external_connection_message TEXT,
+    external_connection_credential_revision INTEGER DEFAULT 0,
+    external_enabled_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS rules (

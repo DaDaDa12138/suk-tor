@@ -83,6 +83,7 @@ DEFAULTS: dict[str, Any] = {
     "feed.interval_sec": 600,
     "feed.max_items": 300,
     "feed.javdb_interval_sec": 3600,
+    "feed.javbus_interval_sec": 21600,
     "feed.nyaa_pages": 2,
     "feed.skip_downloaded": True,
     "feed.skip_log_days": 30,

@@ -1,4 +1,4 @@
-export type SourceKind = "nyaa" | "knaben" | "apibay" | "javdb" | "rss";
+export type SourceKind = "nyaa" | "knaben" | "apibay" | "javdb" | "javbus" | "rss";
 
 export type Source = {
   id: number;
@@ -61,6 +61,7 @@ export type SourceHealthItem = {
   retry_after: number | null;
   last_stats?: Record<string, number> | null;
   coverage?: SourceCoverage;
+  formal?: ExternalApiFormal | null;
   latest_round?: SourceRound | null;
   rounds?: SourceRound[];
   latest_round_id?: number | null;
@@ -174,6 +175,18 @@ export type SourceCoverage = {
   versions_updated: number | null;
   evidence?: SourceEvidenceCounters;
   known?: { scanned: boolean; attempted: boolean; persisted: boolean };
+  external?: SourceExternalCoverage;
+};
+
+export type SourceExternalCoverage = {
+  applicable?: boolean;
+  lists: number | null;
+  movies: number | null;
+  details_ok: number | null;
+  details_failed: number | null;
+  magnets: number | null;
+  magnets_rejected: number | null;
+  items: number | null;
 };
 
 export type SourceReason = {
@@ -1753,12 +1766,66 @@ export type ExternalApiCandidate = {
   upstream_identity: null;
   updated_at: number | null;
   last_check: ExternalApiCheck;
+  authorization_scope: string;
+  authorization_evidence: string;
+  formal_sources: ExternalApiFormal[];
   summary_line: string;
   next_step: string;
   can_check: boolean;
   check_blocked_reason: string | null;
   cooldown_remaining: number;
   limits: string;
+};
+
+export type ExternalApiFormalConnection = {
+  result: string;
+  label: string;
+  at: number | null;
+  http_status: number | null;
+  message: string;
+  credential_revision: number;
+};
+
+export type ExternalApiFormal = {
+  id: number;
+  name: string;
+  kind: "javbus";
+  kind_label: string;
+  enabled: boolean;
+  origin: string;
+  contract: string;
+  auth_status: "unknown" | "verified" | "revoked";
+  auth_label: string;
+  auth_scope: string;
+  auth_evidence: string;
+  auth_verified_at: number | null;
+  credential_revision: number;
+  evidence_version: number;
+  connection: ExternalApiFormalConnection;
+  service_instance: string;
+  upstream_identity: string | null;
+  enabled_at: number | null;
+  max_pages: number;
+  max_details: number;
+  state: "unverified" | "check_required" | "disabled" | "enabled";
+  state_label: string;
+  next_step: string;
+  can_check: boolean;
+  can_enable: boolean;
+  check_blocked_reason: string | null;
+};
+
+export type ExternalApiFormalResult = {
+  candidate: ExternalApiCandidate;
+  formal: ExternalApiFormal;
+};
+
+export type ExternalApiFormalActivateInput = {
+  confirm_authorization: boolean;
+  authorization_scope: string;
+  authorization_evidence: string;
+  max_pages?: number;
+  max_details?: number;
 };
 
 export type ExternalApiCandidateInput = {
@@ -1769,6 +1836,8 @@ export type ExternalApiCandidateInput = {
   role: string;
   authorization_status: string;
   health_contract: string;
+  authorization_scope?: string;
+  authorization_evidence?: string;
   token?: string;
   clear_token?: boolean;
   confirm_clear?: boolean;

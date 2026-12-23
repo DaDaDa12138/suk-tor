@@ -261,3 +261,15 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **结果映射**：200 且结构有效 -> 连接可用、鉴权已验证、授权范围未验证；302 登录跳转、401/403 -> 鉴权被拒绝；429、5xx、404、超时、不可达、地址拒绝、过大与结构不符均映射为固定类型和中文建议。`authorization_status` 不因接口鉴权通过而变成「授权已确认」。
 - **并发与前端**：沿用 10 秒状态缓存、single-flight 与 10 秒冷却；设置页契约下拉新增 JavBus 选项，按钮显示「检查连接」，来源健康工作台只读候选条不变。Rust `HealthContract` 同步增加 `JavbusApiV1`，`allows_manual_check` 允许两种固定非内容契约。
 - **验证与限制**：2026-12-23 对用户提供的真实 JavBus API 实例执行一次列表检查，HTTP 200、30 条，未访问详情/磁力/封面接口；令牌与源站不写入仓库、文档、日志或审计。仍无采集适配器、无资源写入、无自动调度，数据授权待确认。
+
+
+## 18. v2026-12-23e JavBus API 正式源生命周期
+
+- **候选到正式源**：`backend/app/external_api.py` 新增 `activate_formal`、`check_formal`、`set_formal_enabled`、`revoke_formal`；创建要求显式确认授权、角色 `authorized_metadata`、授权状态 `verified`、`javbus_api_v1` 契约、当前连接检查通过且凭据版本一致。创建结果默认停用，启用前需单独检查当前连接。
+- **严格降级**：凭据轮换、源站/契约变化、授权范围或依据变化、角色退回、撤销与停用都会使旧检查失效或使正式源降级；撤销只作用于目标来源。`_degrade_formal(..., revoke_auth=True)` 会同步清除授权确认与启用时间。
+- **迁移与调度**：`sources` 新增 `external_*` 列（API、源站、契约、授权状态/范围/依据/时间、凭据版本、证据版本、连接结果/时间/HTTP/消息/凭据版本、启用时间）；`feed.javbus_interval_sec` 默认 21600、范围 1800–86400；`feed` 对 javbus 使用 900 秒采集预算与独立间隔，沿用同站冷却、全局抓取锁与单源重试限制。
+- **适配器**：`backend/app/sites_javbus.py` 只访问固定列表、详情与磁力路径，`j-auth-token` 鉴权，256 KiB / 12 秒、不跟随跳转；每轮最多 3 页 / 30 详情 / 20 磁力；只有真实磁力（40 位 infohash）、正体积与 `shareDate` 才入库，`seeders=0`，时间口径 `source_published`，不编造评分。
+- **来源健康**：缓存指纹与来源快照纳入 `external_*` 字段；正式源条目附带 `formal` 状态（授权/凭据版本/连接/上限/下一步），覆盖摘要增加 `coverage.external` 计数（列表/影片/详情成功/失败/磁力/拒绝/入库）。
+- **前端**：设置页集中管理候选与正式源（显式授权确认、创建默认停用、逐源检查/启用/停用/撤销、授权重新确认）；来源健康面板显示正式源与外部覆盖；来源管理对正式源隐藏通用编辑/删除并引导到外部 API 管理。
+- **Rust 契约**：`suk-core::external_api` 新增 `FormalSourceState` / `FormalAction` / `FormalSourceMetadata` 状态机，测试锁定「连接通过 ≠ 已启用 ≠ 可合法使用资源」、撤销后不可用、旧凭据与未知状态拒绝。
+- **验证与限制**：后端 720 passed；前端 156 passed（tsc/build 通过）；Rust fmt/clippy/test 通过（21 个测试）。本地真实 API 端到端验证使用临时目录、公共 DNS 解析覆盖与显式合成授权记录，产出 15 条测试入库；生产数据授权未确认，不启用真实采集。

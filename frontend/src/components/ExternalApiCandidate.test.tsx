@@ -9,6 +9,10 @@ const saveCandidate = vi.fn();
 const clearCredential = vi.fn();
 const clearCandidate = vi.fn();
 const checkCandidate = vi.fn();
+const activateFormal = vi.fn();
+const checkFormal = vi.fn();
+const setFormalEnabled = vi.fn();
+const revokeFormal = vi.fn();
 
 vi.mock("../api", () => ({
   api: {
@@ -17,6 +21,10 @@ vi.mock("../api", () => ({
     clearExternalApiCredential: (...args: unknown[]) => clearCredential(...args),
     clearExternalApiCandidate: (...args: unknown[]) => clearCandidate(...args),
     checkExternalApiCandidate: (...args: unknown[]) => checkCandidate(...args),
+    activateExternalApiFormal: (...args: unknown[]) => activateFormal(...args),
+    checkExternalApiFormal: (...args: unknown[]) => checkFormal(...args),
+    setExternalApiFormalEnabled: (...args: unknown[]) => setFormalEnabled(...args),
+    revokeExternalApiFormal: (...args: unknown[]) => revokeFormal(...args),
   },
 }));
 
@@ -51,6 +59,9 @@ function candidate(over: Partial<ExternalApiCandidate> = {}): ExternalApiCandida
       scope_status: "unknown", scope_label: "授权范围未验证",
       http_status: null, message: "尚未执行连接检查", advice: "", duration_ms: null,
     },
+    authorization_scope: "",
+    authorization_evidence: "",
+    formal_sources: [],
     summary_line: "外部 API：候选／未验证／授权待确认",
     next_step: "可手动检查非内容健康状态",
     can_check: true,
@@ -72,6 +83,10 @@ describe("ExternalApiCandidatePanel", () => {
     clearCredential.mockReset();
     clearCandidate.mockReset();
     checkCandidate.mockReset();
+    activateFormal.mockReset();
+    checkFormal.mockReset();
+    setFormalEnabled.mockReset();
+    revokeFormal.mockReset();
   });
   afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -123,6 +138,44 @@ describe("ExternalApiCandidatePanel", () => {
     await user.click(button);
     await waitFor(() => expect(checkCandidate).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/JavBus API 列表响应有效/)).toBeInTheDocument();
+  });
+
+  it("满足授权与连接条件时可显式确认创建默认停用的正式源", async () => {
+    const ready = candidate({
+      role: "authorized_metadata",
+      authorization_status: "verified",
+      authorization_scope: "仅用于本地最小化验证",
+      authorization_evidence: "测试授权记录",
+      health_contract: "javbus_api_v1",
+      last_check: { ...candidate().last_check, result: "ok", result_label: "连接可用", auth_status: "verified", auth_label: "鉴权已验证", http_status: 200, message: "JavBus API 列表响应有效" },
+    });
+    getCandidate.mockResolvedValue(ready);
+    const created = { ...ready, formal_sources: [{ id: 7, name: "JavBus API 正式源", kind: "javbus", kind_label: "JavBus API 正式源", enabled: false, origin: ready.origin, contract: "javbus_api_v1", auth_status: "verified", auth_label: "授权已确认", auth_scope: ready.authorization_scope, auth_evidence: ready.authorization_evidence, auth_verified_at: 1_800_000_000, credential_revision: 1, evidence_version: 1, connection: { result: "ok", label: "连接可用", at: 1_800_000_000, http_status: 200, message: "JavBus API 列表响应有效", credential_revision: 1 }, service_instance: "javbus-api", upstream_identity: null, enabled_at: null, max_pages: 1, max_details: 12, state: "disabled", state_label: "已停用", next_step: "确认后可启用正式源", can_check: true, can_enable: true, check_blocked_reason: null }] };
+    activateFormal.mockResolvedValue({ candidate: created, formal: created.formal_sources[0] });
+    const user = userEvent.setup();
+    renderPanel();
+    await user.click(await screen.findByRole("button", { name: "创建正式采集源" }));
+    await user.click(screen.getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "确认创建（默认停用）" }));
+    await waitFor(() => expect(activateFormal).toHaveBeenCalledWith(expect.objectContaining({ confirm_authorization: true, max_pages: 1, max_details: 12 })));
+    expect(await screen.findByText("JavBus API 正式源")).toBeInTheDocument();
+  });
+
+  it("正式源启用态可停用，撤销需逐源确认", async () => {
+    const formal = { id: 7, name: "JavBus API 正式源", kind: "javbus" as const, kind_label: "JavBus API 正式源", enabled: true, origin: "https://api.example.test", contract: "javbus_api_v1", auth_status: "verified" as const, auth_label: "授权已确认", auth_scope: "仅用于本地最小化验证", auth_evidence: "测试授权记录", auth_verified_at: 1_800_000_000, credential_revision: 1, evidence_version: 1, connection: { result: "ok", label: "连接可用", at: 1_800_000_000, http_status: 200, message: "JavBus API 列表响应有效", credential_revision: 1 }, service_instance: "javbus-api", upstream_identity: null, enabled_at: 1_800_000_000, max_pages: 1, max_details: 12, state: "enabled" as const, state_label: "已启用", next_step: "可停用或撤销", can_check: true, can_enable: true, check_blocked_reason: null };
+    const ready = candidate({ role: "authorized_metadata", authorization_status: "verified", authorization_scope: "仅用于本地最小化验证", authorization_evidence: "测试授权记录", health_contract: "javbus_api_v1", formal_sources: [formal] });
+    getCandidate.mockResolvedValue(ready);
+    const disabled = { ...ready, formal_sources: [{ ...formal, enabled: false, state: "disabled", state_label: "已停用", enabled_at: null }] };
+    setFormalEnabled.mockResolvedValue({ candidate: disabled, formal: disabled.formal_sources[0] });
+    revokeFormal.mockResolvedValue({ candidate: ready, formal });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderPanel();
+    await user.click(await screen.findByRole("button", { name: "停用" }));
+    await waitFor(() => expect(setFormalEnabled).toHaveBeenCalledWith(7, false));
+    await user.click(screen.getByRole("button", { name: "撤销授权" }));
+    await waitFor(() => expect(revokeFormal).toHaveBeenCalledWith(7, true));
+    expect(confirm).toHaveBeenCalledTimes(2);
   });
 
   it("检查被阻止时按钮禁用并显示原因；清除凭据需确认", async () => {

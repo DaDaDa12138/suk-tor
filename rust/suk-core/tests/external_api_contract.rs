@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use serde_json::Value;
 use suk_core::{
     parse_health_response, AuthStatus, AuthorizationStatus, CandidateMetadata, CandidateRole,
-    CheckResult, HealthContract, HealthContractError, ScopeStatus, TransportStatus,
+    CheckResult, FormalAction, FormalSourceMetadata, FormalSourceState, FormalTransitionError,
+    HealthContract, HealthContractError, ScopeStatus, TransportStatus,
 };
 
 fn repo_file(relative: &str) -> PathBuf {
@@ -178,4 +179,93 @@ fn enum_wire_values_are_strict_and_complete() {
     assert!(!HealthContract::None.allows_manual_check());
     assert!(serde_json::from_str::<AuthStatus>("\"maybe\"").is_err());
     assert!(serde_json::from_str::<ScopeStatus>("\"Verified\"").is_err());
+}
+
+#[test]
+fn formal_lifecycle_separates_connection_enable_and_resources() {
+    let mut source = FormalSourceMetadata::unconfigured();
+    assert!(!source.can_collect());
+    assert!(!source.can_use_resources());
+
+    source.authorization_status = AuthorizationStatus::Verified;
+    source.credential_revision = 1;
+    source.connection_credential_revision = 1;
+    source.connection_result = CheckResult::Ok;
+    assert!(source.connection_current());
+    assert!(
+        !source.can_collect(),
+        "a passed connection must not enable a formal source by itself"
+    );
+
+    source
+        .apply(FormalAction::CheckPassed)
+        .expect("check transition");
+    assert_eq!(source.state, FormalSourceState::Disabled);
+    assert!(!source.can_collect(), "disabled source cannot collect");
+
+    source.apply(FormalAction::Enable).expect("explicit enable");
+    assert_eq!(source.state, FormalSourceState::Enabled);
+    assert!(source.can_collect());
+    assert!(
+        !source.can_use_resources(),
+        "enabled collection with zero legal resources stays unusable"
+    );
+    source.resource_count = 1;
+    assert!(source.can_use_resources());
+
+    source
+        .apply(FormalAction::CredentialChanged)
+        .expect("credential change");
+    assert_eq!(source.state, FormalSourceState::CheckRequired);
+    assert!(!source.connection_current());
+    assert!(!source.can_collect());
+    assert!(!source.can_use_resources());
+
+    source.connection_result = CheckResult::Ok;
+    source.connection_credential_revision = source.credential_revision;
+    source
+        .apply(FormalAction::CheckPassed)
+        .expect("recheck transition");
+    source.apply(FormalAction::Enable).expect("re-enable");
+    source.apply(FormalAction::Revoke).expect("revoke");
+    assert_eq!(source.authorization_status, AuthorizationStatus::Revoked);
+    assert_eq!(source.state, FormalSourceState::Unverified);
+    assert!(!source.can_collect());
+    assert!(!source.can_use_resources());
+    assert_eq!(
+        source.apply(FormalAction::Enable),
+        Err(FormalTransitionError::AuthorizationNotVerified)
+    );
+}
+
+#[test]
+fn formal_lifecycle_rejects_invalid_activation_and_unknown_states() {
+    let mut source = FormalSourceMetadata::unconfigured();
+    assert_eq!(
+        source.apply(FormalAction::Activate),
+        Err(FormalTransitionError::AuthorizationNotVerified)
+    );
+    source.authorization_status = AuthorizationStatus::Verified;
+    assert_eq!(
+        source.apply(FormalAction::Activate),
+        Err(FormalTransitionError::ConnectionNotPassed)
+    );
+    source.connection_result = CheckResult::Ok;
+    source.connection_credential_revision = 0;
+    source.apply(FormalAction::Activate).expect("activation");
+    assert_eq!(source.state, FormalSourceState::Disabled);
+    assert_eq!(
+        source.apply(FormalAction::Enable),
+        Ok(()),
+        "explicit enable after activation is allowed"
+    );
+    assert_eq!(
+        source.apply(FormalAction::Activate),
+        Err(FormalTransitionError::InvalidState)
+    );
+    assert!(serde_json::from_str::<FormalSourceState>("\"unknown\"").is_err());
+    let serialized = serde_json::to_string(&source).expect("serialize formal metadata");
+    for forbidden in ["token", "cookie", "origin", "magnet", "link"] {
+        assert!(!serialized.contains(forbidden), "leaked {forbidden}");
+    }
 }

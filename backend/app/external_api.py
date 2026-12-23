@@ -80,6 +80,7 @@ def _empty_last_check() -> dict[str, Any]:
         "message": "尚未执行连接检查",
         "advice": "",
         "duration_ms": None,
+        "credential_revision": 0,
     }
 
 
@@ -92,6 +93,8 @@ def _default_meta() -> dict[str, Any]:
         "role": "candidate_only",
         "authorization_status": "unknown",
         "authorization_verified_at": 0,
+        "authorization_scope": "",
+        "authorization_evidence": "",
         "health_contract": "none",
         "credential_revision": 0,
         "evidence_version": 0,
@@ -265,6 +268,8 @@ def _build_public() -> dict[str, Any]:
         "authorization_status": auth_status,
         "authorization_label": AUTH_LABELS[auth_status],
         "authorization_verified_at": int(meta.get("authorization_verified_at") or 0) or None,
+        "authorization_scope": str(meta.get("authorization_scope") or ""),
+        "authorization_evidence": str(meta.get("authorization_evidence") or ""),
         "health_contract": contract,
         "health_contract_label": CONTRACT_LABELS[contract],
         "credential_set": has_token,
@@ -280,7 +285,8 @@ def _build_public() -> dict[str, Any]:
         "can_check": not bool(blocked),
         "check_blocked_reason": blocked or None,
         "cooldown_remaining": int(cooldown + 0.999) if cooldown > 0 else 0,
-        "limits": "候选连接不参与采集、不生成来源、不写种子库、不计入可用来源统计；仅管理员可见。",
+        "formal_sources": _formal_public_list(),
+        "limits": "候选连接本身不参与采集；只有管理员确认授权并启用正式源后才进入调度，正式源受批次上限与访问闸门约束。",
     }
 
 
@@ -297,16 +303,357 @@ def public_state(now: float | None = None, *, refresh: bool = False) -> dict[str
     return value
 
 
-def _audit(actor: str, action: str, result: str, detail: str = "") -> None:
+def _audit(actor: str, action: str, result: str, detail: str = "",
+           target: str = "external_api_candidate") -> None:
     try:
         with db.session() as conn:
             conn.execute(
                 "INSERT INTO audit_events(at, actor, action, target, result, detail) VALUES(?,?,?,?,?,?)",
                 (_now(), _clean_text(actor, 80) or "system", _clean_text(action, 80),
-                 "external_api_candidate", _clean_text(result, 80), _clean_text(detail, 240)),
+                 _clean_text(target, 80), _clean_text(result, 80), _clean_text(detail, 240)),
             )
     except Exception:  # noqa: BLE001 - audit failure must not leak or crash config writes
         pass
+
+
+FORMAL_STATE_LABELS = {
+    "unverified": "授权待确认",
+    "check_required": "需重新检查连接",
+    "disabled": "已停用",
+    "enabled": "已启用",
+}
+
+
+def _formal_rows() -> list[dict[str, Any]]:
+    try:
+        with db.session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sources WHERE external_api=1 ORDER BY id"
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - pre-migration / read failure
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in rows:
+        row = dict(raw)
+        row["enabled"] = bool(row.get("enabled"))
+        try:
+            row["params"] = json.loads(row.get("params") or "{}")
+        except (TypeError, ValueError):
+            row["params"] = {}
+        out.append(row)
+    return out
+
+
+def _formal_public(row: dict[str, Any], meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    meta = meta or _load_meta()
+    auth = str(row.get("external_auth_status") or "unknown")
+    conn = str(row.get("external_connection_result") or "not_checked")
+    enabled = bool(row.get("enabled"))
+    current_rev = int(meta.get("credential_revision") or 0)
+    conn_rev = int(row.get("external_connection_credential_revision") or 0)
+    stale = (
+        str(row.get("external_origin") or "") != str(meta.get("origin") or "")
+        or str(row.get("external_contract") or "") != str(meta.get("health_contract") or "")
+        or conn_rev != current_rev
+    )
+    if auth != "verified":
+        state = "unverified"
+    elif conn != "ok" or stale or not _token():
+        state = "check_required"
+    elif not enabled:
+        state = "disabled"
+    else:
+        state = "enabled"
+    params = row.get("params") if isinstance(row.get("params"), dict) else {}
+    next_step = {
+        "unverified": "授权尚未确认或已撤销；请先在候选连接填写授权范围与依据，并确认授权。",
+        "check_required": "连接检查未通过或配置已变化；请重新执行连接检查，再显式启用。",
+        "disabled": "正式源已停用，不参与调度；确认连接可用后可显式启用。",
+        "enabled": "正式源已启用，按调度与访问闸门参与采集；可在来源健康面板查看最近结果。",
+    }[state]
+    return {
+        "id": int(row["id"]),
+        "name": redact_name(row.get("name")),
+        "kind": "javbus",
+        "kind_label": "JavBus API 正式源",
+        "enabled": enabled,
+        "origin": str(row.get("external_origin") or ""),
+        "contract": str(row.get("external_contract") or ""),
+        "auth_status": auth,
+        "auth_label": AUTH_LABELS.get(auth, auth),
+        "auth_scope": str(row.get("external_auth_scope") or ""),
+        "auth_evidence": str(row.get("external_auth_evidence") or ""),
+        "auth_verified_at": int(row.get("external_auth_verified_at") or 0) or None,
+        "credential_revision": current_rev,
+        "evidence_version": int(row.get("external_evidence_version") or 0),
+        "connection": {
+            "result": conn,
+            "label": RESULT_LABELS.get(conn, conn),
+            "at": int(row.get("external_connection_at") or 0) or None,
+            "http_status": row.get("external_connection_http"),
+            "message": str(row.get("external_connection_message") or ""),
+            "credential_revision": conn_rev,
+        },
+        "service_instance": str(row.get("external_service_instance") or ""),
+        "upstream_identity": row.get("external_upstream_identity"),
+        "enabled_at": int(row.get("external_enabled_at") or 0) or None,
+        "max_pages": max(1, min(3, int(params.get("max_pages") or 1))),
+        "max_details": max(1, min(30, int(params.get("max_details") or 12))),
+        "state": state,
+        "state_label": FORMAL_STATE_LABELS[state],
+        "next_step": next_step,
+        "can_check": state in ("disabled", "check_required", "enabled", "unverified") and auth == "verified",
+        "can_enable": state == "disabled",
+        "check_blocked_reason": None if auth == "verified" else "授权尚未确认",
+    }
+
+
+def redact_name(value: Any) -> str:
+    from .redact import sanitize_error
+    return sanitize_error(str(value or "JavBus API 正式源"), limit=80)
+
+
+def _formal_public_list() -> list[dict[str, Any]]:
+    meta = _load_meta()
+    return [_formal_public(row, meta) for row in _formal_rows()]
+
+
+def _degrade_formal(reason: str, actor: str = "system", *, only_matching: bool = False,
+                    revoke_auth: bool = False) -> None:
+    meta = _load_meta()
+    auth_clause = ", external_auth_status='revoked', external_auth_verified_at=0, external_enabled_at=NULL" if revoke_auth else ""
+    try:
+        with db.session() as conn:
+            if only_matching:
+                conn.execute(
+                    "UPDATE sources SET enabled=0, external_connection_result='stale',"
+                    " external_connection_at=0, external_connection_message=?" + auth_clause +
+                    " WHERE external_api=1 AND external_origin=? AND external_contract=?",
+                    (_clean_text(reason, 160), str(meta.get("origin") or ""),
+                     str(meta.get("health_contract") or "")),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sources SET enabled=0, external_connection_result='stale',"
+                    " external_connection_at=0, external_connection_message=?" + auth_clause +
+                    " WHERE external_api=1",
+                    (_clean_text(reason, 160),),
+                )
+    except Exception:  # noqa: BLE001 - do not break config saves
+        return
+    invalidate_cache()
+    try:
+        from . import source_health
+        source_health.clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _sync_formal_after_check(meta: dict[str, Any], result: dict[str, Any], actor: str) -> None:
+    ok = result.get("result") == "ok"
+    try:
+        with db.session() as conn:
+            if ok:
+                conn.execute(
+                    """UPDATE sources SET external_connection_result='ok',
+                              external_connection_at=?, external_connection_http=?,
+                              external_connection_message=?, external_connection_credential_revision=?
+                        WHERE external_api=1 AND external_origin=? AND external_contract=?""",
+                    (int(result.get("at") or _now()), result.get("http_status"),
+                     _clean_text(result.get("message"), 240),
+                     int(meta.get("credential_revision") or 0),
+                     str(meta.get("origin") or ""), str(meta.get("health_contract") or "")),
+                )
+            else:
+                conn.execute(
+                    """UPDATE sources SET enabled=0, external_connection_result=?,
+                              external_connection_at=?, external_connection_http=?,
+                              external_connection_message=?, external_connection_credential_revision=?
+                        WHERE external_api=1 AND external_origin=? AND external_contract=?""",
+                    (str(result.get("result") or "failed"), int(result.get("at") or _now()),
+                     result.get("http_status"), _clean_text(result.get("message"), 240),
+                     int(meta.get("credential_revision") or 0),
+                     str(meta.get("origin") or ""), str(meta.get("health_contract") or "")),
+                )
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from . import source_health
+        source_health.clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def activate_formal(payload: dict[str, Any], actor: str = "system") -> dict[str, Any]:
+    meta = _load_meta()
+    if not bool(payload.get("confirm_authorization")):
+        raise ValueError("需要显式确认已获得该 API 的采集授权")
+    if str(meta.get("role") or "") != "authorized_metadata":
+        raise ValueError("候选角色必须先设为「授权元数据」")
+    if str(meta.get("authorization_status") or "") != "verified":
+        raise ValueError("授权状态必须为「授权已确认」")
+    if str(meta.get("health_contract") or "") != "javbus_api_v1":
+        raise ValueError("仅支持 JavBus API v1 契约")
+    origin = str(meta.get("origin") or "")
+    if not origin or not _token():
+        raise ValueError("候选连接尚未配置完整")
+    scope = _clean_text(payload.get("authorization_scope", meta.get("authorization_scope")), 240)
+    evidence = _clean_text(payload.get("authorization_evidence", meta.get("authorization_evidence")), 400)
+    if not scope or not evidence:
+        raise ValueError("请填写授权范围与授权依据")
+    check = meta.get("last_check") or {}
+    if str(check.get("result") or "") != "ok":
+        raise ValueError("请先通过当前配置的连接检查")
+    if int(check.get("credential_revision") or 0) != int(meta.get("credential_revision") or 0):
+        raise ValueError("凭据已变化，请重新检查连接")
+    existing = next((row for row in _formal_rows()
+                     if row.get("external_origin") == origin
+                     and row.get("external_contract") == "javbus_api_v1"), None)
+    if existing is not None:
+        # Idempotent activation: repeated clicks / restarts update evidence and
+        # connection state on the same stable source row, never create another.
+        with db.session() as conn:
+            conn.execute(
+                """UPDATE sources SET external_auth_status='verified', external_auth_scope=?,
+                          external_auth_evidence=?, external_auth_verified_at=?,
+                          external_credential_revision=?, external_evidence_version=?,
+                          external_connection_result='ok', external_connection_at=?,
+                          external_connection_http=?, external_connection_message=?,
+                          external_connection_credential_revision=?
+                    WHERE id=?""",
+                (scope, evidence, int(meta.get("authorization_verified_at") or _now()),
+                 int(meta.get("credential_revision") or 0), int(meta.get("evidence_version") or 0),
+                 int(check.get("at") or _now()), check.get("http_status"),
+                 _clean_text(check.get("message"), 240), int(meta.get("credential_revision") or 0),
+                 int(existing["id"])),
+            )
+        invalidate_cache()
+        try:
+            from . import source_health
+            source_health.clear_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        _audit(actor, "activate_formal", "ok", "重复授权确认已幂等更新同一正式源", "external_api_formal")
+        return {"candidate": public_state(refresh=True),
+                "formal": next(x for x in _formal_public_list() if x["id"] == int(existing["id"]))}
+    meta["authorization_scope"] = scope
+    meta["authorization_evidence"] = evidence
+    meta["updated_at"] = _now()
+    _save_meta(meta)
+    max_pages = max(1, min(3, int(payload.get("max_pages") or 1)))
+    max_details = max(1, min(30, int(payload.get("max_details") or 12)))
+    from . import sources
+    row = sources.save_source({
+        "name": _clean_text(payload.get("name"), 80) or "JavBus API 正式源",
+        "kind": "javbus", "url": origin, "enabled": False,
+        "params": {"origin": origin, "contract": "javbus_api_v1",
+                   "max_pages": max_pages, "max_details": max_details},
+    }, allow_formal=True)
+    sid = int(row["id"])
+    with db.session() as conn:
+        conn.execute(
+            """UPDATE sources SET external_api=1, external_origin=?, external_contract=?,
+                      external_auth_status='verified', external_auth_scope=?, external_auth_evidence=?,
+                      external_auth_verified_at=?, external_credential_revision=?,
+                      external_evidence_version=?, external_service_instance=?,
+                      external_connection_result='ok', external_connection_at=?,
+                      external_connection_http=?, external_connection_message=?,
+                      external_connection_credential_revision=?
+                WHERE id=?""",
+            (origin, "javbus_api_v1", scope, evidence,
+             int(meta.get("authorization_verified_at") or _now()),
+             int(meta.get("credential_revision") or 0), int(meta.get("evidence_version") or 0),
+             "formal-javbus", int(check.get("at") or _now()), check.get("http_status"),
+             _clean_text(check.get("message"), 240), int(meta.get("credential_revision") or 0), sid),
+        )
+    invalidate_cache()
+    try:
+        from . import source_health
+        source_health.clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
+    _audit(actor, "activate_formal", "ok", "JavBus API 正式源已创建（默认停用）", "external_api_formal")
+    return {"candidate": public_state(refresh=True),
+            "formal": next(x for x in _formal_public_list() if x["id"] == sid)}
+
+
+def set_formal_enabled(source_id: int, enabled: bool, actor: str = "system") -> dict[str, Any]:
+    meta = _load_meta()
+    row = next((x for x in _formal_rows() if int(x["id"]) == int(source_id)), None)
+    if row is None:
+        raise ValueError("正式源不存在")
+    if enabled:
+        if str(row.get("external_auth_status") or "") != "verified":
+            raise ValueError("授权尚未确认或已撤销")
+        if str(row.get("external_origin") or "") != str(meta.get("origin") or ""):
+            raise ValueError("候选源站已变化，请重新检查连接")
+        if str(row.get("external_connection_result") or "") != "ok":
+            raise ValueError("最近一次连接检查未通过，请先重新检查")
+        if int(row.get("external_connection_credential_revision") or 0) != int(meta.get("credential_revision") or 0):
+            raise ValueError("访问令牌已变化，请重新检查连接")
+        if not _token():
+            raise ValueError("尚未设置访问令牌")
+    now = _now()
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE sources SET enabled=?, external_enabled_at=? WHERE id=? AND external_api=1",
+            (1 if enabled else 0, now if enabled else None, int(source_id)),
+        )
+    invalidate_cache()
+    try:
+        from . import source_health
+        source_health.clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
+    _audit(actor, "enable_formal" if enabled else "disable_formal", "ok",
+           "正式源已启用" if enabled else "正式源已停用", "external_api_formal")
+    return {"candidate": public_state(refresh=True),
+            "formal": next(x for x in _formal_public_list() if x["id"] == int(source_id))}
+
+
+async def check_formal(source_id: int, actor: str = "system") -> dict[str, Any]:
+    row = next((x for x in _formal_rows() if int(x["id"]) == int(source_id)), None)
+    if row is None:
+        raise ValueError("正式源不存在")
+    if str(row.get("external_auth_status") or "") != "verified":
+        raise ValueError("授权尚未确认或已撤销")
+    meta = _load_meta()
+    if str(row.get("external_origin") or "") != str(meta.get("origin") or ""):
+        raise ValueError("候选源站已变化，请重新配置并检查")
+    if str(row.get("external_contract") or "") != str(meta.get("health_contract") or ""):
+        raise ValueError("候选契约已变化，请重新配置并检查")
+    candidate = await check_candidate(actor)
+    formal = next((x for x in _formal_public_list() if x["id"] == int(source_id)), None)
+    if formal is None:
+        raise ValueError("正式源不存在")
+    return {"candidate": candidate, "formal": formal}
+
+
+def revoke_formal(source_id: int, confirm: bool, actor: str = "system") -> dict[str, Any]:
+    if not confirm:
+        raise ValueError("撤销授权需要显式确认")
+    row = next((x for x in _formal_rows() if int(x["id"]) == int(source_id)), None)
+    if row is None:
+        raise ValueError("正式源不存在")
+    with db.session() as conn:
+        conn.execute(
+            """UPDATE sources SET enabled=0, external_auth_status='revoked',
+                      external_auth_verified_at=0, external_connection_result='stale',
+                      external_connection_at=0, external_connection_message=?,
+                      external_enabled_at=NULL
+                WHERE id=? AND external_api=1""",
+            ("授权已撤销，正式源已停止且不会自动恢复", int(source_id)),
+        )
+    invalidate_cache()
+    try:
+        from . import source_health
+        source_health.clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
+    _audit(actor, "revoke_formal", "ok", "正式源授权已撤销并停用", "external_api_formal")
+    return {"candidate": public_state(refresh=True),
+            "formal": next(x for x in _formal_public_list() if x["id"] == int(source_id))}
+
 
 
 def _validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -324,6 +671,8 @@ def _validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
     contract = str(payload.get("health_contract", meta.get("health_contract")) or "none")
     if contract not in CONTRACTS:
         raise ValueError("健康检查契约无效")
+    scope = _clean_text(payload.get("authorization_scope", meta.get("authorization_scope")), 240)
+    evidence = _clean_text(payload.get("authorization_evidence", meta.get("authorization_evidence")), 400)
     return {
         "name": name,
         "service_type": service_type,
@@ -331,6 +680,8 @@ def _validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "origin": origin,
         "role": role,
         "authorization_status": auth_status,
+        "authorization_scope": scope,
+        "authorization_evidence": evidence,
         "health_contract": contract,
     }
 
@@ -352,6 +703,16 @@ def save_candidate(payload: dict[str, Any], actor: str = "system") -> dict[str, 
         or data["health_contract"] != old.get("health_contract")
         or data["service_type"] != old.get("service_type")
         or data["service_version"] != old.get("service_version")
+        or data["role"] != old.get("role")
+    )
+    authorization_changed = (
+        data["authorization_scope"] != old.get("authorization_scope")
+        or data["authorization_evidence"] != old.get("authorization_evidence")
+    )
+    needs_revoke = (
+        data["authorization_status"] != "verified"
+        or data["role"] != "authorized_metadata"
+        or authorization_changed
     )
     credential_changed = False
     if token_new:
@@ -376,6 +737,13 @@ def save_candidate(payload: dict[str, Any], actor: str = "system") -> dict[str, 
         meta["evidence_version"] = int(old.get("evidence_version") or 0) + 1
     meta["updated_at"] = _now()
     _save_meta(meta)
+    if credential_changed or changed_evidence or needs_revoke:
+        _degrade_formal(
+            "授权范围、角色、连接配置或凭据已变化，正式源已暂停，请重新确认授权并检查连接"
+            if needs_revoke else "候选连接配置或凭据已变化，正式源已暂停，请重新检查后启用",
+            actor,
+            revoke_auth=needs_revoke,
+        )
     _audit(actor, "save_candidate", "ok", "候选连接配置已更新" + ("；凭据已轮换" if token_new else "；凭据已清除" if clear_token else ""))
     return public_state(refresh=True)
 
@@ -390,6 +758,7 @@ def clear_credential(confirm: bool, actor: str = "system") -> dict[str, Any]:
     old["last_check"] = _empty_last_check()
     old["updated_at"] = _now()
     _save_meta(old)
+    _degrade_formal("访问令牌已清除，正式源已暂停", actor)
     _audit(actor, "clear_credential", "ok", "候选连接访问令牌已清除")
     return public_state(refresh=True)
 
@@ -397,6 +766,7 @@ def clear_credential(confirm: bool, actor: str = "system") -> dict[str, Any]:
 def clear_candidate(confirm: bool, actor: str = "system") -> dict[str, Any]:
     if not confirm:
         raise ValueError("清除候选连接需要显式确认")
+    _degrade_formal("候选连接已清除，正式源授权已撤销", actor, revoke_auth=True)
     settings_store.set_many({META_KEY: _default_meta(), TOKEN_KEY: ""})
     invalidate_cache()
     _audit(actor, "clear_candidate", "ok", "候选连接配置已清除")
@@ -680,6 +1050,7 @@ async def check_candidate(actor: str = "system") -> dict[str, Any]:
             result = _fail_result("response_invalid", message, advice=advice)
         if result.get("duration_ms") is None:
             result["duration_ms"] = int((time.monotonic() - started) * 1000)
+        result["credential_revision"] = int(meta.get("credential_revision") or 0)
         if is_javbus:
             if result.get("auth_status") == "denied":
                 meta["authorization_status"] = "unknown"
@@ -696,6 +1067,7 @@ async def check_candidate(actor: str = "system") -> dict[str, Any]:
         meta["evidence_version"] = int(meta.get("evidence_version") or 0) + 1
         meta["updated_at"] = _now()
         _save_meta(meta)
+        _sync_formal_after_check(meta, result, actor)
         _audit(actor, "check_candidate", result["result"], result["message"])
         return public_state(refresh=True)
     finally:

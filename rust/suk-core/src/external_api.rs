@@ -251,6 +251,188 @@ impl CandidateMetadata {
     }
 }
 
+/// Lifecycle of an explicitly activated formal external API source.
+///
+/// Connection success only moves a source to `Disabled`; enabling is a
+/// separate operator action. Revoking authorization always makes the source
+/// unusable, regardless of the last connection result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormalSourceState {
+    Unverified,
+    CheckRequired,
+    Disabled,
+    Enabled,
+}
+
+impl_contract_enum!(FormalSourceState, "FormalSourceState", {
+    Unverified => "unverified",
+    CheckRequired => "check_required",
+    Disabled => "disabled",
+    Enabled => "enabled",
+});
+
+impl FormalSourceState {
+    pub const ALL: [Self; 4] = [
+        Self::Unverified,
+        Self::CheckRequired,
+        Self::Disabled,
+        Self::Enabled,
+    ];
+}
+
+/// Explicit formal-source lifecycle actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FormalAction {
+    Activate,
+    CheckPassed,
+    Enable,
+    Disable,
+    Revoke,
+    CredentialChanged,
+}
+
+/// Why a lifecycle transition is not allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormalTransitionError {
+    AuthorizationNotVerified,
+    ConnectionNotPassed,
+    InvalidState,
+}
+
+impl fmt::Display for FormalTransitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AuthorizationNotVerified => {
+                f.write_str("formal source authorization is not verified")
+            }
+            Self::ConnectionNotPassed => {
+                f.write_str("formal source connection has not passed for this credential")
+            }
+            Self::InvalidState => {
+                f.write_str("formal source is not in a valid state for this action")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FormalTransitionError {}
+
+/// Sanitized formal-source metadata. Contains no origin, token, cookie,
+/// headers, resource link, or operator free text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FormalSourceMetadata {
+    pub state: FormalSourceState,
+    pub authorization_status: AuthorizationStatus,
+    pub credential_revision: u64,
+    pub connection_credential_revision: u64,
+    pub connection_result: CheckResult,
+    pub resource_count: u64,
+}
+
+impl FormalSourceMetadata {
+    pub const fn unconfigured() -> Self {
+        Self {
+            state: FormalSourceState::Unverified,
+            authorization_status: AuthorizationStatus::Unknown,
+            credential_revision: 0,
+            connection_credential_revision: 0,
+            connection_result: CheckResult::NotChecked,
+            resource_count: 0,
+        }
+    }
+
+    /// A connection only counts when it succeeded for the current credential.
+    pub const fn connection_current(&self) -> bool {
+        matches!(self.connection_result, CheckResult::Ok)
+            && self.connection_credential_revision == self.credential_revision
+    }
+
+    /// Collection requires verified authorization, an explicit enable, and a
+    /// successful connection for the current credential.
+    pub const fn can_collect(&self) -> bool {
+        matches!(self.state, FormalSourceState::Enabled)
+            && matches!(self.authorization_status, AuthorizationStatus::Verified)
+            && self.connection_current()
+    }
+
+    /// Legal resources are a separate gate: even a collecting source with zero
+    /// usable resources must not fabricate or ingest anything.
+    pub const fn can_use_resources(&self) -> bool {
+        self.can_collect() && self.resource_count > 0
+    }
+
+    /// Apply an explicit operator transition. Credential changes invalidate
+    /// the connection; revocation invalidates authorization and all resources.
+    pub fn apply(&mut self, action: FormalAction) -> Result<(), FormalTransitionError> {
+        match action {
+            FormalAction::Activate => {
+                if !matches!(self.authorization_status, AuthorizationStatus::Verified) {
+                    return Err(FormalTransitionError::AuthorizationNotVerified);
+                }
+                if !self.connection_current() {
+                    return Err(FormalTransitionError::ConnectionNotPassed);
+                }
+                match self.state {
+                    FormalSourceState::Enabled => Err(FormalTransitionError::InvalidState),
+                    _ => {
+                        self.state = FormalSourceState::Disabled;
+                        Ok(())
+                    }
+                }
+            }
+            FormalAction::CheckPassed => {
+                if !matches!(self.authorization_status, AuthorizationStatus::Verified) {
+                    return Err(FormalTransitionError::AuthorizationNotVerified);
+                }
+                if !self.connection_current() {
+                    return Err(FormalTransitionError::ConnectionNotPassed);
+                }
+                if !matches!(self.state, FormalSourceState::Enabled) {
+                    self.state = FormalSourceState::Disabled;
+                }
+                Ok(())
+            }
+            FormalAction::Enable => {
+                if !matches!(self.authorization_status, AuthorizationStatus::Verified) {
+                    return Err(FormalTransitionError::AuthorizationNotVerified);
+                }
+                if !self.connection_current() {
+                    return Err(FormalTransitionError::ConnectionNotPassed);
+                }
+                if !matches!(self.state, FormalSourceState::Disabled) {
+                    return Err(FormalTransitionError::InvalidState);
+                }
+                self.state = FormalSourceState::Enabled;
+                Ok(())
+            }
+            FormalAction::Disable => match self.state {
+                FormalSourceState::Enabled | FormalSourceState::Disabled => {
+                    self.state = FormalSourceState::Disabled;
+                    Ok(())
+                }
+                _ => Err(FormalTransitionError::InvalidState),
+            },
+            FormalAction::Revoke => {
+                self.authorization_status = AuthorizationStatus::Revoked;
+                self.state = FormalSourceState::Unverified;
+                self.connection_result = CheckResult::NotChecked;
+                self.resource_count = 0;
+                Ok(())
+            }
+            FormalAction::CredentialChanged => {
+                self.credential_revision = self.credential_revision.saturating_add(1);
+                self.connection_result = CheckResult::NotChecked;
+                self.resource_count = 0;
+                if !matches!(self.authorization_status, AuthorizationStatus::Revoked) {
+                    self.state = FormalSourceState::CheckRequired;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Contract parse errors. Values are never echoed, so an untrusted response
 /// cannot smuggle a secret into logs through an error message.
 #[derive(Debug, Clone, PartialEq, Eq)]

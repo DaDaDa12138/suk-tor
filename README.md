@@ -6,6 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
+- **JavBus API 正式源生命周期（v2026-12-23e）**：外部 API 候选连接新增正式源流程：候选需显式填写授权范围与依据、确认授权并通过当前凭据版本的连接检查，才能创建默认停用的 `javbus` 正式源；启用需再次通过当前连接检查，停用、撤销、凭据轮换、源站/契约变化或授权范围缩小都会使旧检查失效或降级。适配器只访问固定 `/api/movies`、`/api/movies/{id}`、`/api/magnets/{id}`，每轮最多 3 页 / 30 条详情 / 20 条磁力，使用 `j-auth-token` 鉴权；只有真实磁力、体积与 shareDate 齐全的条目才可入库，不编造做种或评分。设置页集中管理候选与正式源，来源健康工作台显示正式源授权/凭据版本/最近连接与外部覆盖计数；新增 `feed.javbus_interval_sec`（默认 21600，范围 1800–86400）与 `sources.external_*` 迁移；Rust 增加正式源状态机契约。生产数据授权尚未确认，生产保持候选连接检查，不启用真实内容采集。
 - **多源索引**：Sukebei RSS、JavDB（有码 / 无码 / 榜单 / 标签 / FC2）、Knaben、The Pirate Bay、任意标准 RSS。
 - **卡片墙**：封面、做种、体积、发布时间、番号、评分；搜索、分类、标签、片商、体积、做种、评分筛选；无限滚动与筛选记忆。
 - **一键下载**：服务端代理 qBittorrent Web API，只读查询并仅提交种子（可选保存路径与已有分类，不创建或修改远端分类）；标签、暂停、限速、过滤等 qB 偏好请直接在 qBittorrent 中管理。台账记录已下载番号，qB 清任务后仍保留状态。
@@ -96,13 +97,13 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23d**（候选编辑表单窄屏横向溢出修复；无迁移。）
+当前正式版本：**v2026-12-23e**（JavBus API 正式源生命周期；新增 `feed.javbus_interval_sec` 与 `sources.external_*` 迁移。）
 
 ```bash
-TAG=2026-12-23d PUSH=1 scripts/release.sh 2026-12-23d   # 构建并推送镜像
-HOST=root@your-server scripts/upgrade.sh 2026-12-23d     # 远端拉取、重建、健康检查、失败回滚
+TAG=2026-12-23e PUSH=1 scripts/release.sh 2026-12-23e   # 构建并推送镜像
+HOST=root@your-server scripts/upgrade.sh 2026-12-23e     # 远端拉取、重建、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                # 回到上一个版本
-scripts/verify.sh nick404/suk:2026-12-23d               # 本地冒烟
+scripts/verify.sh nick404/suk:2026-12-23e               # 本地冒烟
 ```
 
 镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23d` / `v2026-12-23d`）。也可以在 GitHub Actions 里手动触发 `Release image`（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），或继续用 `scripts/release.sh` 本地发布。
@@ -121,9 +122,10 @@ data/                 运行数据（不入库）
 ## 文档
 
 - [架构与运行审查](docs/ARCHITECTURE.md)：当前分层、数据流、循环与已修复的运行问题。
-- [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接状态、授权边界与未接入说明。
+- [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-23e 发布说明](docs/RELEASE-NOTES-v2026-12-23e.md)：JavBus API 正式源生命周期、来源健康与授权边界。
 - [v2026-12-23d 发布说明](docs/RELEASE-NOTES-v2026-12-23d.md)：候选编辑表单窄屏横向溢出修复。
 - [v2026-12-23c 发布说明](docs/RELEASE-NOTES-v2026-12-23c.md)：外部 API 候选连接新增 JavBus API 列表连接检查（真实实例验证）。
 - [v2026-12-23b 发布说明](docs/RELEASE-NOTES-v2026-12-23b.md)：320px 窄屏台账行横向溢出修复。

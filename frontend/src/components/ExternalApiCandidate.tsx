@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { dateTime } from "../format";
-import type { ExternalApiCandidate, ExternalApiCandidateInput } from "../types";
+import type {
+  ExternalApiCandidate,
+  ExternalApiCandidateInput,
+  ExternalApiFormal,
+} from "../types";
 import { useToast } from "../ui";
 
 const ROLE_OPTIONS = [
@@ -27,6 +31,8 @@ type Draft = {
   role: string;
   authorization_status: string;
   health_contract: string;
+  authorization_scope: string;
+  authorization_evidence: string;
   token: string;
 };
 
@@ -39,6 +45,8 @@ function draftFrom(data: ExternalApiCandidate | null): Draft {
     role: data?.role || "candidate_only",
     authorization_status: data?.authorization_status || "unknown",
     health_contract: data?.health_contract || "none",
+    authorization_scope: data?.authorization_scope || "",
+    authorization_evidence: data?.authorization_evidence || "",
     token: "",
   };
 }
@@ -60,6 +68,11 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [formalBusy, setFormalBusy] = useState("");
+  const [activateOpen, setActivateOpen] = useState(false);
+  const [activateConfirm, setActivateConfirm] = useState(false);
+  const [maxPages, setMaxPages] = useState(1);
+  const [maxDetails, setMaxDetails] = useState(12);
 
   const load = async () => {
     setLoading(true);
@@ -102,6 +115,8 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
         role: draft.role,
         authorization_status: draft.authorization_status,
         health_contract: draft.health_contract,
+        authorization_scope: draft.authorization_scope,
+        authorization_evidence: draft.authorization_evidence,
       };
       if (draft.token.trim()) payload.token = draft.token.trim();
       const state = await api.saveExternalApiCandidate(payload);
@@ -166,6 +181,110 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
     }
   };
 
+  const formalList: ExternalApiFormal[] = data?.formal_sources || [];
+
+  const activateFormal = async () => {
+    if (!data) return;
+    setFormalBusy("activate");
+    setError("");
+    try {
+      const result = await api.activateExternalApiFormal({
+        confirm_authorization: activateConfirm,
+        authorization_scope: draft.authorization_scope.trim() || data.authorization_scope,
+        authorization_evidence: draft.authorization_evidence.trim() || data.authorization_evidence,
+        max_pages: maxPages,
+        max_details: maxDetails,
+      });
+      setData(result.candidate);
+      setActivateOpen(false);
+      setActivateConfirm(false);
+      toast("ok", "正式采集源已创建并保持停用；确认连接后可显式启用");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "创建正式采集源失败";
+      setError(message);
+      toast("err", message);
+    } finally {
+      setFormalBusy("");
+    }
+  };
+
+  const checkFormal = async (formal: ExternalApiFormal) => {
+    setFormalBusy(formal.id + ":check");
+    setError("");
+    try {
+      const result = await api.checkExternalApiFormal(formal.id);
+      setData(result.candidate);
+      if (result.formal.connection.result === "ok") toast("ok", "正式源连接检查通过");
+      else toast("err", "正式源连接检查未通过：" + result.formal.connection.label);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "正式源检查失败";
+      setError(message);
+      toast("err", message);
+    } finally {
+      setFormalBusy("");
+    }
+  };
+
+  const toggleFormal = async (formal: ExternalApiFormal, enabled: boolean) => {
+    const prompt = enabled
+      ? "确认启用该正式采集源？启用后会按调度与访问闸门抓取 JavBus API 列表、详情与磁力，并把有效磁力写入种子库。"
+      : "确认停用该正式采集源？停用后不再调度，但不会删除已入库数据。";
+    if (!window.confirm(prompt)) return;
+    setFormalBusy(formal.id + (enabled ? ":enable" : ":disable"));
+    setError("");
+    try {
+      const result = await api.setExternalApiFormalEnabled(formal.id, enabled);
+      setData(result.candidate);
+      toast("ok", enabled ? "正式源已启用" : "正式源已停用");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "更新正式源状态失败";
+      setError(message);
+      toast("err", message);
+    } finally {
+      setFormalBusy("");
+    }
+  };
+
+  const reactivateFormal = async (formal: ExternalApiFormal) => {
+    if (!window.confirm("确认重新确认该正式源的采集授权？确认后仍保持停用，需要重新检查连接并显式启用。")) return;
+    setFormalBusy(formal.id + ":reactivate");
+    setError("");
+    try {
+      const result = await api.activateExternalApiFormal({
+        confirm_authorization: true,
+        authorization_scope: data?.authorization_scope || formal.auth_scope,
+        authorization_evidence: data?.authorization_evidence || formal.auth_evidence,
+        max_pages: formal.max_pages,
+        max_details: formal.max_details,
+      });
+      setData(result.candidate);
+      toast("ok", "授权已重新确认，正式源保持停用");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "重新确认授权失败";
+      setError(message);
+      toast("err", message);
+    } finally {
+      setFormalBusy("");
+    }
+  };
+
+  const revokeFormal = async (formal: ExternalApiFormal) => {
+    if (!window.confirm("确认撤销该正式源的采集授权？该正式源会立即停用；其它正式源不受影响，重新确认授权后才能恢复。")) return;
+    setFormalBusy(formal.id + ":revoke");
+    setError("");
+    try {
+      const result = await api.revokeExternalApiFormal(formal.id, true);
+      setData(result.candidate);
+      toast("ok", "授权已撤销，正式采集源已停用");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "撤销授权失败";
+      setError(message);
+      toast("err", message);
+    } finally {
+      setFormalBusy("");
+    }
+  };
+
   if (loading && !data) {
     return (
       <section className="panel external-api-panel" aria-label="外部 API 候选连接">
@@ -184,8 +303,32 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
   }
 
   const last = data.last_check;
+  const canActivate =
+    data.configured &&
+    data.role === "authorized_metadata" &&
+    data.authorization_status === "verified" &&
+    data.health_contract === "javbus_api_v1" &&
+    data.last_check.result === "ok" &&
+    data.credential_set &&
+    Boolean(data.authorization_scope) &&
+    Boolean(data.authorization_evidence);
+  const activateBlocked = !data.configured
+    ? "尚未配置候选连接"
+    : data.role !== "authorized_metadata"
+      ? "候选角色需为「授权元数据」"
+      : data.authorization_status !== "verified"
+        ? "授权状态需为「授权已确认」"
+        : data.health_contract !== "javbus_api_v1"
+          ? "连接契约需为 JavBus API v1"
+          : !data.credential_set
+            ? "尚未设置访问令牌"
+            : data.last_check.result !== "ok"
+              ? "需先通过当前配置的连接检查"
+              : !data.authorization_scope || !data.authorization_evidence
+                ? "需填写并保存授权范围与授权依据"
+                : "";
   return (
-    <section className="panel external-api-panel" aria-label="外部 API 候选连接">
+    <section className="panel external-api-panel" id="external-api-candidate" aria-label="外部 API 候选连接">
       <div className="ext-api-head">
         <div>
           <div className="ext-api-line">
@@ -227,6 +370,8 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
           <div><span className="muted small">源站</span><b className="ext-api-origin">{data.origin}</b></div>
           <div><span className="muted small">角色</span><b>{data.role_label}</b></div>
           <div><span className="muted small">授权状态</span><b>{data.authorization_label}{data.authorization_verified_at ? " · " + dateTime(data.authorization_verified_at) : ""}</b></div>
+          <div><span className="muted small">授权范围</span><b>{data.authorization_scope || "未填写"}</b></div>
+          <div><span className="muted small">授权依据</span><b>{data.authorization_evidence || "未填写"}</b></div>
           <div><span className="muted small">访问令牌</span><b>{data.credential_set ? "已设置（版本 " + data.credential_revision + "）" : "未设置"}</b></div>
           <div><span className="muted small">健康契约</span><b>{data.health_contract_label}</b></div>
           <div><span className="muted small">生产启用</span><b>否（候选不启用）</b></div>
@@ -244,6 +389,115 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
           {last.advice ? <div className="ext-api-advice"><span className="muted small">建议</span> {last.advice}</div> : null}
           <div><span className="muted small">下一步</span> {data.next_step}</div>
           <p className="muted small">{data.limits}</p>
+        </div>
+      ) : null}
+
+      {!editing ? (
+        <div className="ext-formal" aria-label="正式采集源">
+          <div className="ext-formal-head">
+            <div>
+              <b>正式采集源</b>
+              <p className="muted small">
+                正式源与候选连接共用同一授权与令牌；创建后默认停用，启用前必须通过当前凭据的连接检查。
+              </p>
+            </div>
+            {formalList.length === 0 && data.health_contract === "javbus_api_v1" ? (
+              <button
+                className="ghost-btn"
+                onClick={() => setActivateOpen((v) => !v)}
+                disabled={!!formalBusy || (!canActivate && !activateOpen)}
+              >
+                {activateOpen ? "收起" : "创建正式采集源"}
+              </button>
+            ) : null}
+          </div>
+
+          {formalList.length === 0 && data.health_contract === "javbus_api_v1" ? (
+            <p className="muted small">
+              {canActivate
+                ? "候选已满足授权与连接检查条件，可显式确认后创建正式源。"
+                : "尚不能创建正式源：" + (activateBlocked || "请先完成候选配置")}
+            </p>
+          ) : null}
+
+          {activateOpen && formalList.length === 0 ? (
+            <div className="ext-formal-activate">
+              <div className="form-grid">
+                <label>
+                  <span>每轮列表页数（1–3）</span>
+                  <input type="number" min={1} max={3} value={maxPages} onChange={(e) => setMaxPages(Math.max(1, Math.min(3, Number(e.target.value) || 1)))} />
+                </label>
+                <label>
+                  <span>每轮详情数（1–30）</span>
+                  <input type="number" min={1} max={30} value={maxDetails} onChange={(e) => setMaxDetails(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} />
+                </label>
+              </div>
+              <p className="muted small">
+                授权范围：{draft.authorization_scope || data.authorization_scope || "未填写"}；授权依据：{draft.authorization_evidence || data.authorization_evidence || "未填写"}
+              </p>
+              <label className="ext-formal-confirm">
+                <input type="checkbox" checked={activateConfirm} onChange={(e) => setActivateConfirm(e.target.checked)} />
+                <span>我确认已获得该 API 的采集授权，并同意仅按上述范围与固定路径采集。</span>
+              </label>
+              <div className="ext-api-actions">
+                <button className="primary-btn" onClick={() => void activateFormal()} disabled={!canActivate || !activateConfirm || !!formalBusy}>
+                  {formalBusy === "activate" ? "创建中…" : "确认创建（默认停用）"}
+                </button>
+                <button className="ghost-btn" onClick={() => { setActivateOpen(false); setActivateConfirm(false); }} disabled={!!formalBusy}>取消</button>
+              </div>
+            </div>
+          ) : null}
+
+          {formalList.map((formal) => (
+            <div className="ext-formal-card" key={formal.id}>
+              <div className="ext-formal-title">
+                <b>{formal.name}</b>
+                <span className={"chip " + (formal.state === "enabled" ? "ext-tone-ok" : formal.state === "disabled" ? "ext-tone-muted" : "ext-tone-warn")}>
+                  {formal.state_label}
+                </span>
+              </div>
+              <div className="ext-api-meta">
+                <div><span className="muted small">源站</span><b className="ext-api-origin">{formal.origin}</b></div>
+                <div><span className="muted small">授权</span><b>{formal.auth_label}{formal.auth_verified_at ? " · " + dateTime(formal.auth_verified_at) : ""}</b></div>
+                <div><span className="muted small">连接</span><b>{formal.connection.label}{formal.connection.at ? " · " + dateTime(formal.connection.at) : ""}</b></div>
+                <div><span className="muted small">凭据版本</span><b>{formal.credential_revision}</b></div>
+                <div><span className="muted small">每轮上限</span><b>{formal.max_pages} 页 / {formal.max_details} 详情</b></div>
+                <div><span className="muted small">启用时间</span><b>{formal.enabled_at ? dateTime(formal.enabled_at) : "未启用"}</b></div>
+              </div>
+              {formal.auth_scope || formal.auth_evidence ? (
+                <p className="muted small">
+                  授权范围：{formal.auth_scope || "未填写"}；授权依据：{formal.auth_evidence || "未填写"}
+                </p>
+              ) : null}
+              {formal.connection.message ? (
+                <p className="muted small">最近连接结果：{formal.connection.message}{formal.connection.http_status ? "（HTTP " + formal.connection.http_status + "）" : ""}</p>
+              ) : null}
+              <p className="muted small">{formal.next_step}</p>
+              {formal.check_blocked_reason ? <p className="muted small">检查不可用：{formal.check_blocked_reason}</p> : null}
+              <div className="ext-api-actions">
+                {formal.state === "unverified" && canActivate ? (
+                  <button className="primary-btn" onClick={() => void reactivateFormal(formal)} disabled={!!formalBusy}>
+                    {formalBusy === formal.id + ":reactivate" ? "确认中…" : "重新确认授权"}
+                  </button>
+                ) : null}
+                <button className="ghost-btn" onClick={() => void checkFormal(formal)} disabled={!formal.can_check || !!formalBusy}>
+                  {formalBusy === formal.id + ":check" ? "检查中…" : "检查连接"}
+                </button>
+                {formal.enabled ? (
+                  <button className="ghost-btn" onClick={() => void toggleFormal(formal, false)} disabled={!!formalBusy}>
+                    {formalBusy === formal.id + ":disable" ? "停用中…" : "停用"}
+                  </button>
+                ) : (
+                  <button className="primary-btn" onClick={() => void toggleFormal(formal, true)} disabled={!formal.can_enable || !!formalBusy}>
+                    {formalBusy === formal.id + ":enable" ? "启用中…" : "启用正式源"}
+                  </button>
+                )}
+                <button className="ghost-btn ext-danger-btn" onClick={() => void revokeFormal(formal)} disabled={!!formalBusy}>
+                  {formalBusy === formal.id + ":revoke" ? "撤销中…" : "撤销授权"}
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       ) : null}
 
@@ -277,6 +531,14 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
               <select value={draft.authorization_status} onChange={(e) => setField("authorization_status", e.target.value)}>
                 {AUTH_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
               </select>
+            </label>
+            <label className="span-2">
+              <span>授权范围（正式采集前必填）</span>
+              <input value={draft.authorization_scope} onChange={(e) => setField("authorization_scope", e.target.value)} placeholder="例如：JavBus API 公开列表/详情/磁力，仅用于个人元数据索引" maxLength={240} />
+            </label>
+            <label className="span-2">
+              <span>授权依据（正式采集前必填，不含凭据）</span>
+              <input value={draft.authorization_evidence} onChange={(e) => setField("authorization_evidence", e.target.value)} placeholder="例如：API 提供方授权邮件日期/编号，或公开授权条款链接" maxLength={400} />
             </label>
             <label className="span-2">
               <span>连接检查契约</span>
@@ -337,10 +599,16 @@ export function ExternalApiCandidateBar() {
       <div className="ext-api-bar-text">
         <b>{data ? data.summary_line : error ? "外部 API：状态读取失败" : "外部 API：读取中…"}</b>
         <span className="muted small">
-          {error ? error : data?.configured ? "候选连接不参与采集，仅管理员可见" : "未配置；不会发起任何外部请求"}
+          {error
+            ? error
+            : data?.configured
+              ? data.formal_sources?.length
+                ? `正式源 ${data.formal_sources.length} 个，已启用 ${data.formal_sources.filter((f) => f.enabled).length} 个；候选连接本身不参与采集`
+                : "候选连接不参与采集，仅管理员可见"
+              : "未配置；不会发起任何外部请求"}
         </span>
       </div>
-      <button className="ghost-btn" onClick={openSettings}>查看设置</button>
+      <button className="ghost-btn" onClick={openSettings}>{data?.formal_sources?.length ? "管理正式源" : "查看设置"}</button>
     </div>
   );
 }

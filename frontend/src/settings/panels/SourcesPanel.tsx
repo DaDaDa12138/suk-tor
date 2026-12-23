@@ -34,6 +34,7 @@ const KIND_LABEL: Record<SourceKind, string> = {
   knaben: "Knaben 聚合",
   apibay: "The Pirate Bay",
   javdb: "JavDB 番号站",
+  javbus: "JavBus API 正式源",
   rss: "通用 RSS / Atom / Torznab",
 };
 
@@ -504,6 +505,7 @@ export function SourcesPanel({
           const h = health[source.id];
           const active = activeId === source.id;
           const draft = drafts[source.id];
+          const isFormal = source.kind === "javbus";
           return (
             <div className={`source source-row ${source.enabled ? "" : "off"}${active ? " active" : ""}`} key={source.id}>
               <div className="source-head">
@@ -521,24 +523,33 @@ export function SourcesPanel({
                     {" · "}上次结果 {h?.last_count ?? source.last_count ?? "—"} 条
                     {h?.last_attempt_at ? ` · 最近尝试 ${dateTime(h.last_attempt_at)}` : ""}
                     {h?.next_run_at ? ` · 下次计划 ${dateTime(h.next_run_at)}` : ""}
-                    {h?.rate_limit_remaining ? ` · JavDB 间隔剩余 ${Math.ceil(h.rate_limit_remaining / 60)} 分钟` : ""}
+                    {h?.rate_limit_remaining ? ` · 刷新间隔剩余 ${Math.ceil(h.rate_limit_remaining / 60)} 分钟` : ""}
                     {h?.gate_remaining ? ` · 同站冷却 ${h.gate_remaining}s` : ""}
                     {h?.backoff_remaining ? ` · 全局退避 ${h.backoff_remaining}s` : ""}
+                    {isFormal ? " · 正式源请在外部 API 管理中检查、启停或撤销" : ""}
                   </span>
                 </button>
                 <div className="source-actions">
                   <button className="ghost-btn" onClick={() => window.location.assign(`/?source_health=${source.id}`)} title="查看这个来源的当前结果、失败证据与最近轮次">
                     查看诊断
                   </button>
-                  <button className="ghost-btn" onClick={() => void test(source)} disabled={busy === source.id}>
-                    {busy === source.id ? "检查中…" : "检查"}
-                  </button>
-                  <button className="ghost-btn" onClick={() => setActiveId(active ? null : source.id)}>
-                    {active ? "收起" : "编辑"}
-                  </button>
-                  <button className="ghost-btn" onClick={() => void toggle(source)}>
-                    {source.enabled ? "停用" : "启用"}
-                  </button>
+                  {isFormal ? (
+                    <button className="ghost-btn" onClick={() => document.getElementById("external-api-candidate")?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+                      外部 API 管理
+                    </button>
+                  ) : (
+                    <>
+                      <button className="ghost-btn" onClick={() => void test(source)} disabled={busy === source.id}>
+                        {busy === source.id ? "检查中…" : "检查"}
+                      </button>
+                      <button className="ghost-btn" onClick={() => setActiveId(active ? null : source.id)}>
+                        {active ? "收起" : "编辑"}
+                      </button>
+                      <button className="ghost-btn" onClick={() => void toggle(source)}>
+                        {source.enabled ? "停用" : "启用"}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
               {tests[source.id] ? <PreflightView result={tests[source.id]} /> : null}
@@ -668,7 +679,7 @@ export function SourcesPanel({
             <label>
               <span>协议 / 类型</span>
               <select value={kind} onChange={(e) => { setKind(e.target.value as SourceKind); setPreflight(null); }}>
-                {(Object.keys(KIND_LABEL) as SourceKind[]).map((key) => (
+                {(Object.keys(KIND_LABEL) as SourceKind[]).filter((key) => key !== "javbus").map((key) => (
                   <option key={key} value={key}>{KIND_LABEL[key]}</option>
                 ))}
               </select>

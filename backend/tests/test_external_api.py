@@ -415,3 +415,107 @@ def test_javbus_empty_page_with_valid_pagination_is_ok(monkeypatch) -> None:
     state = asyncio.run(external_api.check_candidate("tester"))
     assert state["last_check"]["result"] == "ok"
     assert "第 3 页，0 条" in state["last_check"]["message"]
+
+
+def test_formal_activation_is_idempotent_and_revocation_disables(monkeypatch) -> None:
+    sid = 0
+    try:
+        saved = _save(
+            role="authorized_metadata",
+            authorization_status="verified",
+            health_contract="javbus_api_v1",
+            authorization_scope="仅用于本地来源健康验证",
+            authorization_evidence="测试授权记录",
+        )
+        assert saved["role"] == "authorized_metadata"
+
+        async def fake_fetch(*args, **kwargs):
+            return (_javbus_body(), "application/json", "https://api.example.test/api/movies?page=1&magnet=all")
+
+        monkeypatch.setattr(safefetch, "fetch", fake_fetch)
+        checked = asyncio.run(external_api.check_candidate("tester"))
+        assert checked["last_check"]["result"] == "ok"
+        assert checked["last_check"]["credential_revision"] == checked["credential_revision"]
+
+        payload = {
+            "confirm_authorization": True,
+            "name": "JavBus API 正式源",
+            "max_pages": 1,
+            "max_details": 1,
+            "authorization_scope": "仅用于本地来源健康验证",
+            "authorization_evidence": "测试授权记录",
+        }
+        first = external_api.activate_formal(payload, actor="tester")
+        sid = int(first["formal"]["id"])
+        assert first["formal"]["state"] == "disabled"
+        assert first["formal"]["enabled"] is False
+        assert first["formal"]["can_enable"] is True
+
+        second = external_api.activate_formal(payload, actor="tester")
+        assert int(second["formal"]["id"]) == sid
+        with db.session() as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) AS n FROM sources WHERE external_api=1"
+            ).fetchone()["n"] == 1
+
+        enabled = external_api.set_formal_enabled(sid, True, actor="tester")
+        assert enabled["formal"]["state"] == "enabled"
+        assert enabled["formal"]["enabled"] is True
+
+        rotated = _save(
+            token="new-secret-token-456",
+            role="authorized_metadata",
+            authorization_status="verified",
+            health_contract="javbus_api_v1",
+            authorization_scope="仅用于本地来源健康验证",
+            authorization_evidence="测试授权记录",
+        )
+        formal = next(x for x in rotated["formal_sources"] if x["id"] == sid)
+        assert formal["state"] == "check_required"
+        assert formal["enabled"] is False
+        with pytest.raises(ValueError, match="重新检查"):
+            external_api.set_formal_enabled(sid, True, actor="tester")
+
+        external_api.reset_runtime_state()
+        rechecked = asyncio.run(external_api.check_candidate("tester"))
+        assert rechecked["last_check"]["result"] == "ok"
+        reenabled = external_api.set_formal_enabled(sid, True, actor="tester")
+        assert reenabled["formal"]["state"] == "enabled"
+
+        shrunk = _save(
+            token="",
+            role="authorized_metadata",
+            authorization_status="verified",
+            health_contract="javbus_api_v1",
+            authorization_scope="仅允许本地最小化验证",
+            authorization_evidence="缩小后的测试授权记录",
+        )
+        formal = next(x for x in shrunk["formal_sources"] if x["id"] == sid)
+        assert formal["state"] == "unverified"
+        assert formal["auth_status"] == "revoked"
+        assert formal["enabled"] is False
+        with pytest.raises(ValueError, match="授权尚未确认"):
+            external_api.set_formal_enabled(sid, True, actor="tester")
+
+        reconfirmed = external_api.activate_formal({
+            "confirm_authorization": True,
+            "max_pages": 1,
+            "max_details": 1,
+            "authorization_scope": "仅允许本地最小化验证",
+            "authorization_evidence": "缩小后的测试授权记录",
+        }, actor="tester")
+        assert reconfirmed["formal"]["state"] == "disabled"
+        assert reconfirmed["formal"]["enabled"] is False
+
+        revoked = external_api.revoke_formal(sid, True, actor="tester")
+        assert revoked["formal"]["auth_status"] == "revoked"
+        assert revoked["formal"]["enabled"] is False
+        assert revoked["formal"]["state"] == "unverified"
+        with pytest.raises(ValueError, match="授权尚未确认"):
+            external_api.set_formal_enabled(sid, True, actor="tester")
+    finally:
+        with db.session() as conn:
+            if sid:
+                conn.execute("DELETE FROM sources WHERE id=? AND external_api=1", (sid,))
+            else:
+                conn.execute("DELETE FROM sources WHERE external_api=1")

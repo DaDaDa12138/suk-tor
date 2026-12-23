@@ -380,6 +380,29 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sources ADD COLUMN last_new INTEGER")
     if "last_stats" not in scols:
         conn.execute("ALTER TABLE sources ADD COLUMN last_stats TEXT")
+    # v2026-12-23e: formal external API source binding.
+    formal_cols = {
+        "external_api": "INTEGER NOT NULL DEFAULT 0",
+        "external_origin": "TEXT",
+        "external_contract": "TEXT",
+        "external_auth_status": "TEXT DEFAULT 'unknown'",
+        "external_auth_scope": "TEXT",
+        "external_auth_evidence": "TEXT",
+        "external_auth_verified_at": "INTEGER",
+        "external_credential_revision": "INTEGER DEFAULT 0",
+        "external_evidence_version": "INTEGER DEFAULT 0",
+        "external_service_instance": "TEXT",
+        "external_upstream_identity": "TEXT",
+        "external_connection_result": "TEXT",
+        "external_connection_at": "INTEGER",
+        "external_connection_http": "INTEGER",
+        "external_connection_message": "TEXT",
+        "external_connection_credential_revision": "INTEGER DEFAULT 0",
+        "external_enabled_at": "INTEGER",
+    }
+    for col, ddl in formal_cols.items():
+        if col not in scols:
+            conn.execute(f"ALTER TABLE sources ADD COLUMN {col} {ddl}")
 
     # 死种候补工作台：最近复检时间、做种数是否已知、发送认领与手动复检优先级。
     # 老库补列后再建索引，避免 executescript(SCHEMA) 先引用还不存在的列。

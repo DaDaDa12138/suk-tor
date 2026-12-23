@@ -43,13 +43,14 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from . import config, net, repo
 from .sites_util import hex_from_btih as _hex_from_btih, to_int as _int
 
-KINDS = ("nyaa", "knaben", "apibay", "javdb", "rss")
+KINDS = ("nyaa", "knaben", "apibay", "javdb", "javbus", "rss")
 
 KIND_LABEL = {
     "nyaa": "Sukebei",
     "knaben": "Knaben 聚合",
     "apibay": "The Pirate Bay",
     "javdb": "JavDB 番号站",
+    "javbus": "JavBus API 正式源",
     "rss": "通用 RSS",
 }
 
@@ -389,6 +390,10 @@ async def fetch(
             source, limit, has_code=has_code or repo.has_code, cookie=cookie,
             skip_codes=skip_codes, rank_cb=rank_cb, min_year=min_year, stats_out=stats_out,
         )
+    if kind == "javbus":
+        from . import sites_javbus
+
+        return await sites_javbus.fetch(source, limit, stats_out=stats_out)
     if kind == "rss":
         return await _fetch_rss(source, limit, stats_out=stats_out)
     raise ValueError(f"unsupported source kind: {kind}")
