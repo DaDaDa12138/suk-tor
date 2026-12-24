@@ -49,6 +49,8 @@ export function feedQueryFrom(
     tag: state.tag,
     preferred: state.pref === "all" ? "" : state.pref,
     watch: state.watch ? true : undefined,
+    work_prop: state.workProps.length ? state.workProps.join(",") : undefined,
+    work_prop_mode: state.workProps.length ? state.workPropMode : undefined,
   };
 }
 
@@ -76,6 +78,8 @@ export function feedStateToInputs(state: FeedState) {
     days: state.days,
     pref: state.pref,
     watch: state.watch,
+    workProps: state.workProps,
+    workPropMode: state.workPropMode,
   };
 }
 

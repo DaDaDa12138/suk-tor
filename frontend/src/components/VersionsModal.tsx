@@ -482,6 +482,9 @@ export function VersionsModal({
             {release ? ` · 作品发售 ${dateOnly(release)}` : ""}
             {item.source_code_key ? ` · 来源原始番号 ${item.source_code_key}` : " · 来源原始番号未记录"}
             {item.projection_changed ? " · 全局展示番号已被其他来源改写" : ""}
+            {item.magnet_id ? ` · 磁力记录 ${item.magnet_id}` : ""}
+            {item.is_hd != null ? ` · ${item.is_hd ? "HD" : "非 HD"}` : " · HD 未知"}
+            {item.has_subtitle != null ? ` · ${item.has_subtitle ? "有字幕" : "无字幕"}` : " · 字幕未知"}
           </div>
           <div className="version-meta muted small">
             质量依据：{evidence}

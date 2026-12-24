@@ -3,7 +3,7 @@ import { api } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 import { ExternalApiCandidateBar } from "./ExternalApiCandidate";
-import type { SourceCoverageReport, SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound } from "../types";
+import type { SourceCoverageReport, SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound, SourceWorksResponse } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
@@ -255,6 +255,10 @@ export function SourceHealthPanel({
   const [coverageLoading, setCoverageLoading] = useState(false);
   const [coverageError, setCoverageError] = useState<string | null>(null);
   const [coverageNonce, setCoverageNonce] = useState(0);
+  const [works, setWorks] = useState<SourceWorksResponse | null>(null);
+  const [worksLoading, setWorksLoading] = useState(false);
+  const [worksError, setWorksError] = useState<string | null>(null);
+  const [showWorks, setShowWorks] = useState(false);
   const [expiredNotice, setExpiredNotice] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [checking, setChecking] = useState<Record<number, number | null>>({});
@@ -403,6 +407,25 @@ export function SourceHealthPanel({
       .finally(() => { if (alive) setCoverageLoading(false); });
     return () => { alive = false; };
   }, [selected?.id, coverageKey, coverageNonce]);
+  useEffect(() => {
+    setWorks(null);
+    setWorksError(null);
+    setShowWorks(false);
+  }, [selected?.id]);
+  const loadWorks = useCallback(async () => {
+    if (!selected) return;
+    const sourceId = selected.id;
+    setWorksLoading(true);
+    setWorksError(null);
+    try {
+      const res = await api.sourceWorks(sourceId, { metadata_only: true, limit: 50 });
+      if (selectedIdRef.current === sourceId) setWorks(res);
+    } catch (err) {
+      if (selectedIdRef.current === sourceId) setWorksError((err as Error).message || "仅元数据作品读取失败");
+    } finally {
+      if (selectedIdRef.current === sourceId) setWorksLoading(false);
+    }
+  }, [selected?.id]);
   const currentPref = coverageFilters?.preferred === "preferred"
     ? "preferred"
     : coverageFilters?.preferred === "excluded" ? "excluded" : "all";
@@ -819,6 +842,68 @@ export function SourceHealthPanel({
                         </details>
                       </>
                     ) : <p className="muted small">覆盖数据暂不可用（只读查询失败，不影响采集状态）。</p>}
+                    {coverage?.metadata ? (
+                      <div className="src-metadata" role="group" aria-label="作品元数据">
+                        <h4>作品元数据 <span className="muted small">· 作品不是版本，metadata-only 不进入发送候选</span></h4>
+                        <div className="src-health-coverage-item">
+                          <span>作品 <b>{num(coverage.metadata.works)}</b></span>
+                          <span>仅元数据 <b>{num(coverage.metadata.metadata_only)}</b></span>
+                          <span>有版本 <b>{num(coverage.metadata.with_versions)}</b></span>
+                          <span>稳定属性 <b>{Object.values(coverage.metadata.properties ?? {}).reduce((a, b) => a + b, 0)}</b></span>
+                        </div>
+                        {coverage.metadata.capabilities?.length ? (
+                          <p className="muted small">
+                            公开 API 能力：{coverage.metadata.capabilities.map((c) => `${c.route} ${c.status}`).join(" · ")}
+                          </p>
+                        ) : null}
+                        <details className="src-coverage-funnel">
+                          <summary>字段完整度与证据状态</summary>
+                          <div className="src-field-grid">
+                            {Object.entries(coverage.metadata.fields ?? {}).map(([field, statuses]) => (
+                              <span key={field} className="muted small">
+                                {coverage.metadata?.field_labels?.[field] ?? field}：
+                                {Object.entries(statuses).map(([status, count]) => `${status} ${count}`).join(" / ")}
+                              </span>
+                            ))}
+                          </div>
+                        </details>
+                        <div className="src-metadata-actions">
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            aria-expanded={showWorks}
+                            onClick={() => {
+                              const next = !showWorks;
+                              setShowWorks(next);
+                              if (next && !works && !worksLoading) void loadWorks();
+                            }}
+                          >
+                            {showWorks ? "收起仅元数据作品" : "查看仅元数据作品"}
+                          </button>
+                          {works ? <span className="muted small">共 {works.total} 条，最多显示 50 条</span> : null}
+                        </div>
+                        {showWorks ? (
+                          worksLoading ? <Spinner label="读取仅元数据作品…" /> : worksError ? (
+                            <p className="muted small">读取失败：{worksError} <button type="button" className="ghost-btn" onClick={() => void loadWorks()}>重试</button></p>
+                          ) : works?.items.length ? (
+                            <ul className="src-metadata-list">
+                              {works.items.map((work) => (
+                                <li key={work.work_key}>
+                                  <b>{work.title || work.work_id}</b>
+                                  <span className="muted small"> · {work.work_id} · {work.release_date || "日期未知"} · {work.metadata_status || "状态未知"}</span>
+                                  {work.properties.length ? (
+                                    <span className="muted small"> · {work.properties.slice(0, 4).map((p) => `${p.role}:${p.name}`).join(" / ")}</span>
+                                  ) : null}
+                                  <span className="chip">仅元数据</span>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="muted small">当前没有仅元数据作品；没有版本的作品不会伪造版本行。</p>
+                          )
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="src-detail-rounds" role="group" aria-label="最近抓取轮次">

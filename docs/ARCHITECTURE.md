@@ -324,10 +324,23 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 
 ## 24. v2026-12-23l 真实读快照、来源证据审计与别名作用域
 
-- **显式只读快照**：`db.read_snapshot()` 先 `PRAGMA query_only=ON`，再 `BEGIN` 并执行一次 `SELECT 1`；块内所有 SELECT 共用同一 SQLite 快照。同 asyncio task 嵌套复用，子 task 独立连接；异常回滚并关闭。`session()` 在快照内加入只读连接；`atomic()` 在快照内拒绝。`snapshot_info(conn)` 返回快照打开时的 `as_of` 与 `data_version`。
+- **显式只读快照**：`db.read_snapshot()` 先 `PRAGMA query_only=ON`，再 `BEGIN` 并执行一次 `SELECT 1`；块内所有 SELECT 共用同一 SQLite 快照。同 asyncio task 嵌套复用，子 task 独立连接；异常回滚并关闭。`session()` 在快照内加入只读连接；`atomic()` 在快照内拒绝。`snapshot_info(conn)` 返回快照打开时的 `as_of` 与连接本地的 `data_version` 诊断值；`data_version` 是 SQLite 连接级计数器，不能跨 HTTP 请求/连接比较，也不能作为同一快照的凭证。
 - **覆盖与列表**：`repo_list.source_coverage` 在单个 `read_snapshot()` 内完成聚合、身份解析、视图计数与 `list_torrents`。返回 `source_groups`（按 `source_items.source_code_key`）、`projection_changed_relations`、`as_of`、`data_version`、`views_consistent`；`funnel` 不再用 `max(0, …)` 掩盖不满足单调关系的筛选，返回 `null` 表示不适用。`GET /api/sources/{id}/coverage` 回显有效 `window_anchor`、显式 false/0、`query_signature`；`/api/feed` 在快照内完成列表、证据叠加与身份解析，返回 `as_of`、`data_version`、`query_signature`，ETag 排除 `as_of`。
 - **来源投影**：`source_items.source_code_key` 保存来源自己看到的番号 key；`repo.upsert_items` 写入，`apply_source_evidence` 与 `/api/feed` 暴露 `source_code_key`/`projection_changed`。其他来源改写全局 `torrents.code_key` 时，来源原始组不再漂移；`source_groups` 与全局 `groups`、全来源 `logical_groups` 分单位展示。
 - **证据审计**：JavBus time/size 迁移保留原始 raw、前后值、原因、revision、scope 与最多 40 条样本；旧 k marker 缺审计时只补一次计数记录（`audit_recovered_from_marker`），不伪造旧样本。`size` 迁移只更新精确 `source_id` 的 torrent，不误伤其他同 kind 来源。`shareDate` 日精度跨轮稳定，日期变化保留冲突与双 raw。
 - **作用域隔离**：`selector.version_rows(exact_key=...)` 与 `resolve_candidate` 使用 exact key；`deferred` 浏览/预览可用 verified alias，确认保存 chosen exact key，复检与发送前复核 exact。旧 normalized `work_code` 授权通过 `selected_hash` 恢复该 hash 自己的 exact key，无法证明时 fail closed；不自动扩权、不改写旧记录。
 - **前端**：覆盖条显示当前原始分组/来源逻辑作品（全来源）/独立版本/来源关系；来源工作台显示来源原始组、全局投影组、逻辑组（全来源）、当前筛选命中、投影改写、`as_of`、轮次证据质量与最近 3 轮；版本弹窗区分当前筛选命中（含只读别名）与当前原始组。覆盖请求支持 loading、错误重试与旧响应取消。
 - **验证与性能**：后端 769 passed，前端 164 passed，Rust 24 tests；隔离旧库副本 integrity ok、二次 init 幂等。15 runs 副本基准：coverage 20 SQL / p50 223.62ms、feed 14 SQL / p50 201.48ms、source_health 39 SQL / p50 315.63ms；写 1000 行 0.123s。生产 k 只读基线 coverage p50 513.57ms、feed p50 476.31ms。
+
+
+## 25. v2026-12-23m JavBus 作品级元数据与公开 API 契约
+
+- **公开字段矩阵**：`backend/app/javbus_field_inventory.json` 登记 5 类公开路由、68 个字段的 endpoint/类型/可空/语义层/当前解析/存储/DTO/UI/policy/native coverage/test；`docs/JAVBUS-FIELD-MATRIX.md` 为人类可读版本。`/api/movies`、`/api/movies/{id}`、`/api/magnets/{id}` 为 enabled；`/api/movies/search` 仅 fixture_only；`/api/stars/{id}` 为 excluded。机器清单与 `workmeta.CAPABILITIES` 由契约测试锁定。
+- **作品模型**：新增来源作用域表 `source_works`、`source_properties`、`source_work_properties`、`source_work_tags`、`source_work_relations`、`source_work_versions`、`source_work_fields`。`source_works` 以 `(source_id, work_key)` 为键，不按全局番号合并；多源同作品不互相覆盖。`source_work_versions` 只连接本地已存在的 `source_items`；无版本的 metadata-only 行不创建 torrent、不进入发送范围。
+- **解析与证据**：`sites_javbus._work_meta` 从列表 + 匹配详情构建作品：title 优先详情，date 解析为 Asia/Shanghai 日精度并保留 raw，videoLength 校验 0/负/超 1000/非数字为 invalid，稳定 `Property{id,name}` 写 `source_properties`，旧字符串标 `legacy=1`；`img` 仅 SHA1 不透明引用，`imageSize` 校验，`similarMovies` 只保留同源已存在目标的有限关联，`samples` 仅计数，`gid/uc` 与 `star_profile` 标 excluded。每个 `WORK_FIELDS` 都有状态/来源/原因/raw。
+- **版本字段**：`source_items` 新增 `magnet_id`、`is_hd`、`has_subtitle`；HD/字幕使用 1/0/NULL 三态；磁力 id 不参与发送优先级。`upsert_javbus_works` 在 items 与 cursor 同一事务内持久化；`metadata_revision` 随规范化字段、属性、标签、关联与字段证据变化递增，`metadata_hash` 可对账；移除的 similar 关系在重建时删除。
+- **迁移**：`_migrate_javbus_workmeta_v1` 只对 `sources.kind='javbus'` 的旧行按 `source_code_key`/global code_key 回填标题、work_id、版本关系、字段缺失状态与 marker/audit；没有结构化证据时不编造日期、时长、属性、封面尺寸。
+- **API/筛选**：`/api/feed` 返回 `work` DTO；`GET /api/sources/{id}/works` 返回来源作品（含 metadata-only 与字段证据）；coverage 返回 `metadata` 计数、capabilities 与字段标签。`work_prop=role:property_id` 只匹配 `legacy=0` 的稳定属性，`work_prop_mode=all|any` 为 AND/OR，无 source 时 fail closed；非法 token 400。属性点击只查本地，不触发上游请求。
+- **前端**：卡片显示作品资料（时长/导演/演员/状态），详情显示作品 ID、状态、发售日/精度、时长、封面尺寸、稳定属性 chips（legacy 禁用）、有限关联；版本弹窗显示 magnet_id、HD/字幕三态；来源工作台显示作品/仅元数据/有版本/稳定属性计数、字段完整度、5 类 capability 与仅元数据作品列表；筛选条支持多属性 AND/OR 切换与清空。
+- **跨请求版本**：`data_version` 是 SQLite 连接本地诊断，不能跨 HTTP 请求比较；`/api/feed` 与 `/api/sources/{id}/coverage` 各自标注 `as_of`，不再展示跨请求“数据版本一致”暗示。同请求内仍使用 `db.read_snapshot()`。
+- **验证**：后端 776 passed，前端 24 files/168 passed，Rust 24 tests；旧库副本 integrity ok、二次 init 幂等；source 14 回填 7 个作品/47 条版本关系。副本基准 coverage 25 SQL/p50 252.70ms、feed 21 SQL/p50 227.48ms、source_health 39 SQL/p50 330.72ms；相对 l 基线增加来自作品元数据分组查询，无逐行 N+1。

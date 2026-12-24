@@ -61,6 +61,7 @@ function Shell() {
   const [downloadFocus, setDownloadFocus] = useState<{ hash: string; request_id?: string; tab?: "live" | "deferred" | "history"; n: number } | null>(null);
   // 详情弹窗里点标签：关掉弹窗，把 tag 交给 FeedPage（n 每次自增，重复点同一个也生效）
   const [tagJump, setTagJump] = useState<{ tag: string; n: number } | null>(null);
+  const [workPropJump, setWorkPropJump] = useState<{ token: string; sourceId?: number; n: number } | null>(null);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   // 作品级关注：集合用于卡片/弹窗状态，未读计数用于导航角标（0 不显示红点）
   const [followedCodes, setFollowedCodes] = useState<Set<string>>(new Set());
@@ -509,6 +510,7 @@ function Shell() {
             refreshToken={refreshToken}
             onStats={setTotal}
             tagJump={tagJump}
+            workPropJump={workPropJump}
             active={tab === "feed"}
             user={auth?.user ?? null}
             onGoSendHistory={openSendHistory}
@@ -587,6 +589,15 @@ function Shell() {
           onTagClick={(tag) => {
             setSelected(null);
             setTagJump((prev) => ({ tag, n: (prev?.n ?? 0) + 1 }));
+            go("feed");
+          }}
+          onWorkPropClick={(role, propertyId) => {
+            setSelected(null);
+            setWorkPropJump((prev) => ({
+              token: `${role}:${propertyId}`,
+              sourceId: selected.source_id ?? undefined,
+              n: (prev?.n ?? 0) + 1,
+            }));
             go("feed");
           }}
           index={Math.max(0, navList.findIndex((x) => x.infohash === selected.infohash))}

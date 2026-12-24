@@ -179,6 +179,16 @@ export function TorrentCard({
   // 首次发现只用当前视图的时间：来源视图用该来源的 first_at，绝不回退到全局值。
   const firstSeen = item.first_seen || 0;
   const workRelease = item.site_release_at || item.release_date || 0;
+  const work = item.work || null;
+  const workProps = work?.properties ?? [];
+  const firstProp = (role: string) => workProps.find((p) => p.role === role)?.name || "";
+  const workLine = work
+    ? [
+        work.duration_min != null ? `${work.duration_min} 分钟` : "",
+        firstProp("director") ? `导演 ${firstProp("director")}` : "",
+        firstProp("star") ? `演员 ${firstProp("star")}` : "",
+      ].filter(Boolean).join(" · ")
+    : "";
   const groupTime = item.group_time_at && item.group_time_at > 0 ? item.group_time_at : 0;
   const groupKind = item.group_time_kind || "";
   const groupPrecision = item.group_time_precision || "unknown";
@@ -401,6 +411,16 @@ export function TorrentCard({
           <p className="title-src" title={originalTitle}>{originalTitle}</p>
         ) : pendingZh ? (
           <p className="title-src muted">原标题 · 待翻译</p>
+        ) : null}
+        {work && (workLine || work.metadata_status) ? (
+          <div
+            className="card-work"
+            title={`来源规范化作品资料（${work.metadata_status || "状态未知"}）；不是版本，也不扩大发送范围`}
+          >
+            <span className="card-work-label">作品资料</span>
+            {workLine || "待补"}
+            {work.metadata_status === "backfill_partial" ? " · 历史回填，属性未确认" : ""}
+          </div>
         ) : null}
         {lang !== "src" && ["not_needed", "pending", "failed", "giveup", "stale"].includes(translationStatus) ? (
           <span className={`translation-badge status-${translationStatus}`} title="来源内标题翻译状态">

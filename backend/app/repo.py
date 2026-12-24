@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-from . import db, evidence, identity
+from . import db, evidence, identity, workmeta
 from .numbering import normalize_query, parse_code, payload_key as make_payload_key
 # 这几条查询搬到了 repo_payload.py，这里再导出一次：`repo.versions(...)` 之类的
 # 调用点（api/feed.py、covers.py、translate_worker.py、测试）一行都不用改。
@@ -487,6 +487,8 @@ def upsert_items(
                     si_vtitle, si_q_ev_json, si_q_conflict, si_t_conflict,
                     str(item.get("size_raw") or "")[:120], si_time_raw,
                     si_size_conflict, code_key or "",
+                    str(item.get("magnet_id") or "")[:80],
+                    item.get("is_hd"), item.get("has_subtitle"),
                 ))
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
@@ -494,8 +496,8 @@ def upsert_items(
                                             size_bytes, magnet, version_tags, work_title,
                                             version_title_raw, quality_evidence, quality_conflict,
                                             time_conflict, size_raw, time_raw, size_conflict,
-                                            source_code_key)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                            source_code_key, magnet_id, is_hd, has_subtitle)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url),
@@ -526,7 +528,10 @@ def upsert_items(
                      time_kind = excluded.time_kind,
                      time_precision = excluded.time_precision,
                      time_source = excluded.time_source,
-                     source_code_key = COALESCE(NULLIF(excluded.source_code_key,''), source_items.source_code_key)
+                     source_code_key = COALESCE(NULLIF(excluded.source_code_key,''), source_items.source_code_key),
+                     magnet_id = COALESCE(NULLIF(excluded.magnet_id,''), source_items.magnet_id),
+                     is_hd = COALESCE(excluded.is_hd, source_items.is_hd),
+                     has_subtitle = COALESCE(excluded.has_subtitle, source_items.has_subtitle)
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
                       OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')
                       OR COALESCE(source_items.size_bytes, 0) <> COALESCE(excluded.size_bytes, source_items.size_bytes, 0)
@@ -543,7 +548,10 @@ def upsert_items(
                       OR COALESCE(source_items.time_source,'') <> COALESCE(excluded.time_source,'')
                       OR COALESCE(source_items.time_conflict,0) <> COALESCE(excluded.time_conflict,0)
                       OR COALESCE(source_items.time_raw,'') <> COALESCE(excluded.time_raw,'')
-                      OR COALESCE(source_items.source_code_key,'') <> COALESCE(excluded.source_code_key,'')""",
+                      OR COALESCE(source_items.source_code_key,'') <> COALESCE(excluded.source_code_key,'')
+                      OR COALESCE(source_items.magnet_id,'') <> COALESCE(excluded.magnet_id, source_items.magnet_id, '')
+                      OR COALESCE(source_items.is_hd,-1) <> COALESCE(excluded.is_hd, source_items.is_hd, -1)
+                      OR COALESCE(source_items.has_subtitle,-1) <> COALESCE(excluded.has_subtitle, source_items.has_subtitle, -1)""",
                 rows,
             )
     if source_id:
@@ -578,6 +586,210 @@ def upsert_items(
         stats_out["ingest_updated"] = updated_count
         stats_out["ingest_unchanged"] = max(0, len(items) - len(new_hashes) - updated_count)
     return new_hashes
+
+
+def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
+                        stats_out: dict[str, Any] | None = None) -> dict[str, int]:
+    """Persist normalized JavBus work metadata and its evidence.
+
+    This is source-scoped.  A work row is never keyed by a global code_key and
+    never creates a torrent/version on its own: metadata-only rows have zero
+    ``source_work_versions``.  Call inside the same transaction as upsert_items
+    when possible; it joins the caller's session.
+    """
+    works = [w for w in works if isinstance(w, dict) and workmeta.work_key_for(w.get("work_key") or w.get("work_id"))]
+    stats = {
+        "works_new": 0, "works_updated": 0, "works_unchanged": 0,
+        "work_properties": 0, "work_tags": 0, "work_fields": 0,
+        "work_relations_local": 0, "work_relations_missing": 0,
+        "work_versions_linked": 0, "work_metadata_only": 0,
+    }
+    if not works:
+        if stats_out is not None:
+            stats_out.update(stats)
+        return stats
+    now = int(time.time())
+    with db.session() as conn:
+        src = conn.execute("SELECT kind FROM sources WHERE id=?", (source_id,)).fetchone()
+        if src is None or str(src["kind"] or "") != "javbus":
+            raise ValueError("upsert_javbus_works requires a javbus source")
+
+        for work in works:
+            work_key = workmeta.work_key_for(work.get("work_key") or work.get("work_id"))
+            work_id = str(work.get("work_id") or work_key)[:64]
+            meta_hash = workmeta.canonical_hash({**work, "work_id": work_id})
+            old = conn.execute(
+                "SELECT metadata_revision, metadata_hash FROM source_works WHERE source_id=? AND work_key=?",
+                (source_id, work_key),
+            ).fetchone()
+            if old is None:
+                revision = 1
+                stats["works_new"] += 1
+            elif str(old["metadata_hash"] or "") == meta_hash:
+                revision = int(old["metadata_revision"] or 1)
+                stats["works_unchanged"] += 1
+            else:
+                revision = int(old["metadata_revision"] or 1) + 1
+                stats["works_updated"] += 1
+            conn.execute(
+                """INSERT INTO source_works (
+                       source_id, work_key, work_id, title, title_source, release_date,
+                       release_date_raw, release_precision, release_at, duration_min,
+                       duration_status, cover_ref, cover_width, cover_height, cover_status,
+                       sample_count, metadata_status, metadata_revision, metadata_hash,
+                       observed_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(source_id, work_key) DO UPDATE SET
+                       work_id=excluded.work_id,
+                       title=excluded.title,
+                       title_source=excluded.title_source,
+                       release_date=excluded.release_date,
+                       release_date_raw=excluded.release_date_raw,
+                       release_precision=excluded.release_precision,
+                       release_at=excluded.release_at,
+                       duration_min=excluded.duration_min,
+                       duration_status=excluded.duration_status,
+                       cover_ref=excluded.cover_ref,
+                       cover_width=excluded.cover_width,
+                       cover_height=excluded.cover_height,
+                       cover_status=excluded.cover_status,
+                       sample_count=excluded.sample_count,
+                       metadata_status=excluded.metadata_status,
+                       metadata_revision=excluded.metadata_revision,
+                       metadata_hash=excluded.metadata_hash,
+                       observed_at=excluded.observed_at,
+                       updated_at=CASE WHEN source_works.metadata_hash IS NOT excluded.metadata_hash
+                                       THEN excluded.updated_at ELSE source_works.updated_at END""",
+                (
+                    source_id, work_key, work_id, work.get("title") or "",
+                    work.get("title_source") or "", work.get("release_date"),
+                    work.get("release_date_raw"), work.get("release_precision") or "unknown",
+                    work.get("release_at"), work.get("duration_min"),
+                    work.get("duration_status") or "unknown", work.get("cover_ref"),
+                    work.get("cover_width"), work.get("cover_height"),
+                    work.get("cover_status") or "none", work.get("sample_count"),
+                    work.get("metadata_status") or "unknown", revision, meta_hash,
+                    now, now,
+                ),
+            )
+
+            # Replace the work's normalized child rows atomically with the new snapshot.
+            conn.execute("DELETE FROM source_work_properties WHERE source_id=? AND work_key=?", (source_id, work_key))
+            conn.execute("DELETE FROM source_work_tags WHERE source_id=? AND work_key=?", (source_id, work_key))
+            conn.execute("DELETE FROM source_work_fields WHERE source_id=? AND work_key=?", (source_id, work_key))
+            seen_props: set[tuple[str, str, str, str]] = set()
+            for p in work.get("properties") or []:
+                if not isinstance(p, dict):
+                    continue
+                role = str(p.get("role") or "")
+                name = str(p.get("name") or "").strip()[:120]
+                if role not in workmeta.PROPERTY_ROLES or not name:
+                    continue
+                pid = str(p.get("property_id") or "").strip()[:80]
+                legacy = 1 if (not pid or p.get("legacy")) else 0
+                if legacy:
+                    pid = ""
+                name_key = name.casefold()[:120] if legacy else ""
+                key = (role, pid, name, name_key)
+                if key in seen_props:
+                    continue
+                seen_props.add(key)
+                conn.execute(
+                    """INSERT INTO source_work_properties
+                       (source_id, work_key, role, property_id, name, name_key, legacy, observed_at, revision)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (source_id, work_key, role, pid, name, name_key, legacy, now, revision),
+                )
+                stats["work_properties"] += 1
+                if not legacy:
+                    conn.execute(
+                        """INSERT INTO source_properties
+                           (source_id, role, property_id, name, first_seen_at, last_seen_at, updated_at)
+                           VALUES (?,?,?,?,?,?,?)
+                           ON CONFLICT(source_id, role, property_id) DO UPDATE SET
+                               name=excluded.name, last_seen_at=excluded.last_seen_at, updated_at=excluded.updated_at""",
+                        (source_id, role, pid, name, now, now, now),
+                    )
+
+            for tag in work.get("tags") or []:
+                tag = str(tag).strip()[:80]
+                if not tag:
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO source_work_tags (source_id, work_key, tag, tag_key, observed_at) VALUES (?,?,?,?,?)",
+                    (source_id, work_key, tag, tag.casefold()[:80], now),
+                )
+                stats["work_tags"] += 1
+
+            fields = workmeta.normalize_fields(work.get("fields"))
+            for field, ev in fields.items():
+                conn.execute(
+                    """INSERT INTO source_work_fields
+                       (source_id, work_key, field, status, source, reason, raw_value, observed_at, revision)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (source_id, work_key, field, ev["status"], ev["source"], ev["reason"],
+                     ev["raw_value"], now, revision),
+                )
+                stats["work_fields"] += 1
+
+            for infohash in work.get("hashes") or []:
+                infohash = str(infohash or "").strip().lower()
+                if not infohash:
+                    continue
+                cur = conn.execute(
+                    """INSERT OR IGNORE INTO source_work_versions
+                       (source_id, work_key, infohash, first_at, last_at)
+                       SELECT ?, ?, ?, ?, ?
+                       WHERE EXISTS (SELECT 1 FROM source_items WHERE source_id=? AND infohash=?)""",
+                    (source_id, work_key, infohash, now, now, source_id, infohash),
+                )
+                if cur.rowcount:
+                    stats["work_versions_linked"] += 1
+                else:
+                    conn.execute(
+                        "UPDATE source_work_versions SET last_at=? WHERE source_id=? AND work_key=? AND infohash=?",
+                        (now, source_id, work_key, infohash),
+                    )
+        # Relations are inserted after every work row exists, so a similar id that
+        # is also in this batch can link; unknown ids are never fetched.  Rebuild
+        # the current relation set so a removed similar movie does not linger.
+        for work in works:
+            work_key = workmeta.work_key_for(work.get("work_key") or work.get("work_id"))
+            conn.execute(
+                "DELETE FROM source_work_relations WHERE source_id=? AND work_key=?",
+                (source_id, work_key),
+            )
+        for work in works:
+            work_key = workmeta.work_key_for(work.get("work_key") or work.get("work_id"))
+            for related in work.get("similar") or []:
+                rel_key = workmeta.work_key_for(related)
+                if not rel_key or rel_key == work_key:
+                    continue
+                exists = conn.execute(
+                    "SELECT 1 FROM source_works WHERE source_id=? AND work_key=?",
+                    (source_id, rel_key),
+                ).fetchone()
+                if not exists:
+                    stats["work_relations_missing"] += 1
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO source_work_relations
+                       (source_id, work_key, related_work_key, relation, observed_at)
+                       VALUES (?,?,?,?,?)""",
+                    (source_id, work_key, rel_key, "similar", now),
+                )
+                stats["work_relations_local"] += 1
+        stats["work_metadata_only"] = int(conn.execute(
+            """SELECT COUNT(*) FROM source_works w
+               WHERE w.source_id=? AND NOT EXISTS (
+                   SELECT 1 FROM source_work_versions v
+                   WHERE v.source_id=w.source_id AND v.work_key=w.work_key)""",
+            (source_id,),
+        ).fetchone()[0])
+    if stats_out is not None:
+        stats_out.update(stats)
+    return stats
+
 
 def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
                     source_id: int | None = None, category_id: str | None = None,
@@ -871,7 +1083,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
                 f"""SELECT infohash, first_at, posted_at, title, url, time_kind, time_precision,
                            time_source, size_bytes, magnet, version_tags, work_title, size_conflict,
                            version_title_raw, quality_evidence, quality_conflict, time_conflict,
-                           size_raw, time_raw, source_code_key
+                           size_raw, time_raw, source_code_key, magnet_id, is_hd, has_subtitle
                     FROM source_items WHERE source_id=? AND infohash IN ({marks})""",
                 tuple([int(source_id)] + chunk),
             ).fetchall():
@@ -898,6 +1110,9 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["magnet"] = ""
             row["view_url"] = ""
             row["source_code_key"] = ""
+            row["magnet_id"] = ""
+            row["is_hd"] = None
+            row["has_subtitle"] = None
             row["size_bytes"] = 0
             row["size_conflict"] = 0
             row["torrent_posted_at"] = None
@@ -922,6 +1137,9 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
         row["magnet"] = item.get("magnet") or ""
         row["view_url"] = item.get("url") or ""
         row["source_code_key"] = item.get("source_code_key") or ""
+        row["magnet_id"] = item.get("magnet_id") or ""
+        row["is_hd"] = item.get("is_hd")
+        row["has_subtitle"] = item.get("has_subtitle")
         # Conflicting time evidence is not trusted: keep raw evidence only.
         if int(item.get("time_conflict") or 0):
             row["torrent_posted_at"] = None

@@ -109,6 +109,20 @@ export function activeFilters(
   if (state.viewed) {
     out.push({ key: "viewed", label: "隐藏已浏览", patch: { viewed: false } });
   }
+  if (state.workProps.length) {
+    const roleLabels: Record<string, string> = {
+      director: "导演", producer: "制作", publisher: "发行", series: "系列", genre: "类型", star: "演员",
+    };
+    const labels = state.workProps.map((token) => {
+      const [role, ...rest] = token.split(":");
+      return `${roleLabels[role] ?? role} ${rest.join(":")}`;
+    });
+    out.push({
+      key: "workProps",
+      label: `属性：${labels.join(state.workPropMode === "any" ? " 或 " : " 且 ")}`,
+      patch: { workProps: [], workPropMode: "all" },
+    });
+  }
 
   return out;
 }

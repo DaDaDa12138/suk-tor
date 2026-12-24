@@ -55,6 +55,10 @@ export type FeedFiltersApi = {
   setPref: (value: "preferred" | "all" | "excluded") => void;
   watch: boolean;
   setWatch: (value: boolean) => void;
+  workProps: string[];
+  setWorkProps: (value: string[]) => void;
+  workPropMode: "all" | "any";
+  setWorkPropMode: (value: "all" | "any") => void;
   feedFilters: FeedState;
   applyFilterPatch: (patch: Partial<FeedState>) => void;
 };
@@ -85,6 +89,8 @@ export function useFeedFilters(
   const [lang, setLang] = useState<"zh" | "src">(initial.lang === "src" ? "src" : "zh");
   const [pref, setPref] = useState<"preferred" | "all" | "excluded">(initial.pref);
   const [watch, setWatch] = useState(initial.watch);
+  const [workProps, setWorkProps] = useState(initial.workProps);
+  const [workPropMode, setWorkPropMode] = useState(initial.workPropMode);
 
   // 详情弹窗里点标签 → 上层把 tag 送回来。只在 n 变化时应用一次，
   // 否则用户点了「全部」清掉标签，下一次重渲染又会被这条 effect 塞回去。
@@ -129,11 +135,13 @@ export function useFeedFilters(
       minRating,
       pref,
       watch,
+      workProps,
+      workPropMode,
     }),
     [
       query, sort, minSeeders, minSize, coverOnly, sourceId, cat, catFilter,
       days, tag, showDownloaded, history, density, hideViewed, cols, lang, allVersions, minYear,
-      minRating, pref, watch,
+      minRating, pref, watch, workProps, workPropMode,
     ],
   );
 
@@ -169,6 +177,8 @@ export function useFeedFilters(
       setDays(next.days);
       setPref(next.pref);
       setWatch(next.watch);
+      setWorkProps(next.workProps);
+      setWorkPropMode(next.workPropMode);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -197,6 +207,8 @@ export function useFeedFilters(
     if (patch.viewed !== undefined) setHideViewed(patch.viewed);
     if (patch.pref !== undefined) setPref(patch.pref);
     if (patch.watch !== undefined) setWatch(patch.watch);
+    if (patch.workProps !== undefined) setWorkProps(patch.workProps);
+    if (patch.workPropMode !== undefined) setWorkPropMode(patch.workPropMode);
   }, []);
 
   return {
@@ -221,6 +233,8 @@ export function useFeedFilters(
     lang, setLang,
     pref, setPref,
     watch, setWatch,
+    workProps, setWorkProps,
+    workPropMode, setWorkPropMode,
     feedFilters,
     applyFilterPatch,
   };

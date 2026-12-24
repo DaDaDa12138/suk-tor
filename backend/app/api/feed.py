@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, watchlist
+from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, watchlist, workmeta
 
 router = APIRouter()
 
@@ -97,6 +97,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "source_code_key": (row.get("site_source_code_key")
                             if row.get("site_first_at") is not None
                             else row.get("source_code_key")) or "",
+        "work": row.get("work"),
         "projection_changed": bool(
             (row.get("site_source_code_key") if row.get("site_first_at") is not None else row.get("source_code_key"))
             and row.get("code_key")
@@ -297,7 +298,21 @@ async def get_feed(
     history: str = "",
     discover: str = "",
     watch: bool = False,
+    work_prop: str = "",
+    work_prop_mode: str = "all",
 ) -> Response:
+    if work_prop_mode not in ("all", "any"):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "code": "work_prop_invalid", "error": "invalid work_prop_mode", "detail": "invalid work_prop_mode",
+        })
+    work_prop = work_prop.strip()
+    if work_prop:
+        for token in [x.strip() for x in work_prop.split(",") if x.strip()]:
+            role, sep, pid = token.partition(":")
+            if not sep or role not in workmeta.PROPERTY_ROLES or not pid.strip():
+                return JSONResponse(status_code=400, content={
+                    "ok": False, "code": "work_prop_invalid", "error": "invalid work_prop", "detail": "invalid work_prop",
+                })
     history = history if history in ("no_history", "same_code_new", "in_qb") else ""
     watch_user = (auth.current_user(request) or "local") if watch else ""
     watch_keys = watchlist.watch_codes(watch_user) if watch else None
@@ -378,6 +393,8 @@ async def get_feed(
                 discover=discover,
                 watch_user=watch_user,
                 watch_rev=watch_rev,
+                work_prop=work_prop,
+                work_prop_mode=work_prop_mode,
             )
         except repo_list.CursorInvalid as exc:
             return JSONResponse(status_code=400, content={"ok": False, "code": "cursor_invalid", "error": str(exc), "detail": str(exc)})
@@ -504,6 +521,7 @@ async def get_feed(
             "min_size": min_size, "max_size": max_size, "min_year": min_year,
             "filter": filter if filter in ("0", "1", "2") else "",
             "hide_before": hide_before, "cursor": cursor,
+            "work_prop": work_prop, "work_prop_mode": work_prop_mode,
         }
         payload["query_signature"] = hashlib.sha256(
             json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
@@ -755,6 +773,9 @@ async def get_torrent(infohash: str, refresh: bool = False, source_id: int | Non
             "desc_text": row.get("desc_text") or "",
             "files": json.loads(row["files_json"]) if row.get("files_json") else [],
             "magnet": row.get("magnet"),
+            "magnet_id": row.get("magnet_id") or "",
+            "is_hd": row.get("is_hd"),
+            "has_subtitle": row.get("has_subtitle"),
             "submitter": row.get("submitter"),
             "torrent_url": row.get("torrent_url"),
             "images": json.loads(row["gallery_json"]) if row.get("gallery_json") else [],

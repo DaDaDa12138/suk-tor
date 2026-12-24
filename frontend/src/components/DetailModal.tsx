@@ -17,6 +17,7 @@ export function DetailModal({
   total = 1,
   onViewed,
   onTagClick,
+  onWorkPropClick,
 }: {
   item: Torrent;
   blur: boolean;
@@ -30,6 +31,8 @@ export function DetailModal({
   onViewed?: (infohash: string) => void;
   /** 点详情里的标签：由列表页接管（关弹窗 + 应用 tag 筛选） */
   onTagClick?: (tag: string) => void;
+  /** 点详情里的作品属性：仅稳定 Property ID 可筛选，旧字符串不扩权 */
+  onWorkPropClick?: (role: string, propertyId: string) => void;
 }) {
   const toast = useToast();
   const [detail, setDetail] = useState<TorrentDetail | null>(null);
@@ -516,6 +519,73 @@ export function DetailModal({
               </div>
             ) : null}
           </dl>
+
+          {item.work ? (
+            <section className="detail-work" aria-label="作品资料">
+              <h4>
+                作品资料
+                <span className="muted small"> · 来源规范化元数据；不是版本，也不扩大发送范围</span>
+              </h4>
+              <dl className="detail-meta">
+                <div>
+                  <dt>作品</dt>
+                  <dd>
+                    {item.work.work_id}
+                    <span className="muted small"> · {item.work.metadata_status || "元数据状态未知"}</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>发售日</dt>
+                  <dd>
+                    {item.work.release_date || "未记录"}
+                    {item.work.release_precision && item.work.release_precision !== "unknown"
+                      ? ` · ${item.work.release_precision === "day" ? "日期精度" : item.work.release_precision}`
+                      : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt>时长</dt>
+                  <dd>{item.work.duration_min != null ? `${item.work.duration_min} 分钟` : "未记录"}</dd>
+                </div>
+                <div>
+                  <dt>封面证据</dt>
+                  <dd>
+                    {item.work.cover_width && item.work.cover_height
+                      ? `${item.work.cover_width}×${item.work.cover_height}`
+                      : "尺寸未知"}
+                    <span className="muted small"> · {item.work.cover_status === "reference_only" ? "仅保存不透明引用，不展示第三方图片" : item.work.cover_status || "状态未知"}</span>
+                  </dd>
+                </div>
+              </dl>
+              {item.work.properties.length ? (
+                <div className="tag-list work-props">
+                  {item.work.properties.map((prop) => (
+                    <button
+                      key={`${prop.role}:${prop.property_id || prop.name}`}
+                      type="button"
+                      className={`tag-chip${prop.property_id ? "" : " legacy"}`}
+                      disabled={!prop.property_id || !onWorkPropClick}
+                      title={prop.property_id
+                        ? `只看同一来源中「${prop.name}」的作品（稳定 ID ${prop.property_id}）`
+                        : "旧字符串属性没有稳定 ID，不提供筛选"}
+                      onClick={() => prop.property_id && onWorkPropClick?.(prop.role, prop.property_id)}
+                    >
+                      {({ director: "导演", producer: "制作", publisher: "发行", series: "系列", genre: "类型", star: "演员" } as Record<string, string>)[prop.role] ?? prop.role}
+                      ：{prop.name}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="muted small">尚无已确认的稳定属性；不根据旧字符串猜测。</p>
+              )}
+              {item.work.tags.length ? (
+                <p className="muted small">列表标签：{item.work.tags.join("、")}</p>
+              ) : null}
+              {item.work.similar?.length ? (
+                <p className="muted small">有限关联：{item.work.similar.join("、")}（只列同一来源已存在的作品，不自动抓取）</p>
+              ) : null}
+            </section>
+          ) : null}
 
           {item.tags?.length ? (
             <section className="detail-tags">

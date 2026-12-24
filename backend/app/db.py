@@ -175,6 +175,141 @@ def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_javbus_workmeta_v1(conn: sqlite3.Connection) -> None:
+    """Backfill source-scoped work rows from existing JavBus relations.
+
+    Only values already present in source_items are trusted.  Property ids,
+    detail titles, durations, image sizes and relations cannot be recovered
+    from old flattened columns and are left explicitly missing/unknown.
+    """
+    existing = conn.execute(
+        "SELECT value FROM settings WHERE key='migration.javbus_workmeta_v1'"
+    ).fetchone()
+    if existing:
+        return
+    from . import workmeta
+
+    rows = conn.execute(
+        """SELECT si.source_id, si.infohash, si.source_code_key,
+                  si.title, si.work_title, si.first_at,
+                  t.code_key AS global_code_key
+             FROM source_items si
+             JOIN sources s ON s.id=si.source_id
+             LEFT JOIN torrents t ON t.infohash=si.infohash
+            WHERE s.kind='javbus'"""
+    ).fetchall()
+    grouped: dict[tuple[int, str], dict[str, Any]] = {}
+    for row in rows:
+        key = str(row["source_code_key"] or "").strip()
+        if not key:
+            key = str(row["global_code_key"] or "").strip()
+        if not key:
+            continue
+        sid = int(row["source_id"])
+        item = grouped.setdefault((sid, key), {
+            "title": "", "first_at": 0, "hashes": [],
+        })
+        title = str(row["work_title"] or row["title"] or "").strip()
+        if title and not item["title"]:
+            item["title"] = title
+        item["first_at"] = max(item["first_at"], int(row["first_at"] or 0))
+        item["hashes"].append(str(row["infohash"]))
+    now = int(time.time())
+    works_new = 0
+    versions_linked = 0
+    for (sid, key), item in grouped.items():
+        title = item["title"]
+        fields = {
+            f: {"status": "missing", "source": "backfill", "reason": "legacy structured evidence unavailable"}
+            for f in workmeta.WORK_FIELDS
+        }
+        fields["title"] = {
+            "status": "valid" if title else "missing",
+            "source": "source_items",
+            "reason": "" if title else "no source title",
+        }
+        for f in ("samples", "gid_uc", "star_profile"):
+            fields[f] = {"status": "excluded", "source": "policy", "reason": "not persisted"}
+        work = {
+            "work_key": workmeta.work_key_for(key),
+            "work_id": key,
+            "title": title,
+            "title_source": "source_items" if title else "",
+            "release_date": None,
+            "release_date_raw": "",
+            "release_precision": "unknown",
+            "release_at": None,
+            "duration_min": None,
+            "duration_status": "unknown",
+            "cover_ref": None,
+            "cover_width": None,
+            "cover_height": None,
+            "cover_status": "none",
+            "sample_count": None,
+            "metadata_status": "backfill_partial",
+            "properties": [],
+            "tags": [],
+            "similar": [],
+        }
+        meta_hash = workmeta.canonical_hash(work)
+        exists = conn.execute(
+            "SELECT 1 FROM source_works WHERE source_id=? AND work_key=?",
+            (sid, work["work_key"]),
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                """INSERT INTO source_works
+                   (source_id, work_key, work_id, title, title_source, release_date,
+                    release_date_raw, release_precision, release_at, duration_min,
+                    duration_status, cover_ref, cover_width, cover_height, cover_status,
+                    sample_count, metadata_status, metadata_revision, metadata_hash,
+                    observed_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, work["work_key"], work["work_id"], title,
+                 work["title_source"], None, "", "unknown", None, None,
+                 "unknown", None, None, None, "none", None,
+                 "backfill_partial", 1, meta_hash,
+                 int(item["first_at"] or now), now),
+            )
+            works_new += 1
+            for field, evidence in fields.items():
+                conn.execute(
+                    """INSERT INTO source_work_fields
+                       (source_id, work_key, field, status, source, reason, raw_value, observed_at, revision)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (sid, work["work_key"], field, evidence["status"],
+                     evidence["source"], evidence["reason"], None,
+                     int(item["first_at"] or now), 1),
+                )
+        for infohash in item["hashes"]:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO source_work_versions
+                   (source_id, work_key, infohash, first_at, last_at)
+                   VALUES (?,?,?,?,?)""",
+                (sid, work["work_key"], infohash,
+                 int(item["first_at"] or now), int(item["first_at"] or now)),
+            )
+            versions_linked += 1 if cur.rowcount else 0
+    marker = f"works={works_new},versions={versions_linked}"
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+        ("migration.javbus_workmeta_v1", marker, now),
+    )
+    if works_new or versions_linked:
+        conn.execute(
+            "INSERT INTO audit_events(at, actor, action, target, result, detail) VALUES(?,?,?,?,?,?)",
+            (now, "system", "javbus.workmeta.backfill", "source_works", marker,
+             json.dumps({
+                 "revision": "javbus_workmeta_v1",
+                 "works_new": works_new,
+                 "versions_linked": versions_linked,
+                 "trusted_fields": ["title"],
+                 "unknown_fields": ["date", "video_length", "properties", "image_size"],
+                 "note": "no structured evidence in legacy columns; no ids or dates invented",
+             }, ensure_ascii=False)),
+        )
+
+
 def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
     """Bounded compatibility repair for JavBus size evidence.
 
@@ -586,6 +721,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("size_raw", "ALTER TABLE source_items ADD COLUMN size_raw TEXT"),
         ("time_raw", "ALTER TABLE source_items ADD COLUMN time_raw TEXT"),
         ("source_code_key", "ALTER TABLE source_items ADD COLUMN source_code_key TEXT"),
+        ("magnet_id", "ALTER TABLE source_items ADD COLUMN magnet_id TEXT"),
+        ("is_hd", "ALTER TABLE source_items ADD COLUMN is_hd INTEGER"),
+        ("has_subtitle", "ALTER TABLE source_items ADD COLUMN has_subtitle INTEGER"),
     ):
         if name not in si_cols:
             conn.execute(ddl)
@@ -609,6 +747,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             )
     _migrate_javbus_size_evidence(conn)
     _migrate_javbus_evidence_v1(conn)
+    _migrate_javbus_workmeta_v1(conn)
     ds_cols = {r["name"] for r in conn.execute("PRAGMA table_info(detail_state)")}
     for name, ddl in (
         ("attempted_signal_key", "ALTER TABLE detail_state ADD COLUMN attempted_signal_key TEXT"),

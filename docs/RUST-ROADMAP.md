@@ -110,3 +110,9 @@ fixture 仅含最小脱敏 HTML 与合成代码：不含 Cookie、URL、账号�
 - **JavDB HTML 解析**与 **ddddocr** 验证码识别暂留 Python：页面结构与识别模型变化频繁，迁移收益不足。
 - **React + TS 前端**保留，不因 Rust 演进重写。
 - 发布门禁保持：`release.yml` 必须通过同一提交的完整 CI（backend / frontend / rust）后才构建镜像与创建 tag。
+
+## v2026-12-23m 作用域说明
+
+- 本版本没有新增 Rust 运行时路径；作品级元数据解析、证据持久化、本地属性筛选与 UI 都在 Python/TypeScript 主路径完成。
+- `suk-core::identity` 与既有 JavBus 纯解析契约保持不变；未启动 R1a，也未把元数据查询/发送决策迁移到 Rust。
+- 字段契约矩阵是 Python 侧 `workmeta` 与上游公开 API 的清单，不作为 Rust 生产解析器的启用依据；只有共享契约稳定且证明收益后才另立 fixture/阶段。

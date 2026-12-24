@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from .. import auth, config, discovery, feed, net, preflight as preflight_mod, redact, repo_list, sites, source_health, sources, watchlist
+from .. import auth, config, discovery, feed, net, preflight as preflight_mod, redact, repo_list, sites, source_health, sources, watchlist, workmeta
 
 router = APIRouter()
 
@@ -97,6 +97,8 @@ async def get_source_coverage(
     history: str = "",
     discover: str = "",
     watch: bool = False,
+    work_prop: str = "",
+    work_prop_mode: str = "all",
 ) -> dict[str, Any]:
     """Read-only coverage for one source under the current feed filters.
 
@@ -115,6 +117,14 @@ async def get_source_coverage(
         raise HTTPException(status_code=400, detail="min_size must not exceed max_size")
     if min_rating and max_rating and min_rating > max_rating:
         raise HTTPException(status_code=400, detail="min_rating must not exceed max_rating")
+    if work_prop_mode not in ("all", "any"):
+        raise HTTPException(status_code=400, detail="invalid work_prop_mode")
+    work_prop = work_prop.strip()
+    if work_prop:
+        for token in [x.strip() for x in work_prop.split(",") if x.strip()]:
+            role, sep, pid = token.partition(":")
+            if not sep or role not in workmeta.PROPERTY_ROLES or not pid.strip():
+                raise HTTPException(status_code=400, detail="invalid work_prop")
     history = history if history in ("no_history", "same_code_new", "in_qb") else ""
     try:
         discover = discovery.normalize_discover(discover)
@@ -164,6 +174,8 @@ async def get_source_coverage(
         watch_user=watch_user,
         watch_rev=watch_rev,
         qb_hashes=qb_hashes,
+        work_prop=work_prop,
+        work_prop_mode=work_prop_mode,
     )
     key = "preferred" if preferred == "preferred" else "excluded" if preferred == "excluded" else "total"
     selected = cov["views"][key]
@@ -173,12 +185,45 @@ async def get_source_coverage(
     cov["filters"]["preferred"] = preferred
     cov["filters"]["watch"] = bool(watch)
     cov["filters"]["window_anchor"] = cov["filters"].get("window_anchor", window_anchor)
+    cov["filters"]["work_prop"] = work_prop
+    cov["filters"]["work_prop_mode"] = work_prop_mode
+    cov["metadata"]["capabilities"] = list(workmeta.CAPABILITIES)
+    cov["metadata"]["field_labels"] = workmeta.FIELD_LABELS
     sig_payload = {"source_id": source_id, "filters": cov["filters"],
                    "selected": selected, "view": key}
     cov["query_signature"] = hashlib.sha256(
         json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     ).hexdigest()[:16]
     return cov
+
+@router.get("/api/sources/{source_id}/works")
+async def list_source_works(
+    source_id: int,
+    q: str = "",
+    role: str = "",
+    property_id: str = "",
+    metadata_only: bool = False,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    """Source-scoped work metadata, including metadata-only rows.
+
+    The route never fetches upstream data and never creates a version.  It is
+    the read-only entry used by the workbench and local property filters.
+    """
+    if not sources.get_source(source_id):
+        raise HTTPException(status_code=404, detail="source not found")
+    if role and role not in workmeta.PROPERTY_ROLES:
+        raise HTTPException(status_code=400, detail="invalid property role")
+    data = await asyncio.to_thread(
+        repo_list.list_source_works, source_id,
+        query=q, role=role, property_id=property_id,
+        metadata_only=metadata_only, limit=limit, offset=offset,
+    )
+    data["capabilities"] = list(workmeta.CAPABILITIES)
+    data["field_labels"] = workmeta.FIELD_LABELS
+    return data
+
 
 @router.get("/api/sources")
 async def list_sources() -> dict[str, Any]:

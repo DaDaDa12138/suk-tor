@@ -321,3 +321,25 @@ describe("TorrentCard 来源内标题模型", () => {
     expect(screen.getByText("可能重复，待核验")).toBeTruthy();
   });
 });
+
+describe("TorrentCard 作品资料", () => {
+  it("显示来源规范化作品资料，但不把旧属性当版本证据", () => {
+    renderCard(
+      torrent({
+        work: {
+          work_key: "ABC-001", work_id: "ABC-001", title: "测试作品",
+          release_date: "2026-01-02", release_precision: "day", duration_min: 123,
+          metadata_status: "detail", properties: [
+            { role: "director", property_id: "d1", name: "导演 A" },
+            { role: "star", property_id: "s1", name: "演员 B" },
+          ], tags: [], similar: [], version_count: 1, metadata_only: false,
+        },
+      }),
+    );
+    const line = document.querySelector(".card-work");
+    expect(line?.textContent).toContain("作品资料");
+    expect(line?.textContent).toContain("123 分钟");
+    expect(line?.textContent).toContain("导演 导演 A");
+    expect(line?.textContent).toContain("演员 演员 B");
+  });
+});

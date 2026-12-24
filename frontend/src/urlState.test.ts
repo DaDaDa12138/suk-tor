@@ -39,3 +39,18 @@ describe("优选视图默认值", () => {
     expect(state.density).toBe("compact");
   });
 });
+
+describe("作品属性筛选", () => {
+  it("wp/wpm 可从 URL 还原并写回分享链接", async () => {
+    const { readFeedState, writeFeedState, feedShareUrl } = await import("./urlState");
+    window.history.replaceState({}, "", "/?wp=genre:g1,star:s1&wpm=any");
+    const state = readFeedState();
+    expect(state.workProps).toEqual(["genre:g1", "star:s1"]);
+    expect(state.workPropMode).toBe("any");
+    expect(feedShareUrl(state)).toContain("wp=genre%3Ag1%2Cstar%3As1");
+    expect(feedShareUrl(state)).toContain("wpm=any");
+    window.history.replaceState({}, "", "/");
+    writeFeedState(state);
+    expect(window.location.search).toContain("wp=genre%3Ag1%2Cstar%3As1");
+  });
+});

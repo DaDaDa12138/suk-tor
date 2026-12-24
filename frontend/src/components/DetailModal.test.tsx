@@ -133,3 +133,52 @@ describe("DetailModal 来源选择", () => {
     expect(screen.getByText(/请先选择一个来源再发送/)).toBeInTheDocument();
   });
 });
+describe("DetailModal 作品资料", () => {
+  it("显示稳定属性与只读范围，点击稳定 ID 才触发本地筛选", async () => {
+    const user = userEvent.setup();
+    const item = {
+      ...baseItem([option(1, "JavBus", true, 8 * GIB, "rev-a")]),
+      work: {
+        source_id: 1,
+        work_key: "ABC-001",
+        work_id: "ABC-001",
+        title: "测试作品",
+        release_date: "2026-01-02",
+        release_precision: "day",
+        duration_min: 123,
+        cover_width: 800,
+        cover_height: 538,
+        cover_status: "reference_only",
+        metadata_status: "detail",
+        properties: [
+          { role: "genre", property_id: "g1", name: "剧情" },
+          { role: "series", property_id: "", name: "旧系列", legacy: true },
+        ],
+        tags: ["Tag A"],
+        similar: ["OTHER-001"],
+        version_count: 1,
+        metadata_only: false,
+      },
+    };
+    torrent.mockResolvedValue({ ...item, images: [], gallery_status: "done" });
+    const onWorkPropClick = vi.fn();
+    render(
+      <ToastHost>
+        <DetailModal
+          item={item}
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={async () => true}
+          onWorkPropClick={onWorkPropClick}
+        />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("作品资料")).toBeInTheDocument();
+    expect(screen.getByText(/800×538/)).toBeInTheDocument();
+    expect(screen.getByText(/123 分钟/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /类型：剧情/ }));
+    expect(onWorkPropClick).toHaveBeenCalledWith("genre", "g1");
+    expect(screen.getByRole("button", { name: /系列：旧系列/ })).toBeDisabled();
+  });
+});

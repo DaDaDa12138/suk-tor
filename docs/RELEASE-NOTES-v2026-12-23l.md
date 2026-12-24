@@ -15,7 +15,7 @@ v2026-12-23l 把来源覆盖与列表读取放进显式只读 SQLite 快照，�
 - `repo_list.source_coverage` 的全部聚合、身份解析、视图计数与 `list_torrents` 调用都在同一快照内完成。返回 `as_of`、`data_version`、`views_consistent`、`source_groups`、`projection_changed_relations`；`funnel` 的差值不再用 `max(0, …)` 掩盖不满足单调关系的场景，无法计算时返回 `null`。
 - `source_groups` 按 `source_items.source_code_key` 统计来源自己的原始番号组；`groups` 仍是全局 `torrents.code_key` 投影组；`logical_groups` 是已验证别名折叠后的全来源逻辑组。三个单位不互相冒充。
 - `GET /api/sources/{id}/coverage` 回显有效 `window_anchor`、显式 `false`/`0`、`preferred` 与 `selected`，并返回 `query_signature`；`watch` 只回显用户/修订，不返回 qB hash 或 token。
-- `GET /api/feed` 在同一个 `read_snapshot()` 中完成列表、来源证据叠加与身份解析，返回 `as_of`、`data_version`、`query_signature`。ETag 排除 `as_of`，避免快照打开时间造成缓存抖动。feed 与 coverage 仍是两个 HTTP 请求：各自返回自己的 `query_signature`；只有筛选条件与锚点一致且 `data_version` 相同，才可视为同一快照读取；否则前端标注「统计更新于」并允许重取。
+- `GET /api/feed` 在同一个 `read_snapshot()` 中完成列表、来源证据叠加与身份解析，返回 `as_of`、`data_version`、`query_signature`。ETag 排除 `as_of`，避免快照打开时间造成缓存抖动。feed 与 coverage 仍是两个 HTTP 请求：各自返回自己的 `query_signature`；`data_version` 是连接本地诊断值，不能跨请求比较。筛选/锚点一致时也只能标注「独立采样」；需要同快照必须在同一请求/连接内读取。
 
 ### 来源证据与迁移审计
 
@@ -74,7 +74,7 @@ HOST=root@your-server scripts/rollback.sh
 ## 已知限制
 
 - 本轮未触发上游采集；自然轮次与 k 部署后的调度计划保持不变。l 部署后生产最新自然轮次仍是 2026-12-24 09:30:59 的 2839，下一轮计划 15:30:59 尚未发生。
-- 覆盖与 feed 是两个 HTTP 请求；只有筛选条件、锚点一致且 `data_version` 相同才适合对账，不能仅凭同一页面声称同快照。
+- 覆盖与 feed 是两个 HTTP 请求；`data_version` 不能跨请求对账。即使筛选与锚点一致，也只能视为独立采样；不能仅凭同一页面声称同快照。
 - 逻辑组计数是全来源口径；当前筛选下的逻辑组未单独计算，界面明确标注。
 - `funnel` 在非单调筛选（显式已下载、qB history、关注、新发现等）下可能返回 `null`；这是不适用，不是 0。
 - 性能数字来自隔离副本、生产 k 基线及 l 部署后的同环境 API 读数；生产 l 的 p50/p95 读取时间已写入交付报告，数据量与后台负载不同，不能直接归因。

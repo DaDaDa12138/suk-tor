@@ -90,3 +90,28 @@ def test_child_asyncio_task_gets_its_own_snapshot():
         writer.execute("DELETE FROM settings WHERE key=?", (key,))
         writer.commit()
         writer.close()
+
+
+def test_data_version_is_connection_local_not_a_cross_request_token():
+    """SQLite PRAGMA data_version is per connection; equal/different values from
+    two HTTP requests cannot prove same/different snapshots."""
+    key = "snapshot.data_version.test"
+    a = db.connect()
+    b = db.connect()
+    try:
+        a.execute("DELETE FROM settings WHERE key=?", (key,))
+        a.commit()
+        va0 = int(a.execute("PRAGMA data_version").fetchone()[0])
+        vb0 = int(b.execute("PRAGMA data_version").fetchone()[0])
+        _set(a, key, "v1")
+        a.commit()
+        va1 = int(a.execute("PRAGMA data_version").fetchone()[0])
+        vb1 = int(b.execute("PRAGMA data_version").fetchone()[0])
+        assert va1 == va0  # the writer's own commit does not bump its counter
+        assert vb1 == vb0 + 1  # an observer connection bumps on next read
+        assert va1 != vb1
+    finally:
+        a.execute("DELETE FROM settings WHERE key=?", (key,))
+        a.commit()
+        a.close()
+        b.close()

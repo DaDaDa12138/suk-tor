@@ -127,6 +127,15 @@ export type SourceCoverageReport = {
   size: { conflict: number; unknown: number; out_of_range: number; in_range: number };
   time: { conflict: number; trusted: number; unknown: number };
   availability: { unknown: number; known: number };
+  metadata?: {
+    works: number;
+    metadata_only: number;
+    with_versions: number;
+    fields: Record<string, Record<string, number>>;
+    properties: Record<string, number>;
+    capabilities?: { route: string; status: string; scope?: string; note?: string }[];
+    field_labels?: Record<string, string>;
+  };
   identity?: {
     verified_alias_groups: number;
     ambiguous_groups: number;
@@ -488,6 +497,37 @@ export type RecommendedVersion = {
   evidence_rev?: string;
 };
 
+export type WorkProperty = {
+  role: "director" | "producer" | "publisher" | "series" | "genre" | "star" | string;
+  property_id: string;
+  name: string;
+  legacy?: boolean;
+};
+
+export type WorkMetadata = {
+  source_id?: number;
+  work_key: string;
+  work_id: string;
+  title: string;
+  title_source?: string;
+  release_date?: string | null;
+  release_precision?: string;
+  duration_min?: number | null;
+  duration_status?: string;
+  cover_width?: number | null;
+  cover_height?: number | null;
+  cover_status?: string;
+  metadata_status?: string;
+  metadata_revision?: number;
+  observed_at?: number;
+  properties: WorkProperty[];
+  tags: string[];
+  similar?: string[];
+  version_count?: number;
+  metadata_only?: boolean;
+  fields?: Record<string, { status: string; source?: string; reason?: string }>;
+};
+
 export type Torrent = {
   infohash: string;
   /** 当前来源证据版本；发送/等待必须回传，后端校验防止用过期界面证据 */
@@ -551,6 +591,12 @@ export type Torrent = {
   source_code_key?: string | null;
   /** 全局展示番号与本源原始番号不一致 */
   projection_changed?: boolean;
+  /** 本源规范化作品元数据；metadata-only 作品不会出现在版本列表 */
+  work?: WorkMetadata | null;
+  /** 上游磁力记录 id 与三态标记；null 表示未知，false 表示明确没有 */
+  magnet_id?: string;
+  is_hd?: boolean | null;
+  has_subtitle?: boolean | null;
   /** 只读身份别名解释；不合并原始记录，也不改变发送范围 */
   identity?: {
     status: "verified" | "ambiguous" | "unresolved";
@@ -694,6 +740,22 @@ export type TorrentDetail = Torrent & {
   images?: GalleryImage[];
   samples?: string[];
   gallery_status?: "idle" | "pending" | "ok" | "empty" | "error" | "disabled";
+};
+
+export type SourceWork = WorkMetadata & {
+  source_id: number;
+  fields: Record<string, { status: string; source?: string; reason?: string; raw_value?: string | null }>;
+};
+
+export type SourceWorksResponse = {
+  items: SourceWork[];
+  total: number;
+  limit: number;
+  offset: number;
+  as_of?: number;
+  data_version?: number;
+  capabilities?: { route: string; status: string; scope?: string; note?: string }[];
+  field_labels?: Record<string, string>;
 };
 
 export type CodeVersions = {

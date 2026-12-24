@@ -427,6 +427,16 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
       {chips.length ? (
         <div className="filter-chips" aria-label="当前筛选">
+          {f.workProps.length > 1 ? (
+            <button
+              type="button"
+              className="filter-chip filter-chip-mode"
+              onClick={() => applyFilterPatch({ workPropMode: f.workPropMode === "all" ? "any" : "all" })}
+              title="作品属性筛选：同时满足全部属性，或满足任一属性；只查询本地已授权资料"
+            >
+              属性条件：{f.workPropMode === "all" ? "同时满足" : "任一满足"} ⇄
+            </button>
+          ) : null}
           {chips.map((chip) => (
             <button
               key={chip.key}

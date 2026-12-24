@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS torrents (
     torrent_posted_at INTEGER,
     source_published_at INTEGER,
     version_tags TEXT,
+    -- v2026-12-23m: stable upstream version id and tri-state flags; NULL is unknown,
+    -- 0 is an explicit false (do not collapse false into missing).
+    magnet_id TEXT,
+    is_hd INTEGER,
+    has_subtitle INTEGER,
     version_title_raw TEXT,
     quality_evidence TEXT,
     quality_conflict INTEGER NOT NULL DEFAULT 0,
@@ -353,6 +358,109 @@ CREATE TABLE IF NOT EXISTS source_items (
     PRIMARY KEY (source_id, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);
+
+-- v2026-12-23m: source-scoped work metadata.  Work identity is the source's own
+-- upstream id (JavBus movie id), never a global code_key or one infohash.
+CREATE TABLE IF NOT EXISTS source_works (
+    source_id INTEGER NOT NULL,
+    work_key TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    title TEXT,
+    title_source TEXT,
+    release_date TEXT,
+    release_date_raw TEXT,
+    release_precision TEXT,
+    release_at INTEGER,
+    duration_min INTEGER,
+    duration_status TEXT,
+    cover_ref TEXT,
+    cover_width INTEGER,
+    cover_height INTEGER,
+    cover_status TEXT,
+    sample_count INTEGER,
+    metadata_status TEXT,
+    metadata_revision INTEGER NOT NULL DEFAULT 1,
+    metadata_hash TEXT,
+    observed_at INTEGER,
+    updated_at INTEGER,
+    PRIMARY KEY (source_id, work_key)
+);
+CREATE INDEX IF NOT EXISTS idx_sw_release ON source_works(source_id, release_at);
+CREATE INDEX IF NOT EXISTS idx_sw_title ON source_works(source_id, title);
+
+-- Stable Property dictionary.  Legacy string-only values are never inserted here:
+-- they have no upstream id and stay on the work row as legacy=1.
+CREATE TABLE IF NOT EXISTS source_properties (
+    source_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    property_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    name_zh TEXT,
+    first_seen_at INTEGER,
+    last_seen_at INTEGER,
+    updated_at INTEGER,
+    PRIMARY KEY (source_id, role, property_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sp_name ON source_properties(source_id, role, name);
+
+CREATE TABLE IF NOT EXISTS source_work_properties (
+    source_id INTEGER NOT NULL,
+    work_key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    property_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL DEFAULT '',
+    legacy INTEGER NOT NULL DEFAULT 0,
+    observed_at INTEGER,
+    revision INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (source_id, work_key, role, property_id, name_key)
+);
+CREATE INDEX IF NOT EXISTS idx_swp_prop ON source_work_properties(source_id, role, property_id);
+
+CREATE TABLE IF NOT EXISTS source_work_tags (
+    source_id INTEGER NOT NULL,
+    work_key TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    tag_key TEXT NOT NULL,
+    observed_at INTEGER,
+    PRIMARY KEY (source_id, work_key, tag_key)
+);
+
+-- Only local, already-known related works are linked.  Never auto-fetch relations.
+CREATE TABLE IF NOT EXISTS source_work_relations (
+    source_id INTEGER NOT NULL,
+    work_key TEXT NOT NULL,
+    related_work_key TEXT NOT NULL,
+    relation TEXT NOT NULL DEFAULT 'similar',
+    observed_at INTEGER,
+    PRIMARY KEY (source_id, work_key, related_work_key, relation)
+);
+
+CREATE TABLE IF NOT EXISTS source_work_versions (
+    source_id INTEGER NOT NULL,
+    work_key TEXT NOT NULL,
+    infohash TEXT NOT NULL,
+    first_at INTEGER,
+    last_at INTEGER,
+    PRIMARY KEY (source_id, work_key, infohash)
+);
+CREATE INDEX IF NOT EXISTS idx_swv_hash ON source_work_versions(source_id, infohash);
+
+-- Per-field evidence.  status is one of valid/missing/invalid/conflict/unknown/
+-- excluded/not_supported; persisted and displayed are derived counts, not values.
+CREATE TABLE IF NOT EXISTS source_work_fields (
+    source_id INTEGER NOT NULL,
+    work_key TEXT NOT NULL,
+    field TEXT NOT NULL,
+    status TEXT NOT NULL,
+    source TEXT,
+    reason TEXT,
+    raw_value TEXT,
+    observed_at INTEGER,
+    revision INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (source_id, work_key, field)
+);
+CREATE INDEX IF NOT EXISTS idx_swf_status ON source_work_fields(source_id, field, status);
 
 -- Incremental JavDB detail state: bounded TTL/cooldown per normalized detail identity.
 CREATE TABLE IF NOT EXISTS detail_state (

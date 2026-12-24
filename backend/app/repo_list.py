@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any
 
-from . import db, discovery, identity
+from . import db, discovery, identity, workmeta
 from .numbering import parse_code
 
 # 只要在 qBittorrent 里存在过就算「下过」，包括后来被删掉的（removed）。
@@ -191,6 +191,8 @@ def list_torrents(
     discover: str = "",
     watch_user: str = "",
     watch_rev: str = "",
+    work_prop: str = "",
+    work_prop_mode: str = "",
     count_only: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
@@ -201,6 +203,8 @@ def list_torrents(
         sort = "discovered"
     if preferred not in ("", "preferred", "excluded"):
         preferred = ""
+    work_prop_mode = "any" if str(work_prop_mode or "").lower() == "any" else "all"
+    work_tokens = [x.strip() for x in str(work_prop or "").split(",") if x.strip()]
     if history not in ("", "no_history", "same_code_new", "in_qb"):
         history = ""
     source_view = bool(source_id or code_source_id)
@@ -459,6 +463,33 @@ def list_torrents(
         # tags 存成 |高清|字幕|，用两侧竖线保证是整词匹配（否则「巨」会命中「巨乳」）
         where.append("t.tags LIKE ?")
         params.append(f"%|{tag}|%")
+    if work_tokens:
+        # Work properties are source-scoped and only stable upstream property ids
+        # are filterable.  A legacy string has no stable id and must not become a
+        # fake global attribute.  No source => fail closed, never match globally.
+        work_sid = int(source_id or code_source_id or 0)
+        branches: list[str] = []
+        bad = not work_sid
+        for token in work_tokens:
+            role, sep, pid = token.partition(":")
+            role = role.strip()
+            pid = pid.strip()
+            if not sep or role not in workmeta.PROPERTY_ROLES or not pid:
+                bad = True
+                break
+            branches.append(
+                """EXISTS (SELECT 1 FROM source_work_versions swv
+                           JOIN source_work_properties swp
+                             ON swp.source_id=swv.source_id AND swp.work_key=swv.work_key
+                          WHERE swv.source_id=? AND swv.infohash=t.infohash
+                            AND swp.role=? AND swp.property_id=? AND swp.legacy=0)"""
+            )
+            params.extend([work_sid, role, pid])
+        if bad:
+            where.append("0 = 1")
+        else:
+            joiner = " OR " if work_prop_mode == "any" else " AND "
+            where.append("(" + joiner.join(branches) + ")")
     if maker:
         where.append("t.maker = ?")
         params.append(maker)
@@ -869,7 +900,7 @@ def list_torrents(
         or lang or days or min_year or filter_id or preferred
         or source_id or code_source_id
         or (cover and cover != "any") or hide_viewed or hide_downloaded
-        or history or discover
+        or history or discover or work_tokens
         or sort in ("date", "published", "first_seen", "discovered")
     )
     fast = not all_versions and not row_level
@@ -1052,7 +1083,96 @@ def list_torrents(
         "site_ms": round(site_ms, 3),
         "sql_ms": round(LAST_MS, 3),
     }
-    return [dict(r) for r in rows], int(total)
+    rows = [dict(r) for r in rows]
+    rows = attach_work_metadata(rows, source_id=(source_id or code_source_id or None))
+    return rows, int(total)
+
+
+def attach_work_metadata(rows: list[dict[str, Any]], source_id: int | None = None) -> list[dict[str, Any]]:
+    """Attach normalized source work metadata to list rows in bounded queries.
+
+    Source views use the source's own code key; global views use the row's
+    primary-source relation only.  There is no cross-source work merge and no
+    per-row query: at most four grouped reads.
+    """
+    if not rows:
+        return rows
+    wanted: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        if source_id:
+            sid = int(source_id)
+            key = workmeta.work_key_for(row.get("site_source_code_key") or row.get("source_code_key"))
+        else:
+            sid = int(row.get("source_id") or 0)
+            key = workmeta.work_key_for(row.get("source_code_key") or row.get("code_key"))
+        if not sid or not key:
+            continue
+        wanted.setdefault((sid, key), []).append(row)
+    if not wanted:
+        return rows
+    sids = sorted({sid for sid, _ in wanted})
+    keys = sorted({key for _, key in wanted})
+    sm = ",".join("?" for _ in sids)
+    km = ",".join("?" for _ in keys)
+    works: dict[tuple[int, str], dict[str, Any]] = {}
+    props: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    tags: dict[tuple[int, str], list[str]] = {}
+    similar: dict[tuple[int, str], list[str]] = {}
+    counts: dict[tuple[int, str], int] = {}
+    with db.session() as conn:
+        for r in conn.execute(
+            f"""SELECT source_id, work_key, work_id, title, title_source, release_date,
+                       release_precision, duration_min, duration_status, cover_width,
+                       cover_height, cover_status, metadata_status, metadata_revision,
+                       observed_at FROM source_works
+                 WHERE source_id IN ({sm}) AND work_key IN ({km})""",
+            [*sids, *keys],
+        ):
+            works[(int(r["source_id"]), r["work_key"])] = dict(r)
+        for r in conn.execute(
+            f"""SELECT source_id, work_key, role, property_id, name, legacy
+                  FROM source_work_properties
+                 WHERE source_id IN ({sm}) AND work_key IN ({km})
+                 ORDER BY role, name""",
+            [*sids, *keys],
+        ):
+            props.setdefault((int(r["source_id"]), r["work_key"]), []).append(dict(r))
+        for r in conn.execute(
+            f"""SELECT source_id, work_key, tag FROM source_work_tags
+                 WHERE source_id IN ({sm}) AND work_key IN ({km}) ORDER BY tag""",
+            [*sids, *keys],
+        ):
+            tags.setdefault((int(r["source_id"]), r["work_key"]), []).append(str(r["tag"]))
+        for r in conn.execute(
+            f"""SELECT source_id, work_key, related_work_key FROM source_work_relations
+                 WHERE source_id IN ({sm}) AND work_key IN ({km})
+                 ORDER BY work_key, related_work_key""",
+            [*sids, *keys],
+        ):
+            similar.setdefault((int(r["source_id"]), r["work_key"]), []).append(
+                str(r["related_work_key"])
+            )
+        for r in conn.execute(
+            f"""SELECT source_id, work_key, COUNT(*) AS c FROM source_work_versions
+                 WHERE source_id IN ({sm}) AND work_key IN ({km})
+                 GROUP BY source_id, work_key""",
+            [*sids, *keys],
+        ):
+            counts[(int(r["source_id"]), r["work_key"])] = int(r["c"])
+    for pair, group in wanted.items():
+        raw = works.get(pair)
+        if not raw:
+            for row in group:
+                row["work"] = None
+            continue
+        raw["properties"] = props.get(pair, [])
+        raw["tags"] = tags.get(pair, [])
+        raw["similar"] = similar.get(pair, [])
+        dto = workmeta.public_work(raw, version_count=counts.get(pair, 0))
+        dto["source_id"] = pair[0]
+        for row in group:
+            row["work"] = dto
+    return rows
 
 
 def _funnel(relations: int, groups: int, default_groups: int, filtered_groups: int,
@@ -1084,6 +1204,105 @@ def _funnel(relations: int, groups: int, default_groups: int, filtered_groups: i
             "体积、时间、活跃度是独立证据轴，不能相加",
             "null 表示当前筛选在该快照上不满足单调关系，不能当作 0",
         ],
+    }
+
+
+def list_source_works(source_id: int, *, query: str = "", role: str = "",
+                      property_id: str = "", metadata_only: bool = False,
+                      limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    """Read source-scoped works for the workbench, in one explicit snapshot.
+
+    This is deliberately separate from version listing: a work with no known
+    version is still a valid metadata-only row and is never turned into a fake
+    torrent.  Raw upstream JSON, gid/uc and person profiles are not returned.
+    """
+    limit = max(1, min(100, int(limit or 50)))
+    offset = max(0, int(offset or 0))
+    q = str(query or "").strip()
+    role = str(role or "").strip()
+    pid = str(property_id or "").strip()
+    if role and role not in workmeta.PROPERTY_ROLES:
+        role = ""
+    where = ["w.source_id = ?"]
+    params: list[Any] = [int(source_id)]
+    if q:
+        where.append("(w.title LIKE ? OR w.work_id LIKE ?)")
+        params.extend([f"%{q}%", f"%{q}%"])
+    if role:
+        where.append("""EXISTS (SELECT 1 FROM source_work_properties p
+                              WHERE p.source_id=w.source_id AND p.work_key=w.work_key
+                                AND p.role=?)""")
+        params.append(role)
+    if pid:
+        where.append("""EXISTS (SELECT 1 FROM source_work_properties p
+                              WHERE p.source_id=w.source_id AND p.work_key=w.work_key
+                                AND p.property_id=? AND p.legacy=0)""")
+        params.append(pid)
+    if metadata_only:
+        where.append("""NOT EXISTS (SELECT 1 FROM source_work_versions v
+                                WHERE v.source_id=w.source_id AND v.work_key=w.work_key)""")
+    clause = " WHERE " + " AND ".join(where)
+    with db.read_snapshot() as conn:
+        meta = db.snapshot_info(conn)
+        total = int(conn.execute(
+            f"SELECT COUNT(*) FROM source_works w{clause}", params
+        ).fetchone()[0])
+        rows = [dict(r) for r in conn.execute(
+            f"""SELECT w.*, (SELECT COUNT(*) FROM source_work_versions v
+                               WHERE v.source_id=w.source_id AND v.work_key=w.work_key) AS version_count
+                  FROM source_works w{clause}
+                 ORDER BY (w.release_at IS NULL), w.release_at DESC, w.work_key
+                 LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
+        )]
+        keys = [r["work_key"] for r in rows]
+        if keys:
+            marks = ",".join("?" for _ in keys)
+            props: dict[str, list[dict[str, Any]]] = {}
+            tags: dict[str, list[str]] = {}
+            similar: dict[str, list[str]] = {}
+            fields: dict[str, dict[str, dict[str, Any]]] = {}
+            for r in conn.execute(
+                f"""SELECT work_key, role, property_id, name, legacy FROM source_work_properties
+                     WHERE source_id=? AND work_key IN ({marks}) ORDER BY role, name""",
+                [int(source_id), *keys],
+            ):
+                props.setdefault(r["work_key"], []).append(dict(r))
+            for r in conn.execute(
+                f"SELECT work_key, tag FROM source_work_tags WHERE source_id=? AND work_key IN ({marks}) ORDER BY tag",
+                [int(source_id), *keys],
+            ):
+                tags.setdefault(r["work_key"], []).append(str(r["tag"]))
+            for r in conn.execute(
+                f"""SELECT work_key, related_work_key FROM source_work_relations
+                     WHERE source_id=? AND work_key IN ({marks})
+                     ORDER BY work_key, related_work_key""",
+                [int(source_id), *keys],
+            ):
+                similar.setdefault(r["work_key"], []).append(str(r["related_work_key"]))
+            for r in conn.execute(
+                f"""SELECT work_key, field, status, source, reason FROM source_work_fields
+                     WHERE source_id=? AND work_key IN ({marks})""",
+                [int(source_id), *keys],
+            ):
+                fields.setdefault(r["work_key"], {})[r["field"]] = {
+                    "status": r["status"], "source": r["source"] or "", "reason": r["reason"] or "",
+                }
+            for r in rows:
+                r["properties"] = props.get(r["work_key"], [])
+                r["tags"] = tags.get(r["work_key"], [])
+                r["similar"] = similar.get(r["work_key"], [])
+                r["fields"] = fields.get(r["work_key"], {})
+        items = []
+        for r in rows:
+            dto = workmeta.public_work(r, version_count=int(r.get("version_count") or 0))
+            dto["source_id"] = int(source_id)
+            dto["fields"] = r.get("fields") or {}
+            items.append(dto)
+    return {
+        "source_id": int(source_id), "items": items, "total": total,
+        "limit": limit, "offset": offset, "as_of": meta["as_of"],
+        "data_version": meta["data_version"],
     }
 
 
@@ -1204,6 +1423,33 @@ def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
         _, view_excluded = list_torrents(
             source_id=sid, count_only=True, limit=1, preferred="excluded", **view_kwargs
         )
+        work_row = conn.execute(
+            """SELECT COUNT(*) AS works,
+                      SUM(CASE WHEN NOT EXISTS (
+                          SELECT 1 FROM source_work_versions v
+                           WHERE v.source_id=w.source_id AND v.work_key=w.work_key
+                      ) THEN 1 ELSE 0 END) AS metadata_only,
+                      SUM(CASE WHEN EXISTS (
+                          SELECT 1 FROM source_work_versions v
+                           WHERE v.source_id=w.source_id AND v.work_key=w.work_key
+                      ) THEN 1 ELSE 0 END) AS with_versions
+                 FROM source_works w WHERE w.source_id=?""",
+            (sid,),
+        ).fetchone()
+        field_counts: dict[str, dict[str, int]] = {}
+        for r in conn.execute(
+            """SELECT field, status, COUNT(*) AS n FROM source_work_fields
+                WHERE source_id=? GROUP BY field, status""",
+            (sid,),
+        ):
+            field_counts.setdefault(str(r["field"]), {})[str(r["status"])] = int(r["n"] or 0)
+        prop_counts: dict[str, int] = {}
+        for r in conn.execute(
+            """SELECT role, COUNT(DISTINCT property_id) AS n FROM source_work_properties
+                WHERE source_id=? AND legacy=0 AND property_id<>'' GROUP BY role""",
+            (sid,),
+        ):
+            prop_counts[str(r["role"])] = int(r["n"] or 0)
     echo = {k: v for k, v in clean.items()
             if k not in ("watch_user", "watch_rev", "qb_hashes")}
     return {
@@ -1256,5 +1502,12 @@ def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
             int(view_with_downloaded), int(view_preferred), int(view_total),
         ),
         "views_consistent": int(view_preferred) + int(view_excluded) == int(view_total),
+        "metadata": {
+            "works": int(work_row["works"] or 0),
+            "metadata_only": int(work_row["metadata_only"] or 0),
+            "with_versions": int(work_row["with_versions"] or 0),
+            "fields": field_counts,
+            "properties": prop_counts,
+        },
         "filters": echo,
     }

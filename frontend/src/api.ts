@@ -182,6 +182,9 @@ export type FeedQuery = {
   discover?: string;
   /** 只看当前登录用户关注的作品 */
   watch?: boolean;
+  /** 来源作品属性过滤，token = role:property_id；仅稳定 Property ID */
+  work_prop?: string;
+  work_prop_mode?: "all" | "any";
 };
 
 export function feedParams(query: FeedQuery): URLSearchParams {
@@ -212,6 +215,8 @@ export function feedParams(query: FeedQuery): URLSearchParams {
     if (query.window_anchor) params.set("window_anchor", String(query.window_anchor));
     if (query.discover) params.set("discover", query.discover);
     if (query.watch) params.set("watch", "1");
+    if (query.work_prop) params.set("work_prop", query.work_prop);
+    if (query.work_prop_mode) params.set("work_prop_mode", query.work_prop_mode);
     if (query.cover && query.cover !== "any") params.set("cover", query.cover);
     if (query.source_id) params.set("source_id", String(query.source_id));
     if (query.category) params.set("category", query.category);
@@ -650,6 +655,15 @@ export const api = {
       `/api/sources/health${refresh ? "?refresh=1" : ""}`,
       signal ? { signal } : undefined,
     );
+  },
+  sourceWorks(sourceId: number, params: { q?: string; role?: string; property_id?: string; metadata_only?: boolean; limit?: number; offset?: number } = {}) {
+    const qs = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === "") continue;
+      qs.set(key, String(value));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req<import("./types").SourceWorksResponse>(`/api/sources/${sourceId}/works${suffix}`);
   },
   sourceCoverage(sourceId: number, filters: Record<string, string | number | boolean | undefined> = {}) {
     const qs = new URLSearchParams();

@@ -92,6 +92,7 @@ export function FeedPage({
   refreshToken,
   onStats,
   tagJump,
+  workPropJump,
   active = true,
   onSmartDone,
   onGoDownloads,
@@ -114,6 +115,8 @@ export function FeedPage({
   onStats: (total: number) => void;
   /** 详情弹窗里点了标签：上层把弹窗关掉并把 tag 带回来（n 变一次就应用一次） */
   tagJump?: { tag: string; n: number } | null;
+  /** 详情弹窗里点了作品属性：只应用稳定 Property ID 的本地筛选 */
+  workPropJump?: { token: string; sourceId?: number; n: number } | null;
   active?: boolean;
   /** 智能下载成功：只按选中的精确 hash 打补丁，不把分组代表版本标成已发送 */
   onSmartDone?: (selected: SmartSelected, status: SmartResult["status"]) => void;
@@ -134,6 +137,15 @@ export function FeedPage({
     query, setQuery, debounced, allVersions, cols, density, sourceId, setSourceId,
     catFilter, setCatFilter, cat, setCat, setTag, lang, feedFilters, applyFilterPatch,
   } = feedApi;
+  useEffect(() => {
+    if (!workPropJump) return;
+    applyFilterPatch({
+      workProps: [workPropJump.token],
+      workPropMode: "all",
+      ...(workPropJump.sourceId ? { src: workPropJump.sourceId } : {}),
+    });
+    window.scrollTo({ top: 0 });
+  }, [workPropJump?.n, workPropJump?.token, workPropJump?.sourceId]);
   // 「新发现」是种子库上的一个服务端窗口视图：只读本库收录时间，不改动用户原有筛选，
   // 关闭后原筛选和滚动位置原样回来。锚点在打开/切换窗口/分类时固定，分页不漂移。
   const [discOpen, setDiscOpen] = useState(false);
@@ -849,7 +861,7 @@ export function FeedPage({
                   </ul>
                   <p className="muted small">
                     统计更新于 {sourceCov.as_of ? new Date(sourceCov.as_of * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "未记录"}
-                    {sourceCov.data_version != null ? ` · 数据版本 ${sourceCov.data_version}` : ""}
+                    {sourceCov.as_of ? ` · 读取于 ${new Date(sourceCov.as_of * 1000).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"})}` : ""}
                     {sourceCov.views_consistent === false ? " · 优选与未入选之和不等于全部，视图口径不一致" : ""}
                   </p>
                 </div>

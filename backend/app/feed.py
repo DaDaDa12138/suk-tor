@@ -504,9 +504,12 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         success_entries = stats.pop("_detail_success", []) if kind == "javdb" else []
         pending_success = list(success_entries or [])
         javbus_cursor = stats.pop("_javbus_cursor", None) if kind == "javbus" else None
+        javbus_works = stats.pop("_javbus_works", []) if kind == "javbus" else []
         try:
           with db.atomic():
             new_hashes = repo.upsert_items(items, source_id=source.get("id"), stats_out=stats)
+            if javbus_works:
+                repo.upsert_javbus_works(source.get("id"), javbus_works, stats_out=stats)
             stats["versions_new"] = len(new_hashes)
             stats.setdefault("versions_updated", 0)
             stats.setdefault("versions_unchanged", 0)

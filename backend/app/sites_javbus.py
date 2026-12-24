@@ -25,7 +25,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from . import collect_reasons as cr
-from . import external_api, feedparse, safefetch, settings_store
+from . import external_api, feedparse, safefetch, settings_store, workmeta
 
 MAX_PAGES = 3
 MAX_DETAILS = 30
@@ -129,63 +129,68 @@ def _text(value: Any, limit: int) -> str:
     return value.strip() if isinstance(value, str) and len(value) <= limit else ""
 
 
-def _prop_name(value: Any, stats: dict[str, Any] | None) -> str:
-    """Property{id,name} -> name. Null stays empty; wrong types are rejected."""
+def _prop_item(value: Any, stats: dict[str, Any] | None, *, bump: bool = True) -> dict[str, Any] | None:
+    """Property{id,name} -> normalized item; legacy strings keep no stable id."""
+    def note(key: str) -> None:
+        if bump:
+            _bump(stats, key)
     if value is None:
-        _bump(stats, "javbus_meta_missing")
-        return ""
+        note("javbus_meta_missing")
+        return None
     if isinstance(value, str):
         name = value.strip()
         if not name or len(name) > 120:
-            _bump(stats, "javbus_meta_invalid")
-            return ""
-        _bump(stats, "javbus_meta_legacy")
-        return name
+            note("javbus_meta_invalid")
+            return None
+        note("javbus_meta_legacy")
+        return {"property_id": "", "name": name, "legacy": True}
     if isinstance(value, dict):
         name = value.get("name")
         pid = value.get("id")
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
-            _bump(stats, "javbus_meta_invalid")
-            return ""
+            note("javbus_meta_invalid")
+            return None
         if pid is not None and (not isinstance(pid, str) or len(pid) > 80):
+            note("javbus_meta_invalid")
+            return None
+        note("javbus_meta_ok")
+        return {"property_id": pid.strip() if isinstance(pid, str) else "",
+                "name": name.strip(), "legacy": not bool(pid)}
+    note("javbus_meta_invalid")
+    return None
+
+
+def _prop_name(value: Any, stats: dict[str, Any] | None) -> str:
+    item = _prop_item(value, stats)
+    return item["name"] if item else ""
+
+
+def _prop_items(value: Any, stats: dict[str, Any] | None, limit: int = 40, *,
+                bump: bool = True) -> list[dict[str, Any]]:
+    if value is None:
+        if bump:
+            _bump(stats, "javbus_meta_missing")
+        return []
+    if not isinstance(value, list):
+        if bump:
             _bump(stats, "javbus_meta_invalid")
-            return ""
-        _bump(stats, "javbus_meta_ok")
-        return name.strip()
-    _bump(stats, "javbus_meta_invalid")
-    return ""
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in value[:limit]:
+        item = _prop_item(raw, stats, bump=bump)
+        if not item:
+            continue
+        key = (item["property_id"], item["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
 
 
 def _prop_list(value: Any, stats: dict[str, Any] | None, limit: int = 40) -> list[str]:
-    if value is None:
-        _bump(stats, "javbus_meta_missing")
-        return []
-    if not isinstance(value, list):
-        _bump(stats, "javbus_meta_invalid")
-        return []
-    out: list[str] = []
-    for raw in value[:limit]:
-        if isinstance(raw, str):
-            name = raw.strip()
-            if 0 < len(name) <= 120:
-                _bump(stats, "javbus_meta_legacy")
-                out.append(name)
-            else:
-                _bump(stats, "javbus_meta_invalid")
-        elif isinstance(raw, dict):
-            name = raw.get("name")
-            pid = raw.get("id")
-            if isinstance(name, str) and name.strip() and len(name) <= 120:
-                if pid is None or (isinstance(pid, str) and len(pid) <= 80):
-                    _bump(stats, "javbus_meta_ok")
-                    out.append(name.strip())
-                else:
-                    _bump(stats, "javbus_meta_invalid")
-            else:
-                _bump(stats, "javbus_meta_invalid")
-        else:
-            _bump(stats, "javbus_meta_invalid")
-    return list(dict.fromkeys(out))
+    return [p["name"] for p in _prop_items(value, stats, limit=limit)]
 
 
 def _movie_list(data: Any, expected_page: int, stats: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -365,6 +370,10 @@ def _work_item(movie: dict[str, Any], detail: dict[str, Any], magnet: dict[str, 
         version_tags.append("HD")
     if magnet.get("hasSubtitle") is True:
         version_tags.append("字幕")
+    magnet_id = _text(magnet.get("id"), 80)
+    is_hd = 1 if magnet.get("isHD") is True else (0 if magnet.get("isHD") is False else None)
+    has_subtitle = 1 if magnet.get("hasSubtitle") is True else (
+        0 if magnet.get("hasSubtitle") is False else None)
 
     desc_parts: list[str] = []
     names: dict[str, str] = {}
@@ -390,6 +399,9 @@ def _work_item(movie: dict[str, Any], detail: dict[str, Any], magnet: dict[str, 
         "tags": tags,
         "version_tags": version_tags,
         "version_title_raw": _text(magnet.get("title"), 500) or title,
+        "magnet_id": magnet_id,
+        "is_hd": is_hd,
+        "has_subtitle": has_subtitle,
         "quality_evidence": "",
         "size_bytes": size_bytes,
         "size_raw": str(magnet.get("size") or ""),
@@ -412,6 +424,181 @@ def _work_item(movie: dict[str, Any], detail: dict[str, Any], magnet: dict[str, 
         "code": mid,
         "code_key": mid.upper(),
         "_share_status": share_status,
+    }
+
+
+def _work_meta(movie: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
+    """Build normalized work metadata from one list row + matching detail.
+
+    The source's own movie id is the work identity.  Missing/invalid fields get
+    explicit evidence; raw upstream JSON, gid/uc and person-profile values are
+    never persisted.
+    """
+    mid = str(movie.get("id") or "").strip()
+    detail_ok = bool(detail) and str(detail.get("id") or "") == mid
+    detail = detail if detail_ok else {}
+    fields: dict[str, dict[str, Any]] = {
+        f: {"status": "unknown", "source": "javbus_api", "reason": "", "raw_value": None}
+        for f in workmeta.WORK_FIELDS
+    }
+
+    def mark(field: str, status: str, reason: str = "", raw: Any = None) -> None:
+        fields[field] = {"status": status, "source": "javbus_api",
+                         "reason": reason, "raw_value": raw}
+
+    title = _text(detail.get("title"), 1000) or _text(movie.get("title"), 1000)
+    title_source = "detail" if detail_ok and _text(detail.get("title"), 1000) else "list"
+    mark("title", "valid" if title else "missing", "", title or None)
+
+    raw_date = detail.get("date") or movie.get("date")
+    raw_date_text = raw_date.strip() if isinstance(raw_date, str) else ""
+    date_at, date_status = _parse_date(raw_date, None)
+    release_date = None
+    release_precision = "unknown"
+    if date_status == "ok" and date_at is not None:
+        release_date = datetime.fromtimestamp(date_at, _TZ).strftime("%Y-%m-%d")
+        release_precision = "day"
+        mark("date", "valid", "", raw_date_text)
+    elif date_status == "invalid":
+        mark("date", "invalid", "日期格式无效", raw_date_text)
+    else:
+        mark("date", "missing", "", raw_date_text or None)
+
+    raw_vl = detail.get("videoLength")
+    duration_min = None
+    duration_status = "unknown"
+    if raw_vl is None:
+        duration_status = "missing"
+        mark("video_length", "missing")
+    elif isinstance(raw_vl, bool) or not isinstance(raw_vl, (int, float)) or not (0 < raw_vl <= 1000):
+        duration_status = "invalid"
+        mark("video_length", "invalid", "时长不是有效分钟数", raw_vl)
+    else:
+        duration_min = int(round(raw_vl))
+        duration_status = "valid"
+        mark("video_length", "valid", "", duration_min)
+
+    properties: list[dict[str, Any]] = []
+    for role in ("director", "producer", "publisher", "series"):
+        raw = detail.get(role)
+        item = _prop_item(raw, None, bump=False)
+        items = [item] if item else []
+        if raw is None:
+            mark(role, "missing")
+        elif item:
+            mark(role, "valid", "", item["name"])
+        else:
+            mark(role, "invalid", "属性结构无效", None)
+        for item in items:
+            properties.append({"role": role, **item})
+
+    for role, raw_key, limit in (("genre", "genres", 40), ("star", "stars", 20)):
+        raw = detail.get(raw_key)
+        items = _prop_items(raw, None, limit=limit, bump=False)
+        field = "genres" if role == "genre" else "stars"
+        if raw is None or raw == []:
+            mark(field, "missing")
+        elif not isinstance(raw, list):
+            mark(field, "invalid", "属性列表结构无效", None)
+        elif items:
+            mark(field, "valid", "", len(items))
+        else:
+            mark(field, "invalid", "属性列表无有效条目", None)
+        for item in items:
+            properties.append({"role": role, **item})
+
+    movie_tags = [str(t).strip() for t in (movie.get("tags") or [])
+                  if isinstance(t, str) and t.strip()][:20]
+    tags = list(dict.fromkeys(movie_tags))
+    mark("list_tags", "valid" if tags else "missing", "", len(tags) if tags else None)
+
+    raw_img = detail.get("img") or movie.get("img")
+    img_url = _text(raw_img, 500)
+    cover_ref = ""
+    cover_status = "none"
+    if raw_img is None or raw_img == "":
+        mark("img", "missing")
+    elif not img_url:
+        mark("img", "invalid", "封面引用不是有效字符串", None)
+    else:
+        cover_ref = hashlib.sha1(img_url.encode("utf-8")).hexdigest()[:20]
+        cover_status = "reference_only"
+        mark("img", "valid", "仅保存不透明引用；未授权不展示第三方图片", "reference_only")
+
+    raw_size = detail.get("imageSize")
+    cover_w = cover_h = None
+    if raw_size is None:
+        mark("image_size", "missing")
+    elif (not isinstance(raw_size, dict)
+          or isinstance(raw_size.get("width"), bool)
+          or isinstance(raw_size.get("height"), bool)
+          or not isinstance(raw_size.get("width"), int)
+          or not isinstance(raw_size.get("height"), int)
+          or not (0 < raw_size["width"] <= 10000)
+          or not (0 < raw_size["height"] <= 10000)):
+        mark("image_size", "invalid", "封面尺寸无效", None)
+    else:
+        cover_w, cover_h = int(raw_size["width"]), int(raw_size["height"])
+        mark("image_size", "valid", "", f"{cover_w}x{cover_h}")
+
+    raw_similar = detail.get("similarMovies")
+    similar: list[str] = []
+    if raw_similar is None:
+        mark("similar_movies", "missing")
+    elif not isinstance(raw_similar, list):
+        mark("similar_movies", "invalid", "关联作品结构无效", None)
+    else:
+        for entry in raw_similar[:40]:
+            if not isinstance(entry, dict):
+                continue
+            key = workmeta.work_key_for(entry.get("id"))
+            if key:
+                similar.append(key)
+        similar = list(dict.fromkeys(similar))
+        mark("similar_movies", "valid" if similar else ("missing" if not raw_similar else "invalid"),
+             "仅关联本地已存在作品", len(similar))
+
+    raw_samples = detail.get("samples")
+    sample_count = None
+    if raw_samples is None:
+        mark("samples", "missing")
+    elif not isinstance(raw_samples, list):
+        mark("samples", "invalid", "预览素材结构无效", None)
+    else:
+        sample_count = len(raw_samples)
+        mark("samples", "excluded", "仅登记数量，不下载/不展示", sample_count)
+
+    gid = _text(detail.get("gid"), 120)
+    uc = _text(detail.get("uc"), 120)
+    mark("gid_uc", "excluded" if gid and uc else "missing",
+         "仅用于本轮磁力请求，不持久化" if gid and uc else "详情未提供内部索引")
+    mark("star_profile", "excluded", "未调用 /api/stars；人物画像不采集")
+
+    metadata_status = "list_only"
+    if detail_ok:
+        metadata_status = "detail" if fields["date"]["status"] == "valid" and fields["video_length"]["status"] == "valid" else "partial"
+    return {
+        "work_key": workmeta.work_key_for(mid),
+        "work_id": mid,
+        "title": title,
+        "title_source": title_source,
+        "release_date": release_date,
+        "release_date_raw": raw_date_text or None,
+        "release_precision": release_precision,
+        "release_at": date_at,
+        "duration_min": duration_min,
+        "duration_status": duration_status,
+        "cover_ref": cover_ref or None,
+        "cover_width": cover_w,
+        "cover_height": cover_h,
+        "cover_status": cover_status,
+        "sample_count": sample_count,
+        "metadata_status": metadata_status,
+        "properties": properties,
+        "tags": tags,
+        "similar": similar,
+        "fields": fields,
+        "hashes": [],
     }
 
 
@@ -508,6 +695,8 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
         _bump(stats_out, "javbus_cursor_reset")
 
     items: list[dict[str, Any]] = []
+    works: list[dict[str, Any]] = []
+    work_by_key: dict[str, dict[str, Any]] = {}
     seen_codes: set[str] = set()
     seen_hashes: set[str] = set()
     details = 0
@@ -550,6 +739,14 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
                     raise cr.CollectorStop("detail_structure_unknown", stage="detail",
                                             message="JavBus API 详情缺少磁力索引")
                 _bump(stats_out, "javbus_details_ok")
+                work = _work_meta(movie, detail)
+                if work["work_key"]:
+                    existing = work_by_key.get(work["work_key"])
+                    if existing is not None:
+                        work = existing
+                    else:
+                        work_by_key[work["work_key"]] = work
+                        works.append(work)
             except cr.CollectorStop as exc:
                 _bump(stats_out, "javbus_details_failed")
                 if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":
@@ -584,6 +781,8 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
                     if item["infohash"] in seen_hashes:
                         continue
                     seen_hashes.add(item["infohash"])
+                    if item["infohash"] not in work["hashes"]:
+                        work["hashes"].append(item["infohash"])
                     items.append(item)
                     _bump(stats_out, "javbus_items")
                     _bump(stats_out, "javbus_seeders_unknown")
@@ -615,4 +814,5 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
 
     stats_out = stats_out if stats_out is not None else {}
     stats_out["_javbus_cursor"] = _checkpoint(key, fp, next_page, next_offset, next_wraps)
+    stats_out["_javbus_works"] = works
     return items
