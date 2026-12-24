@@ -21,7 +21,7 @@
 
 - 自然轮次 2839（2026-12-24 09:30:59 +08）产生 47 条 JavBus 关系：`javbus_size_mismatch=0`、`javbus_time_ok=49`，但旧证据行出现 17 条 size_conflict 与 32 条 time_conflict。
 - 只读副本预检确认：`migration.javbus_evidence_v1` 修复 time=47、size=17；source 14 的 47 条关系在修复后 `size_conflict=0`、`time_conflict=0`，体积 `conflict=0 / out_of_range=1 / in_range=46`，时间 `conflict=0 / trusted=47`。
-- 来源 14 的覆盖与 feed 计数在修复后一致：include_downloaded=false/true × preferred/all 均为 7 个作品组，excluded=0。
+- 来源 14 的覆盖与 feed 计数在修复后一致：只读副本预检时为 7 个作品组；部署后另一来源更新使一条记录的 `code_key` 变为 `START679`，来源 14 现为 8 个原始组、7 个逻辑组（START 别名组 9+1）。`include_downloaded=false` 时默认 7 组、`include_downloaded=true` 时 8 组，`preferred` 与 `all` 一致，`excluded=0`；coverage 与 feed 在两种开关下逐项一致。
 
 ## 升级与回滚
 
