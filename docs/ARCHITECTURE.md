@@ -312,3 +312,11 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - `/api/feed` 批量调用 `identity.resolve_many(code_keys)`，为每条作品附加只读 `identity`（verified / ambiguous / unresolved），与 `/api/codes/{code}`、搜索和关注共用同一判定。
 - `TorrentCard` 对 verified 多 key 显示「别名 <其他 key>」，对 ambiguous 显示「可能重复，待核验」；不合并原始行、不修改 `code_key`、不改变授权与发送范围。
 - 版本弹窗继续显示同一解释；`repo.versions_for_codes` 的别名展开使卡片 `version_count` 与弹窗独立 hash 数一致。
+
+
+## 23. v2026-12-23k JavBus 来源证据修复与搜索
+
+- **posted_at 证据**：`repo.upsert_items` 对非 JavDB 来源只在 `torrent_posted_at > 0` 时采用它，否则使用 `source_published_at` 或 `published_at`。JavBus 的 `torrent_posted_at=0` 不再把 `source_items.posted_at` 写成刷新时间。
+- **一次性证据修复**：`db._migrate_javbus_evidence_v1` 只对 `sources.kind='javbus'` 的既有 `source_items` 生效，且由 `migration.javbus_evidence_v1` 标记只执行一次。单一 `time_raw` 可恢复 `posted_at`/时间精度并清除误报的 `time_conflict`；`size_conflict=1` 且 `size_bytes` 等于同一 `size_raw` 二进制解析值的行清除误冲突。含 `|` 的冲突值、非法值、真实 0 与其他来源不处理。
+- **搜索兼容**：`repo_list.list_torrents` 的 FTS 与短查询分支都追加原始 `code_key` 精确匹配；身份解析得到单 key 时也参与 `IN`，`START-679`/`START679` 等写法可命中同一已存记录。搜索不改 `code_key`、不合并记录。
+- **验证**：后端 756 passed；只读生产副本修复 time=47、size=17，source 14 的 47 条关系冲突归零，coverage 与 feed 在 include_downloaded/preferred 组合下均为 7 个作品组。

@@ -351,7 +351,10 @@ def list_torrents(
             if code_key:
                 branches.append("(t.code_key >= ? AND t.code_key < ?)")
                 params += [code_key, code_key + "\uffff"]
-            if len(alias_keys) > 1:
+            if stripped:
+                branches.append("t.code_key = ?")
+                params.append(stripped.upper())
+            if alias_keys:
                 marks = ",".join("?" for _ in alias_keys)
                 branches.append(f"t.code_key IN ({marks})")
                 params += alias_keys
@@ -359,27 +362,28 @@ def list_torrents(
         else:
             # 短查询（<3 字，如「巨乳」）走不了 trigram，用 LIKE 兜底；译文也要能搜到
             alias_sql = ""
-            if len(alias_keys) > 1:
+            if alias_keys:
                 marks = ",".join("?" for _ in alias_keys)
                 alias_sql = f" OR t.code_key IN ({marks})"
+            raw_key = stripped.upper()
             if source_view:
-                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ?"
+                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR t.code_key = ?"
                              + alias_sql + " OR ("
                              + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                              " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
                              " AND st2.source_id = si.source_id)))")
-                params += [like, like, key_like]
-                if len(alias_keys) > 1:
+                params += [like, like, key_like, raw_key]
+                if alias_keys:
                     params += alias_keys
                 params.append(like)
             else:
-                where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ?"
+                where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR t.code_key = ?"
                              + alias_sql + " OR ("
                              + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                              " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
                              " AND st2.source_id = t.source_id)))")
-                params += [like, like, like, key_like]
-                if len(alias_keys) > 1:
+                params += [like, like, like, key_like, raw_key]
+                if alias_keys:
                     params += alias_keys
                 params.append(like)
     if filter_id == "2":

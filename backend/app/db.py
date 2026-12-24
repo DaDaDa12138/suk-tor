@@ -6,6 +6,8 @@ import os
 import re
 import sqlite3
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
@@ -26,6 +28,84 @@ _SIZE_BINARY = {"b": 1, "kb": 1024, "kib": 1024, "mb": 1024**2, "mib": 1024**2,
                 "gb": 1024**3, "gib": 1024**3, "tb": 1024**4, "tib": 1024**4}
 _SIZE_DECIMAL = {"b": 1, "kb": 1000, "kib": 1024, "mb": 1000**2, "mib": 1024**2,
                  "gb": 1000**3, "gib": 1024**3, "tb": 1000**4, "tib": 1024**4}
+
+
+_JAVBUS_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _parse_javbus_share_raw(raw: Any) -> tuple[int, str] | None:
+    """Parse the raw shareDate recorded on a JavBus relation (day/minute/second)."""
+    value = str(raw or "").strip()
+    if not value or "|" in value:
+        return None
+    for fmt, prec in (
+        ("%Y-%m-%d %H:%M:%S", "second"),
+        ("%Y-%m-%d %H:%M", "minute"),
+        ("%Y-%m-%d", "day"),
+        ("%Y/%m/%d %H:%M:%S", "second"),
+        ("%Y/%m/%d %H:%M", "minute"),
+        ("%Y/%m/%d", "day"),
+    ):
+        try:
+            dt = datetime.strptime(value, fmt).replace(tzinfo=_JAVBUS_TZ)
+            return int(dt.timestamp()), prec
+        except ValueError:
+            continue
+    return None
+
+
+def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
+    """One-time repair of JavBus source_items evidence written before 2026-12-23h.
+
+    Two bounded legacy artifacts are repaired, only for JavBus relations:
+    - posted_at was set to the refresh time because torrent_posted_at=0 was
+      treated as a real timestamp; the stored time_raw (shareDate) is the actual
+      source evidence. A single raw value (no recorded conflict) is re-applied.
+    - size_conflict rows whose stored bytes equal the binary parse of their own
+      size_raw were created by the decimal->binary migration / text-vs-numberSize
+      difference within the parser's 0.5% consistency tolerance. Genuine
+      text/numberSize mismatches store 0 bytes and are left untouched.
+
+    The marker makes this a one-shot repair; later rounds detect real changes.
+    """
+    if conn.execute("SELECT 1 FROM settings WHERE key='migration.javbus_evidence_v1'").fetchone():
+        return
+    rows = conn.execute(
+        """SELECT si.source_id, si.infohash, si.posted_at, si.time_conflict,
+                  si.time_raw, si.size_bytes, si.size_raw, si.size_conflict
+             FROM source_items si JOIN sources s ON s.id=si.source_id
+            WHERE s.kind='javbus'"""
+    ).fetchall()
+    repaired_time = 0
+    repaired_size = 0
+    for row in rows:
+        raw_time = row["time_raw"] or ""
+        parsed = _parse_javbus_share_raw(raw_time)
+        if parsed and int(row["posted_at"] or 0) != parsed[0]:
+            conn.execute(
+                """UPDATE source_items SET posted_at=?, time_kind='source_published',
+                       time_precision=?, time_source='javbus_share_date', time_conflict=0
+                   WHERE source_id=? AND infohash=?""",
+                (parsed[0], parsed[1], row["source_id"], row["infohash"]),
+            )
+            repaired_time += 1
+        if int(row["size_conflict"] or 0) == 1:
+            match = _SIZE_RAW_RE.match(str(row["size_raw"] or "").strip())
+            if match:
+                value = float(match.group(1))
+                unit = match.group(2).lower()
+                binary = int(round(value * _SIZE_BINARY[unit]))
+                if binary > 0 and int(row["size_bytes"] or 0) == binary:
+                    conn.execute(
+                        """UPDATE source_items SET size_conflict=0
+                           WHERE source_id=? AND infohash=? AND size_conflict=1""",
+                        (row["source_id"], row["infohash"]),
+                    )
+                    repaired_size += 1
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+        ("migration.javbus_evidence_v1", f"time={repaired_time},size={repaired_size}", int(time.time())),
+    )
 
 
 def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
@@ -342,6 +422,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if name not in si_cols:
             conn.execute(ddl)
     _migrate_javbus_size_evidence(conn)
+    _migrate_javbus_evidence_v1(conn)
     ds_cols = {r["name"] for r in conn.execute("PRAGMA table_info(detail_state)")}
     for name, ddl in (
         ("attempted_signal_key", "ALTER TABLE detail_state ADD COLUMN attempted_signal_key TEXT"),

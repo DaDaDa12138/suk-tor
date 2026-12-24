@@ -442,7 +442,18 @@ def upsert_items(
                 t_post = item.get("torrent_posted_at")
                 s_pub = item.get("source_published_at")
                 if kind != "javdb":
-                    raw_posted = t_post if t_post is not None else (s_pub if s_pub is not None else (item.get("published_at") or None))
+                    # JavBus exposes a per-magnet share date and deliberately sets
+                    # torrent_posted_at=0 (no torrent-level timestamp). Treat 0 as
+                    # absent so the trusted source_published_at is used; otherwise
+                    # source_items.posted_at becomes the refresh time and later
+                    # rounds look like conflicting day-precision evidence.
+                    raw_posted = None
+                    if t_post is not None and int(t_post) > 0:
+                        raw_posted = t_post
+                    elif s_pub is not None and int(s_pub) > 0:
+                        raw_posted = s_pub
+                    elif item.get("published_at"):
+                        raw_posted = item.get("published_at")
                     posted = int(raw_posted) if raw_posted and int(raw_posted) > 0 else now
                     si_kind = item.get("time_kind") or ("source_published" if raw_posted and int(raw_posted) > 0 else "unknown")
                     si_prec = item.get("time_precision") or ("second" if raw_posted and int(raw_posted) > 0 else "unknown")

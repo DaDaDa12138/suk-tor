@@ -267,3 +267,50 @@ def test_coverage_api_rejects_invalid_filters() -> None:
     ]
     for path in paths:
         assert asyncio.run(status(path)) in (400, 422), path
+
+
+def test_search_matches_raw_hyphenated_code_key() -> None:
+    sid = _source()
+    h1 = _hash()
+    tag = uuid.uuid4().hex[:6]
+    code = f"EX{tag}-123"
+    repo.upsert_items([_item(h1, code, 8 * GIB, seeders=1)], source_id=sid)
+    assert identity.resolve_alias(code)["status"] == "unresolved"
+    for query in (code, code.replace("-", "")):
+        rows, total = repo_list.list_torrents(source_id=sid, query=query, count_only=False, limit=20)
+        assert total == 1, query
+        assert rows[0]["infohash"] == h1
+
+
+def test_javbus_evidence_v1_repairs_refresh_time_and_text_size_conflict() -> None:
+    suffix = uuid.uuid4().hex
+    sid = int(sources.save_source({
+        "name": f"JavBus evidence fixture {suffix}",
+        "kind": "javbus",
+        "url": f"https://example.invalid/{suffix}/javbus",
+    }, allow_formal=True)["id"])
+    h = _hash()
+    binary = int(round(4.61 * 1024 ** 3))
+    with db.session() as conn:
+        conn.execute("DELETE FROM settings WHERE key='migration.javbus_evidence_v1'")
+        conn.execute(
+            """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
+                    time_kind, time_precision, time_source, size_bytes, magnet, version_tags,
+                    work_title, version_title_raw, quality_evidence, quality_conflict,
+                    time_conflict, size_raw, time_raw, size_conflict)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (sid, h, 1, 1798075859, "Synthetic", "https://example.invalid/v",
+             "source_published", "day", "javbus_share_date", binary, "magnet:?xt=urn:btih:" + h,
+             "", "Synthetic", "Synthetic", "{}", 0, 1, "4.61GB", "2026-12-17", 1),
+        )
+        db._migrate_javbus_evidence_v1(conn)
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT posted_at, time_conflict, size_conflict FROM source_items WHERE source_id=? AND infohash=?",
+            (sid, h),
+        ).fetchone()
+        assert row["posted_at"] == 1797436800  # 2026-12-17 00:00 Asia/Shanghai
+        assert row["time_conflict"] == 0
+        assert row["size_conflict"] == 0
+        marker = conn.execute("SELECT value FROM settings WHERE key='migration.javbus_evidence_v1'").fetchone()
+        assert marker["value"].startswith("time=1,size=1")
