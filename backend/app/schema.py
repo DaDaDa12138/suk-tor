@@ -32,11 +32,6 @@ CREATE TABLE IF NOT EXISTS torrents (
     torrent_posted_at INTEGER,
     source_published_at INTEGER,
     version_tags TEXT,
-    -- v2026-12-23m: stable upstream version id and tri-state flags; NULL is unknown,
-    -- 0 is an explicit false (do not collapse false into missing).
-    magnet_id TEXT,
-    is_hd INTEGER,
-    has_subtitle INTEGER,
     version_title_raw TEXT,
     quality_evidence TEXT,
     quality_conflict INTEGER NOT NULL DEFAULT 0,
@@ -355,6 +350,11 @@ CREATE TABLE IF NOT EXISTS source_items (
     tr_attempts INTEGER NOT NULL DEFAULT 0,
     tr_next_at INTEGER NOT NULL DEFAULT 0,
     tr_updated_at INTEGER NOT NULL DEFAULT 0,
+    -- v2026-12-23m: stable upstream version id and tri-state flags; NULL is unknown,
+    -- 0 is an explicit false (do not collapse false into missing).
+    magnet_id TEXT,
+    is_hd INTEGER,
+    has_subtitle INTEGER,
     PRIMARY KEY (source_id, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);
