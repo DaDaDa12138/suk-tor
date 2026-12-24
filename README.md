@@ -6,6 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
+- **作品属性筛选无来源时的参数绑定修复（v2026-12-23n）**：`GET /api/feed?work_prop=...` 在没有 `source_id` 时曾因分支参数未随 `0 = 1` 丢弃而返回 500；现改为 fail-closed 的空结果，带来源的筛选、非法 token 400 与 m 的字段契约/作品模型/迁移/UI 不变。无 schema 迁移与配置变更。
 - **JavBus 作品级元数据与公开 API 契约（v2026-12-23m）**：五类公开路由与 68 个字段逐项登记处置（`docs/JAVBUS-FIELD-MATRIX.md` + 机器可读 JSON），区分 enabled / fixture-only / excluded；详情中的稳定 Property ID、发售日、时长、封面引用/尺寸、列表标签、公开职业署名与有限关联进入来源作用域作品模型（`source_works` / `source_properties` / `source_work_*`），旧字符串标 legacy 不可稳定筛选。新增 metadata-only 作品、字段证据状态与 `metadata_revision`、作品属性本地 AND/OR 筛选、卡片/详情/版本/来源工作台展示；`isHD`/`hasSubtitle` 为 1/0/NULL 三态，`gid/uc`、人物画像、样本 URL 不落库。`data_version` 明确为连接本地诊断，不再跨请求对账；旧库只回填标题/关系，不编造日期/属性。发布继续使用不可变 digest 与失败回滚。
 - **真实读快照、来源证据审计与别名作用域隔离（v2026-12-23l）**：来源覆盖与列表改为显式只读 SQLite 快照（`read_snapshot()` 先 `BEGIN`，块内所有读取同一快照；只读块禁止写与 `atomic()`，嵌套/子任务隔离），来源工作台通过覆盖接口读取同一口径。`source_items` 新增来源自己的 `source_code_key`，其他来源改写全局 `code_key` 时来源原始组不再漂移；覆盖返回来源原始组、全局投影组、投影改写关系数、`as_of`/`data_version` 与 `views_consistent`，无法满足单调关系的漏斗显示「不适用」而非 0。JavBus 证据迁移保留原始值、修订范围、前后统计与审计样本；旧 k 标记缺审计时只补一次计数记录；体积迁移只改精确 `source_id`。浏览别名只读，候补/发送使用 chosen exact key；旧 normalized 授权通过 selected hash 恢复 exact key，无法证明时 fail closed。前端覆盖条、来源工作台与版本弹窗按来源原始组/全局投影组/逻辑组区分口径，并支持旧响应取消、错误重试和轮次证据对比。发布继续使用不可变 digest 与失败回滚。
 - **JavBus 来源时间/体积证据修复与搜索补丁（v2026-12-23k）**：修复 JavBus `shareDate` 被 `posted_at` 刷新时间覆盖导致的 32 条时间误冲突，以及旧十进制体积迁移后的 17 条误冲突；一次性有界迁移只处理正式源 `source_items` 的单一原始值与同 raw 二进制体积，真实冲突/未知/其他来源不动。修复 `START-679`/`START679` 等带连字符或紧凑写法的精确搜索；不改 `code_key`、不合并记录、不改变采集范围、频率、授权或发送边界。
@@ -105,18 +106,18 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23m**（JavBus 作品级元数据与公开 API 契约；真实读快照、来源证据审计、身份别名、游标原子性与不可变发布回滚继续生效。）
+当前正式版本：**v2026-12-23n**（作品属性筛选参数绑定修复；JavBus 作品级元数据与公开 API 契约、真实读快照、来源证据审计、身份别名与不可变发布回滚继续生效。）
 
 ```bash
-# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23m）；
+# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23n）；
 # CI 通过后生成不可变 digest，再用该 digest 升级（不要用本地镜像或 latest 发布）
-HOST=root@your-server scripts/upgrade.sh 2026-12-23m sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
+HOST=root@your-server scripts/upgrade.sh 2026-12-23n sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                               # 回到上一个已验证且不同的安全版本
-scripts/release.sh 2026-12-23m                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
+scripts/release.sh 2026-12-23n                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
 scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>                        # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23m` / `v2026-12-23m`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23n` / `v2026-12-23n`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
 
 ## 目录
 
@@ -135,6 +136,7 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-23n 发布说明](docs/RELEASE-NOTES-v2026-12-23n.md)：作品属性筛选无来源时的参数绑定修复。
 - [v2026-12-23m 发布说明](docs/RELEASE-NOTES-v2026-12-23m.md)：JavBus 作品级元数据与公开 API 契约。
 - [v2026-12-23l 发布说明](docs/RELEASE-NOTES-v2026-12-23l.md)：真实读快照、来源证据审计与别名作用域隔离。
 - [JavBus 字段契约矩阵](docs/JAVBUS-FIELD-MATRIX.md)：五类公开 API、68 字段处置与边界。

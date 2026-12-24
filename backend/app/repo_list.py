@@ -469,6 +469,7 @@ def list_torrents(
         # fake global attribute.  No source => fail closed, never match globally.
         work_sid = int(source_id or code_source_id or 0)
         branches: list[str] = []
+        branch_params: list[object] = []
         bad = not work_sid
         for token in work_tokens:
             role, sep, pid = token.partition(":")
@@ -484,12 +485,13 @@ def list_torrents(
                           WHERE swv.source_id=? AND swv.infohash=t.infohash
                             AND swp.role=? AND swp.property_id=? AND swp.legacy=0)"""
             )
-            params.extend([work_sid, role, pid])
+            branch_params.extend([work_sid, role, pid])
         if bad:
             where.append("0 = 1")
         else:
             joiner = " OR " if work_prop_mode == "any" else " AND "
             where.append("(" + joiner.join(branches) + ")")
+            params.extend(branch_params)
     if maker:
         where.append("t.maker = ?")
         params.append(maker)

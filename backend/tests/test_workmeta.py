@@ -252,6 +252,13 @@ def test_workmeta_api_exposes_capabilities_metadata_only_and_property_filter() -
     bad = asyncio.run(get(f"/api/feed?source_id={sid}&work_prop=bad:token"))
     assert bad.status_code == 400
 
+    # A valid property token without a source cannot be evaluated: fail closed
+    # (empty result), never bind parameters to a predicate that was dropped.
+    no_source = asyncio.run(get("/api/feed?work_prop=genre:g1&limit=20"))
+    assert no_source.status_code == 200, no_source.text
+    assert no_source.json()["total"] == 0
+    assert no_source.json()["items"] == []
+
     cov = asyncio.run(get(f"/api/sources/{sid}/coverage?work_prop=genre:g1"))
     assert cov.status_code == 200, cov.text
     assert cov.json()["filters"]["work_prop"] == "genre:g1"
