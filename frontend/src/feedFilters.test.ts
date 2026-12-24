@@ -60,3 +60,13 @@ describe("activeFilters", () => {
     expect(activeFilters({ ...base, minRating: -1 })[0].label).toBe("只看未评分");
   });
 });
+describe("下载历史 chip (v2026-12-23r)", () => {
+  it("dl=exact / history 各生成一个可一键还原的 chip", () => {
+    const exact = activeFilters({ ...base, dl: "exact" as const });
+    expect(exact.map((c) => c.label)).toContain("隐藏精确已发送");
+    expect(exact.find((c) => c.label === "隐藏精确已发送")?.patch).toEqual({ dl: "" });
+    const hist = activeFilters({ ...base, dl: "history" as const });
+    expect(hist.map((c) => c.label)).toContain("隐藏有同番号历史");
+    expect(activeFilters(base).some((c) => c.label.includes("同番号历史"))).toBe(false);
+  });
+});

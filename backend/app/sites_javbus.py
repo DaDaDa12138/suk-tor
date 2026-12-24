@@ -669,6 +669,76 @@ def commit_cursor(checkpoint: dict[str, Any] | None) -> bool:
         return False
 
 
+def _code_norm(value: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", str(value or "")).upper()
+
+
+async def fetch_work(source: dict[str, Any], code_key: str, *,
+                     stats_out: dict[str, Any] | None = None) -> dict[str, Any]:
+    """On-demand lookup of ONE work via the already-authorized JSON paths.
+
+    Used only by the send fallback: search -> detail -> magnets.  Nothing is
+    persisted here; the caller validates identity and stores rows idempotently
+    under this source.  Returns ``{"ok": bool, "reason": str, "items": [...],
+    "work": {...}|None}``.
+    """
+    origin = _origin(source)
+    if int(source.get("external_api") or 0) == 1:
+        auth = str(source.get("external_auth_status") or "")
+        if auth == "revoked":
+            return {"ok": False, "reason": "authorization_revoked", "items": [], "work": None}
+        if auth and auth != "verified":
+            return {"ok": False, "reason": "auth_fail", "items": [], "work": None}
+    token = external_api._token()
+    want = str(code_key or "").strip()
+    if not want or not _ID_RE.match(want):
+        return {"ok": False, "reason": "invalid_code", "items": [], "work": None}
+    stats: dict[str, Any] = stats_out if stats_out is not None else {}
+    try:
+        data = await _get_json(
+            f"{origin}/api/movies/search?page=1&magnet=all&keyword={quote(want, safe='')}",
+            token=token, stage="search",
+        )
+        movies, _pager = _movie_list(data, 1, stats)
+        match = next((m for m in movies if _code_norm(m["id"]) == _code_norm(want)), None)
+        if match is None:
+            return {"ok": False, "reason": "no_work", "items": [], "work": None}
+        mid = str(match["id"])
+        detail = await _get_json(
+            f"{origin}/api/movies/{quote(mid, safe='')}", token=token, stage="detail",
+        )
+        if not isinstance(detail, dict) or str(detail.get("id") or "") != mid:
+            return {"ok": False, "reason": "identity_mismatch", "items": [], "work": None}
+        gid = _text(detail.get("gid"), 120)
+        uc = _text(detail.get("uc"), 120)
+        if not gid or not uc:
+            return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": None}
+        magnets = await _get_json(
+            f"{origin}/api/magnets/{quote(mid, safe='')}?gid={quote(gid, safe='')}&uc={quote(uc, safe='')}",
+            token=token, stage="magnet",
+        )
+        if not isinstance(magnets, list) or len(magnets) > 200:
+            return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": None}
+        work = _work_meta(match, detail)
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for magnet in magnets[:MAX_MAGNETS_PER_WORK]:
+            if not isinstance(magnet, dict):
+                continue
+            item = _work_item(match, detail, magnet, stats)
+            if item is None or item["infohash"] in seen:
+                continue
+            seen.add(item["infohash"])
+            if item["infohash"] not in work["hashes"]:
+                work["hashes"].append(item["infohash"])
+            items.append(item)
+        if not items:
+            return {"ok": False, "reason": "no_magnet", "items": [], "work": work}
+        return {"ok": True, "reason": "", "items": items, "work": work}
+    except cr.CollectorStop as exc:
+        return {"ok": False, "reason": str(exc.reason or "unavailable"), "items": [], "work": None}
+
+
 async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     params = source.get("params") if isinstance(source.get("params"), dict) else {}
     origin = _origin(source)

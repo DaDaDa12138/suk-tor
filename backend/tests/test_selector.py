@@ -85,7 +85,7 @@ def test_three_versions_example_6gib_1080p_beats_4gib_720p() -> None:
     stats = _stats("b1" * 20, "b2" * 20, "b3" * 20)
     out = selector.recommend(rows, stats, threshold=2)
     assert len(out["items"]) == 3
-    assert out["items"][0]["reasons"] and "size_out_of_range" in out["items"][0]["reasons"]
+    assert out["items"][0]["reasons"] and "oversize_confirmation_required" in out["items"][0]["reasons"]
     assert out["recommended_hash"] == "b2" * 20
     assert out["items"][1]["quality_label"].startswith("1080p")
     assert out["items"][2]["quality_label"].startswith("720p")

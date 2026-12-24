@@ -343,3 +343,86 @@ describe("TorrentCard 作品资料", () => {
     expect(line?.textContent).toContain("演员 演员 B");
   });
 });
+
+describe("TorrentCard v2026-12-23r 来源选择与下载历史", () => {
+  it("多来源时显示主来源 pill 与 +N，展开后列出不可发送原因并回调所选来源", () => {
+    const picked: number[] = [];
+    const item = torrent({
+      source_relations: [
+        {
+          source_id: 11, display_name: "JavBus 正式源", kind: "javbus", enabled: true, via: "owner",
+          has_magnet: true, size_bytes: 5 * 1024 ** 3, evidence_status: "verified", can_send: true,
+          selected: true, reason: "",
+        },
+        {
+          source_id: 12, display_name: "备用源", kind: "javdb", enabled: true, via: "relation",
+          has_magnet: true, size_bytes: 4 * 1024 ** 3, evidence_status: "verified", can_send: true,
+          selected: false, reason: "",
+        },
+        {
+          source_id: 13, display_name: "停用源", kind: "nyaa", enabled: false, via: "relation",
+          has_magnet: true, size_bytes: 6 * 1024 ** 3, evidence_status: "unavailable", can_send: false,
+          selected: false, reason: "来源已停用",
+        },
+      ],
+    });
+    render(
+      <TorrentCard
+        item={item}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={() => {}}
+        onPickSource={(_, sid) => picked.push(sid)}
+      />,
+    );
+    const pill = screen.getByRole("button", { name: /JavBus 正式源/ });
+    expect(pill.textContent).toContain("+2");
+    fireEvent.click(pill);
+    const options = screen.getAllByRole("option");
+    expect(options.length).toBe(3);
+    expect(screen.getByRole("option", { name: /停用源/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("option", { name: /备用源/ }));
+    expect(picked).toEqual([12]);
+  });
+
+  it("同番号其它版本历史是软提示按钮，不盖封面徽章，点击打开只读历史", () => {
+    const opened: string[] = [];
+    render(
+      <TorrentCard
+        item={torrent({
+          download_state: "never",
+          downloaded: false,
+          same_code_history: { exists: true, count: 2, current_hash_in_history: false, last_at: 1_800_000_000, ambiguous: false },
+        })}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={() => {}}
+        onOpenHistory={(it) => opened.push(it.infohash)}
+      />,
+    );
+    const hint = screen.getByRole("button", { name: /该番号有 2 个其它版本历史/ });
+    expect(screen.queryByText("✓ 当前版本已下载")).toBeNull();
+    fireEvent.click(hint);
+    expect(opened).toEqual(["a".repeat(40)]);
+  });
+
+  it("番号身份歧义时显示「可能存在同番号历史」", () => {
+    render(
+      <TorrentCard
+        item={torrent({
+          download_state: "never",
+          downloaded: false,
+          same_code_history: { exists: false, count: 0, current_hash_in_history: false, last_at: null, ambiguous: true },
+        })}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={() => {}}
+        onOpenHistory={() => {}}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /可能存在同番号历史/ })).toBeTruthy();
+  });
+});

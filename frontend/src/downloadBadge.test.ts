@@ -47,3 +47,33 @@ describe("downloadBadge", () => {
     expect(downloadBadge({ downloaded: false })).toBeNull();
   });
 });
+
+describe("downloadBadge v2026-12-23r 双层语义", () => {
+  it("completed 的主状态只说当前版本已完成", () => {
+    const badge = downloadBadge({ downloaded: true, download_state: "completed" });
+    expect(badge?.badge).toBe("✓ 当前版本已完成");
+    expect(badge?.soft).toBeFalsy();
+  });
+
+  it("removed 用「曾添加后移除」而不是伪装成完成", () => {
+    expect(downloadBadge({ downloaded: true, download_state: "removed" })?.badge).toBe("↻ 当前版本曾添加后移除");
+  });
+
+  it("added 的主状态是当前版本已添加", () => {
+    expect(downloadBadge({ downloaded: true, download_state: "added" })?.badge).toBe("✓ 当前版本已添加");
+  });
+
+  it("active 显示进行中百分比", () => {
+    expect(downloadBadge({ downloaded: true, download_state: "active", download_progress: 0.42 })?.badge).toBe("⬇ 当前版本进行中 42%");
+  });
+
+  it("unknown 是 soft 状态，不宣称已发送", () => {
+    const badge = downloadBadge({ downloaded: false, download_state: "unknown" });
+    expect(badge?.badge).toBe("? 当前版本状态未确认");
+    expect(badge?.soft).toBe(true);
+  });
+
+  it("never 不在封面显示主徽章（同番号历史在卡片软提示里）", () => {
+    expect(downloadBadge({ downloaded: false, download_state: "never", same_code_history: { exists: true, count: 2 } })).toBeNull();
+  });
+});

@@ -106,6 +106,13 @@ export function activeFilters(
   if (!state.showDl) {
     out.push({ key: "showDl", label: "隐藏已下载", patch: { showDl: true } });
   }
+  if (state.dl) {
+    out.push({
+      key: "dl",
+      label: state.dl === "exact" ? "隐藏精确已发送" : "隐藏有同番号历史",
+      patch: { dl: "" },
+    });
+  }
   if (state.viewed) {
     out.push({ key: "viewed", label: "隐藏已浏览", patch: { viewed: false } });
   }

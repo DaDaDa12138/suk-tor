@@ -35,6 +35,16 @@ function tileGradient(infohash: string): string {
 
 export function downloadBadge(item: {
   downloaded: boolean;
+  /** v2026-12-23r 双层语义：精确当前版本的下载状态 */
+  download_state?: string | null;
+  exact_downloaded?: boolean;
+  same_code_history?: {
+    exists?: boolean;
+    count?: number;
+    current_hash_in_history?: boolean;
+    last_at?: number | null;
+    ambiguous?: boolean;
+  } | null;
   download_status?: string | null;
   download_finished_at?: number | null;
   download_progress?: number | null;
@@ -52,6 +62,56 @@ export function downloadBadge(item: {
     };
   }
   const progress = item.download_progress ?? 0;
+  const state = item.download_state || "";
+  if (state) {
+    // v2026-12-23r：主状态只说「当前版本」，同番号其它版本历史另见卡片软提示。
+    if (state === "completed") {
+      return {
+        badge: "✓ 当前版本已完成",
+        button: "再次下载",
+        hint: "当前这个版本已经下载完成（只按同一 hash，不含同番号其它版本）；点一下可以再发一次",
+      };
+    }
+    if (state === "removed") {
+      return {
+        badge: "↻ 当前版本曾添加后移除",
+        button: "再次下载",
+        hint: "当前这个版本曾送入 qBittorrent，任务后来被移除；点一下可以再发一次",
+      };
+    }
+    if (state === "active") {
+      if (item.download_status === "stalled") {
+        return {
+          badge: "⚠ 当前版本已停滞",
+          button: "再次发送",
+          hint: "qBittorrent 报告该任务长时间无进度（只读状态，不会自动暂停或删除）；点一下可把此版本再次发送",
+        };
+      }
+      return {
+        badge: progress > 0 ? `⬇ 当前版本进行中 ${Math.floor(progress * 100)}%` : "⬇ 当前版本进行中",
+        button: "下载中",
+        hint: "qBittorrent 正在下载当前这个版本，点一下可以再发一次",
+      };
+    }
+    if (state === "added") {
+      return {
+        badge: "✓ 当前版本已添加",
+        button: "再次下载",
+        hint: "当前这个版本已在 qBittorrent 里；点一下可以再发一次",
+      };
+    }
+    if (state === "unknown") {
+      return {
+        badge: "? 当前版本状态未确认",
+        button: "再次下载",
+        hint: "当前版本的发送结果未确认（可能是异常中断）；请先查看下载任务，再决定是否重发",
+        soft: true,
+      };
+    }
+    // never：当前版本没有下载记录，同番号历史由卡片下方的软提示说明
+    return null;
+  }
+  // 兼容旧数据（没有 download_state 字段）：保留原有单层徽章
   const done = item.download_status === "completed" || progress >= 0.999;
   if (item.download_status === "stalled") {
     return {
@@ -108,6 +168,9 @@ export function TorrentCard({
   onRefresh,
   followed = false,
   onToggleFollow,
+  onPickSource,
+  pickedSourceId,
+  onOpenHistory,
 }: {
   item: Torrent;
   blur: boolean;
@@ -132,6 +195,10 @@ export function TorrentCard({
   /** 已关注这个番号（关注是作品级，不是种子收藏） */
   followed?: boolean;
   onToggleFollow?: (codeKey: string) => void;
+  /** v2026-12-23r：按卡片选择来源（只影响当前卡片的发送来源，不改全局 feed 来源筛选） */
+  onPickSource?: (item: Torrent, sourceId: number) => void;
+  pickedSourceId?: number;
+  onOpenHistory?: (item: Torrent) => void;
 }) {
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -151,7 +218,13 @@ export function TorrentCard({
   const translatedTitle = lang !== "src" ? titleSource.title_zh || "" : "";
   const showZh = lang !== "src" && Boolean(translatedTitle);
   const pendingZh = lang !== "src" && !translatedTitle && (translationStatus === "pending" || !translationStatus);
-  const dl = downloadBadge(item);
+  const relations = item.source_relations ?? [];
+  const [srcOpen, setSrcOpen] = useState(false);
+  const pickedRel =
+    relations.find((r) => r.source_id === pickedSourceId) ??
+    relations.find((r) => r.selected) ??
+    relations[0];
+const dl = downloadBadge(item);
   const target = smartTarget(item, allVersions);
   const smart = useSmart(target.key);
   const smartBusy = isSmartBusy(smart);
@@ -404,6 +477,62 @@ export function TorrentCard({
             </button>
           ) : null}
         </div>
+        {relations.length && pickedRel ? (
+          <div className="card-sources">
+            <button
+              type="button"
+              className="src-pill"
+              aria-expanded={srcOpen}
+              aria-haspopup="listbox"
+              title="选择这个版本的来源；只影响当前卡片的发送来源，不改全局来源筛选"
+              onClick={(event) => {
+                event.stopPropagation();
+                setSrcOpen((value) => !value);
+              }}
+            >
+              <span className="src-pill-name">{pickedRel.display_name}</span>
+              {relations.length > 1 ? <span className="src-pill-more">+{relations.length - 1}</span> : null}
+            </button>
+            {srcOpen ? (
+              <div
+                className="src-picker"
+                role="listbox"
+                aria-label="选择来源"
+                onClick={(event) => event.stopPropagation()}
+              >
+                {relations.map((rel) => (
+                  <button
+                    key={rel.source_id}
+                    type="button"
+                    role="option"
+                    aria-selected={rel.source_id === pickedRel.source_id}
+                    className={`src-option${rel.source_id === pickedRel.source_id ? " selected" : ""}${rel.can_send ? "" : " blocked"}`}
+                    disabled={!rel.can_send}
+                    onClick={() => {
+                      setSrcOpen(false);
+                      onPickSource?.(item, rel.source_id);
+                    }}
+                    title={rel.reason || (rel.can_send ? "可用此来源发送" : "此来源当前不可发送")}
+                  >
+                    <span className="src-option-name">{rel.display_name}</span>
+                    <span className="src-option-kind">{rel.kind}</span>
+                    <span className="src-option-meta">
+                      {rel.via === "owner" ? "主来源" : "关联来源"} · {rel.has_magnet ? "有磁链" : "无磁链"} ·{" "}
+                      {rel.size_bytes ? bytes(rel.size_bytes) : "大小未知"} · {rel.evidence_status}
+                    </span>
+                    <span className="src-option-state">
+                      {rel.can_send
+                        ? rel.needs_confirmation
+                          ? "可发送（超过 10 GiB，需确认）"
+                          : "可发送"
+                        : rel.reason || "不可发送"}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <h3 title={displayTitle} onClick={() => onOpen(item)}>
           {displayTitle}
         </h3>
@@ -502,6 +631,32 @@ export function TorrentCard({
             </span>
           ) : null}
         </div>
+
+        {item.same_code_history?.ambiguous ? (
+          <button
+            type="button"
+            className="card-history-hint soft"
+            title="番号身份尚未核验（歧义）；只读下载历史不会自动合并其它别名"
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenHistory?.(item);
+            }}
+          >
+            ⚠ 可能存在同番号历史
+          </button>
+        ) : item.same_code_history?.exists && (item.same_code_history.count ?? 0) > 0 ? (
+          <button
+            type="button"
+            className="card-history-hint"
+            title="同番号其它版本有下载历史（只读本地台账，不触 qB）；点此查看"
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenHistory?.(item);
+            }}
+          >
+            ⚠ 该番号有 {item.same_code_history.count} 个其它版本历史
+          </button>
+        ) : null}
 
         <div className="card-actions">
           <span className="card-time" title={timeTitle}>

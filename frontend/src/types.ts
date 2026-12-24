@@ -472,6 +472,22 @@ export type SourceOption = {
   reason_text?: string;
 };
 
+/** v2026-12-23r: per-hash source relations shown on the card (bounded, read-only). */
+export type SourceRelation = {
+  source_id: number;
+  display_name: string;
+  kind: string;
+  enabled: boolean;
+  via: "owner" | "relation" | string;
+  has_magnet: boolean;
+  size_bytes: number;
+  evidence_status: "verified" | "conflict" | "unavailable" | "unknown" | string;
+  can_send: boolean;
+  selected: boolean;
+  reason: string;
+  needs_confirmation?: boolean;
+};
+
 export type RecommendedVersion = {
   infohash: string;
   title?: string;
@@ -688,6 +704,20 @@ export type Torrent = {
   deferred?: boolean;
   /** qB 任务进度 0..1，持久化在 download_log；任务被删后这是唯一完成证据 */
   download_progress?: number | null;
+  /** v2026-12-23r 双层下载语义：当前 hash 的精确状态（never/active/completed/removed/added/unknown） */
+  download_state?: "never" | "active" | "completed" | "removed" | "added" | "unknown";
+  /** 当前 hash 是否曾发送/在 qB 中（精确，不含同番号其它版本） */
+  exact_downloaded?: boolean;
+  /** 同番号其它版本的只读历史摘要；ambiguous=true 时不得当作确定历史 */
+  same_code_history?: {
+    exists: boolean;
+    count: number;
+    current_hash_in_history: boolean;
+    last_at: number | null;
+    ambiguous: boolean;
+  };
+  /** 该 hash 的启用来源关系（最多 8 条，含能否发送与原因） */
+  source_relations?: SourceRelation[];
   /** 发售日在未来（预发布），列表里单独提示 */
   upcoming?: boolean;
   viewed?: boolean;
@@ -1645,6 +1675,9 @@ export type SmartStatus =
   | "unresolved_conflict"
   | "scope_changed"
   | "target_changed"
+  | "confirmation_required"
+  | "oversize_available"
+  | "confirmation_invalid"
   | "busy"
   | "uncertain"
   | "failed";
@@ -1700,11 +1733,23 @@ export type SmartResult = {
   status: SmartStatus;
   error?: string;
   detail?: string;
+  reason?: string;
   replayed?: boolean;
   submit_disposition?: SmartDisposition | string;
   policy_version?: number;
   selected?: SmartSelected | null;
   candidate_summary?: SmartCandidateSummary;
+  /** v2026-12-23r: >10 GiB 二次确认（一次性 token，绑定目标/来源/大小/证据/范围） */
+  confirmation_token?: string;
+  expires_at?: number;
+  target?: { savepath?: string; category?: string };
+  candidates?: SmartSelected[];
+  /** P1 JavBus 按需兜底观测字段 */
+  fallback_attempted?: boolean;
+  fallback_result?: string;
+  fallback_count?: number;
+  fallback_reason?: string;
+  fallback_latency_ms?: number;
   qbit_result?: {
     ok?: boolean;
     accepted?: boolean;
@@ -1981,4 +2026,54 @@ export type ExternalApiCandidateInput = {
   token?: string;
   clear_token?: boolean;
   confirm_clear?: boolean;
+};
+
+/** v2026-12-23r: 只读下载历史（本地 download_log + downloaded_codes 台账，不触 qB） */
+export type DownloadHistoryItem = {
+  infohash: string;
+  status: string;
+  added_at?: number | null;
+  finished_at?: number | null;
+  progress?: number | null;
+  ledger_only?: boolean;
+  current?: boolean;
+  code?: string | null;
+  code_key?: string | null;
+  title?: string | null;
+  size_bytes?: number | null;
+  source_id?: number | null;
+  source_name?: string | null;
+};
+
+export type DownloadHistoryResponse = {
+  ok: boolean;
+  readonly: boolean;
+  requested: { code_key: string; infohash: string };
+  identity?: { status?: string; keys?: string[]; reason?: string } | null;
+  ambiguous?: boolean;
+  count: number;
+  items: DownloadHistoryItem[];
+};
+
+/** v2026-12-23r: POST /api/downloads 的确认/结果分支 */
+export type DownloadResult = {
+  ok: boolean;
+  name?: string;
+  already?: boolean;
+  reason?: string;
+  duplicate_of?: string | null;
+  deferred?: boolean;
+  possible_duplicates?: { infohash: string; title?: string; size_bytes?: number }[];
+  status?: "confirmation_required" | string;
+  confirmation_token?: string;
+  expires_at?: number;
+  infohash?: string;
+  selected?: {
+    infohash: string;
+    source_id: number;
+    size_bytes: number;
+    source_name: string;
+    evidence_rev: string;
+  };
+  target?: { savepath?: string; category?: string };
 };

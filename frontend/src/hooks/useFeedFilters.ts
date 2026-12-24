@@ -23,6 +23,8 @@ export type FeedFiltersApi = {
   setCoverOnly: (value: boolean) => void;
   showDownloaded: boolean;
   setShowDownloaded: (value: boolean) => void;
+  dl: FeedState["dl"];
+  setDl: (value: FeedState["dl"]) => void;
   history: FeedState["history"];
   setHistory: (value: FeedState["history"]) => void;
   density: FeedState["density"];
@@ -73,6 +75,7 @@ export function useFeedFilters(
   const [minSeeders, setMinSeeders] = useState(initial.seeders);
   const [coverOnly, setCoverOnly] = useState(initial.cover);
   const [showDownloaded, setShowDownloaded] = useState(initial.showDl);
+  const [dl, setDl] = useState<FeedState["dl"]>(initial.dl);
   const [history, setHistory] = useState<FeedState["history"]>(initial.history);
   const [density, setDensity] = useState<FeedState["density"]>(initial.density);
   const [allVersions, setAllVersions] = useState(initial.allVer);
@@ -125,6 +128,7 @@ export function useFeedFilters(
       days,
       tag,
       showDl: showDownloaded,
+      dl,
       history,
       density,
       viewed: hideViewed,
@@ -140,7 +144,7 @@ export function useFeedFilters(
     }),
     [
       query, sort, minSeeders, minSize, coverOnly, sourceId, cat, catFilter,
-      days, tag, showDownloaded, history, density, hideViewed, cols, lang, allVersions, minYear,
+      days, tag, showDownloaded, dl, history, density, hideViewed, cols, lang, allVersions, minYear,
       minRating, pref, watch, workProps, workPropMode,
     ],
   );
@@ -162,6 +166,7 @@ export function useFeedFilters(
       setMinSize(next.minSize);
       setCoverOnly(next.coverOnly);
       setShowDownloaded(next.showDownloaded);
+      setDl(next.dl);
       setHistory(next.history);
       setDensity(next.density);
       setAllVersions(next.allVersions);
@@ -202,6 +207,7 @@ export function useFeedFilters(
     if (patch.tag !== undefined) setTag(patch.tag);
     if (patch.allVer !== undefined) setAllVersions(patch.allVer);
     if (patch.showDl !== undefined) setShowDownloaded(patch.showDl);
+    if (patch.dl !== undefined) setDl(patch.dl);
     if (patch.history !== undefined) setHistory(patch.history);
     if (patch.density !== undefined) setDensity(patch.density);
     if (patch.viewed !== undefined) setHideViewed(patch.viewed);
@@ -217,6 +223,7 @@ export function useFeedFilters(
     minSeeders, setMinSeeders,
     coverOnly, setCoverOnly,
     showDownloaded, setShowDownloaded,
+    dl, setDl,
     history, setHistory,
     density, setDensity,
     allVersions, setAllVersions,

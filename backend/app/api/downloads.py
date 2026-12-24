@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -11,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from .. import deferred, feed, notify, qbit, redact, repo, selector, settings_store, smart
+from .. import auth, db, deferred, feed, identity, notify, qbit, redact, repo, selector, settings_store, smart
 
 router = APIRouter()
 
@@ -75,6 +76,8 @@ class DownloadRequest(BaseModel):
     evidence_rev: str | None = None
     savepath: str | None = None
     category: str | None = None
+    # v2026-12-23r: short-lived token for an explicitly confirmed >10 GiB send.
+    confirmation_token: str | None = None
 
 
 class RetryRequest(BaseModel):
@@ -191,6 +194,16 @@ def _policy_error(item: dict[str, Any]) -> JSONResponse:
     return _err(400, code, reason)
 
 
+def _source_label(source_id: int) -> str:
+    try:
+        from .. import sources
+
+        src = sources.get_source(int(source_id)) or {}
+        return str(src.get("name") or f"来源 #{source_id}")
+    except Exception:  # noqa: BLE001
+        return f"来源 #{source_id}"
+
+
 def _possible_duplicates(row: dict[str, Any]) -> list[dict[str, Any]]:
     try:
         return repo.payload_siblings(row.get("payload_key"), str(row.get("infohash") or "").lower())
@@ -199,7 +212,7 @@ def _possible_duplicates(row: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @router.post("/api/downloads")
-async def add_download(body: DownloadRequest) -> Any:
+async def add_download(body: DownloadRequest, request: Request) -> Any:
     """Explicit one-shot submit of an exact infohash.
 
     A failed immediate send NEVER creates or updates an authorized deferred
@@ -226,6 +239,40 @@ async def add_download(body: DownloadRequest) -> Any:
         if not prescreen.get("ok"):
             return _resolve_error(prescreen)
         row = prescreen["row"]
+        if not prescreen["evaluated"].get("eligible"):
+            ev0 = prescreen["evaluated"]
+            if not ev0.get("oversize_confirmable"):
+                return _policy_error(ev0)
+            # v2026-12-23r: a >10 GiB version the user picked needs a second,
+            # token-bound confirmation. The flag alone is never accepted.
+            user = auth.current_user(request) or "anonymous"
+            token = str(body.confirmation_token or "").strip()
+            sid = int(prescreen["source_id"])
+            size_now = int(row.get("size_bytes") or 0)
+            rev_now = str(prescreen.get("evidence_rev") or "")
+            if not token:
+                token_out, exp = smart.mint_confirmation_token(
+                    user=user, infohash=infohash, source_id=sid, size_bytes=size_now,
+                    evidence_rev=rev_now, scope_token="", target_fp=_mtf)
+                return {
+                    "ok": True, "status": "confirmation_required", "reason": "oversize",
+                    "infohash": infohash, "name": row.get("title"),
+                    "selected": {"infohash": infohash, "source_id": sid, "size_bytes": size_now,
+                                 "source_name": _source_label(sid), "evidence_rev": rev_now},
+                    "confirmation_token": token_out, "expires_at": exp,
+                    "target": {"savepath": savepath, "category": category},
+                    "error": "该版本超过默认 10 GiB，需要再次确认后才会发送；本次未提交种子",
+                }
+            payload = smart.verify_confirmation_token(token, user, now=int(time.time()))
+            if payload is None:
+                return _err(409, "confirmation_invalid", "超大发送确认已过期或无效，未提交种子；请重新选择该版本")
+            if str(payload.get("h") or "") != infohash or int(payload.get("s") or 0) != sid:
+                return _err(409, "confirmation_invalid", "确认的版本或来源已变化，未提交种子；请重新选择该版本")
+            if int(payload.get("z") or 0) != size_now or str(payload.get("r") or "") != rev_now:
+                return _err(409, "evidence_changed", "确认的大小或证据已变化，未提交种子；请重新选择该版本")
+            if not _mtf or not hmac.compare_digest(str(payload.get("t") or ""), str(_mtf or "")):
+                return _err(409, "target_changed", "qBittorrent 目标配置已变化，未提交种子；请重新确认")
+            prescreen["evaluated"] = smart.promote_oversize(ev0)
         if not prescreen["evaluated"].get("eligible"):
             return _policy_error(prescreen["evaluated"])
         conflict = smart.unresolved_conflict(str(row.get("code_key") or ""), infohash)
@@ -264,6 +311,8 @@ async def add_download(body: DownloadRequest) -> Any:
             return _resolve_error(decision)
         row = decision["row"]
         decided = decision["evaluated"]
+        if decided.get("oversize_confirmable") and prescreen["evaluated"].get("eligible"):
+            decided = smart.promote_oversize(decided)
         if not decided.get("eligible"):
             return _policy_error(decided)
         if not decided.get("sendable"):
@@ -618,6 +667,123 @@ async def list_downloads(request: Request) -> Response:
             "added_on": info.get("added_on", 0),
         })
     return _respond(request, {"ok": True, "items": items, "readonly": True})
+
+
+def _download_history_impl(code_key: str, infohash: str, limit: int) -> dict[str, Any]:
+    """Read-only history for a code (verified alias group) or one hash.
+
+    Never touches qBittorrent and never re-sends: it only reads the local
+    ledger so the UI can show what was sent before without pretending the
+    current version is the one that was downloaded.
+    """
+    key = str(code_key or "").strip()
+    h = str(infohash or "").strip().lower()
+    with db.session() as conn:
+        if not key and h:
+            trow = conn.execute("SELECT code_key FROM torrents WHERE infohash=?", (h,)).fetchone()
+            if trow and trow["code_key"]:
+                key = str(trow["code_key"] or "")
+        resolved = (identity.resolve_alias(key, conn=conn) if key
+                    else {"status": "unresolved", "keys": [], "requested_key": ""})
+        status = str(resolved.get("status") or "unresolved")
+        keys = [str(k) for k in (resolved.get("keys") or ([key] if key else [])) if str(k or "").strip()]
+        ambiguous = status == "ambiguous"
+        hashes: list[str] = []
+        if h:
+            hashes.append(h)
+        if keys:
+            marks = ",".join("?" for _ in keys)
+            for r in conn.execute(f"SELECT infohash FROM torrents WHERE code_key IN ({marks})", tuple(keys)).fetchall():
+                hashes.append(str(r["infohash"] or "").lower())
+            for r in conn.execute(f"SELECT infohash FROM downloaded_codes WHERE code_key IN ({marks})", tuple(keys)).fetchall():
+                hashes.append(str(r["infohash"] or "").lower())
+        hashes = [x for x in dict.fromkeys(hashes) if x]
+        marks = ",".join("?" for _ in hashes[:400])
+        logs: list[Any] = []
+        if hashes:
+            logs = conn.execute(
+                "SELECT d.id, d.infohash, d.status, d.added_at, d.finished_at, d.progress, "
+                "       t.code, t.code_key, t.title, t.size_bytes, t.source_id, s.name AS source_name "
+                "FROM download_log d "
+                "LEFT JOIN torrents t ON t.infohash = d.infohash "
+                "LEFT JOIN sources s ON s.id = t.source_id "
+                f"WHERE d.infohash IN ({marks}) ORDER BY d.added_at DESC, d.id DESC LIMIT ?",
+                (*hashes[:400], int(limit)),
+            ).fetchall()
+        seen_hashes = {str(r["infohash"] or "").lower() for r in logs}
+        ledger: list[Any] = []
+        if keys:
+            marks_k = ",".join("?" for _ in keys)
+            ledger = conn.execute(
+                "SELECT c.code_key, c.code, c.infohash, c.title, c.status, c.last_at, c.finished_at, "
+                "       t.size_bytes, t.source_id, s.name AS source_name "
+                "FROM downloaded_codes c "
+                "LEFT JOIN torrents t ON t.infohash = c.infohash "
+                "LEFT JOIN sources s ON s.id = t.source_id "
+                f"WHERE c.code_key IN ({marks_k}) ORDER BY c.last_at DESC LIMIT ?",
+                (*keys, int(limit)),
+            ).fetchall()
+        sizes: dict[str, int] = {}
+        if hashes:
+            for r in conn.execute(
+                f"SELECT infohash, MAX(CAST(size_bytes AS INTEGER)) AS size FROM source_items "
+                f"WHERE infohash IN ({marks}) GROUP BY infohash", tuple(hashes[:400])).fetchall():
+                sizes[str(r["infohash"])] = int(r["size"] or 0)
+        items: list[dict[str, Any]] = []
+        for r in logs:
+            ih = str(r["infohash"] or "").lower()
+            items.append({
+                "infohash": ih,
+                "code": r["code"] or "",
+                "code_key": r["code_key"] or "",
+                "title": r["title"] or "",
+                "size_bytes": int(r["size_bytes"] or sizes.get(ih) or 0),
+                "source_id": int(r["source_id"] or 0),
+                "source_name": r["source_name"] or "",
+                "status": r["status"] or "",
+                "added_at": int(r["added_at"] or 0),
+                "finished_at": int(r["finished_at"] or 0),
+                "progress": float(r["progress"] or 0),
+                "ledger_only": False,
+                "current": bool(h and ih == h),
+            })
+        for r in ledger:
+            ih = str(r["infohash"] or "").lower()
+            if ih in seen_hashes:
+                continue
+            seen_hashes.add(ih)
+            items.append({
+                "infohash": ih,
+                "code": r["code"] or "",
+                "code_key": r["code_key"] or "",
+                "title": r["title"] or "",
+                "size_bytes": int(r["size_bytes"] or sizes.get(ih) or 0),
+                "source_id": int(r["source_id"] or 0),
+                "source_name": r["source_name"] or "",
+                "status": r["status"] or "",
+                "added_at": int(r["last_at"] or 0),
+                "finished_at": int(r["finished_at"] or 0),
+                "progress": 0.0,
+                "ledger_only": True,
+                "current": bool(h and ih == h),
+            })
+    items.sort(key=lambda x: (x["added_at"], x["infohash"]), reverse=True)
+    items = items[: int(limit)]
+    return {
+        "ok": True,
+        "readonly": True,
+        "requested": {"code_key": key, "infohash": h},
+        "identity": {"status": status, "keys": keys},
+        "ambiguous": ambiguous,
+        "count": len(items),
+        "items": items,
+    }
+
+
+@router.get("/api/downloads/history")
+async def download_history(code_key: str = "", infohash: str = "", limit: int = 50) -> Any:
+    limit = max(1, min(100, int(limit or 50)))
+    return await asyncio.to_thread(_download_history_impl, code_key, infohash, limit)
 
 
 @router.post("/api/downloads/reconcile")

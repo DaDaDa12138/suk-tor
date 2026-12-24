@@ -25,6 +25,218 @@ from .numbering import parse_code
 DONE_STATUSES = ("added", "exists", "completed", "removed")
 _STATUS_SQL = "(" + ", ".join("'" + name + "'" for name in DONE_STATUSES) + ")"
 
+# v2026-12-23r: one boolean can't carry "this hash" vs "same code, other hash".
+# download_state is exact-hash only; same_code_history is a separate, explainable
+# hint and never implies the current hash was sent.
+DOWNLOAD_STATES = ("never", "active", "completed", "removed", "added", "unknown")
+
+
+def _download_state(status: Any, progress: Any = 0) -> str:
+    s = str(status or "").strip().lower()
+    if not s:
+        return "never"
+    if s == "completed":
+        return "completed"
+    if s == "removed":
+        return "removed"
+    if s == "stalled":
+        return "active"
+    if s in ("added", "exists"):
+        try:
+            p = float(progress or 0)
+        except (TypeError, ValueError):
+            p = 0.0
+        return "active" if 0.0 < p < 0.999 else "added"
+    if s in ("uncertain", "unknown"):
+        return "unknown"
+    return "never"
+
+
+def attach_download_semantics(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach exact-hash state and same-code history to list rows in bounded queries.
+
+    - ``download_state`` / ``exact_downloaded`` describe THIS infohash only.
+    - ``same_code_history`` counts OTHER hashes of the same work code. It is a
+      hint, not a completion badge for this card, and never borrows evidence
+      across sources. Ambiguous identity stays ambiguous (no key merging).
+    """
+    if not rows:
+        return rows
+    keys = sorted({str(r.get("code_key") or "") for r in rows if r.get("code_key")})
+    groups: dict[str, tuple[str, ...]] = {}
+    ambiguous: dict[str, bool] = {}
+    if keys:
+        resolved = identity.resolve_many(keys)
+        for k in keys:
+            info = resolved.get(k) or {}
+            status = str(info.get("status") or "")
+            ambiguous[k] = status == "ambiguous"
+            if status == "verified":
+                groups[k] = tuple(sorted({str(x) for x in (info.get("keys") or [k])}))
+            else:
+                groups[k] = (k,)
+    all_keys = sorted({k for gk in groups.values() for k in gk})
+    dl_by_key: dict[str, dict[str, int]] = {}
+    led_by_key: dict[str, tuple[str, int]] = {}
+    if all_keys:
+        marks = ",".join("?" for _ in all_keys)
+        with db.session() as conn:
+            for r in conn.execute(
+                f"""SELECT t.code_key AS code_key, d.infohash AS infohash, MAX(d.added_at) AS last_at
+                      FROM download_log d JOIN torrents t ON t.infohash = d.infohash
+                     WHERE d.status IN {_STATUS_SQL} AND t.code_key IN ({marks})
+                     GROUP BY t.code_key, d.infohash""",
+                all_keys,
+            ):
+                dl_by_key.setdefault(str(r["code_key"]), {})[
+                    str(r["infohash"] or "").lower()
+                ] = int(r["last_at"] or 0)
+            for r in conn.execute(
+                f"SELECT code_key, infohash, last_at FROM downloaded_codes WHERE code_key IN ({marks})",
+                all_keys,
+            ):
+                led_by_key[str(r["code_key"])] = (
+                    str(r["infohash"] or "").lower(), int(r["last_at"] or 0))
+    hist: dict[tuple[str, ...], tuple[set[str], int]] = {}
+    for gk in set(groups.values()):
+        hashes: set[str] = set()
+        last = 0
+        for k in gk:
+            for ih, at in dl_by_key.get(k, {}).items():
+                hashes.add(ih)
+                last = max(last, at)
+            led = led_by_key.get(k)
+            if led:
+                if led[0]:
+                    hashes.add(led[0])
+                last = max(last, led[1])
+        hist[gk] = (hashes, last)
+    for row in rows:
+        h = str(row.get("infohash") or "").lower()
+        state = _download_state(row.get("download_status"), row.get("download_progress"))
+        row["download_state"] = state
+        row["exact_downloaded"] = state in ("completed", "removed", "added", "active")
+        key = str(row.get("code_key") or "")
+        gk = groups.get(key, (key,) if key else ())
+        hashes, last = hist.get(gk, (set(), 0))
+        others = hashes - {h}
+        row["same_code_history"] = {
+            "exists": bool(others) or bool(h and h in hashes),
+            "count": len(others),
+            "current_hash_in_history": bool(h and h in hashes),
+            "last_at": int(last),
+            "ambiguous": bool(ambiguous.get(key, False)),
+        }
+    return rows
+
+
+def _relation_reason(reasons: list[str]) -> str:
+    """Short Chinese reason for a source pill that cannot be sent as-is."""
+    from . import selector
+
+    text = selector._reason_text({"reasons": reasons})  # noqa: SLF001
+    return text
+
+
+def attach_source_relations(
+    rows: list[dict[str, Any]],
+    source_id: int | None = None,
+    *,
+    limit: int = 8,
+    now: int | None = None,
+) -> list[dict[str, Any]]:
+    """Attach bounded per-source relations for card pills / source selectors.
+
+    One grouped query for all rows (no per-card N+1). Every entry carries its
+    own source evidence (size, magnet, conflict) and a server-side ``can_send``
+    with a reason; the client only renders what the server decided.
+    """
+    if not rows:
+        return rows
+    from . import selector
+
+    hashes = [str(r.get("infohash") or "").lower() for r in rows]
+    hashes = [h for h in dict.fromkeys(hashes) if h]
+    if not hashes:
+        return rows
+    now_i = int(now if now is not None else time.time())
+    threshold = selector.min_seeders()
+    found: dict[str, list[dict[str, Any]]] = {}
+    with db.session() as conn:
+        marks = ",".join("?" for _ in hashes)
+        for r in conn.execute(
+            f"""SELECT si.infohash AS infohash, si.source_id AS source_id,
+                       si.size_bytes AS size_bytes, si.magnet AS magnet,
+                       si.size_conflict AS size_conflict, si.title AS title,
+                       s.name AS name, s.kind AS kind, s.enabled AS enabled
+                  FROM source_items si JOIN sources s ON s.id = si.source_id
+                 WHERE si.infohash IN ({marks})""",
+            tuple(hashes),
+        ).fetchall():
+            found.setdefault(str(r["infohash"]).lower(), []).append(dict(r))
+    for row in rows:
+        h = str(row.get("infohash") or "").lower()
+        primary = int(source_id or row.get("source_id") or 0)
+        items: list[dict[str, Any]] = []
+        for rel in found.get(h, []):
+            sid = int(rel["source_id"] or 0)
+            enabled = bool(rel["enabled"])
+            size = int(rel["size_bytes"] or 0)
+            magnet = str(rel["magnet"] or "")
+            conflict = int(rel["size_conflict"] or 0)
+            probe = {
+                "infohash": h,
+                "code": row.get("code") or "",
+                "code_key": row.get("code_key") or "",
+                "title": rel.get("title") or "",
+                "size_bytes": size,
+                "size_conflict": conflict,
+                "magnet": magnet,
+                "source_id": sid,
+                "source_kind": rel.get("kind") or "",
+                "source_enabled": enabled,
+                "evidence_source": "source",
+            }
+            ev = selector.evaluate([probe], {}, threshold=threshold, now=now_i)[0]
+            can_send = bool(ev.get("eligible")) or bool(ev.get("oversize_confirmable"))
+            reason = ""
+            if not enabled:
+                reason = "来源已停用"
+            elif not magnet:
+                reason = "该来源没有磁链"
+            elif not can_send:
+                blocking = [
+                    r for r in (ev.get("reasons") or [])
+                    if r not in ("not_probed", "probe_expired", "seeders_below_threshold")
+                ]
+                reason = _relation_reason(blocking) if blocking else "当前不可发送"
+            if conflict:
+                status = "conflict"
+            elif not enabled or not magnet:
+                status = "unavailable"
+            elif size > 0:
+                status = "verified"
+            else:
+                status = "unknown"
+            items.append({
+                "source_id": sid,
+                "display_name": str(rel.get("name") or f"来源 #{sid}"),
+                "kind": str(rel.get("kind") or ""),
+                "enabled": enabled,
+                "via": "owner" if sid == primary else "relation",
+                "has_magnet": bool(magnet),
+                "size_bytes": size,
+                "evidence_status": status,
+                "can_send": can_send,
+                "selected": sid == primary,
+                "reason": reason,
+                "needs_confirmation": bool(ev.get("oversize_confirmable")),
+            })
+        items.sort(key=lambda x: (0 if x["selected"] else 1, -int(x["size_bytes"] or 0), int(x["source_id"])))
+        row["source_relations"] = items[:limit]
+    return rows
+
+
 # 上一次查询耗时（毫秒），由 repo.list_torrents 的包装层读取
 LAST_MS = 0.0
 
@@ -193,6 +405,8 @@ def list_torrents(
     watch_rev: str = "",
     work_prop: str = "",
     work_prop_mode: str = "",
+    hide_exact_downloaded: bool = False,
+    hide_code_history: bool = False,
     count_only: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
@@ -508,8 +722,21 @@ def list_torrents(
     if unrated:
         where.append("cr.score IS NULL")
     if code:
-        where.append("t.code_key = ?")
-        params.append(code)
+        # Callers pass the normalized code (e.g. from /api/feed/scope), while a
+        # source may have stored its own separator form (JavBus keeps
+        # ``ARSO-26213``).  Expand through the same read-only identity evidence
+        # used for search: verified groups and the single stored candidate;
+        # ambiguous groups fail closed to the requested key.
+        code_keys = [str(code)]
+        try:
+            resolved = identity.resolve_alias(str(code))
+            resolved_keys = [str(k) for k in (resolved.get("keys") or []) if k]
+            if resolved_keys:
+                code_keys = resolved_keys
+        except Exception:  # noqa: BLE001 - never fail a listing on alias lookup
+            code_keys = [str(code)]
+        where.append("t.code_key IN (" + ",".join("?" for _ in code_keys) + ")")
+        params.extend(code_keys)
     # 站点视图 / 普通源筛选只显示「这个源自己抓到的种子」：番号出现在站点列表里、
     # 但当初是别的源入库的（nyaa 先发过），要等本源的详情页抓回来再出现——否则
     # JavDB 分类里会冒出 nyaa 的标题和做种数，看起来像抓串了源。实际过滤在 JOIN 里。
@@ -569,6 +796,22 @@ def list_torrents(
         where.append(
             f"""NOT EXISTS (SELECT 1 FROM download_log d
                             WHERE d.infohash = t.infohash AND d.status IN {_STATUS_SQL})"""
+        )
+    if hide_exact_downloaded:
+        # 明确语义：只隐藏「当前这个 hash」已发送/已完成的版本。
+        where.append(
+            f"""NOT EXISTS (SELECT 1 FROM download_log d
+                            WHERE d.infohash = t.infohash AND d.status IN {_STATUS_SQL})"""
+        )
+    if hide_code_history:
+        # 隐藏「该番号有任何历史」的版本（含其它 hash）。同番号身份用 code_key；
+        # 别名归一化不在 SQL 里做，避免把未经核验的别名硬合并。
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM downloaded_codes dc"
+            " WHERE dc.code_key IS NOT NULL AND dc.code_key = t.code_key)"
+            " AND NOT EXISTS (SELECT 1 FROM download_log d JOIN torrents t9"
+            " ON t9.infohash = d.infohash WHERE t9.code_key = t.code_key"
+            f" AND d.status IN {_STATUS_SQL})"
         )
     # History is an exact ledger/qB snapshot filter. "no_history" means neither
     # a same-code ledger row nor a download_log row for this exact hash. The
@@ -1087,6 +1330,9 @@ def list_torrents(
     }
     rows = [dict(r) for r in rows]
     rows = attach_work_metadata(rows, source_id=(source_id or code_source_id or None))
+    if not candidate_mode:
+        rows = attach_download_semantics(rows)
+        rows = attach_source_relations(rows, source_id=(source_id or code_source_id or None))
     return rows, int(total)
 
 

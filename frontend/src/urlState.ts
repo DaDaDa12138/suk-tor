@@ -21,6 +21,8 @@ export type FeedState = {
   tag: string;
   /** 隐藏已下载（含同番号下过）的种子；v19b 起历史筛选优先，默认保留 true */
   showDl: boolean;
+  /** v2026-12-23r 下载历史筛选："" = 显示全部；exact = 隐藏精确已发送；history = 隐藏有同番号历史 */
+  dl: "" | "exact" | "history";
   /** 历史筛选：空 = 全部；no_history = 未有该番号历史；same_code_new = 同番号新版本；in_qb = 当前 qB 中 */
   history: "" | "no_history" | "same_code_new" | "in_qb";
   /** 卡片密度 */
@@ -62,6 +64,7 @@ export const FEED_DEFAULTS: FeedState = {
   // v3：v2 时期布尔默认值写错（Boolean(undefined)=false），已把 showDl=false
   // 持久化进老用户的 localStorage；换 key 让这批人回到「显示已下载」的默认。
   showDl: true,
+  dl: "",
   history: "",
   density: "comfortable",
   viewed: false,
@@ -127,6 +130,9 @@ export function readFeedState(): FeedState {
     flt: params.get("flt") ?? stored.flt ?? FEED_DEFAULTS.flt,
     days: Math.floor(num(params.get("days"), stored.days ?? 0)),
     showDl: true,
+    dl: (params.get("dls") === "exact" || params.get("dls") === "history"
+      ? params.get("dls")
+      : (stored.dl === "exact" || stored.dl === "history" ? stored.dl : "")) as FeedState["dl"],
     history: migratedHistory,
     density: params.get("density") === "compact" || (!params.has("density") && stored.density === "compact") ? "compact" : "comfortable",
     allVer: params.has("allver") ? params.get("allver") === "1" : stored.allVer ?? FEED_DEFAULTS.allVer,
@@ -156,7 +162,7 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
 
   const params = new URLSearchParams(window.location.search);
   // 清掉旧参数再按需写回，避免 URL 里残留默认值
-  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "history", "density", "hideviewed", "cols", "lang", "allver", "year", "minr", "pref", "watch", "wp", "wpm"]) params.delete(key);
+  for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "history", "dls", "density", "hideviewed", "cols", "lang", "allver", "year", "minr", "pref", "watch", "wp", "wpm"]) params.delete(key);
   if (state.q.trim()) params.set("q", state.q.trim());
   if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
   if (state.seeders > 0) params.set("seeders", String(state.seeders));
@@ -168,6 +174,7 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
   if (state.days > 0) params.set("days", String(state.days));
   if (state.tag) params.set("tag", state.tag);
   if (state.history) params.set("history", state.history);
+  if (state.dl) params.set("dls", state.dl);
   if (state.density === "compact") params.set("density", "compact");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));
@@ -202,6 +209,7 @@ export function feedShareUrl(state: FeedState): string {
   if (state.days > 0) params.set("days", String(state.days));
   if (state.tag) params.set("tag", state.tag);
   if (state.history) params.set("history", state.history);
+  if (state.dl) params.set("dls", state.dl);
   if (state.density === "compact") params.set("density", "compact");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));

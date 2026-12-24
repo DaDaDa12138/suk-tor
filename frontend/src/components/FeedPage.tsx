@@ -6,6 +6,8 @@ import { FeedToolbar } from "./FeedToolbar";
 import { QuickViewsBar } from "./QuickViewsBar";
 import type { QuickView } from "../quickViews";
 import { VersionsModal } from "./VersionsModal";
+import { OversizeConfirm, type OversizeConfirmData } from "./OversizeConfirm";
+import { DownloadHistoryModal } from "./DownloadHistoryModal";
 import { SourceHealthPanel } from "./SourceHealthPanel";
 import { useToast } from "../ui";
 import { feedQueryFrom, feedQuerySignature } from "../feedQuery";
@@ -167,6 +169,11 @@ export function FeedPage({
   const [facets, setFacets] = useState<JavdbFacets | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [versions, setVersions] = useState<Torrent | null>(null);
+  // v2026-12-23r：按卡片选择来源（只影响该卡片的发送来源，不改全局 feed 来源筛选）
+  const [pickedSource, setPickedSource] = useState<Record<string, number>>({});
+  const [historyTarget, setHistoryTarget] = useState<{ codeKey?: string; infohash?: string; title?: string } | null>(null);
+  const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string } | null>(null);
+  const oversizeRetry = useRef<((token: string) => Promise<void>) | null>(null);
   const [showTop, setShowTop] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const initialHealthSource = (() => {
@@ -388,6 +395,7 @@ export function FeedPage({
   const handleSmart = useCallback(
     async (item: Torrent, mode: "work" | "exact") => {
       const target = smartTarget(item, allVersions);
+      const pickedSid = pickedSource[item.infohash];
       const current = getSmart(target.key);
       if (isSmartBusy(current)) return;
       const requestId = newRequestId();
@@ -416,6 +424,8 @@ export function FeedPage({
         ),
         // One-click must use the same explicit discovery scope as the list.
         ...(discOpen ? { discover: discCat, days: discDays } : {}),
+        // v2026-12-23r：卡片上选择的来源进入 scope 指纹，不改全局 feed 来源筛选
+        ...(pickedSid ? { source_id: pickedSid } : {}),
       };
       // 本地阶段：拿到范围令牌之前可证明未提交；POST 已发出后只能以服务端账本为准。
       let postAttempted = false;
@@ -433,6 +443,7 @@ export function FeedPage({
           mode,
           ...(item.code_key ? { code_key: item.code_key } : {}),
           ...(mode === "exact" ? { infohash: item.infohash } : {}),
+          ...(pickedSid ? { source_id: pickedSid } : {}),
           scope_token: scope.scope_token,
         });
         if (getSmart(target.key)?.requestId !== requestId) return;
@@ -455,6 +466,63 @@ export function FeedPage({
         if (result.status === "sent" || result.status === "already_present") {
           if (result.selected) onSmartDone?.(result.selected, result.status);
           toast("ok", smartResultLine(result));
+        } else if (result.status === "confirmation_required" && result.confirmation_token && result.selected) {
+          // >10 GiB：服务端已核验并返回一次性 token；此时尚未提交，等用户确认
+          const sel = result.selected;
+          const scopeToken = scope.scope_token;
+          const retry = async (token: string) => {
+            const retryId = newRequestId();
+            const retryAt = Date.now();
+            setOversize((prev) => (prev ? { ...prev, busy: true, error: "" } : prev));
+            setSmart(target.key, { key: target.key, requestId: retryId, status: "verifying", startedAt: retryAt });
+            try {
+              const res2 = await api.smartDownload({
+                request_id: retryId,
+                mode,
+                ...(item.code_key ? { code_key: item.code_key } : {}),
+                ...(mode === "exact" ? { infohash: item.infohash } : {}),
+                ...(pickedSid ? { source_id: pickedSid } : {}),
+                scope_token: scopeToken,
+                confirmation_token: token,
+              });
+              setSmart(target.key, { key: target.key, requestId: retryId, status: res2.status, result: res2, startedAt: retryAt });
+              if (res2.status === "sent" || res2.status === "already_present") {
+                if (res2.selected) onSmartDone?.(res2.selected, res2.status);
+                toast("ok", smartResultLine(res2));
+                setOversize(null);
+              } else if (res2.status === "confirmation_required" && res2.confirmation_token && res2.selected) {
+                const s2 = res2.selected;
+                setOversize({
+                  data: {
+                    from: "smart", infohash: s2.infohash, code: item.code || s2.code, title: item.title,
+                    source_id: s2.source_id, source_name: s2.source_name, size_bytes: s2.size_bytes,
+                    evidence_rev: s2.evidence_rev, confirmation_token: res2.confirmation_token,
+                    expires_at: res2.expires_at, target: res2.target, checked_at: s2.checked_at,
+                    seeders: s2.seeders,
+                  },
+                });
+              } else {
+                setOversize((prev) => (prev ? { ...prev, busy: false, error: res2.error || smartResultLine(res2) } : prev));
+                toast("err", res2.error || smartResultLine(res2));
+              }
+            } catch (err2) {
+              const msg2 = err2 instanceof ApiError ? err2.message : (err2 as Error).message || "提交失败";
+              setOversize((prev) => (prev ? { ...prev, busy: false, error: msg2 } : prev));
+            }
+          };
+          oversizeRetry.current = retry;
+          setOversize({
+            data: {
+              from: "smart", infohash: sel.infohash, code: item.code || sel.code, title: item.title,
+              source_id: sel.source_id, source_name: sel.source_name, size_bytes: sel.size_bytes,
+              evidence_rev: sel.evidence_rev, confirmation_token: result.confirmation_token,
+              expires_at: result.expires_at, target: result.target, checked_at: sel.checked_at,
+              seeders: sel.seeders,
+            },
+          });
+        } else if (result.status === "oversize_available") {
+          toast("err", result.error || "只有超过 10 GiB 的候选，请明确选择具体版本后再发送");
+          setVersions(item);
         } else {
           toast("err", result.error || smartResultLine(result));
         }
@@ -478,7 +546,7 @@ export function FeedPage({
         toast("err", shown);
       }
     },
-    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
+    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, pickedSource, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
   );
 
   // 刷新/重新登录后只读恢复最近请求的结果；不重发、不存 token。
@@ -921,6 +989,13 @@ export function FeedPage({
                   allVersions={allVersions}
                   followed={Boolean(item.code_key && followedCodes?.has(item.code_key))}
                   onToggleFollow={onToggleFollow}
+                  pickedSourceId={pickedSource[item.infohash]}
+                  onPickSource={(picked, sourceId) => {
+                    setPickedSource((prev) => ({ ...prev, [picked.infohash]: sourceId }));
+                  }}
+                  onOpenHistory={(picked) => {
+                    setHistoryTarget({ codeKey: picked.code_key || picked.code || undefined, infohash: picked.infohash, title: picked.title });
+                  }}
                 />
               ))}
             </div>
@@ -1062,6 +1137,32 @@ export function FeedPage({
             setDiscDays(1);
             setDiscAnchor(Math.floor(Date.now() / 1000));
             setDiscOpen(true);
+          }}
+        />
+      ) : null}
+
+      {historyTarget ? (
+        <DownloadHistoryModal
+          codeKey={historyTarget.codeKey}
+          infohash={historyTarget.infohash}
+          title={historyTarget.title}
+          onClose={() => setHistoryTarget(null)}
+        />
+      ) : null}
+
+      {oversize ? (
+        <OversizeConfirm
+          data={oversize.data}
+          busy={oversize.busy}
+          error={oversize.error}
+          onCancel={() => {
+            oversizeRetry.current = null;
+            setOversize(null);
+          }}
+          onConfirm={() => {
+            const retry = oversizeRetry.current;
+            if (!retry) return;
+            void retry(oversize.data.confirmation_token);
           }}
         />
       ) : null}

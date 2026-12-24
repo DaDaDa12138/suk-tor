@@ -1,0 +1,93 @@
+"""On-demand JavBus fallback for an explicit send (v2026-12-23r).
+
+Triggered only when the user explicitly sends a code/version and the selected
+source has no eligible candidate.  It calls the already-authorized JavBus API
+adapter for ONE exact work, validates identity, persists the rows idempotently
+under that source (never overwriting another source's evidence), and returns
+the hashes so the normal selector / probe / oversize / qB final gate decide.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from typing import Any
+
+from . import db, repo, sites_javbus, sources
+
+logger = logging.getLogger("app.fallback")
+
+FALLBACK_BUDGET = 20.0
+_CODE_NORM = re.compile(r"[^A-Za-z0-9]")
+
+
+def _empty() -> dict[str, Any]:
+    return {"fallback_attempted": False, "fallback_result": "not_attempted",
+            "fallback_count": 0, "fallback_reason": "", "fallback_latency_ms": 0}
+
+
+def _norm(value: Any) -> str:
+    return _CODE_NORM.sub("", str(value or "")).upper()
+
+
+def _finish(info: dict[str, Any], started: float) -> dict[str, Any]:
+    info["fallback_latency_ms"] = int((time.monotonic() - started) * 1000)
+    return info
+
+
+async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
+    """One on-demand JavBus lookup for a send whose selected source has no candidate."""
+    started = time.monotonic()
+    info = _empty()
+    try:
+        sid = int(source_id or 0)
+    except (TypeError, ValueError):
+        sid = 0
+    src = sources.get_source(sid) if sid else None
+    if not src or str(src.get("kind") or "") != "javbus" or not int(src.get("enabled") or 0):
+        return _finish(info, started)
+    code = str(code_key or "").strip()
+    if not code:
+        return _finish(info, started)
+    info["fallback_attempted"] = True
+    try:
+        res = await asyncio.wait_for(sites_javbus.fetch_work(src, code), timeout=FALLBACK_BUDGET)
+    except asyncio.TimeoutError:
+        info.update(fallback_result="unavailable", fallback_reason="timeout")
+        return _finish(info, started)
+    except Exception as exc:  # noqa: BLE001 - a fallback must never break the send path
+        logger.warning("javbus fallback failed: %s", type(exc).__name__)
+        info.update(fallback_result="unavailable", fallback_reason="error")
+        return _finish(info, started)
+    if not isinstance(res, dict) or not res.get("ok"):
+        reason = str((res or {}).get("reason") or "unavailable")
+        if reason in ("no_work", "no_magnet", "invalid_code", "identity_mismatch",
+                      "authorization_revoked", "auth_fail", "detail_structure_unknown"):
+            info.update(fallback_result=reason, fallback_reason=reason)
+        else:
+            info.update(fallback_result="unavailable", fallback_reason=reason[:40])
+        return _finish(info, started)
+    items = [i for i in (res.get("items") or []) if isinstance(i, dict)]
+    work = res.get("work") if isinstance(res.get("work"), dict) else None
+    if not items:
+        info.update(fallback_result="no_magnet", fallback_reason="no_magnet")
+        return _finish(info, started)
+    # Identity: every row must carry the requested code (normalized) and a hash.
+    wanted = _norm(code)
+    good = [i for i in items if _norm(i.get("code") or i.get("code_key")) == wanted
+            and str(i.get("infohash") or "")]
+    if not good:
+        info.update(fallback_result="identity_mismatch", fallback_reason="identity_mismatch")
+        return _finish(info, started)
+    try:
+        repo.upsert_items(good, source_id=sid)
+        if work is not None:
+            repo.upsert_javbus_works(sid, [work])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("javbus fallback persist failed: %s", type(exc).__name__)
+        info.update(fallback_result="unavailable", fallback_reason="persist_failed")
+        return _finish(info, started)
+    info.update(fallback_result="ok", fallback_count=len(good))
+    info["hashes"] = [str(i["infohash"]) for i in good]
+    return _finish(info, started)

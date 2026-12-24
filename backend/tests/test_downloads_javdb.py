@@ -120,7 +120,20 @@ def test_javdb_download_rejects_out_of_range(javdb_item, monkeypatch) -> None:
     fake = FakeQbit()
     monkeypatch.setattr(downloads, "shared_client", lambda: fake)
 
-    for size in (10 * GB, 21 * GB, 512 * 1024**2, 0):
+    # v2026-12-23r: >10 GiB is no longer a flat rejection - it returns a
+    # token-bound confirmation_required and never submits without the second step.
+    for size in (10 * GB, 21 * GB):
+        with db.session() as conn:
+            conn.execute("UPDATE torrents SET size_bytes=? WHERE infohash=?", (size, HASH))
+            conn.execute("UPDATE source_items SET size_bytes=? WHERE infohash=?", (size, HASH))
+        response = post({"infohash": HASH})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "confirmation_required" and body["reason"] == "oversize"
+        assert body["confirmation_token"] and body["selected"]["size_bytes"] == size
+        assert fake.added == []
+    # <1 GiB and unknown size still fail closed without any confirmation path.
+    for size in (512 * 1024**2, 0):
         with db.session() as conn:
             conn.execute("UPDATE torrents SET size_bytes=? WHERE infohash=?", (size, HASH))
             conn.execute("UPDATE source_items SET size_bytes=? WHERE infohash=?", (size, HASH))

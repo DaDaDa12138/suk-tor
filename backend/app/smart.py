@@ -17,7 +17,7 @@ import time
 import weakref
 from typing import Any, Iterable
 
-from . import auth, db, deferred, discovery, redact, repo, repo_list, selector, settings_store, sources
+from . import auth, db, deferred, discovery, fallback, redact, repo, repo_list, selector, settings_store, sources
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,8 @@ OP_STATUSES = (
     "in_progress", "sent", "already_present", "not_sent", "uncertain",
     "no_eligible", "no_live", "unknown", "duplicate_review", "unresolved_conflict",
     "evidence_changed", "scope_changed", "target_changed", "failed",
+    # v2026-12-23r: oversize confirm is a two-step exchange, never a submit.
+    "confirmation_required", "oversize_available", "confirmation_invalid",
 )
 SUBMIT_DISPOSITIONS = ("", "not_attempted", "confirmed_not_sent", "may_have_submitted", "confirmed_present")
 SCOPE_SORTS = ("date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size", "discovered")
@@ -160,6 +162,60 @@ def _b64d(text: str) -> bytes:
 def _scope_sig(body: str) -> str:
     key = hashlib.sha256(auth._sign_key() + b"suk.smart.scope.v1").digest()
     return hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()[:40]
+
+
+CONFIRM_TTL = 300
+CONFIRM_VERSION = 1
+
+
+def _confirm_sig(body: str) -> str:
+    key = hashlib.sha256(auth._sign_key() + b"suk.smart.oversize.v1").digest()
+    return hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()[:40]
+
+
+def scope_digest(scope_token: str) -> str:
+    """Stable, non-reversible reference to the scope token a confirm is bound to."""
+    return hashlib.sha256(str(scope_token or "").encode("utf-8")).hexdigest()[:32]
+
+
+def mint_confirmation_token(*, user: str, infohash: str, source_id: int, size_bytes: int,
+                            evidence_rev: str, scope_token: str, target_fp: str,
+                            now: int | None = None, ttl: int = CONFIRM_TTL) -> tuple[str, int]:
+    """Short-lived token binding one oversize confirm to its exact context.
+
+    It is not a bypass switch: every bound value (user, hash, source, size,
+    evidence revision, scope, qB target) is re-checked when it is redeemed.
+    """
+    now = int(now if now is not None else time.time())
+    payload = {
+        "v": CONFIRM_VERSION, "exp": now + ttl, "u": str(user or ""),
+        "h": str(infohash or "").lower(), "s": int(source_id or 0),
+        "z": int(size_bytes or 0), "r": str(evidence_rev or ""),
+        "q": scope_digest(scope_token), "t": str(target_fp or ""),
+    }
+    body = _b64e(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    return body + "." + _confirm_sig(body), now + ttl
+
+
+def verify_confirmation_token(token: str, user: str, *, now: int | None = None) -> dict[str, Any] | None:
+    try:
+        body, sig = str(token or "").split(".", 1)
+    except ValueError:
+        return None
+    if not body or not hmac.compare_digest(_confirm_sig(body), sig):
+        return None
+    try:
+        payload = json.loads(_b64d(body))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(payload, dict) or int(payload.get("v") or 0) != CONFIRM_VERSION:
+        return None
+    now = int(now if now is not None else time.time())
+    if int(payload.get("exp") or 0) <= now:
+        return None
+    if str(payload.get("u") or "") != str(user or ""):
+        return None
+    return payload
 
 
 def mint_scope_token(user: str, mode: str, target: str, scope: dict[str, Any], *, ttl: int = SCOPE_TTL, now: int | None = None) -> tuple[str, int]:
@@ -294,6 +350,24 @@ def _overlay(base: dict[str, Any], sid: int, kind: str, via: str) -> dict[str, A
     return repo.apply_source_evidence([dict(base)], sid)[0]
 
 
+def promote_oversize(ev: dict[str, Any]) -> dict[str, Any]:
+    """Treat an explicitly confirmed oversize evaluation as statically eligible.
+
+    Only valid after a redeemed confirmation token bound to this exact
+    hash/source/size/evidence revision. Availability still decides sendability.
+    """
+    if not ev.get("oversize_confirmable"):
+        return ev
+    out = dict(ev)
+    out["eligible"] = True
+    out["sendable"] = out.get("availability") == "available"
+    reasons = [r for r in (ev.get("reasons") or []) if r != "oversize_confirmation_required"]
+    if "oversize_confirmed" not in reasons:
+        reasons.append("oversize_confirmed")
+    out["reasons"] = reasons
+    return out
+
+
 def _smart_static(ev: dict[str, Any]) -> bool:
     """静态资格：有效 hash、来源/番号匹配、可信体积 1–10 GiB、无大小/身份/范围冲突。
     清晰度、置信度、发布时间、历史完成数均不参与。"""
@@ -333,7 +407,8 @@ def _relations_for_hashes(hashes: list[str], scope_sid: int = 0) -> dict[str, li
     return out
 
 
-def _build_candidates(base_rows: list[dict[str, Any]], scope: dict[str, Any], threshold: int, now: int, only_hash: str | None = None) -> list[dict[str, Any]]:
+def _build_candidates(base_rows: list[dict[str, Any]], scope: dict[str, Any], threshold: int, now: int, only_hash: str | None = None,
+                      oversize_ok: set[tuple[str, int]] | None = None) -> list[dict[str, Any]]:
     scope_sid = int(scope.get("source_id") or 0)
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
@@ -357,6 +432,8 @@ def _build_candidates(base_rows: list[dict[str, Any]], scope: dict[str, Any], th
             if rel["via"] == "owner":
                 row = _overlay(base, sid, str(rel.get("kind") or ""), "owner")
                 ev = selector.evaluate([row], {}, threshold=threshold, now=now)[0]
+                if oversize_ok and (h, sid) in oversize_ok and ev.get("oversize_confirmable"):
+                    ev = promote_oversize(ev)
                 out.append({"infohash": h, "source_id": sid, "row": row, "ev": ev, "static_ok": _smart_static(ev)})
             else:
                 grouped.setdefault(sid, []).append((h, dict(base), str(rel.get("kind") or "")))
@@ -364,6 +441,8 @@ def _build_candidates(base_rows: list[dict[str, Any]], scope: dict[str, Any], th
         rows = repo.apply_source_evidence([e[1] for e in entries], sid)
         for (h, _base, _kind), row in zip(entries, rows):
             ev = selector.evaluate([row], {}, threshold=threshold, now=now)[0]
+            if oversize_ok and (h, int(sid)) in oversize_ok and ev.get("oversize_confirmable"):
+                ev = promote_oversize(ev)
             out.append({"infohash": h, "source_id": sid, "row": row, "ev": ev, "static_ok": _smart_static(ev)})
     return out
 
@@ -419,9 +498,35 @@ def _snapshot_from_candidates(candidates: list[dict[str, Any]], min_size: int,
 
 
 def _candidate_snapshot(rows: list[dict[str, Any]], scope: dict[str, Any], threshold: int, now: int,
-                        min_size: int, source_filter: int | None = None) -> list[tuple[str, int, int, str]]:
-    candidates = _build_candidates(rows, scope, threshold, now, None)
+                        min_size: int, source_filter: int | None = None,
+                        oversize_ok: set[tuple[str, int]] | None = None) -> list[tuple[str, int, int, str]]:
+    candidates = _build_candidates(rows, scope, threshold, now, None, oversize_ok=oversize_ok)
     return _snapshot_from_candidates(candidates, min_size, source_filter)
+
+
+def _fallback_message(base_result: dict[str, Any]) -> str:
+    """User-facing text for a fallback that produced no usable candidate."""
+    if not base_result.get("fallback_attempted") or base_result.get("fallback_result") == "ok":
+        return ""
+    res = str(base_result.get("fallback_result") or "")
+    if res in ("no_magnet", "no_work", "identity_mismatch"):
+        return "找到页面信息，但没有可核验的磁链/Hash；未发送"
+    return "原来源没有合格候选，JavBus 兜底暂时不可用；未发送"
+
+
+def _fallback_rows(code_key: str, sid: int, limit: int = 200) -> list[dict[str, Any]]:
+    """Read back the rows a JavBus fallback just persisted for this source.
+
+    min_seeders=0 on purpose: the fallback candidate has unknown seeders until
+    the probe runs, and the feed's seeders filter must not hide it from THIS
+    operation.  Source evidence is overlaid by the normal candidate builder.
+    """
+    rows, _total = repo_list.list_torrents(
+        page=1, limit=limit, sort="date", code=code_key, source_id=int(sid),
+        include_downloaded=True, all_versions=True, candidate_mode=True,
+        min_seeders=0, hide_viewed=False, hide_downloaded=False,
+    )
+    return rows
 
 
 def _probe_cache_prune(now: int) -> None:
@@ -540,6 +645,8 @@ def _rank_available(candidates: list[dict[str, Any]], stats: dict[str, dict[str,
             unknown_hashes.add(h)
             continue
         ev = selector.evaluate([c["row"]], {h: stat}, threshold=threshold, now=now)[0]
+        if c.get("oversize_ok") and ev.get("oversize_confirmable"):
+            ev = promote_oversize(ev)
         c["ev"] = ev
         if not _smart_static(ev):
             continue
@@ -756,7 +863,8 @@ def _submit_disposition(status: str, stage: str) -> str:
         return ""
     # These outcomes are produced before the add permit is ever acquired.
     if status in ("no_eligible", "no_live", "duplicate_review", "unresolved_conflict",
-                  "evidence_changed", "scope_changed", "target_changed"):
+                  "evidence_changed", "scope_changed", "target_changed",
+                  "confirmation_required", "oversize_available", "confirmation_invalid"):
         return "not_attempted"
     # Other terminal non-sent outcomes are proven pre-submit only when the
     # persisted stage is one of the trusted pre-submit stages. Legacy rows
@@ -1152,7 +1260,7 @@ async def _handle_smart_impl(body: Any, user: str, client: Any, config_error: st
     infohash = str(getattr(body, "infohash", "") or "").strip().lower()
     source_id = getattr(body, "source_id", None)
     scope_token = str(getattr(body, "scope_token", "") or "")
-    base_result: dict[str, Any] = {"request_id": request_id, "status": "failed"}
+    base_result: dict[str, Any] = {"request_id": request_id, "status": "failed", **fallback._empty()}
     payload = verify_scope_token(scope_token, user, now=now)
     if not payload:
         return {**base_result, "status": "scope_changed", "error": "筛选范围已失效，请刷新列表后重试"}
@@ -1244,6 +1352,7 @@ async def _handle_smart_impl(body: Any, user: str, client: Any, config_error: st
         result = await _run_smart(
             request_id, owner, mode, code_key, infohash, source_id, scope, scope_token, user, client, now,
             config_fp=config_fp, target=target,
+            confirm_token=str(getattr(body, "confirmation_token", "") or ""),
         )
     except Exception as exc:  # noqa: BLE001 - never leak internals
         logger.exception("smart download failed")
@@ -1285,11 +1394,100 @@ async def handle_smart(body: Any, user: str, client: Any, *, config_error: str =
     return result
 
 
+def _oversize_gate(oversize: list[dict[str, Any]], *, mode: str, infohash: str, user: str,
+                   scope_token: str, confirm_token: str, client: Any, base_result: dict[str, Any],
+                   now: int, scope_truncated: bool, scope_total: int, all_hashes: set[str],
+                   reason_stats: dict[str, Any], scope: dict[str, Any],
+                   source_id: int | None) -> dict[str, Any]:
+    """Oversize (>10 GiB) two-step exchange.
+
+    No token  -> a structured confirmation_required (exact pick) or
+                 oversize_available (auto/work pick; never auto-chosen).
+    With token -> every bound value is re-checked; only then is that single
+                 candidate promoted for the normal probe/finalize path.
+    """
+
+    def _fail(status: str, error: str, **extra: Any) -> dict[str, Any]:
+        return {"response": {**base_result, "status": status, "reason": "oversize",
+                             "error": error, **extra}}
+
+    def _hkey(c: dict[str, Any]) -> tuple:
+        row = c["row"]
+        return (-int(row.get("size_bytes") or 0), -int(row.get("seeders") or 0),
+                c["infohash"], int(c["source_id"]))
+
+    if not confirm_token:
+        if mode == "exact":
+            want = sorted((c for c in oversize if c["infohash"] == infohash), key=_hkey)
+            if not want:
+                return {"response": None, "candidate": None, "orig": None}
+            c = want[0]
+            target_view: dict[str, str] = {}
+            try:
+                _t, _cfp, target_fp, _af = _target_identity(client)
+                target_view = {"savepath": str(_t.get("savepath") or ""),
+                               "category": str(_t.get("category") or "")}
+            except Exception:  # noqa: BLE001 - unreadable target: no token, no send
+                target_fp = ""
+            token, exp = mint_confirmation_token(
+                user=user, infohash=c["infohash"], source_id=int(c["source_id"]),
+                size_bytes=int(c["row"].get("size_bytes") or 0),
+                evidence_rev=str(c["row"].get("evidence_rev") or ""),
+                scope_token=scope_token, target_fp=target_fp, now=now,
+            )
+            return {"response": {
+                **base_result, "status": "confirmation_required", "reason": "oversize",
+                "selected": _selected_payload(c, c["row"], c["ev"], _source_name(int(c["source_id"]))),
+                "confirmation_token": token, "expires_at": exp,
+                "target": target_view,
+                "error": "该版本超过默认 10 GiB，需要再次确认后才会发送；本次未提交种子",
+            }}
+        items = [_selected_payload(c, c["row"], c["ev"], _source_name(int(c["source_id"])))
+                 for c in sorted(oversize, key=_hkey)[:5]]
+        return {"response": {
+            **base_result, "status": "oversize_available", "reason": "oversize",
+            "candidates": items,
+            "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), bool(scope_truncated),
+                                           "只有超过 10 GiB 的候选，需明确选择具体版本",
+                                           scope_total=scope_total, scope_truncated=scope_truncated,
+                                           reason_stats=reason_stats, maximum_confirmed=False,
+                                           limited_comparison=bool(scope_truncated),
+                                           unverified_truncated=bool(scope_truncated),
+                                           all_below_threshold=False),
+            "error": "没有 1–10 GiB 的合格候选；存在超过 10 GiB 的版本，请明确选择具体版本后再发送",
+        }}
+
+    payload = verify_confirmation_token(confirm_token, user, now=now)
+    if payload is None:
+        return _fail("confirmation_invalid", "超大发送确认已过期或无效，未提交种子；请重新选择该版本")
+    if str(payload.get("q") or "") != scope_digest(scope_token):
+        return _fail("scope_changed", "筛选范围已变化，请刷新列表后重新确认该超大版本")
+    try:
+        _t, _c, cur_tf, _a = _target_identity(client)
+    except Exception:  # noqa: BLE001
+        cur_tf = ""
+    if not cur_tf or not hmac.compare_digest(str(payload.get("t") or ""), str(cur_tf or "")):
+        return _fail("target_changed", "qBittorrent 目标配置已变化，未提交种子；请重新确认")
+    ph = str(payload.get("h") or "").lower()
+    ps = int(payload.get("s") or 0)
+    pz = int(payload.get("z") or 0)
+    pr = str(payload.get("r") or "")
+    c = next((x for x in oversize if x["infohash"] == ph and int(x["source_id"]) == ps), None)
+    if c is None:
+        return _fail("confirmation_invalid", "确认的超大版本已不在当前候选中，未提交种子；请刷新后重新选择")
+    if int(c["row"].get("size_bytes") or 0) != pz or str(c["row"].get("evidence_rev") or "") != pr:
+        return _fail("evidence_changed", "确认的超大版本大小或证据已变化，未提交种子；请重新选择该版本")
+    ev = promote_oversize(c["ev"])
+    promoted = {**c, "ev": ev, "static_ok": bool(ev.get("eligible")), "oversize_ok": True}
+    return {"response": None, "candidate": promoted, "orig": c}
+
+
 async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, infohash: str, source_id: int | None,
                      scope: dict[str, Any], scope_token: str, user: str, client: Any, now: int,
-                     *, config_fp: str = "", target: dict[str, Any] | None = None) -> dict[str, Any]:
+                     *, config_fp: str = "", target: dict[str, Any] | None = None,
+                     confirm_token: str = "") -> dict[str, Any]:
     threshold = selector.min_seeders()
-    base_result: dict[str, Any] = {"request_id": request_id}
+    base_result: dict[str, Any] = {"request_id": request_id, **fallback._empty()}
     if _target_changed(client, config_fp):
         return {**base_result, "status": "target_changed",
                 "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
@@ -1299,12 +1497,41 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
     scoped, scope_total, scope_truncated = await asyncio.to_thread(
         scope_candidates_meta, scope, code_key, limit=CANDIDATE_READ_MAX,
         infohash=infohash if mode == "exact" else "")
+    # P1 fallback (v2026-12-23r): an explicit send whose selected source has
+    # NO candidate at all for this code.  Ask the already-authorized JavBus
+    # adapter once BEFORE the scope check can turn it into scope_changed, then
+    # read the persisted rows back into this operation's scope.
+    fb_sid = int(source_id or scope.get("source_id") or 0)
+    fallback_rows: list[dict[str, Any]] = []
+    fallback_used = False
+    if fb_sid and mode in ("work", "exact"):
+        need_fb = (not scoped) if mode == "work" else not any(
+            str(r.get("infohash") or "").lower() == infohash for r in scoped)
+        if need_fb:
+            fb = await fallback.javbus_fallback(fb_sid, code_key)
+            base_result.update(fb)
+            if fb.get("fallback_result") == "ok":
+                fallback_used = True
+                fallback_rows = await asyncio.to_thread(_fallback_rows, code_key, fb_sid)
+                if fallback_rows:
+                    have = {str(r.get("infohash") or "").lower() for r in scoped}
+                    added = [r for r in fallback_rows
+                             if str(r.get("infohash") or "").lower() not in have]
+                    if added:
+                        scoped = list(scoped) + added
+                        scope_total = int(scope_total or 0) + len(added)
     scope_cutoff = _candidate_cutoff(scoped, scope_truncated)
     if mode == "work":
         if not scoped:
+            fb_err = _fallback_message(base_result)
+            if fb_err:
+                return {**base_result, "status": "no_eligible", "error": fb_err}
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该番号，请刷新列表后重试"}
     else:
         if not any(str(r.get("infohash") or "").lower() == infohash for r in scoped):
+            fb_err = _fallback_message(base_result)
+            if fb_err:
+                return {**base_result, "status": "no_eligible", "error": fb_err}
             return {**base_result, "status": "scope_changed", "error": "当前筛选范围已不包含该版本，请刷新列表后重试"}
     if not _op_stage(request_id, owner, "probing", int(time.time())):
         return _ownership_lost(request_id, "操作状态写入失败或已被其他请求处理，提交结果未确认；请先在发送历史中核对，勿重复提交")
@@ -1319,17 +1546,63 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
     all_hashes = {str(c["infohash"]) for c in candidates}
     eligible_hashes = {str(c["infohash"]) for c in eligible_candidates}
     reason_stats = _reason_stats(candidates, eligible_hashes)
+    oversize_confirmed: set[tuple[str, int]] = set()
     if not eligible_hashes:
-        why = _reason_breakdown(reason_stats.get("primary_reasons") or {})
-        msg = "没有符合大小和来源要求的候选" + (f"：{why}" if why else "")
-        return {**base_result, "status": "no_eligible",
-                "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), bool(scope_truncated),
-                                               msg, scope_total=scope_total, scope_truncated=scope_truncated,
-                                               reason_stats=reason_stats, maximum_confirmed=False,
-                                               limited_comparison=bool(scope_truncated),
-                                               unverified_truncated=bool(scope_truncated),
-                                               all_below_threshold=False),
-                "error": msg}
+        # v2026-12-23r: >10 GiB never gets auto-picked. Only an explicit user
+        # selection plus a short-lived token bound to that exact candidate may
+        # promote it; everything else stays fail-closed as no_eligible.
+        oversize = [c for c in candidates if c["ev"].get("oversize_confirmable")]
+        if not oversize and not fallback_used and fb_sid and mode in ("work", "exact"):
+            # P1 fallback: the selected source has no eligible candidate for an
+            # EXPLICIT send -> ask the already-authorized JavBus adapter once,
+            # persist under that source only, and return to the same selector.
+            fb = await fallback.javbus_fallback(fb_sid, code_key)
+            base_result.update(fb)
+            if fb.get("fallback_result") == "ok":
+                fallback_used = True
+                fallback_rows = await asyncio.to_thread(_fallback_rows, code_key, fb_sid)
+                extra = await asyncio.to_thread(
+                    _build_candidates, fallback_rows, scope, threshold, now,
+                    infohash if mode == "exact" else None)
+                extra = [c for c in extra if int(c["source_id"]) == fb_sid]
+                have = {(c["infohash"], int(c["source_id"])) for c in candidates}
+                extra = [c for c in extra if (c["infohash"], int(c["source_id"])) not in have]
+                if extra:
+                    candidates = list(candidates) + extra
+                    eligible_candidates = [c for c in candidates if c["static_ok"]]
+                    eligible_hashes = {str(c["infohash"]) for c in eligible_candidates}
+                    all_hashes |= {str(c["infohash"]) for c in candidates}
+                    reason_stats = _reason_stats(candidates, eligible_hashes)
+        if oversize:
+            gate = _oversize_gate(oversize, mode=mode, infohash=infohash, user=user,
+                                  scope_token=scope_token, confirm_token=confirm_token, client=client,
+                                  base_result=base_result, now=now, scope_truncated=scope_truncated,
+                                  scope_total=scope_total, all_hashes=all_hashes,
+                                  reason_stats=reason_stats, scope=scope, source_id=source_id)
+            if gate.get("response") is not None:
+                return gate["response"]
+            promoted = gate["candidate"]
+            orig = gate["orig"]
+            oversize_confirmed = {(promoted["infohash"], int(promoted["source_id"]))}
+            candidates = list(candidates)
+            candidates[next(i for i, c in enumerate(candidates) if c is orig)] = promoted
+            eligible_candidates = [c for c in candidates if c["static_ok"]]
+            eligible_hashes = {str(c["infohash"]) for c in eligible_candidates}
+            reason_stats = _reason_stats(candidates, eligible_hashes)
+        if not eligible_hashes:
+            why = _reason_breakdown(reason_stats.get("primary_reasons") or {})
+            msg = "没有符合大小和来源要求的候选" + (f"：{why}" if why else "")
+            fb_msg = _fallback_message(base_result)
+            if fb_msg:
+                msg = fb_msg
+            return {**base_result, "status": "no_eligible",
+                    "candidate_summary": _summary(set(), all_hashes, set(), set(), set(), bool(scope_truncated),
+                                                   msg, scope_total=scope_total, scope_truncated=scope_truncated,
+                                                   reason_stats=reason_stats, maximum_confirmed=False,
+                                                   limited_comparison=bool(scope_truncated),
+                                                   unverified_truncated=bool(scope_truncated),
+                                                   all_below_threshold=False),
+                    "error": msg}
 
     def _hkey(c: dict[str, Any]) -> tuple:
         row = c["row"]
@@ -1415,13 +1688,17 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
                            limited_comparison=limited, unverified_truncated=bool(scope_truncated),
                            all_below_threshold=not limited, chosen_size=0)
         if limited:
-            return {**base_result, "status": "unknown", "candidate_summary": summary,
-                    "error": "未确认到可用的实测做种信息，未提交种子；可刷新后重试"}
+            err = "未确认到可用的实测做种信息，未提交种子；可刷新后重试"
+            if base_result.get("fallback_attempted"):
+                err = "候选存在，但当前做种无法核验；未发送"
+            return {**base_result, "status": "unknown", "candidate_summary": summary, "error": err}
         return {**base_result, "status": "no_live", "candidate_summary": summary,
                 "error": f"实测做种均低于阈值 {threshold}，未提交种子"}
 
     selected_now = int(time.time())
     chosen_ev = selector.evaluate([chosen["row"]], stats, threshold=threshold, now=selected_now)[0]
+    if chosen.get("oversize_ok") and chosen_ev.get("oversize_confirmable"):
+        chosen_ev = promote_oversize(chosen_ev)
     selected = _selected_payload(chosen, chosen["row"], chosen_ev, _source_name(chosen["source_id"]))
     snapshot = _snapshot_from_candidates(candidates, chosen_size, source_id)
 
@@ -1434,11 +1711,13 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
         if _target_changed(client, config_fp) or not _client_current(client):
             return {**base_result, "status": "target_changed", "selected": selected, "candidate_summary": summary,
                     "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
-        return await _finalize_smart(request_id, owner, mode, code_key, chosen, selected, summary, stats, scope,
-                                     threshold, client, check_now, config_fp=config_fp,
-                                     target=target or {}, snapshot=snapshot, chosen_size=chosen_size,
-                                     scope_cutoff=scope_cutoff, scope_truncated=scope_truncated,
-                                     source_filter=source_id)
+        out = await _finalize_smart(request_id, owner, mode, code_key, chosen, selected, summary, stats, scope,
+                                    threshold, client, check_now, config_fp=config_fp,
+                                    target=target or {}, snapshot=snapshot, chosen_size=chosen_size,
+                                    oversize_ok=oversize_confirmed or None,
+                                    scope_cutoff=scope_cutoff, scope_truncated=scope_truncated,
+                                    source_filter=source_id, fallback_rows=fallback_rows)
+        return {**base_result, **out} if fallback_used else out
 
 
 async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str, chosen: dict[str, Any], selected: dict[str, Any],
@@ -1448,7 +1727,9 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
                           snapshot: list[tuple[str, int, int, str]] | None = None,
                           chosen_size: int = 0, scope_cutoff: int = 0,
                           scope_truncated: bool = False,
-                          source_filter: int | None = None) -> dict[str, Any]:
+                          source_filter: int | None = None,
+                          oversize_ok: set[tuple[str, int]] | None = None,
+                          fallback_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     from .api import downloads as downloads_api
 
     base: dict[str, Any] = {"request_id": request_id, "selected": selected, "candidate_summary": summary}
@@ -1474,6 +1755,14 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     rows, _scope_total, _scope_truncated_now = await asyncio.to_thread(
         scope_candidates_meta, scope, code_key, limit=CANDIDATE_READ_MAX,
         infohash=infohash if mode == "exact" else "")
+    # A JavBus fallback candidate was persisted for this operation only after
+    # the scope read (its seeders are unknown until probed), so it may not pass
+    # the feed's min_seeders SQL filter.  It belongs to THIS operation's
+    # candidate set; nothing else is added.
+    if fallback_rows:
+        have = {str(r.get("infohash") or "").lower() for r in rows}
+        rows = list(rows) + [r for r in fallback_rows
+                             if str(r.get("infohash") or "").lower() not in have]
     chosen_in_scope = any(str(r.get("infohash") or "").lower() == infohash for r in rows)
     if not chosen_in_scope:
         chosen_in_scope = await asyncio.to_thread(_scope_has_hash, scope, code_key, infohash)
@@ -1496,7 +1785,8 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     # quality/rating/title-only changes never enter the snapshot.
     if snapshot is not None:
         current_snapshot = await asyncio.to_thread(
-            _candidate_snapshot, rows, scope, threshold, now, int(chosen_size or 0), source_filter)
+            _candidate_snapshot, rows, scope, threshold, now, int(chosen_size or 0), source_filter,
+            oversize_ok)
         if bool(_scope_truncated_now) != bool(scope_truncated) or current_snapshot != snapshot:
             return {**base, "status": "evidence_changed",
                     "error": "核验期间候选范围发生变化，未提交种子；请刷新后重试"}
@@ -1512,6 +1802,8 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     if repo.send_evidence_rev(chosen["row"], int(chosen["source_id"])) != repo.send_evidence_rev(row, int(decision["source_id"])):
         return {**base, "status": "evidence_changed", "error": "候选来源或体积证据已变化，未提交种子；请刷新后重试"}
     ev = decision["evaluated"]
+    if chosen.get("oversize_ok") and ev.get("oversize_confirmable"):
+        ev = promote_oversize(ev)
     if not _smart_static(ev) or not ev.get("sendable") or ev.get("availability") != "available":
         return {**base, "status": "evidence_changed", "error": "候选已不符合发送条件（来源、大小或实测做种变化），未提交种子"}
     selected = _selected_payload({**chosen, "source_id": decision["source_id"], "infohash": infohash}, row, ev,

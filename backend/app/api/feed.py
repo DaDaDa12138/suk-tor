@@ -201,6 +201,17 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "download_progress": float(row.get("download_progress") or 0) or None,
         # 同一番号的其它版本下过（4K 下过、720p 也会亮标）
         "code_downloaded": bool(row.get("code_downloaded")),
+        # v2026-12-23r: exact-hash state is separate from same-code history.
+        # `downloaded`/`code_downloaded` stay for old clients; new UI must use
+        # download_state + same_code_history instead of one shared badge.
+        "download_state": row.get("download_state") or "never",
+        "exact_downloaded": bool(row.get("exact_downloaded")),
+        "same_code_history": row.get("same_code_history") or {
+            "exists": False, "count": 0, "current_hash_in_history": False,
+            "last_at": 0, "ambiguous": False,
+        },
+        # v2026-12-23r: bounded per-source relations for the card pill / selector.
+        "source_relations": row.get("source_relations") or [],
         # 番号维度台账的最终状态：completed / added / removed
         "code_status": row.get("code_status"),
         # JavDB 的预售条目：发行日期在未来，展示层标一下，别让人以为时间错了
@@ -291,6 +302,8 @@ async def get_feed(
     unrated: bool = False,
     lang: str = "",
     hide_downloaded: bool = False,
+    hide_exact_downloaded: bool = False,
+    hide_code_history: bool = False,
     hide_viewed: bool = False,
     include_downloaded: bool = False,
     all_versions: bool = False,
@@ -376,6 +389,8 @@ async def get_feed(
                 category=category, scope=scope, min_seeders=min_seeders, cover=cover,
                 min_size=min_size, max_size=max_size, code=code.strip(), source_id=source_id,
                 hide_downloaded=hide_downloaded,
+                hide_exact_downloaded=hide_exact_downloaded,
+                hide_code_history=hide_code_history,
                 hide_viewed=hide_viewed,
                 include_downloaded=include_downloaded,
                 all_versions=all_versions,
@@ -516,6 +531,8 @@ async def get_feed(
             "history": history, "discover": discover, "watch": watch,
             "include_downloaded": include_downloaded,
             "hide_downloaded": hide_downloaded, "hide_viewed": hide_viewed,
+            "hide_exact_downloaded": hide_exact_downloaded,
+            "hide_code_history": hide_code_history,
             "all_versions": all_versions, "code": code.strip(),
             "category": category, "scope": scope, "tag": tag.strip()[:40],
             "maker": maker.strip()[:80], "min_rating": min_rating,
@@ -592,6 +609,8 @@ async def get_code(
     unrated: bool = False,
     lang: str = "",
     hide_downloaded: bool = False,
+    hide_exact_downloaded: bool = False,
+    hide_code_history: bool = False,
     hide_viewed: bool = False,
     include_downloaded: bool = False,
     min_year: int = Query(0, ge=0, le=2100),
@@ -658,6 +677,8 @@ async def get_code(
         )
         if not rows:
             raise HTTPException(status_code=404, detail="code not found")
+        rows = repo_list.attach_download_semantics(rows)
+        rows = repo_list.attach_source_relations(rows, source_id=source_id or None)
         now = int(time.time())
         evaluated_all = selector.evaluate(rows, {}, now=now)
         opts_by_hash = selector.source_options(evaluated_all)
@@ -668,7 +689,10 @@ async def get_code(
             filter_id=filter_view, days=eff_days, lang=lang_view,
             sort=eff_sort, source_id=source_id or None,
             now=now, cover=cover, min_rating=min_rating, max_rating=max_rating,
-            unrated=unrated, hide_downloaded=hide_downloaded, hide_viewed=hide_viewed,
+            unrated=unrated, hide_downloaded=hide_downloaded,
+            hide_exact_downloaded=hide_exact_downloaded,
+            hide_code_history=hide_code_history,
+            hide_viewed=hide_viewed,
             include_downloaded=include_downloaded, hide_before=hide_before,
             min_year=min_year, code=key, code_keys=set(alias_keys), window_anchor=eff_anchor,
             history=history, qb_hashes=qb_hashes, discover=disc,

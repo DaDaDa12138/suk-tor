@@ -314,9 +314,16 @@ def evaluate(
         if int(item.get("size_conflict") or 0):
             hard_ok = False
             reasons.append("size_conflict")
+        oversize = False
         if size <= 0:
             hard_ok = False
             reasons.append("size_unknown")
+        elif size >= MAX_BYTES:
+            # v2026-12-23r: >10 GiB is not silently rejected and not silently
+            # sent either - it needs an explicit, token-bound second confirm.
+            hard_ok = False
+            oversize = True
+            reasons.append("oversize_confirmation_required")
         elif not size_eligible(size):
             hard_ok = False
             reasons.append("size_out_of_range")
@@ -367,6 +374,10 @@ def evaluate(
             and item["availability"] == "available"
         )
         item["reasons"] = reasons
+        # Confirmable oversize: the only blocking reason is the size itself
+        # (availability still decides whether a confirmed send can proceed).
+        _soft = {"oversize_confirmation_required", "not_probed", "probe_expired", "seeders_below_threshold"}
+        item["oversize_confirmable"] = bool(oversize and not [r for r in reasons if r not in _soft])
         item["_quality"] = q
         out.append(item)
     return out
@@ -491,6 +502,8 @@ def scope_versions(
     max_rating: float = 0,
     unrated: bool = False,
     hide_downloaded: bool = False,
+    hide_exact_downloaded: bool = False,
+    hide_code_history: bool = False,
     hide_viewed: bool = False,
     include_downloaded: bool = False,
     hide_before: int = 0,
@@ -607,6 +620,10 @@ def scope_versions(
             elif bool(r.get("_dl_done")):
                 continue
         elif hide_downloaded and bool(r.get("_dl_done")):
+            continue
+        if hide_exact_downloaded and bool(r.get("_dl_done")):
+            continue
+        if hide_code_history and (bool(r.get("code_downloaded")) or bool(r.get("_dl_done"))):
             continue
         if history == "no_history":
             if (code_key and bool(r.get("code_downloaded"))) or bool(r.get("_dl_done")):
@@ -894,6 +911,8 @@ def _reason_text(item: dict[str, Any]) -> str:
         return "同一来源多次上报的大小冲突，未解决前不参与发送"
     if "size_unknown" in reasons:
         return "大小未知，不参与自动推荐或发送"
+    if "oversize_confirmation_required" in reasons:
+        return "超过默认 10 GiB；明确选择并二次确认后可发送"
     if "size_out_of_range" in reasons:
         return "大小不在 1 GiB ≤ 大小 < 10 GiB 范围"
     if "invalid_hash" in reasons:

@@ -21,6 +21,7 @@ const SettingsPage = lazy(() =>
   import("./components/SettingsPage").then((mod) => ({ default: mod.SettingsPage })),
 );
 import { ErrorBoundary, Menu, ToastHost, useToast } from "./ui";
+import { OversizeConfirm, type OversizeConfirmData } from "./components/OversizeConfirm";
 import { sendOutcomeFromError } from "./downloadErrors";
 import { resetSmartStore } from "./smart";
 
@@ -55,6 +56,9 @@ function Shell() {
   // FeedPage 把「当前列表 / 续页能力」挂上来，详情翻到末尾时自动接下一页
   const feedApi = useRef<{ list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean } | null>(null);
   const [busy, setBusy] = useState<Set<string>>(new Set());
+  // v2026-12-23r：手动发送遇到 >10 GiB 时的二次确认
+  const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string } | null>(null);
+  const oversizeRetry = useRef<((token: string) => Promise<void>) | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [justAdded, setJustAdded] = useState<string | null>(null);
   // 智能下载结果跳下载页：带 hash 定位 qB 任务；n 自增让同一点击也能重新生效
@@ -259,6 +263,57 @@ function Shell() {
           source_id: sourceId,
           evidence_rev: evidenceRev,
         });
+        if (result.status === "confirmation_required" && result.confirmation_token && result.selected) {
+          // >10 GiB：服务端核验后返回一次性 token；此时尚未提交，等用户明确确认
+          const sel = result.selected;
+          const retry = async (token: string) => {
+            setOversize((prev) => (prev ? { ...prev, busy: true, error: "" } : prev));
+            try {
+              const res2 = await api.download(item.infohash, {
+                source_id: sourceId,
+                evidence_rev: evidenceRev,
+                confirmation_token: token,
+              });
+              if (res2.status === "confirmation_required" && res2.confirmation_token && res2.selected) {
+                const s2 = res2.selected;
+                setOversize({
+                  data: {
+                    from: "manual", infohash: s2.infohash, code: item.code ?? undefined, title: item.title,
+                    source_id: s2.source_id, source_name: s2.source_name, size_bytes: s2.size_bytes,
+                    evidence_rev: s2.evidence_rev, confirmation_token: res2.confirmation_token,
+                    expires_at: res2.expires_at, target: res2.target, checked_at: Math.floor(Date.now() / 1000),
+                  },
+                });
+                return;
+              }
+              const label2 = res2.name?.slice(0, 40) ?? item.title.slice(0, 40);
+              toast("ok", res2.already ? res2.reason ?? `已在 qBittorrent 中：${label2}` : `已发送到 qBittorrent：${label2}`);
+              setPatch({
+                infohash: item.infohash,
+                status: "added",
+                code_key: item.code_key ?? null,
+                at: Date.now(),
+              });
+              setJustAdded(item.infohash);
+              window.setTimeout(() => setJustAdded(null), 2400);
+              setOversize(null);
+            } catch (err2) {
+              const msg2 = err2 instanceof Error ? err2.message : "发送失败";
+              setOversize((prev) => (prev ? { ...prev, busy: false, error: msg2 } : prev));
+            }
+          };
+          oversizeRetry.current = retry;
+          setOversize({
+            data: {
+              from: "manual", infohash: sel.infohash, code: item.code ?? undefined, title: item.title,
+              source_id: sel.source_id, source_name: sel.source_name, size_bytes: sel.size_bytes,
+              evidence_rev: sel.evidence_rev, confirmation_token: result.confirmation_token,
+              expires_at: result.expires_at, target: result.target,
+              checked_at: Math.floor(Date.now() / 1000),
+            },
+          });
+          return { kind: "confirmed_not_sent", message: "超过默认 10 GiB，等待再次确认后才会发送" };
+        }
         const label = result.name?.slice(0, 40) ?? item.title.slice(0, 40);
         toast(
           "ok",
@@ -637,6 +692,23 @@ function Shell() {
           }}
         />
         </Suspense>
+      ) : null}
+
+      {oversize ? (
+        <OversizeConfirm
+          data={oversize.data}
+          busy={oversize.busy}
+          error={oversize.error}
+          onCancel={() => {
+            oversizeRetry.current = null;
+            setOversize(null);
+          }}
+          onConfirm={() => {
+            const retry = oversizeRetry.current;
+            if (!retry) return;
+            void retry(oversize.data.confirmation_token);
+          }}
+        />
       ) : null}
 
       <footer className="foot">

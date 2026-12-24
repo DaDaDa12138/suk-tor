@@ -344,3 +344,17 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **前端**：卡片显示作品资料（时长/导演/演员/状态），详情显示作品 ID、状态、发售日/精度、时长、封面尺寸、稳定属性 chips（legacy 禁用）、有限关联；版本弹窗显示 magnet_id、HD/字幕三态；来源工作台显示作品/仅元数据/有版本/稳定属性计数、字段完整度、5 类 capability 与仅元数据作品列表；筛选条支持多属性 AND/OR 切换与清空。
 - **跨请求版本**：`data_version` 是 SQLite 连接本地诊断，不能跨 HTTP 请求比较；`/api/feed` 与 `/api/sources/{id}/coverage` 各自标注 `as_of`，不再展示跨请求“数据版本一致”暗示。同请求内仍使用 `db.read_snapshot()`。
 - **验证**：后端 776 passed，前端 24 files/168 passed，Rust 24 tests；旧库副本 integrity ok、二次 init 幂等；source 14 回填 7 个作品/47 条版本关系。副本基准 coverage 25 SQL/p50 252.70ms、feed 21 SQL/p50 227.48ms、source_health 39 SQL/p50 330.72ms；相对 l 基线增加来自作品元数据分组查询，无逐行 N+1。
+
+
+## 26. v2026-12-23q 列表批量身份解析
+
+- `identity.resolve_many()` 现在先把库内全部 `code_key` 归一化一次（`norm_map`）再传给每一行的 `_resolve_with()`；`resolve_alias()` 单键路径不变。判定语义（verified / ambiguous / unresolved 与返回的 `keys`）与逐键解析逐项一致。生产 feed `limit=48` 的服务端耗时从约 2.9s 降到约 0.3–0.4s。
+
+## 27. v2026-12-23r 下载状态双层语义、超大确认、筛选工作区、来源选择与按需兜底
+
+- **下载状态**：`repo_list.attach_download_semantics(rows)` 批量（一次 `identity.resolve_many` + 两条按 `code_key` 的 SQL）为每行挂 `download_state`（never/active/completed/removed/added/unknown，来自同一 infohash 的 `download_log` 最新状态与进度）、`exact_downloaded`、`same_code_history{exists,count,current_hash_in_history,last_at,ambiguous}`；`count` 只算同番号其它 hash，ambiguous 组不合并。`list_torrents`/`scope_versions` 新增 `hide_exact_downloaded`、`hide_code_history`（SQL 层 NOT EXISTS），进入 `/api/feed/scope` 的签名。新增只读 `GET /api/downloads/history`（只读本地 `download_log`+`downloaded_codes`，不触 qB）。
+- **超大确认**：`selector.evaluate` 对 `size >= MAX_BYTES` 给 `oversize_confirmation_required` 与 `oversize_confirmable`（仅在其它硬条件都通过时）；`smart.py` 新增 `mint_confirmation_token/verify_confirmation_token`（HMAC，300s，绑定 user/h/size/evidence_rev/scope_digest/qB target_fp）、`promote_oversize`、`_oversize_gate`；work 模式只返回 `oversize_available`，exact 模式首次返回 `confirmation_required`，带 token 时逐项重核后把候选标记 `oversize_ok` 并沿 `_rank_available`/`_finalize_smart`/snapshot 传播（否则 probe 重算会把 >10 GiB 再次判为不 eligible）。`api/downloads.add_download` 同样两次确认，`allow_oversize` 之类字段被 Pydantic extra=forbid 拒绝。
+- **来源选择**：`repo_list.attach_source_relations(rows, source_id)` 一条 grouped 查询（无 N+1）为每行挂最多 8 条 `source_relations`（`source_id/display_name/kind/enabled/via/has_magnet/size_bytes/evidence_status/can_send/selected/reason/needs_confirmation`）；`can_send = eligible or oversize_confirmable`；按 selected、大小排序。`serialize` 输出该字段。
+- **按需兜底**：新增 `backend/app/fallback.py`（`FALLBACK_BUDGET=20s`，只接受启用的 `javbus` 来源，严格校验番号/磁链/hash/大小/授权）与 `sites_javbus.fetch_work`（search→detail→magnets，按精确番号匹配）。`_run_smart` 在所选来源无候选时先兜底（`need_fb`），成功则把新行并入 scope；失败映射为三句用户文案；观测字段 `fallback_*` 并入成功响应。兜底写入只针对所选来源，不覆盖其它来源，随后仍走同一 selector/确认/qB 最终核验。
+- **前端**：`TorrentCard.downloadBadge` 双层语义；`DownloadHistoryModal`（只读）；`OversizeConfirm`（大小/来源/hash/核验时间/保存目标，取消/确认发送）；`FeedToolbar` 新增「下载历史」筛选与全屏 ≤1024px 筛选工作区（`.filter-body` 独立滚动、sticky 底部操作、chip 行横向滚动）；卡片来源 pill + 选择器（`source_relations`）与同番号历史软提示；`handleSmart`/`App.download` 处理 `confirmation_required`（新 request_id + token）。
+- **验证**：后端 802 passed，前端 26 files/187 passed，Rust 24 tests；无 schema 迁移。

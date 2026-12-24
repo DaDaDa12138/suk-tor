@@ -162,6 +162,9 @@ export type FeedQuery = {
   lang?: string;
   include_downloaded?: boolean;
   history?: "no_history" | "same_code_new" | "in_qb";
+  /** v2026-12-23r: 隐藏精确已发送 / 隐藏有同番号历史（互斥，默认都不传） */
+  hide_exact_downloaded?: boolean;
+  hide_code_history?: boolean;
   all_versions?: boolean;
   min_year?: number;
   /** 只要 JavDB 评分 ≥ 这个值（0/缺省 = 不限） */
@@ -204,6 +207,8 @@ export function feedParams(query: FeedQuery): URLSearchParams {
     if (query.tag) params.set("tag", query.tag);
     if (query.include_downloaded) params.set("include_downloaded", "1");
     if (query.history) params.set("history", query.history);
+    if (query.hide_exact_downloaded) params.set("hide_exact_downloaded", "1");
+    if (query.hide_code_history) params.set("hide_code_history", "1");
     if (query.all_versions) params.set("all_versions", "1");
     if (query.min_year) params.set("min_year", String(query.min_year));
     if (query.min_rating) params.set("min_rating", String(query.min_rating));
@@ -274,6 +279,8 @@ export const api = {
     infohash?: string;
     source_id?: number;
     scope_token: string;
+    /** v2026-12-23r: 仅用于 >10 GiB 二次确认；不接受 allow_oversize 之类的布尔捷径 */
+    confirmation_token?: string;
   }) {
     return req<SmartResult>("/api/downloads/smart", {
       method: "POST",
@@ -548,20 +555,23 @@ export const api = {
       },
     );
   },
-  download(infohash: string, opts: { source_id?: number; evidence_rev?: string } = {}) {
-    return req<{
-      ok: boolean;
-      name: string;
-      already?: boolean;
-      /** 没加进去时给用户看的原因（已在任务列表 / 做种未确认已登记候补） */
-      reason?: string;
-      duplicate_of?: string | null;
-      deferred?: boolean;
-      possible_duplicates?: { infohash: string; title?: string; size_bytes?: number }[];
-    }>("/api/downloads", {
+  download(infohash: string, opts: { source_id?: number; evidence_rev?: string; confirmation_token?: string } = {}) {
+    return req<import("./types").DownloadResult>("/api/downloads", {
       method: "POST",
-      body: JSON.stringify({ infohash, source_id: opts.source_id, evidence_rev: opts.evidence_rev }),
+      body: JSON.stringify({
+        infohash,
+        source_id: opts.source_id,
+        evidence_rev: opts.evidence_rev,
+        confirmation_token: opts.confirmation_token,
+      }),
     });
+  },
+  downloadHistory(params: { code_key?: string; infohash?: string; limit?: number } = {}) {
+    const q = new URLSearchParams();
+    if (params.code_key) q.set("code_key", params.code_key);
+    if (params.infohash) q.set("infohash", params.infohash);
+    if (params.limit) q.set("limit", String(params.limit));
+    return req<import("./types").DownloadHistoryResponse>(`/api/downloads/history${q.toString() ? `?${q}` : ""}`);
   },
   downloads() {
     return req<DownloadsResponse>("/api/downloads");

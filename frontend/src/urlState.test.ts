@@ -54,3 +54,19 @@ describe("作品属性筛选", () => {
     expect(window.location.search).toContain("wp=genre%3Ag1%2Cstar%3As1");
   });
 });
+
+describe("下载历史筛选 dl (v2026-12-23r)", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("URL 的 dls=exact|history 可还原，非法值回落为空", () => {
+    window.history.replaceState({}, "", "/?dls=exact");
+    expect(readFeedState().dl).toBe("exact");
+    window.history.replaceState({}, "", "/?dls=history");
+    expect(readFeedState().dl).toBe("history");
+    window.history.replaceState({}, "", "/?dls=bogus");
+    expect(readFeedState().dl).toBe("");
+  });
+});

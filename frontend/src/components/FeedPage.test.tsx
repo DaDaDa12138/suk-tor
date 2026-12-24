@@ -503,4 +503,100 @@ describe("FeedPage", () => {
     await user.click(screen.getByRole("button", { name: "重试" }));
     expect(await screen.findByText("SSIS-001 テスト")).toBeInTheDocument();
   });
+
+describe("FeedPage v2026-12-23r 超大确认与卡片来源", () => {
+  it("exact 智能发送遇到 confirmation_required：先显示确认框，确认后用新 request_id + token 再提交", async () => {
+    window.history.replaceState(null, "", "/?allver=1");
+    const user = userEvent.setup();
+    const onSmartDone = vi.fn();
+    feedScope.mockResolvedValue({ ok: true, scope_token: "scope-1", expires_at: 1_800_000_600, mode: "exact", target: "a".repeat(40) });
+    const big = "c".repeat(40);
+    const sel = {
+      code: "SSIS-001", code_key: "SSIS-001", infohash: big, source_id: 14, evidence_rev: "rev-big",
+      source_name: "JavBus 正式源", quality_label: "12 GiB", size_bytes: 12 * 1024 ** 3, seeders: 9,
+      checked_at: 1_800_000_000,
+    };
+    smartDownload
+      .mockResolvedValueOnce({
+        ok: false, request_id: "req-1", status: "confirmation_required", reason: "oversize",
+        selected: sel, confirmation_token: "tok-1", expires_at: 1_800_000_300,
+        target: { savepath: "/downloads", category: "jav" },
+        error: "该版本超过默认 10 GiB，需要再次确认后才会发送；本次未提交种子",
+        submit_disposition: "not_attempted",
+      })
+      .mockResolvedValueOnce({
+        ok: true, request_id: "req-2", status: "sent", selected: sel, submit_disposition: "attempted",
+        candidate_summary: { included: 1, excluded: 0, probed: 1, available: 1, unknown: 0, truncated: false },
+      });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+          onSmartDone={onSmartDone}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    // 全版本视图：卡片智能按钮走 exact 模式（发送此版本）
+    await user.click(screen.getByRole("button", { name: "发送此版本：SSIS-001" }));
+    await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(1));
+    const dialog = await screen.findByRole("dialog", { name: /超过默认 10 GiB/ });
+    expect(within(dialog).getByText(/不代表大小证据缺失/)).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "确认发送" }));
+    await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(2));
+    const second = smartDownload.mock.calls[1][0];
+    expect(second.confirmation_token).toBe("tok-1");
+    expect(second.scope_token).toBe("scope-1");
+    expect(second.request_id).not.toBe(smartDownload.mock.calls[0][0].request_id);
+    await waitFor(() => expect(onSmartDone).toHaveBeenCalledWith(sel, "sent"));
+  });
+
+  it("卡片上选择的来源进入 feedScope 与 smartDownload 请求，不改全局来源筛选", async () => {
+    const user = userEvent.setup();
+    const rel = (sid: number, name: string, selected: boolean) => ({
+      source_id: sid, display_name: name, kind: "javbus", enabled: true, via: selected ? "owner" : "relation",
+      has_magnet: true, size_bytes: 5 * 1024 ** 3, evidence_status: "verified", can_send: true, selected, reason: "",
+    });
+    feed.mockResolvedValue({
+      items: [{ ...row, source_relations: [rel(14, "JavBus 正式源", true), rel(15, "备用源", false)] }],
+      total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    feedScope.mockResolvedValue({ ok: true, scope_token: "scope-2", expires_at: 1_800_000_600, mode: "work", target: "SSIS-001" });
+    smartDownload.mockResolvedValue({
+      ok: true, request_id: "req-3", status: "no_live", submit_disposition: "not_attempted",
+      error: "实测做种均低于阈值",
+      candidate_summary: { included: 1, excluded: 0, probed: 1, available: 0, unknown: 0, truncated: false },
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: /JavBus 正式源/ }));
+    await user.click(screen.getByRole("option", { name: /备用源/ }));
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+    await waitFor(() => expect(feedScope).toHaveBeenCalledTimes(1));
+    expect(feedScope.mock.calls[0][0]).toMatchObject({ source_id: 15 });
+    await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(1));
+    expect(smartDownload.mock.calls[0][0]).toMatchObject({ source_id: 15, code_key: "SSIS-001" });
+    // 全局列表请求没有被来源选择改写（仍是原来的 feed 调用）
+    expect(feed.mock.calls.at(-1)?.[0]).not.toMatchObject({ source_id: 15 });
+  });
+});
+
 });

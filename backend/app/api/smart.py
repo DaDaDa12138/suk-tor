@@ -20,6 +20,9 @@ class SmartRequest(BaseModel):
     infohash: str | None = None
     source_id: int | None = None
     scope_token: str
+    # v2026-12-23r: only meaningful for a >10 GiB version the user picked and
+    # was asked to confirm; it is re-checked, never a generic allow flag.
+    confirmation_token: str | None = None
 
 
 def _user(request: Request) -> str:

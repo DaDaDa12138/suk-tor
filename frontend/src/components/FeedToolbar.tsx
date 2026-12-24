@@ -121,7 +121,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
   const {
     query, setQuery, sort, setSort, minSeeders, setMinSeeders, coverOnly, setCoverOnly,
-    history, setHistory, density, setDensity, allVersions, setAllVersions, minYear, setMinYear,
+    history, setHistory, dl, setDl, density, setDensity, allVersions, setAllVersions, minYear, setMinYear,
     hideViewed, setHideViewed, cols, setCols, minSize, setMinSize, days, setDays,
     sourceId, catFilter, cat, setCat, tag, setTag, minRating, setMinRating,
     lang, setLang, feedFilters, applyFilterPatch, pref, setPref,
@@ -241,6 +241,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
               </button>
             </header>
 
+            <div className="filter-body">
             <div className="filter-grid">
               <label>
                 <span>视图</span>
@@ -370,6 +371,19 @@ export function FeedToolbar(props: FeedToolbarProps) {
                 </select>
               </label>
 
+              <label>
+                <span>下载历史</span>
+                <select
+                  value={dl}
+                  onChange={(event) => setDl(event.target.value as typeof dl)}
+                  title="隐藏精确已发送只按同一 hash 的下载记录；隐藏有同番号历史按已验证的番号组，歧义组不会被误合并"
+                >
+                  <option value="">显示全部</option>
+                  <option value="exact">隐藏精确已发送</option>
+                  <option value="history">隐藏有同番号历史</option>
+                </select>
+              </label>
+
               <label
                 className="check"
                 title="同一个番号的 4K / 中字 / 720p 各显示一张卡；默认按清晰度与当前可用性合并展示推荐版本，其余在详情里看「版本」"
@@ -390,6 +404,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
                 />
                 隐藏已浏览
               </label>
+            </div>
             </div>
 
             <div className="filter-actions">
@@ -417,8 +432,21 @@ export function FeedToolbar(props: FeedToolbarProps) {
               >
                 复制链接
               </button>
+              <button
+                className="ghost-btn"
+                onClick={() => {
+                  applyFilterPatch({
+                    q: "", sort: "date", seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
+                    cover: false, src: 0, cat: "", flt: "0", tag: "", allVer: false, showDl: true,
+                    history: "", dl: "", viewed: false, pref: "preferred", workProps: [], workPropMode: "all",
+                  });
+                  toast("ok", "已清除筛选");
+                }}
+              >
+                清除
+              </button>
               <button className="primary-btn" onClick={() => setFiltersOpen(false)}>
-                完成
+                应用筛选
               </button>
             </div>
           </div>

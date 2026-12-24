@@ -69,7 +69,7 @@ def test_source_options_isolate_multi_source_evidence_and_disabled():
     assert opts[a]["evidence_rev"] != opts[b]["evidence_rev"]
     assert opts[a]["enabled"] is True and opts[c]["enabled"] is False
     assert opts[a]["eligible"] is True and opts[b]["eligible"] is False
-    assert "size_out_of_range" in opts[b]["reasons"]
+    assert "oversize_confirmation_required" in opts[b]["reasons"]
     # Legacy source names may be full URLs; never leak credentials or tokens.
     assert "http" not in opts[c]["name"] and "secret" not in opts[c]["name"]
     assert "pass" not in opts[c]["name"]
@@ -103,7 +103,7 @@ def test_source_options_live_stats_apply_per_option_without_crossing_evidence():
     opts = {o["source_id"]: o for o in selector.source_options([repo.get(h)], stats, now=now)[h]}
     assert opts[a]["availability"] == "available" and opts[a]["sendable"] is True
     assert opts[b]["availability"] == "available" and opts[b]["sendable"] is False
-    assert opts[b]["eligible"] is False and "size_out_of_range" in opts[b]["reasons"]
+    assert opts[b]["eligible"] is False and "oversize_confirmation_required" in opts[b]["reasons"]
 
     # Expired measurement is distinct from measured zero and never stays sendable.
     stale = {h: {"seeders": 5, "leechers": 0, "completed": 0, "checked_at": now - 3600}}
