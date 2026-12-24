@@ -305,3 +305,10 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - `scripts/release_remote.py` 的 digest 解析兼容 buildx 0.13：`{{json .Manifest.Digest}}` 优先，`--format` 被忽略时从 `Digest:` 表格回退；同 tag 不同 digest 在停止服务前拒绝。
 - `Release image` 工作流在 Release 创建后用 `gh release edit` 追加 `nick404/suk@sha256:...`；已发布 tag 仍不可移动。
 - 应用行为与 v2026-12-23h 相同；h 镜像已发布但未部署，生产从 g 直升 i，首次升级 previous 为空，i 健康后写入 g。
+
+
+## 22. v2026-12-23j 列表身份别名提示
+
+- `/api/feed` 批量调用 `identity.resolve_many(code_keys)`，为每条作品附加只读 `identity`（verified / ambiguous / unresolved），与 `/api/codes/{code}`、搜索和关注共用同一判定。
+- `TorrentCard` 对 verified 多 key 显示「别名 <其他 key>」，对 ambiguous 显示「可能重复，待核验」；不合并原始行、不修改 `code_key`、不改变授权与发送范围。
+- 版本弹窗继续显示同一解释；`repo.versions_for_codes` 的别名展开使卡片 `version_count` 与弹窗独立 hash 数一致。

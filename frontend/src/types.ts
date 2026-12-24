@@ -540,6 +540,14 @@ export type Torrent = {
   completed: number;
   /** false = 来源未提供可信活跃度（未知），0 不等于没有做种 */
   seeders_known?: boolean;
+  /** 只读身份别名解释；不合并原始记录，也不改变发送范围 */
+  identity?: {
+    status: "verified" | "ambiguous" | "unresolved";
+    requested_key: string;
+    keys: string[];
+    canonical_key: string;
+    reason: string;
+  };
   /** 同 hash 实测做种时间；0 = 尚未实测，仅有来源提供值 */
   peers_at?: number;
   published_at: number;

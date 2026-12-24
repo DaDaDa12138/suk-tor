@@ -389,9 +389,13 @@ async def get_feed(
             versions_by_code = repo.versions_for_codes(code_keys, source_id=source_id or None) if code_keys else {}
         items = []
         pref_view = preferred if preferred in ("preferred", "excluded") else ""
+        identities = identity.resolve_many(code_keys) if code_keys else {}
         for r in rows:
             r["source_options"] = opts_by_hash.get(str(r.get("infohash") or "").lower(), [])
             data = serialize(r)
+            ident = identities.get(str(r.get("code_key") or ""))
+            if ident:
+                data["identity"] = ident
             versions = versions_by_code.get(r.get("code_key")) if r.get("code_key") else None
             data["version_count"] = len(versions) if versions else 1
             if all_versions:

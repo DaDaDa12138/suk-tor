@@ -167,6 +167,17 @@ def test_search_expands_only_verified_alias() -> None:
     assert total == 2
     assert {row["infohash"] for row in rows} == {h1, h2}
 
+    async def get_feed() -> dict:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://suk.test") as client:
+            r = await client.get(f"/api/feed?source_id={sid}&q={code_norm}&limit=10")
+            assert r.status_code == 200, r.text
+            return r.json()
+
+    feed = asyncio.run(get_feed())
+    assert feed["total"] == 2
+    assert {row["identity"]["status"] for row in feed["items"]} == {"verified"}
+    assert {frozenset(row["identity"]["keys"]) for row in feed["items"]} == {frozenset([code, code_norm])}
+
     # An ambiguous group must not silently pick a candidate.
     h3 = _hash()
     repo.upsert_items([

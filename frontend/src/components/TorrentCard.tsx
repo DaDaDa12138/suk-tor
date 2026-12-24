@@ -363,6 +363,19 @@ export function TorrentCard({
       <div className="card-body">
         <div className="card-code-row">
           <span className="chip card-code">{item.code || "无番号"}</span>
+          {item.identity?.status === "verified" && item.identity.keys.length > 1 ? (
+            <span
+              className="chip chip-alias"
+              title={`已确认同一作品别名：${item.identity.keys.join(" / ")}（只读证据；原始记录与 code_key 保留）`}
+            >
+              别名 {item.identity.keys.filter((k) => k !== item.code_key).join(" / ")}
+            </span>
+          ) : null}
+          {item.identity?.status === "ambiguous" ? (
+            <span className="chip chip-alias ambiguous" title="可能重复，待核验；未自动合并，也未任意选择一条">
+              可能重复，待核验
+            </span>
+          ) : null}
           {versionCount > 1 ? <span className="chip">{versionCount} 个版本</span> : null}
           {item.code_key ? null : <span className="muted small">不可发送</span>}
           {item.code_key && onToggleFollow ? (

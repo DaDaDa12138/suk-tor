@@ -207,6 +207,39 @@ describe("TorrentCard 时间与推荐", () => {
     expect(screen.getByText("4.3")).toBeTruthy();
     expect(screen.queryByText("评分刷新限流")).toBeNull();
   });
+  it("已确认别名在卡片上提示，ambiguous 显示待核验", () => {
+    renderCard(
+      torrent({
+        code_key: "START-679",
+        code: "START-679",
+        identity: {
+          status: "verified",
+          requested_key: "START-679",
+          keys: ["START-679", "START679"],
+          canonical_key: "START679",
+          reason: "same_code_and_title_evidence",
+        },
+      }),
+    );
+    expect(screen.getByText("别名 START679")).toBeTruthy();
+  });
+
+  it("歧义身份不自动挑一条，卡片显示可能重复待核验", () => {
+    renderCard(
+      torrent({
+        code_key: "ABC-001",
+        code: "ABC-001",
+        identity: {
+          status: "ambiguous",
+          requested_key: "ABC-001",
+          keys: ["ABC-001", "ABC001"],
+          canonical_key: "ABC001",
+          reason: "conflicting_code",
+        },
+      }),
+    );
+    expect(screen.getByText("可能重复，待核验")).toBeTruthy();
+  });
 });
 
 
@@ -253,5 +286,38 @@ describe("TorrentCard 来源内标题模型", () => {
     );
     expect(screen.getByRole("heading", { name: "ABC-001 原标题" })).toBeTruthy();
     expect(screen.getByText("翻译失败")).toBeTruthy();
+  });
+  it("已确认别名在卡片上提示，ambiguous 显示待核验", () => {
+    renderCard(
+      torrent({
+        code_key: "START-679",
+        code: "START-679",
+        identity: {
+          status: "verified",
+          requested_key: "START-679",
+          keys: ["START-679", "START679"],
+          canonical_key: "START679",
+          reason: "same_code_and_title_evidence",
+        },
+      }),
+    );
+    expect(screen.getByText("别名 START679")).toBeTruthy();
+  });
+
+  it("歧义身份不自动挑一条，卡片显示可能重复待核验", () => {
+    renderCard(
+      torrent({
+        code_key: "ABC-001",
+        code: "ABC-001",
+        identity: {
+          status: "ambiguous",
+          requested_key: "ABC-001",
+          keys: ["ABC-001", "ABC001"],
+          canonical_key: "ABC001",
+          reason: "conflicting_code",
+        },
+      }),
+    );
+    expect(screen.getByText("可能重复，待核验")).toBeTruthy();
   });
 });
