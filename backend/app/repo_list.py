@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any
 
-from . import db, discovery
+from . import db, discovery, identity
 from .numbering import parse_code
 
 # 只要在 qBittorrent 里存在过就算「下过」，包括后来被删掉的（removed）。
@@ -311,6 +311,16 @@ def list_torrents(
         # 用户可能把番号连写（fc2ppv5004007）或带分隔符（FC2-PPV-5004007），两种都要能命中
         code_key = normalize_query(query)
         key_like = f"%{code_key}%" if code_key else "\u0000"
+        # A verified identity alias (e.g. START-679 / START679) must be
+        # searchable without rewriting either stored key. Ambiguous groups
+        # fail closed and keep only the requested query.
+        alias_keys: list[str] = []
+        if code_key:
+            resolved = identity.resolve_alias(code_key)
+            # Verified groups expand; a single stored variant also helps the
+            # normalized query find its own key. Ambiguous groups fail closed.
+            if resolved.get("status") != "ambiguous":
+                alias_keys = list(resolved.get("keys") or [])
         stripped = query.strip()
         if db.FTS_ENABLED and len(stripped) >= 3:
             # 走 trigram 索引做子串匹配。注意不能写成
@@ -341,21 +351,37 @@ def list_torrents(
             if code_key:
                 branches.append("(t.code_key >= ? AND t.code_key < ?)")
                 params += [code_key, code_key + "\uffff"]
+            if len(alias_keys) > 1:
+                marks = ",".join("?" for _ in alias_keys)
+                branches.append(f"t.code_key IN ({marks})")
+                params += alias_keys
             where.append("(" + " OR ".join(branches) + ")")
         else:
             # 短查询（<3 字，如「巨乳」）走不了 trigram，用 LIKE 兜底；译文也要能搜到
+            alias_sql = ""
+            if len(alias_keys) > 1:
+                marks = ",".join("?" for _ in alias_keys)
+                alias_sql = f" OR t.code_key IN ({marks})"
             if source_view:
-                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR ("
+                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ?"
+                             + alias_sql + " OR ("
                              + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                              " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
                              " AND st2.source_id = si.source_id)))")
-                params += [like, like, key_like, like]
+                params += [like, like, key_like]
+                if len(alias_keys) > 1:
+                    params += alias_keys
+                params.append(like)
             else:
-                where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR ("
+                where.append("(t.title LIKE ? OR t.title_zh LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ?"
+                             + alias_sql + " OR ("
                              + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                              " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
                              " AND st2.source_id = t.source_id)))")
-                params += [like, like, like, key_like, like]
+                params += [like, like, like, key_like]
+                if len(alias_keys) > 1:
+                    params += alias_keys
+                params.append(like)
     if filter_id == "2":
         # Trusted only：站点只给可信发布者的条目
         where.append("t.trusted = 1")
@@ -365,9 +391,27 @@ def list_torrents(
     if preferred == "preferred":
         where.append(preferred_expr)
     elif preferred == "excluded":
-        # NULL size makes the size predicate NULL; NOT NULL is still NULL and the
-        # row silently disappears. Excluded is the exact complement of preferred.
-        where.append(f"COALESCE({preferred_expr}, 0) = 0")
+        # Excluded is the complement of preferred at the *work-group* level:
+        # a group with one preferred version is already in the preferred view,
+        # so its other versions must not make the same card appear again.
+        sibling_pref = preferred_expr.replace("t.", "t2.")
+        if source_view:
+            sibling_pref = sibling_pref.replace("si.", "si2.")
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM torrents t2 JOIN source_items si2"
+                " ON si2.infohash = t2.infohash AND si2.source_id = ?"
+                " WHERE COALESCE(t2.code_key, 'h:' || t2.infohash)"
+                " = COALESCE(t.code_key, 'h:' || t.infohash)"
+                f" AND COALESCE({sibling_pref}, 0) = 1)"
+            )
+            params.append(int(source_id or code_source_id))
+        else:
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM torrents t2"
+                " WHERE COALESCE(t2.code_key, 'h:' || t2.infohash)"
+                " = COALESCE(t.code_key, 'h:' || t.infohash)"
+                f" AND COALESCE({sibling_pref}, 0) = 1)"
+            )
     if watch_user:
         # Server-derived namespace only. Every list/count/candidate path shares
         # this predicate; an unfollowed work can never satisfy its own scope.
@@ -999,16 +1043,24 @@ def list_torrents(
 
 
 def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
-    """Real source coverage + funnel for one source.
+    """Real source coverage + funnel for one source, on one SQLite snapshot.
 
-    Units are kept separate: source relations, distinct hashes, work groups and
-    the currently filtered view. Evidence dimensions are independent (size,
-    time, availability); the size bucket is a mutually exclusive primary reason.
+    Units are kept separate: source relations, distinct hashes, raw work groups,
+    verified logical groups, and the currently filtered view. Evidence
+    dimensions are independent (size, time, availability); the size bucket is a
+    mutually exclusive primary reason. All list views are read inside the same
+    ``db.atomic()`` transaction so concurrent writes cannot mix two snapshots.
     """
     from .selector import MAX_BYTES, MIN_BYTES
 
     sid = int(source_id)
-    with db.session() as conn:
+    clean = {k: v for k, v in filters.items()
+             if k not in ("source_id", "count_only", "limit", "page", "preferred")}
+    if int(clean.get("days") or 0) > 0 and not int(clean.get("window_anchor") or 0):
+        # One anchor for every view in this response. The feed uses the same
+        # server-side anchor when the caller does not pin one.
+        clean["window_anchor"] = int(time.time())
+    with db.atomic() as conn:
         row = conn.execute(
             """
             SELECT
@@ -1032,20 +1084,74 @@ def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
             """,
             (MIN_BYTES, MAX_BYTES, MIN_BYTES, MAX_BYTES, sid),
         ).fetchone()
-    base = {k: int(row[k] or 0) for k in row.keys()}
-    clean = {k: v for k, v in filters.items()
-             if k not in ("source_id", "count_only", "limit", "page", "preferred")}
-    _, default_view = list_torrents(source_id=sid, count_only=True, limit=1)
-    _, view_total = list_torrents(source_id=sid, count_only=True, limit=1, **clean)
-    _, view_preferred = list_torrents(source_id=sid, count_only=True, limit=1,
-                                      preferred="preferred", **clean)
-    _, view_excluded = list_torrents(source_id=sid, count_only=True, limit=1,
-                                     preferred="excluded", **clean)
+        base = {k: int(row[k] or 0) for k in row.keys()}
+        kind_row = conn.execute("SELECT kind FROM sources WHERE id=?", (sid,)).fetchone()
+        code_source_id = sid if kind_row and str(kind_row["kind"]) == "javdb" else 0
+        view_kwargs = {**clean, "code_source_id": code_source_id}
+        code_rows = conn.execute(
+            """SELECT t.code_key, COUNT(*) AS n FROM source_items si
+                 JOIN torrents t ON t.infohash=si.infohash
+                WHERE si.source_id=? AND t.code_key IS NOT NULL AND t.code_key<>''
+                  AND t.code_key NOT LIKE 'h:%'
+                GROUP BY t.code_key""",
+            (sid,),
+        ).fetchall()
+        code_keys = [str(r["code_key"]) for r in code_rows]
+        code_counts = {str(r["code_key"]): int(r["n"] or 0) for r in code_rows}
+        resolved = identity.resolve_many(code_keys, conn=conn)
+        logical_code_groups = len({
+            (item.get("canonical_key") if item.get("status") == "verified" else key)
+            for key, item in resolved.items()
+        })
+        logical_groups = logical_code_groups + max(0, base["groups"] - len(code_keys))
+        verified_groups = len({
+            item.get("canonical_key") for item in resolved.values()
+            if item.get("status") == "verified"
+        })
+        ambiguous_groups = len({
+            key for key, item in resolved.items() if item.get("status") == "ambiguous"
+        })
+        unresolved_groups = len({
+            key for key, item in resolved.items() if item.get("status") == "unresolved"
+        })
+        verified_alias_relations = sum(
+            code_counts.get(key, 0) for key, item in resolved.items()
+            if item.get("status") == "verified"
+        )
+        ambiguous_relations = sum(
+            code_counts.get(key, 0) for key, item in resolved.items()
+            if item.get("status") == "ambiguous"
+        )
+
+        _, default_view = list_torrents(
+            source_id=sid, count_only=True, limit=1, code_source_id=code_source_id
+        )
+        # The funnel is sequential and uses "downloaded hidden" as a stable
+        # axis, even when the caller explicitly asked to include downloaded.
+        view_no_download = {**view_kwargs, "include_downloaded": False}
+        _, filtered_groups = list_torrents(
+            source_id=sid, count_only=True, limit=1, **view_no_download
+        )
+        _, view_total = list_torrents(source_id=sid, count_only=True, limit=1, **view_kwargs)
+        _, view_with_downloaded = list_torrents(
+            source_id=sid, count_only=True, limit=1,
+            **{**view_kwargs, "include_downloaded": True},
+        )
+        _, view_preferred = list_torrents(
+            source_id=sid, count_only=True, limit=1, preferred="preferred", **view_kwargs
+        )
+        _, view_excluded = list_torrents(
+            source_id=sid, count_only=True, limit=1, preferred="excluded", **view_kwargs
+        )
+    echo = {k: v for k, v in clean.items()
+            if k not in ("watch_user", "watch_rev", "qb_hashes")}
     return {
         "source_id": sid,
         "relations": base["relations"],
         "distinct_hashes": base["distinct_hashes"],
         "groups": base["groups"],
+        "logical_groups": logical_groups,
+        "verified_alias_groups": verified_groups,
         "missing_torrents": base["missing_torrents"],
         "identity_issue": base["identity_issue"],
         "size": {
@@ -1063,11 +1169,35 @@ def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
             "unknown": base["availability_unknown"],
             "known": base["availability_known"],
         },
+        "identity": {
+            "verified_alias_groups": verified_groups,
+            "ambiguous_groups": ambiguous_groups,
+            "unresolved_groups": unresolved_groups,
+            "verified_alias_relations": verified_alias_relations,
+            "ambiguous_relations": ambiguous_relations,
+            "missing_code_relations": base["identity_issue"],
+        },
         "views": {
             "default": int(default_view),
             "total": int(view_total),
+            "all": int(view_total),
+            "with_downloaded": int(view_with_downloaded),
             "preferred": int(view_preferred),
             "excluded": int(view_excluded),
         },
-        "filters": {k: v for k, v in clean.items() if v not in (None, "", 0, False)},
+        "funnel": {
+            "source_relations": base["relations"],
+            "raw_groups": base["groups"],
+            "folding_reduction": max(0, base["relations"] - base["groups"]),
+            "default_groups": int(default_view),
+            "user_filtered_groups": max(0, int(default_view) - int(filtered_groups)),
+            "filtered_groups": int(filtered_groups),
+            "with_downloaded_groups": int(view_with_downloaded),
+            "downloaded_hidden_groups": max(0, int(view_with_downloaded) - int(filtered_groups)),
+            "preferred_groups": int(view_preferred),
+            "selected_groups": int(view_total),
+            "preferred_excluded_groups": max(0, int(view_total) - int(view_preferred)),
+            "view_excluded_groups": 0,
+        },
+        "filters": echo,
     }

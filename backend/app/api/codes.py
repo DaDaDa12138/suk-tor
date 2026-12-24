@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from .. import repo, selector
+from .. import identity, repo, selector
 from ..numbering import normalize_query, parse_code
 
 router = APIRouter()
@@ -49,10 +49,15 @@ def _live_semaphore() -> asyncio.Semaphore:
     return sem
 
 
-async def _fetch_live(code: str, key: str, source_id: int = 0) -> dict[str, Any]:
+async def _fetch_live(code: str, key: str, source_id: int = 0,
+                      alias_keys: list[str] | None = None,
+                      identity_payload: dict[str, Any] | None = None) -> dict[str, Any]:
     cache_key = f"{key}|s{source_id or 0}"
     async with _live_semaphore():
-        rows = selector.version_rows(key, source_id=source_id or None)
+        kwargs: dict[str, Any] = {"source_id": source_id or None}
+        if alias_keys and len(alias_keys) > 1:
+            kwargs["alias_keys"] = alias_keys
+        rows = selector.version_rows(key, **kwargs)
         in_range = [r for r in rows if selector.size_eligible(r.get("size_bytes"))]
         stats = await selector.live_stats(in_range) if in_range else {}
         now = int(time.time())
@@ -72,18 +77,21 @@ async def _fetch_live(code: str, key: str, source_id: int = 0) -> dict[str, Any]
             "recommended_hash": rec.get("recommended_hash"),
             "threshold": rec.get("threshold"),
             "checked_at": now,
+            "identity": identity_payload or {},
         }
         _LIVE_CACHE[cache_key] = (float(now), payload)
         _LIVE_CACHE.move_to_end(cache_key)
         _prune_live_cache(float(now))
         return payload
 
-def _start_live(code: str, key: str, source_id: int = 0) -> asyncio.Task:
+def _start_live(code: str, key: str, source_id: int = 0,
+                alias_keys: list[str] | None = None,
+                identity_payload: dict[str, Any] | None = None) -> asyncio.Task:
     """同一番号 + 同一来源只跑一个探测任务；后来者等待同一个 Future 的结果。"""
     cache_key = f"{key}|s{source_id or 0}"
     task = _LIVE_INFLIGHT.get(cache_key)
     if task is None or task.done():
-        task = asyncio.create_task(_fetch_live(code, key, source_id))
+        task = asyncio.create_task(_fetch_live(code, key, source_id, alias_keys, identity_payload))
         _LIVE_INFLIGHT[cache_key] = task
 
         def _cleanup(done: asyncio.Task, cache_key: str = cache_key) -> None:
@@ -123,15 +131,18 @@ async def code_live(code_key: str, refresh: int = 0, source_id: int = 0) -> dict
     if not parsed:
         raise HTTPException(status_code=400, detail="识别不出番号")
     code, key = parsed
+    resolved = identity.resolve_alias(key)
+    identity_payload = identity.public_identity(resolved)
+    alias_keys = list(resolved.get("keys") or [key])
     now = time.time()
     _prune_live_cache(now)
     cache_key = f"{key}|s{source_id or 0}"
     cached = _LIVE_CACHE.get(cache_key)
     if not refresh and cached and now - cached[0] < _LIVE_TTL:
         _LIVE_CACHE.move_to_end(cache_key)
-        return {**cached[1], "cached": True}
+        return {**cached[1], "cached": True, "identity": identity_payload}
 
-    task = _start_live(code, key, source_id)
+    task = _start_live(code, key, source_id, alias_keys, identity_payload)
     payload = await asyncio.shield(task)
     return {**payload, "cached": False}
 

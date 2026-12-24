@@ -221,10 +221,15 @@ export function TorrentCard({
   const displaySeedersKnown = rec && typeof rec.seeders_known === "boolean"
     ? rec.seeders_known
     : item.seeders_known !== false;
+  const peersAt = rec?.peers_at || item.peers_at || 0;
   const seedTitle = rec
-    ? "候选版本的存储做种数（历史记录，非本次实测）"
+    ? peersAt
+      ? `候选版本同 hash 实测做种（${dateTime(peersAt)}）`
+      : "候选版本的存储做种数（来源提供，尚未实测）"
     : displaySeedersKnown
-      ? "存储的做种 / 下载中（历史记录，非本次实测）"
+      ? peersAt
+        ? `同 hash 实测做种 / 下载中（${dateTime(peersAt)}）`
+        : "存储的做种 / 下载中（来源提供，尚未实测）"
       : "来源未提供做种数（未知），不代表 0，也不代表一定下不动";
   const versionCount = item.version_count ?? 0;
   const recText = allVersions

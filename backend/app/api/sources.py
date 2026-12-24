@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from .. import config, feed, net, preflight as preflight_mod, redact, repo_list, sites, source_health, sources
+from .. import auth, config, discovery, feed, net, preflight as preflight_mod, redact, repo_list, sites, source_health, sources, watchlist
 
 router = APIRouter()
 
@@ -66,11 +66,12 @@ async def get_source_round(round_id: int, source_id: int | None = None) -> dict[
 @router.get("/api/sources/{source_id}/coverage")
 async def get_source_coverage(
     source_id: int,
+    request: Request,
     q: str = "",
     sort: str = "date",
     category: str = "",
     scope: str = "",
-    min_seeders: int = 0,
+    min_seeders: int = Query(0, ge=0),
     cover: str = "any",
     min_size: int = Query(0, ge=0),
     max_size: int = Query(0, ge=0),
@@ -87,23 +88,90 @@ async def get_source_coverage(
     all_versions: bool = False,
     min_year: int = Query(0, ge=0, le=2100),
     preferred: str = "",
+    filter: str = "",
+    code: str = "",
+    infohash: str = "",
+    window_anchor: int = Query(0, ge=0),
+    history: str = "",
+    discover: str = "",
+    watch: bool = False,
 ) -> dict[str, Any]:
-    """Read-only coverage for one source under the current feed filters."""
+    """Read-only coverage for one source under the current feed filters.
+
+    The same query contract, same server-side anchor and one SQLite snapshot
+    as the feed. Explicit false/0 values are echoed back, not dropped.
+    """
     if not sources.get_source(source_id):
         raise HTTPException(status_code=404, detail="source not found")
-    cov = repo_list.source_coverage(
-        source_id, query=q, sort=sort, category=category, scope=scope,
-        min_seeders=min_seeders, cover=cover, min_size=min_size, max_size=max_size,
-        days=days, tag=tag, maker=maker, min_rating=min_rating, max_rating=max_rating,
-        unrated=unrated, lang=lang, hide_downloaded=hide_downloaded,
-        hide_viewed=hide_viewed, include_downloaded=include_downloaded,
-        all_versions=all_versions, min_year=min_year,
+    if preferred not in ("", "all", "preferred", "excluded"):
+        raise HTTPException(status_code=400, detail="invalid preferred view")
+    if sort not in repo_list.SORTS:
+        raise HTTPException(status_code=400, detail="invalid sort")
+    if cover not in ("any", "yes", "no"):
+        raise HTTPException(status_code=400, detail="invalid cover filter")
+    if min_size and max_size and min_size > max_size:
+        raise HTTPException(status_code=400, detail="min_size must not exceed max_size")
+    if min_rating and max_rating and min_rating > max_rating:
+        raise HTTPException(status_code=400, detail="min_rating must not exceed max_rating")
+    history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    try:
+        discover = discovery.normalize_discover(discover)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    watch_user = (auth.current_user(request) or "local") if watch else ""
+    watch_rev = watchlist.watch_revision(watch_user) if watch else ""
+    qb_hashes = None
+    if history == "in_qb":
+        from . import downloads as downloads_api
+        qb_hashes, qb_error = await downloads_api.qb_readonly_snapshot()
+        if qb_hashes is None:
+            return JSONResponse(status_code=503, content={
+                "ok": False, "code": "qb_unavailable",
+                "error": "无法读取 qBittorrent 当前任务，不能确认「当前 qB 中」。",
+                "detail": qb_error,
+            })
+    cov = await asyncio.to_thread(
+        repo_list.source_coverage,
+        source_id,
+        query=q,
+        sort=sort,
+        category=category,
+        scope=scope,
+        min_seeders=min_seeders,
+        cover=cover,
+        min_size=min_size,
+        max_size=max_size,
+        days=days,
+        tag=tag,
+        maker=maker,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        unrated=unrated,
+        lang=lang if lang in ("zh", "src") else "",
+        hide_downloaded=hide_downloaded,
+        hide_viewed=hide_viewed,
+        include_downloaded=include_downloaded,
+        all_versions=all_versions,
+        min_year=min_year,
+        filter_id=filter if filter in ("0", "1", "2") else "",
+        code=code.strip(),
+        infohash=infohash.strip().lower(),
+        window_anchor=window_anchor,
+        history=history,
+        discover=discover,
+        watch_user=watch_user,
+        watch_rev=watch_rev,
+        qb_hashes=qb_hashes,
     )
     key = "preferred" if preferred == "preferred" else "excluded" if preferred == "excluded" else "total"
-    cov["views"]["selected"] = cov["views"][key]
+    selected = cov["views"][key]
+    cov["views"]["selected"] = selected
+    cov["funnel"]["selected_groups"] = selected
+    cov["funnel"]["view_excluded_groups"] = max(0, cov["views"]["total"] - selected)
     cov["filters"]["preferred"] = preferred
+    cov["filters"]["watch"] = bool(watch)
+    cov["filters"]["window_anchor"] = cov["filters"].get("window_anchor", window_anchor)
     return cov
-
 
 @router.get("/api/sources")
 async def list_sources() -> dict[str, Any]:

@@ -169,6 +169,11 @@ describe("TorrentCard 时间与推荐", () => {
     expect(btn.title).toContain("无番号");
   });
 
+  it("已知活跃度注明同 hash 实测时间", () => {
+    renderCard(torrent({ seeders: 3, leechers: 1, seeders_known: true, peers_at: 1_800_000_000 }));
+    expect(screen.getByTitle(/同 hash 实测做种/)).toBeTruthy();
+  });
+
   it("未知活跃度显示活跃度未知，不显示实测 0", () => {
     renderCard(torrent({ seeders: 0, leechers: 0, seeders_known: false }));
     expect(screen.getAllByText("活跃度未知").length).toBeGreaterThan(0);

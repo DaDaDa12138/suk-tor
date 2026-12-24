@@ -503,6 +503,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         # failure cannot leave detail_state saying success while versions are missing.
         success_entries = stats.pop("_detail_success", []) if kind == "javdb" else []
         pending_success = list(success_entries or [])
+        javbus_cursor = stats.pop("_javbus_cursor", None) if kind == "javbus" else None
         try:
           with db.atomic():
             new_hashes = repo.upsert_items(items, source_id=source.get("id"), stats_out=stats)
@@ -520,17 +521,21 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 stats["detail_state_committed"] = sites.javdb_commit_success(
                     source.get("id"), success_entries, details=commit_details)
                 stats.update(commit_details)
+            if javbus_cursor:
+                # Cursor and items commit in the same SQLite transaction.  A
+                # crash can therefore replay the old page (idempotent upsert)
+                # or commit both; it cannot commit items and lose progress.
+                from . import sites_javbus
+                if not sites_javbus.commit_cursor(javbus_cursor):
+                    raise cr.CollectorStop(
+                        "persist_failed", stage="persist",
+                        message="写入 JavBus 检查点失败，本轮结果未提交",
+                    )
+        except cr.CollectorStop:
+            raise
         except Exception as exc:
             raise cr.CollectorStop("persist_failed", stage="persist",
                                    message="写入数据库失败，本轮结果未提交") from exc
-        if kind == "javbus":
-            # The cursor is only advanced after the items transaction committed;
-            # a failed persist leaves the previous checkpoint intact.
-            cursor = stats.pop("_javbus_cursor", None)
-            if cursor:
-                from . import sites_javbus
-                if not sites_javbus.commit_cursor(cursor):
-                    stats["javbus_cursor_save_failed"] = 1
         if kind == "javdb":
             # The standard counter is only published after the transaction committed;
             # detail_state_committed stays for compatibility with old source_rounds.

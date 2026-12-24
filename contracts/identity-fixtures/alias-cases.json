@@ -1,0 +1,85 @@
+{
+  "contract": "work_identity_alias_v1",
+  "note": "Neutral synthetic rows only; no real titles, credentials, or upstream payloads.",
+  "cases": [
+    {
+      "name": "verified_hyphen_and_compact_keys",
+      "requested": "ALPHA-679",
+      "rows": [
+        {"code_key": "ALPHA-679", "code": "ALPHA-679", "title": "ALPHA-679 Synthetic sample"},
+        {"code_key": "ALPHA679", "code": "ALPHA-679", "title": "ALPHA-679 Another synthetic sample"}
+      ],
+      "expected": {
+        "status": "verified",
+        "keys": ["ALPHA-679", "ALPHA679"],
+        "canonical_key": "ALPHA679",
+        "reason": "same_code_and_title_evidence"
+      }
+    },
+    {
+      "name": "ambiguous_code_evidence",
+      "requested": "BETA-100",
+      "rows": [
+        {"code_key": "BETA-100", "code": "BETA-100", "title": "BETA-100 Synthetic"},
+        {"code_key": "BETA100", "code": "BETA-101", "title": "BETA-101 Synthetic"}
+      ],
+      "expected": {
+        "status": "ambiguous",
+        "keys": ["BETA-100"],
+        "canonical_key": "BETA100",
+        "reason": "code_or_title_evidence_conflict"
+      }
+    },
+    {
+      "name": "ambiguous_title_evidence",
+      "requested": "GAMMA-200",
+      "rows": [
+        {"code_key": "GAMMA-200", "code": "GAMMA-200", "title": "GAMMA-200 Synthetic"},
+        {"code_key": "GAMMA200", "code": "GAMMA-200", "title": "Unrelated synthetic title"}
+      ],
+      "expected": {
+        "status": "ambiguous",
+        "keys": ["GAMMA-200"],
+        "canonical_key": "GAMMA200",
+        "reason": "code_or_title_evidence_conflict"
+      }
+    },
+    {
+      "name": "single_stored_key_is_unresolved",
+      "requested": "DELTA-300",
+      "rows": [
+        {"code_key": "DELTA-300", "code": "DELTA-300", "title": "DELTA-300 Synthetic"}
+      ],
+      "expected": {
+        "status": "unresolved",
+        "keys": ["DELTA-300"],
+        "canonical_key": "DELTA300",
+        "reason": "no_alias_candidate"
+      }
+    },
+    {
+      "name": "no_stored_key",
+      "requested": "EPSILON-400",
+      "rows": [
+        {"code_key": "ZETA-500", "code": "ZETA-500", "title": "ZETA-500 Synthetic"}
+      ],
+      "expected": {
+        "status": "unresolved",
+        "keys": ["EPSILON-400"],
+        "canonical_key": "EPSILON400",
+        "reason": "no_stored_key"
+      }
+    },
+    {
+      "name": "hash_key_is_not_a_code",
+      "requested": "h:0123456789abcdef",
+      "rows": [],
+      "expected": {
+        "status": "unresolved",
+        "keys": ["h:0123456789abcdef"],
+        "canonical_key": "H:0123456789ABCDEF",
+        "reason": "not_a_code"
+      }
+    }
+  ]
+}

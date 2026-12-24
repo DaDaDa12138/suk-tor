@@ -7,11 +7,20 @@
 | 项 | 值 |
 | --- | --- |
 | 主机 | `203.0.113.10`，SSH 端口 `22`，Debian 13 / x86_64 / Docker 26.1.5 |
-| 镜像 | `nick404/suk:latest`（同 digest 的日期 tag `nick404/suk:2026-11-24a`） |
+| 镜像 | 生产按不可变 digest 部署（`nick404/suk@sha256:...`）；`latest` 仅作兼容，不作为生产来源 |
 | 容器 | `suk`，只监听 `127.0.0.1:18787`，不直接暴露公网 |
 | 数据 | 宿主机 `/opt/suk/data`（bind mount 到容器 `/data`） |
 | 反代 | 1Panel 的 OpenResty 容器（`1Panel-openresty`），配置在 `/opt/1panel/www/conf.d/suk.example.com.conf` |
 | 证书 | Let's Encrypt（certbot webroot），续期钩子自动同步到站点目录并 reload |
+
+## 0. 不可变 digest 发布与回滚（v2026-12-23h）
+
+- 正式镜像只由 GitHub Actions `Release image` 在完整 CI（backend / frontend / rust）通过后构建；workflow 拒绝移动已存在的 git tag 或镜像 tag，Release 记录 `nick404/suk@sha256:...`。本地 `scripts/release.sh` 只构建/推送 `candidate-<tag>-<epoch>` 候选，不覆盖正式 tag 或 `latest`。
+- `scripts/upgrade.sh TAG EXPECTED_DIGEST` 必须提供 CI 发布 digest。远端 `release_remote.py` 校验 registry digest 与运行镜像 ID，使用 `SUK_IMAGE=image@digest docker compose up -d --force-recreate --no-build` 部署，不使用可变 tag。
+- 状态文件 `/opt/suk/.suk-release.json`（schema 1）保存 `current`/`previous` 的 `{tag,digest,image_id}`，并同步 `.suk-image`、`.suk-image-digest`、`.suk-previous`、`.suk-previous-digest`。同 tag 同 digest 视为重启，不推进 previous；同 tag 不同 digest 拒绝；新 tag 新 digest 在健康检查通过后才把 current 设为 previous。
+- 回滚（`scripts/rollback.sh [TAG] [EXPECTED_DIGEST]`）只选择与当前 digest 不同的有效目标（previous 或显式 tag），要求 tag ≥ `MIN_SAFE_TAG`、先停服务并运行回滚安全闸（确认 `worker 已停止`）、按 digest 拉取并核对镜像 ID、健康检查通过后才提交状态。无可靠目标时停止服务并保留原状态，不猜测、不降到 `latest`。
+- v2026-12-23g 的 `.suk-previous` 与 `.suk-image` 相同，旧文件不视为可信 previous。首次升级到 v2026-12-23h 时，从 `.suk-image`、运行容器与本地 tag 的 RepoDigests 推导 current，previous 置空；只有 h 健康部署后，g 才成为「不同的已验证上一版本」。在 h 之前不得把 f 或 g 当作已验证回滚目标，也不要手工改 `.suk-previous` 冒充证据。
+- 迁移前仍使用旧库备份副本（`--network none`、`SUK_WORKERS=0`）做预检；回滚闸、worker 停止、CAS、旧候补治理与 fail-closed 策略保持不变。
 
 ## 1. 构建与推送
 

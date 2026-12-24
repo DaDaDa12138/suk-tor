@@ -59,6 +59,12 @@ fixture 仅含最小脱敏 HTML 与合成代码：不含 Cookie、URL、账号�
 - 类型：`SizeEvidence::{Known,Conflict,Unknown}`、`TimeEvidence`、`PeerEvidence`、`MetaStats`、`JavbusWork`、`JavbusError`；未知与实测 0 分开表达。
 - 夹具：`contracts/javbus-fixtures/work-cases.json` 为 Python/Rust 共用中性合成样本，CI 同时跑两侧断言；不包含真实站点数据、令牌或原始响应。
 
+## R0：作品身份别名只读契约（v2026-12-23h）
+
+- `suk-core::identity` 提供纯只读 `resolve_alias`，与 Python `backend/app/identity.py` 共用 `verified` / `ambiguous` / `unresolved` 三态与证据不变量：候选 key 归一化一致、候选 `code` 归一化一致、标题包含展示番号；任一冲突或证据不足即不合并。
+- `contracts/identity-fixtures/alias-cases.json` 是 Python/Rust 共用中性 fixture；`rust/suk-core/tests/identity_contract.rs` 与 `backend/tests/test_identity_contract.py` 对齐验证。
+- 当前仍只做只读解释，不写库、不改 `code_key`、不参与排序/发送；Python 保持生产主路径，R1a 继续默认关闭。
+
 ## R1a：只读 scrape 解析 shadow（v2026-12-21c 引入，v2026-12-22a 更新成熟度）
 
 - 范围：`rust/suk-scrape` 只解析 bencode/tracker scrape 字节，fail-closed 校验输入上限、嵌套深度、整数范围、重复 key 与 infohash 长度；Python `peers.parse_scrape` 仍是生产主路径。

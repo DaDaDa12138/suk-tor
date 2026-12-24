@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-from . import db, evidence
+from . import db, evidence, identity
 from .numbering import normalize_query, parse_code, payload_key as make_payload_key
 # 这几条查询搬到了 repo_payload.py，这里再导出一次：`repo.versions(...)` 之类的
 # 调用点（api/feed.py、covers.py、translate_worker.py、测试）一行都不用改。
@@ -942,10 +942,14 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
     keys = [str(k) for k in dict.fromkeys(code_keys) if k]
     if not keys:
         return {}
+    resolved = identity.resolve_many(keys)
+    query_keys = sorted({key for item in resolved.values() for key in item.get("keys") or []})
+    if not query_keys:
+        return {k: [] for k in keys}
     collected: list[dict[str, Any]] = []
     with db.session() as conn:
-        for start in range(0, len(keys), 200):
-            chunk = keys[start:start + 200]
+        for start in range(0, len(query_keys), 200):
+            chunk = query_keys[start:start + 200]
             marks = ",".join("?" for _ in chunk)
             params: list[Any] = [rel_start, rel_start, rel_anchor, rel_anchor]
             select_extra = ""
@@ -1007,13 +1011,24 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
     apply_effective_titles(collected, source_id)
     out: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
     for row in collected:
-        out.setdefault(row["code_key"], []).append(row)
+        for requested, item in resolved.items():
+            if row["code_key"] in (item.get("keys") or []):
+                out.setdefault(requested, []).append(row)
     return out
 
-def versions(code_key: str, source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None) -> list[dict[str, Any]]:
-    """同一番号的所有版本，按体积从大到小。带 source_id 时只取该订阅源见过的版本。"""
+def versions(code_key: str, source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None, alias_keys: list[str] | None = None) -> list[dict[str, Any]]:
+    """同一番号的所有版本，按体积从大到小。带 source_id 时只取该订阅源见过的版本。
+
+    ``alias_keys`` is an explicit, evidence-verified key group supplied by the
+    read-only identity resolver.  Callers that have not verified an alias keep
+    the old exact-key behavior.
+    """
     src_sql = " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)" if source_id else ""
-    params: tuple[Any, ...] = (rel_start, rel_start, rel_anchor, rel_anchor, code_key, int(source_id)) if source_id else (rel_start, rel_start, rel_anchor, rel_anchor, code_key)
+    query_keys = [str(k) for k in dict.fromkeys(alias_keys or [code_key]) if k]
+    marks = ",".join("?" for _ in query_keys)
+    params: tuple[Any, ...] = (rel_start, rel_start, rel_anchor, rel_anchor, *query_keys)
+    if source_id:
+        params = (*params, int(source_id))
     with db.session() as conn:
         rows = conn.execute(
             f"""SELECT t.*, (
@@ -1043,7 +1058,7 @@ def versions(code_key: str, source_id: int | None = None, *, rel_start: int | No
                          WHERE p.code_key IS NOT NULL AND p.code_key=t.code_key) AS _code_first_seen,
                        EXISTS(SELECT 1 FROM downloaded_codes dc
                                WHERE dc.code_key=t.code_key) AS _code_downloaded
-                FROM torrents t WHERE t.code_key = ?{src_sql} ORDER BY t.size_bytes DESC""",
+                FROM torrents t WHERE t.code_key IN ({marks}){src_sql} ORDER BY t.size_bytes DESC""",
             params,
         ).fetchall()
     items = apply_source_evidence([dict(row) for row in rows], source_id)

@@ -541,7 +541,11 @@ export function SourceHealthPanel({
           <div className="src-health-worker">
             <span className={`src-worker-dot${worker.alive ? " live" : ""}`} aria-hidden />
             <span>{worker.alive ? (worker.running_source_name ? `后台采集运行中 · 正在抓取「${worker.running_source_name}」` : "后台采集循环运行中") : "后台采集循环未运行"}</span>
-            {worker.alive && worker.next_run_at ? <span className="muted">下次计划 {dateTime(worker.next_run_at)}</span> : null}
+            {worker.alive ? (
+              <span className="muted">
+                {worker.next_run_at ? `下次计划 ${dateTime(worker.next_run_at)}` : "计划待调度"}
+              </span>
+            ) : null}
             {worker.backoff_remaining > 0 ? <span className="src-worker-backoff">全局退避剩余 {remaining(worker.backoff_remaining)}</span> : null}
             {worker.retrying ? <span className="muted">手动检查进行中</span> : null}
           </div>
@@ -663,9 +667,9 @@ export function SourceHealthPanel({
                       <div><dt>上次成功</dt><dd>{selected.last_ok_at ? dateTime(selected.last_ok_at) : "尚无成功记录"}</dd></div>
                       <div><dt>最近成功提交</dt><dd>{selected.last_valid_commit_at ? dateTime(selected.last_valid_commit_at) : "尚无记录"}</dd></div>
                       <div><dt>下次允许</dt><dd>{selected.next_allowed_at ? dateTime(selected.next_allowed_at) : (selected.retry_reason ? "受刷新间隔/退避限制，见下" : "无额外限制")}</dd></div>
-                      <div><dt>下次计划</dt><dd>{!selected.enabled ? "已禁用" : selected.status === "running" ? "正在抓取" : !worker?.alive ? "未知（采集循环未运行）" : selected.next_run_at ? dateTime(selected.next_run_at) : "未知"}</dd></div>
-                      <div><dt>最近新增</dt><dd>{typeof selected.last_new === "number" ? `${selected.last_new} 条` : "尚无记录"}</dd></div>
-                      <div><dt>上次抓取</dt><dd>{typeof selected.last_count === "number" ? `${selected.last_count} 条` : "尚无记录"}</dd></div>
+                      <div><dt>下次计划</dt><dd>{!selected.enabled ? "已禁用" : selected.status === "running" ? "正在抓取" : !worker?.alive ? "未知（采集循环未运行）" : selected.next_run_at ? dateTime(selected.next_run_at) : selected.next_allowed_at ? `最早可尝试 ${dateTime(selected.next_allowed_at)}，计划待调度` : "计划待调度"}</dd></div>
+                      <div><dt>最近新增</dt><dd>{typeof selected.last_new === "number" ? `${selected.last_new} 条` : (roundList[0] ?? selected.latest_round) ? "本轮未记录" : "尚无记录"}</dd></div>
+                      <div><dt>上次抓取</dt><dd>{typeof selected.last_count === "number" ? `${selected.last_count} 条` : (roundList[0] ?? selected.latest_round) ? "本轮未记录" : "尚无记录"}</dd></div>
                       {selected.consecutive_failures ? <div><dt>连续失败</dt><dd>{selected.consecutive_failures} 轮</dd></div> : null}
                       {selected.gate_remaining ? <div><dt>同站冷却剩余</dt><dd>{remaining(selected.gate_remaining)}</dd></div> : null}
                       {selected.rate_limit_remaining ? <div><dt>限流/间隔剩余</dt><dd>{remaining(selected.rate_limit_remaining)}</dd></div> : null}
@@ -686,14 +690,15 @@ export function SourceHealthPanel({
                   <div className="src-detail-coverage" role="group" aria-label="数据覆盖">
                     <div className="src-rounds-head">
                       <h4>数据覆盖</h4>
-                      <span className="muted small">来源关系 / 独立版本 / 作品组 / 当前筛选命中，分开计数</span>
+                      <span className="muted small">来源关系 / 独立版本 / 原始组 / 逻辑组 / 当前命中，分开计数</span>
                     </div>
                     {coverageLoading && !coverage ? <p className="muted small">正在读取覆盖数据…</p> : coverage ? (
                       <>
                         <div className="src-health-coverage-item">
                           <span>来源关系 <b>{num(coverage.relations)}</b></span>
                           <span>独立版本 <b>{num(coverage.distinct_hashes)}</b></span>
-                          <span>作品组 <b>{num(coverage.groups)}</b></span>
+                          <span>原始组 <b>{num(coverage.groups)}</b></span>
+                          <span>逻辑组 <b>{num(coverage.logical_groups ?? coverage.groups)}</b></span>
                           <span>当前筛选命中 <b>{num(coverage.views.selected)}</b></span>
                         </div>
                         <div className="src-coverage-pref">
@@ -729,9 +734,25 @@ export function SourceHealthPanel({
                             <span>身份问题 <b>{num(coverage.identity_issue)}</b></span>
                             <span>默认视图 <b>{num(coverage.views.default)}</b></span>
                             <span>全部 <b>{num(coverage.views.total)}</b></span>
+                            <span>含已下载 <b>{num(coverage.views.with_downloaded)}</b></span>
                             <span>优选 <b>{num(coverage.views.preferred)}</b></span>
                             <span>未入选 <b>{num(coverage.views.excluded)}</b></span>
                           </div>
+                          {coverage.funnel ? (
+                            <div className="src-health-coverage-item">
+                              <span>用户筛选排除 <b>{num(coverage.funnel.user_filtered_groups)}</b> 组</span>
+                              <span>隐藏已下载 <b>{num(coverage.funnel.downloaded_hidden_groups)}</b> 组</span>
+                              <span>优选口径排除 <b>{num(coverage.funnel.preferred_excluded_groups)}</b> 组</span>
+                              <span>当前视图再排除 <b>{num(coverage.funnel.view_excluded_groups)}</b> 组</span>
+                              {coverage.identity ? (
+                                <span className="muted">
+                                  身份别名：已确认 {num(coverage.identity.verified_alias_relations)} 条关系 /
+                                  歧义 {num(coverage.identity.ambiguous_relations)} 条 /
+                                  缺番号 {num(coverage.identity.missing_code_relations)} 条
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
                         </details>
                       </>
                     ) : <p className="muted small">覆盖数据暂不可用（只读查询失败，不影响采集状态）。</p>}

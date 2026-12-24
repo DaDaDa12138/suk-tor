@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -18,6 +19,59 @@ def _sql_title_hash(value: Any) -> str:
     """SQL mirror of repo.title_hash for translation-validity predicates."""
     text = str(value or "").strip()
     return hashlib.sha1(text.encode("utf-8")).hexdigest() if text else ""
+
+
+_SIZE_RAW_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB|B)$", re.I)
+_SIZE_BINARY = {"b": 1, "kb": 1024, "kib": 1024, "mb": 1024**2, "mib": 1024**2,
+                "gb": 1024**3, "gib": 1024**3, "tb": 1024**4, "tib": 1024**4}
+_SIZE_DECIMAL = {"b": 1, "kb": 1000, "kib": 1024, "mb": 1000**2, "mib": 1024**2,
+                 "gb": 1000**3, "gib": 1024**3, "tb": 1000**4, "tib": 1024**4}
+
+
+def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
+    """Bounded compatibility repair for JavBus size evidence.
+
+    v2026-12-23f and older parsed size text with decimal units. v2026-12-23g
+    switched to the upstream bytes-v3 binary units. For the same raw text the
+    old decimal bytes can therefore look like a conflict against the new binary
+    bytes. Only repair JavBus source_items where the stored bytes are exactly
+    the decimal parse of the same raw text; leave every other source and every
+    genuine conflict untouched.
+    """
+    rows = conn.execute(
+        """SELECT si.source_id, si.infohash, si.size_bytes, si.size_raw
+             FROM source_items si JOIN sources s ON s.id=si.source_id
+            WHERE s.kind='javbus' AND COALESCE(si.size_conflict,0)=1
+              AND si.size_raw IS NOT NULL AND si.size_raw<>''"""
+    ).fetchall()
+    repaired = 0
+    for row in rows:
+        match = _SIZE_RAW_RE.match(str(row["size_raw"]).strip())
+        if not match:
+            continue
+        value = float(match.group(1))
+        unit = match.group(2).lower()
+        decimal = int(round(value * _SIZE_DECIMAL[unit]))
+        binary = int(round(value * _SIZE_BINARY[unit]))
+        if binary <= 0 or int(row["size_bytes"] or 0) != decimal:
+            continue
+        cur = conn.execute(
+            """UPDATE source_items SET size_bytes=?, size_conflict=0
+                WHERE source_id=? AND infohash=? AND size_bytes=? AND size_conflict=1""",
+            (binary, row["source_id"], row["infohash"], decimal),
+        )
+        repaired += cur.rowcount
+        # A torrent whose primary source is this same JavBus source must not keep
+        # the old decimal value while its source evidence moves to binary units.
+        # Other primary sources (e.g. JavDB) keep their own binary evidence.
+        if cur.rowcount:
+            conn.execute(
+                """UPDATE torrents SET size_bytes=?
+                    WHERE infohash=? AND size_bytes=?
+                      AND source_id IN (SELECT id FROM sources WHERE kind='javbus')""",
+                (binary, row["infohash"], decimal),
+            )
+    return repaired
 
 
 def connect() -> sqlite3.Connection:
@@ -287,6 +341,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     ):
         if name not in si_cols:
             conn.execute(ddl)
+    _migrate_javbus_size_evidence(conn)
     ds_cols = {r["name"] for r in conn.execute("PRAGMA table_info(detail_state)")}
     for name, ddl in (
         ("attempted_signal_key", "ALTER TABLE detail_state ADD COLUMN attempted_signal_key TEXT"),

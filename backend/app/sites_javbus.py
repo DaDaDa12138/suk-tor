@@ -423,13 +423,20 @@ def _cursor_key(source: dict[str, Any], origin: str) -> str:
 
 
 def _cursor_fp(source: dict[str, Any], origin: str, max_pages: int, max_details: int, limit: int) -> dict[str, Any]:
+    params = source.get("params") if isinstance(source.get("params"), dict) else {}
+    params_hash = hashlib.sha1(
+        json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
     return {
         "v": CURSOR_VERSION,
         "source_id": source.get("id"),
         "origin": origin,
+        "enabled": bool(source.get("enabled", 1)),
+        "external_api": int(source.get("external_api") or 0),
         "credential_revision": int(source.get("external_credential_revision") or 0),
         "auth_status": str(source.get("external_auth_status") or ""),
         "contract": str(source.get("external_contract") or ""),
+        "params": params_hash,
         "max_pages": max_pages,
         "max_details": max_details,
         "limit": int(limit),

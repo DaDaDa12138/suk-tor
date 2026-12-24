@@ -16,7 +16,7 @@ import secrets
 import time
 from typing import Any, Iterable
 
-from . import auth, db, redact, repo
+from . import auth, db, identity, redact, repo
 from .numbering import normalize_query
 from .repo import DONE_STATUSES
 
@@ -32,7 +32,15 @@ def watch_codes(user: str) -> set[str]:
         rows = conn.execute(
             "SELECT code_key FROM work_watchlist WHERE user=?", (str(user),)
         ).fetchall()
-    return {str(r["code_key"]) for r in rows}
+        watched = {str(r["code_key"]) for r in rows}
+        if not watched:
+            return set()
+        resolved = identity.resolve_many(sorted(watched), conn=conn)
+    out = set(watched)
+    for item in resolved.values():
+        if item.get("status") == "verified":
+            out.update(item.get("keys") or [])
+    return out
 
 
 def canonical_code(value: str) -> str:

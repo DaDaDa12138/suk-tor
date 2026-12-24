@@ -286,3 +286,15 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **发现与翻译口径**：`source_health.discovery` 拆分 `new_hashes`、`new_versions`（已有作品新版本）、`new_relation`、`new_work`；技术统计新增 `ingest_new_hashes/ingest_new_relations/ingest_existing_relations/ingest_updated/ingest_unchanged` 与 JavBus 全部计数器，翻译待处理=等待+原文更新待重译+失败。
 - **Rust 契约**：`suk-core::javbus` 提供 `parse_work` 纯解析（不联网/不写库），类型覆盖可空 `Property`、`SizeEvidence::{Known,Conflict,Unknown}`、`TimeEvidence`、`PeerEvidence::Unknown`、`MetaStats`；`contracts/javbus-fixtures/work-cases.json` 为 Python/Rust 共用中性夹具；`CollectorReason` 同步新增授权撤销/地址拒绝/契约不符三项。
 - **验证**：后端 728 passed，前端 158 passed（24 文件），Rust fmt/clippy/test 通过；CI 三 job 覆盖新增测试与 fixture。
+
+
+## 20. v2026-12-23h 来源覆盖同口径、身份别名与不可变发布
+
+- **同快照覆盖**：`repo_list.source_coverage` 在单个 `db.atomic()` 读事务内完成关系、distinct hash、原始组、逻辑组与全部视图计数；`days` 无显式锚点时只固定一次 `window_anchor`。`views` 同时返回 `default/total/all/with_downloaded/preferred/excluded`，`funnel` 拆分用户筛选、隐藏已下载、优选口径与当前视图排除；`filters` 回显保留显式 `false`/`0`。`GET /api/sources/{id}/coverage` 校验 `preferred/sort/cover/min_size/max_size/min_rating` 等参数，非法值 fail closed。
+- **来源筛选摘要**：FeedPage 在来源筛选后调用覆盖接口，显示「当前可见作品 / 来源记录 / 独立版本」；展开项复用同一响应解释默认显隐、版本归组、已下载过滤、优选排除与体积/时间/活跃度证据，不把来源关系数当作卡片总数。
+- **身份别名只读解释**：`backend/app/identity.py` 对既有 `code_key` 做证据驱动判定（`verified` / `ambiguous` / `unresolved`）：候选需归一化一致、每候选 `code` 归一化一致、标题包含展示番号；冲突或证据不足不合并。列表搜索、`/api/codes/{code}`、版本弹窗、`/api/codes/{code}/live` 与关注共享该判定；原始行、`code_key`、授权与发送范围不变，ambiguous 不任意选一个。
+- **游标原子性**：JavBus 批次游标在 `upsert_items` 同一 SQLite 事务内提交；提交失败抛 `persist_failed` 并回滚 items。游标指纹包含来源/源站/凭据修订/授权状态/契约/上限/启用/外部 API/参数摘要，修订或配置变化即失效重扫。
+- **体积证据有界修复**：迁移只处理 `sources.kind='javbus'` 且 `size_conflict=1` 的 `source_items`：旧 `size_bytes` 等于同一 `size_raw` 的十进制解析时，改为 1024 进制并清冲突；若该源是 torrent 主来源，同步修正其 `size_bytes`。其他来源与实测真 0 不动。
+- **不可变发布与回滚**：`scripts/release_remote.py` 以 `image@sha256:...` 部署，`.suk-release.json` 保存 current/previous 的 tag、digest、image_id；同 tag 同 digest 仅重启且不推进 previous，同 tag 不同 digest 拒绝，新 tag 新 digest 健康后推进 previous。回滚只接受不同 digest、≥最低安全版本、通过停服务/回滚闸与健康校验的目标；`upgrade.sh`/`rollback.sh` 保留停服务与 `worker 已停止` 闸门，`run_gate` 使用 `--network none`。本地 `release.sh` 只产出 `candidate-...`，CI `release.yml` 在完整 CI 后发布并拒绝移动已存在 tag。
+- **Rust 契约**：`suk-core::identity` 镜像身份别名三态与证据不变量，`contracts/identity-fixtures/alias-cases.json` 为 Python/Rust 共用中性 fixture；仍为只读解析，不参与排序、发送或写库。
+- **验证**：后端 753 passed，前端 159 passed（tsc/build 通过），Rust fmt/clippy/test 通过；新增游标原子性、身份契约、覆盖快照/显式 false/无效参数与发布回滚失败路径测试。

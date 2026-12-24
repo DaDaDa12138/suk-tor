@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import auth, covers, detail, discovery, feed, gallery, repo, repo_list, settings_store, watchlist
+from .. import auth, covers, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, watchlist
 
 router = APIRouter()
 
@@ -118,6 +118,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         # false = source never reported peer counts (unknown), true = measured
         # or source-reported (including a real zero).
         "seeders_known": bool(row.get("seeders_known", 1)),
+        "peers_at": row.get("peers_at") or 0,
         "published_at": row.get("published_at") or 0,
         # Explicit time dimensions. torrent_posted_at/source_published_at are only
         # real source timestamps (NULL = unknown); first_seen is our first sighting
@@ -575,6 +576,9 @@ async def get_code(
 
         raw_key = code_key.strip().upper()
         key = raw_key
+        resolved = identity.resolve_alias(code_key)
+        identity_payload = identity.public_identity(resolved)
+        alias_keys = list(resolved.get("keys") or [key])
         from .. import selector
 
         d_days, d_anchor, d_start = discovery.window(days or 7, window_anchor or int(time.time()))
@@ -586,17 +590,8 @@ async def get_code(
             key, source_id=source_id or None,
             rel_start=d_start if disc else None,
             rel_anchor=d_anchor if disc else None,
+            alias_keys=alias_keys,
         )
-        if not rows:
-            normalized = normalize_query(code_key)
-            if normalized and normalized != key:
-                rows = repo.versions(
-                    normalized, source_id=source_id or None,
-                    rel_start=d_start if disc else None,
-                    rel_anchor=d_anchor if disc else None,
-                )
-                if rows:
-                    key = normalized
         if not rows:
             raise HTTPException(status_code=404, detail="code not found")
         now = int(time.time())
@@ -611,7 +606,7 @@ async def get_code(
             now=now, cover=cover, min_rating=min_rating, max_rating=max_rating,
             unrated=unrated, hide_downloaded=hide_downloaded, hide_viewed=hide_viewed,
             include_downloaded=include_downloaded, hide_before=hide_before,
-            min_year=min_year, code=key, window_anchor=eff_anchor,
+            min_year=min_year, code=key, code_keys=set(alias_keys), window_anchor=eff_anchor,
             history=history, qb_hashes=qb_hashes, discover=disc,
             watch_keys=watch_keys,
         )
@@ -658,6 +653,7 @@ async def get_code(
         payload: dict[str, Any] = {
             "code": rows[0].get("code") or key,
             "code_key": key,
+            "identity": identity_payload,
             "source_id": source_id or None,
             "items": items,
             "hit_items": items,

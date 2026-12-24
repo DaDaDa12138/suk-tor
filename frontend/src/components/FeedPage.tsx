@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, ApiError } from "../api";
-import type { Category, FilterOption, JavdbFacets, Source, SourcePreset, SmartResult, SmartSelected, Torrent } from "../types";
+import type { Category, FilterOption, JavdbFacets, Source, SourceCoverageReport, SourcePreset, SmartResult, SmartSelected, Torrent } from "../types";
 import { TorrentCard } from "./TorrentCard";
 import { FeedToolbar } from "./FeedToolbar";
 import { QuickViewsBar } from "./QuickViewsBar";
@@ -163,6 +163,8 @@ export function FeedPage({
   })();
   const [healthOpen, setHealthOpen] = useState(initialHealthSource != null);
   const [healthSourceId, setHealthSourceId] = useState<number | null>(initialHealthSource);
+  const [sourceCov, setSourceCov] = useState<SourceCoverageReport | null>(null);
+  const [covOpen, setCovOpen] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [activated, setActivated] = useState(active);
   // 手机上「列数」只给 1/2 列（4/5/6 在窄屏只会把封面压更小）
@@ -222,6 +224,34 @@ export function FeedPage({
   // One time-window anchor per filter signature: feed pages, scope token and
   // smart validation all share the exact same cutoff.
   const windowAnchor = useMemo(() => Math.floor(Date.now() / 1000), [filterSig]);
+  const coverageFilters = useMemo(
+    () => ({
+      ...feedQueryFrom(
+        { ...feedFilters, q: debounced },
+        {
+          page: 1,
+          limit: pageSize,
+          hideBefore: hideBeforeRef.current,
+          windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
+          scopeIsCat: isJavdb,
+        },
+      ),
+      discover: discOpen ? discCat : undefined,
+      days: discOpen ? discDays : feedFilters.days,
+    }),
+    [feedFilters, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, windowAnchor],
+  );
+  useEffect(() => {
+    if (!sourceId) {
+      setSourceCov(null);
+      return;
+    }
+    let cancelled = false;
+    api.sourceCoverage(sourceId, coverageFilters)
+      .then((cov) => { if (!cancelled) setSourceCov(cov); })
+      .catch(() => { if (!cancelled) setSourceCov(null); });
+    return () => { cancelled = true; };
+  }, [sourceId, coverageFilters]);
   const fetchPage = useCallback(
     (page: number, cursor = "") =>
       api.feed({
@@ -734,6 +764,63 @@ export function FeedPage({
         onNotify={(message, kind) => toast(kind === "warn" ? "err" : "ok", message)}
       />
 
+      {sourceId && sourceCov ? (
+        <div className="source-coverage-strip" role="status">
+          <div className="scs-main">
+            <span><b>{sourceCov.views.selected ?? total}</b> 当前可见作品</span>
+            <span className="scs-sep">/</span>
+            <span><b>{sourceCov.relations}</b> 来源记录</span>
+            <span className="scs-sep">/</span>
+            <span><b>{sourceCov.distinct_hashes}</b> 独立版本</span>
+            <button
+              type="button"
+              className="ghost-btn"
+              aria-expanded={covOpen}
+              onClick={() => setCovOpen((value) => !value)}
+            >
+              为何数量不同
+            </button>
+          </div>
+          {covOpen ? (
+            <div className="scs-detail">
+              <p>
+                当前视图命中 {sourceCov.views.selected ?? total} 组（全部 {sourceCov.views.total} 组 /
+                优选 {sourceCov.views.preferred} 组 / 未入选 {sourceCov.views.excluded} 组）。
+                来源关系、独立版本、作品组是三个不同单位，不能相加。
+              </p>
+              <ul>
+                <li>
+                  来源关系 {sourceCov.relations} → 原始作品组 {sourceCov.groups} →
+                  已确认逻辑组 {sourceCov.logical_groups ?? sourceCov.groups}
+                  {sourceCov.verified_alias_groups ? `（${sourceCov.verified_alias_groups} 组有别名证据）` : ""}；
+                  独立版本 {sourceCov.distinct_hashes} 个 hash。
+                </li>
+                <li>
+                  默认来源视图 {sourceCov.funnel?.default_groups ?? sourceCov.views.default} 组；
+                  用户筛选排除 {sourceCov.funnel?.user_filtered_groups ?? 0} 组；
+                  筛选后 {sourceCov.funnel?.filtered_groups ?? sourceCov.views.total} 组；
+                  隐藏已下载 {sourceCov.funnel?.downloaded_hidden_groups ?? 0} 组。
+                </li>
+                <li>
+                  优选口径排除 {sourceCov.funnel?.preferred_excluded_groups ?? 0} 组；
+                  当前视图口径再排除 {sourceCov.funnel?.view_excluded_groups ?? 0} 组。
+                  {sourceCov.identity ? `身份别名：已确认 ${sourceCov.identity.verified_alias_relations} 条关系、歧义 ${sourceCov.identity.ambiguous_relations} 条关系、缺番号 ${sourceCov.identity.missing_code_relations} 条关系。` : ""}
+                </li>
+                <li>
+                  体积证据（来源关系数）：冲突 {sourceCov.size.conflict} / 未知 {sourceCov.size.unknown} /
+                  不在 1–10 GiB {sourceCov.size.out_of_range} / 合规 {sourceCov.size.in_range}。
+                </li>
+                <li>
+                  时间证据：可信 {sourceCov.time.trusted} / 未知 {sourceCov.time.unknown} /
+                  冲突 {sourceCov.time.conflict}；活跃度：未知 {sourceCov.availability.unknown} /
+                  已知 {sourceCov.availability.known}（来源关系数）。
+                </li>
+              </ul>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {pendingNew > 0 ? (
         <button type="button" className="new-items-banner" onClick={applyPending}>
           有 {pendingNew} 条新增或更新 · 回顶查看
@@ -888,10 +975,20 @@ export function FeedPage({
       {healthOpen ? (
         <SourceHealthPanel
           initialSourceId={healthSourceId}
-          coverageFilters={feedQueryFrom(
-            { ...feedFilters, q: debounced },
-            { page: 1, limit: pageSize, hideBefore: hideBeforeRef.current, scopeIsCat: isJavdb },
-          )}
+          coverageFilters={{
+            ...feedQueryFrom(
+              { ...feedFilters, q: debounced },
+              {
+                page: 1,
+                limit: pageSize,
+                hideBefore: hideBeforeRef.current,
+                windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
+                scopeIsCat: isJavdb,
+              },
+            ),
+            discover: discOpen ? discCat : undefined,
+            days: discOpen ? discDays : feedFilters.days,
+          }}
           onViewSource={(sid) => {
             setHealthOpen(false);
             const target = sources.find((item) => item.id === sid);

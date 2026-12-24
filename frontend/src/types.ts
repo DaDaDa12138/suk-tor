@@ -115,12 +115,44 @@ export type SourceCoverageReport = {
   relations: number;
   distinct_hashes: number;
   groups: number;
+  logical_groups?: number;
+  verified_alias_groups?: number;
   missing_torrents: number;
   identity_issue: number;
   size: { conflict: number; unknown: number; out_of_range: number; in_range: number };
   time: { conflict: number; trusted: number; unknown: number };
   availability: { unknown: number; known: number };
-  views: { default: number; total: number; preferred: number; excluded: number; selected?: number };
+  identity?: {
+    verified_alias_groups: number;
+    ambiguous_groups: number;
+    unresolved_groups: number;
+    verified_alias_relations: number;
+    ambiguous_relations: number;
+    missing_code_relations: number;
+  };
+  views: {
+    default: number;
+    total: number;
+    all?: number;
+    with_downloaded?: number;
+    preferred: number;
+    excluded: number;
+    selected?: number;
+  };
+  funnel?: {
+    source_relations: number;
+    raw_groups?: number;
+    folding_reduction?: number;
+    default_groups: number;
+    user_filtered_groups?: number;
+    filtered_groups: number;
+    with_downloaded_groups: number;
+    downloaded_hidden_groups: number;
+    preferred_groups: number;
+    selected_groups: number;
+    preferred_excluded_groups: number;
+    view_excluded_groups: number;
+  };
   filters: Record<string, unknown>;
 };
 
@@ -443,6 +475,7 @@ export type RecommendedVersion = {
   seeders?: number;
   leechers?: number;
   seeders_known?: boolean;
+  peers_at?: number;
   source_id?: number | null;
   evidence_source?: string;
   evidence_rev?: string;
@@ -507,6 +540,8 @@ export type Torrent = {
   completed: number;
   /** false = 来源未提供可信活跃度（未知），0 不等于没有做种 */
   seeders_known?: boolean;
+  /** 同 hash 实测做种时间；0 = 尚未实测，仅有来源提供值 */
+  peers_at?: number;
   published_at: number;
   /** 兼容字段：可信种子发布时间；没有时回退到已标注的首次发现时间 */
   posted_at?: number;
@@ -658,6 +693,13 @@ export type CodeVersions = {
   probed?: boolean;
   discover?: { category: string; days: number; anchor: number; since?: number } | null;
   scope?: Record<string, unknown>;
+  identity?: {
+    status: "verified" | "ambiguous" | "unresolved" | string;
+    requested_key: string;
+    keys: string[];
+    canonical_key: string;
+    reason: string;
+  };
 };
 
 export type LiveVersion = {

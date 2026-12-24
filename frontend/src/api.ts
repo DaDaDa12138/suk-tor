@@ -654,7 +654,7 @@ export const api = {
   sourceCoverage(sourceId: number, filters: Record<string, string | number | boolean | undefined> = {}) {
     const qs = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) {
-      if (value === undefined || value === "" || value === false || value === 0) continue;
+      if (value === undefined || value === "") continue;
       qs.set(key, String(value));
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";

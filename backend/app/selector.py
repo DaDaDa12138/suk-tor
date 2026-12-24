@@ -125,17 +125,24 @@ def candidate_rows(code_key: str, *, limit: int = MAX_PER_CODE) -> list[dict[str
     return repo.apply_source_evidence([dict(row) for row in rows], None)
 
 
-def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = None) -> list[dict[str, Any]]:
+def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = None,
+                 alias_keys: list[str] | None = None) -> list[dict[str, Any]]:
     """Every stored version for a code, including out-of-range/unknown sizes.
 
     No size-desc LIMIT: a pile of oversized rows must never push a valid 8 GiB/1080p
     candidate out of the candidate set. Optional source_id restricts evidence to
     rows that this source actually observed.
+
+    ``alias_keys`` is only passed by browse endpoints after the read-only
+    identity resolver has verified the group.  Deferred/send callers keep the
+    default exact-key behavior and therefore never gain a new send scope.
     """
     raw = (code_key or "").strip().upper()
     key = normalize_query(raw) or raw
     if not key:
         return []
+    query_keys = [str(k).strip().upper() for k in dict.fromkeys(alias_keys or [key, raw]) if str(k).strip()]
+    marks = ",".join("?" for _ in query_keys)
     sql = """SELECT t.*, (
                    SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
                    WHERE si.infohash=t.infohash"""
@@ -148,8 +155,8 @@ def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = Non
                EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
                          AND sc.size_conflict=1) AS size_conflict
                FROM torrents t
-               WHERE (UPPER(t.code_key) = ? OR UPPER(t.code_key) = ?)"""
-    args.extend([key, raw])
+               WHERE UPPER(t.code_key) IN (""" + marks + ")"
+    args.extend(query_keys)
     if source_id:
         sql += " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)"
         args.append(int(source_id))
@@ -434,6 +441,7 @@ def static_best(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
         "seeders": int(best.get("seeders") or 0),
         "leechers": int(best.get("leechers") or 0),
         "seeders_known": bool(best.get("seeders_known", 1)),
+        "peers_at": int(best.get("peers_at") or 0),
         "source_id": best.get("source_id"),
         "evidence_source": best.get("evidence_source"),
         "evidence_rev": best.get("evidence_rev"),
@@ -468,6 +476,7 @@ def scope_versions(
     hide_before: int = 0,
     min_year: int = 0,
     code: str = "",
+    code_keys: set[str] | None = None,
     window_anchor: int = 0,
     history: str = "",
     qb_hashes: list[str] | None = None,
@@ -595,7 +604,10 @@ def scope_versions(
             release_at = int(r.get("work_release_at") or 0)
             if release_at < int(time.mktime((int(min_year), 1, 1, 0, 0, 0, 0, 0, -1))):
                 continue
-        if code and code_key != code:
+        if code_keys is not None:
+            if code_key not in code_keys:
+                continue
+        elif code and code_key != code:
             continue
         if q:
             if len(q) >= 3 and db.FTS_ENABLED:

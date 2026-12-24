@@ -5822,3 +5822,36 @@ section.panel {
   .rule-head { flex-wrap: wrap; gap: 6px 8px; }
   .rule-head > .ghost-btn { margin-left: auto; }
 }
+
+/* v2026-12-23h: source-filter summary and the "why numbers differ" funnel. */
+.source-coverage-strip {
+  margin: 10px 0 4px;
+  padding: 10px 14px;
+  border: 1px solid var(--line, #e5e7eb);
+  border-radius: 12px;
+  background: var(--panel, #fff);
+  font-size: 13px;
+}
+.scs-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.scs-main b { font-variant-numeric: tabular-nums; }
+.scs-sep { color: var(--muted, #6b7280); }
+.scs-main .ghost-btn { margin-left: auto; }
+.scs-detail {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line, #e5e7eb);
+  color: var(--muted, #4b5563);
+  line-height: 1.6;
+}
+.scs-detail p { margin: 0 0 6px; }
+.scs-detail ul { margin: 0; padding-left: 18px; }
+@media (max-width: 640px) {
+  .source-coverage-strip { padding: 8px 10px; }
+  .scs-main { gap: 4px 6px; font-size: 12px; }
+  .scs-main .ghost-btn { margin-left: 0; }
+}

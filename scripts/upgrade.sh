@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# 远端生产升级：显式拉 tag → retag latest → 重建容器 → 等健康检查。
-# 失败时只允许自动回滚到最低安全版本（默认 v2026-12-17c），且回滚前必须把待自动发送
-# 的授权候补改成 blocked；低于最低安全版本则禁止回滚，直接停止服务等待人工复核。
-# 用法：scripts/upgrade.sh TAG
-#       HOST=root@1.2.3.4 SSH_PORT=22 scripts/upgrade.sh 2026-11-24a
+# 远端生产升级：显式 tag → 校验已发布 registry digest → 以不可变 digest 部署 → 健康检查。
+# 同 tag 同 digest 视为重启且不推进 previous；同 tag 不同 digest 拒绝；失败只回滚到
+# 不同的已验证安全版本；回滚前停服务并运行回滚安全闸（release_remote.py 内以
+# `docker compose stop suk` 停服务，确认 `worker 已停止` 后运行闸门）。
+# 用法：scripts/upgrade.sh TAG EXPECTED_DIGEST
+#       HOST=root@1.2.3.4 SSH_PORT=22 scripts/upgrade.sh 2026-12-23h sha256:...
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 IMAGE=${IMAGE:-nick404/suk}
 TAG=${1:-}
+EXPECTED_DIGEST=${2:-${EXPECTED_DIGEST:-}}
 HOST=${HOST:?请设置 HOST=user@server}
 SSH_PORT=${SSH_PORT:-22}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-90}
@@ -16,112 +18,16 @@ MIN_SAFE_TAG=${MIN_SAFE_TAG:-2026-12-17c}
 SUK_DIR=${SUK_DIR:-/opt/suk}
 GATE_B64='IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiLlm57mu5rlronlhajpl7jvvJrlnKjmioogU3VrLVRvciDpmY3nuqfliLDml6fplZzlg4/kuYvliY3mo4Dmn6Uv5pS25bC+44CCCgrnlKjms5XvvIjlnKjlrr/kuLvmnLrnlKjnm67moIfplZzlg4/ph4znmoQgcHl0aG9uIOaJp+ihjO+8jOWPquaJk+W8gCBTUUxpdGXvvIzkuI3lkK/liqjlupTnlKjvvInvvJoKICBweXRob24gcm9sbGJhY2tfZ2F0ZS5weSAtLWRiIC9kYXRhL3N1ay5kYiAtLXRhcmdldCAyMDI2LTEyLTE3ZSAtLW1pbi1zYWZlIDIwMjYtMTItMTdjCgrpgIDlh7rnoIHvvJoKICAwICDlhYHorrjlm57mu5rvvIjoi6Xnm67moIfniYjmnKzkuI3nkIbop6PlvZPliY3mnaXmupAv6K+B5o2u5o6I5p2D5aWR57qm77yM5bey5YWI6Zi75pat5omA5pyJ5b6F6Ieq5Yqo5Y+R6YCB5o6I5p2D77yJCiAgMyAg56aB5q2i5Zue5rua77yI55uu5qCH54mI5pys5L2O5LqO5pyA5L2O5a6J5YWo54mI5pys44CB5Yir5ZCNL+mdnuinhOiMg+eJiOacrOOAgeaIluaVsOaNruW6k+eKtuaAgeaXoOazleehruiupO+8iQogIDIgIOWPguaVsC/nlKjms5XplJnor68KCuS4peagvOeJiOacrOinhOWIme+8muWPquaOpeWPl+inhOiMgyBEb2NrZXIgdGFnIGBZWVlZLU1NLUREPOWwj+WGmeWtl+avjT5g77yb5ouS57udIGxhdGVzdC9tYWlu44CBCuW4piB2IOWJjee8gOeahOWIq+WQjeOAgeaXoOWQjue8gOaXpeacn+OAgeWkp+WGmeWtl+avjeaIluWFtuWug+mdnuinhOiMgyB0YWfvvIzpgb/lhY3nlKjliKvlkI3nu5Xov4fmr5TovoPjgIIKCuS4uuS7gOS5iOmcgOimgeWug++8mgogIHYyMDI2LTEyLTE3YiDlj4rmm7Tml6nniYjmnKzku43luKYgcUJpdHRvcnJlbnQg5o6n5Yi26IO95Yqb77yM5LiU5rKh5pyJIHBvbGljeV9zdGF0Ze+8mwogIHYyMDI2LTEyLTE3YyDmlLbmlZvkuLrlj6ror7sr5o+Q5Lqk77yM5L2G5LuN5Lya6Ieq5Yqo5Y+R6YCBIHBvbGljeV9zdGF0ZT0nYXV0aG9yaXplZCcg55qE5YCZ6KGl77ybCiAgdjIwMjYtMTItMTdkL2Ug5aKe5Yqg5o6I5p2D5a2X5q6177yM5Y205LuN5LiN55CG6KejIHYxN2Yg55qE5p2l5rqQ57uR5a6a5LiOIGV2aWRlbmNlX3JldiDlpZHnuqbjgIIKICDlm6DmraTlm57mu5rliLDku7vkvZUgPCAyMDI2LTEyLTE3ZiDnmoTnm67moIfliY3vvIzpg73lv4Xpobvmioogd2FpdGluZyDnmoQgYXV0aG9yaXplZCDooYzmlLnkuLoKICBibG9ja2Vk77yM6YG/5YWN5penIHdvcmtlciDkuIDlkK/liqjlsLHlj5HpgIHnlKjmiLfmsqHmnInmjInlvZPliY3lpZHnuqbmmI7noa7mjojmnYPnmoTku7vliqHjgIIKIiIiCmZyb20gX19mdXR1cmVfXyBpbXBvcnQgYW5ub3RhdGlvbnMKCmltcG9ydCBhcmdwYXJzZQppbXBvcnQgZGF0ZXRpbWUgYXMgX2R0CmltcG9ydCBqc29uCmltcG9ydCByZQppbXBvcnQgc3FsaXRlMwppbXBvcnQgc3lzCgojIENhbm9uaWNhbCBpbWFnZSB0YWcgdXNlZCBieSBzY3JpcHRzL3VwZ3JhZGUuc2g6IGRhdGUgKyBvbmUgbG93ZXJjYXNlIHN1ZmZpeC4KVEFHX1JFID0gcmUuY29tcGlsZShyIl4oWzAtOV17NH0tWzAtOV17Mn0tWzAtOV17Mn0pKFthLXpdKSQiKQojIEZpcnN0IHZlcnNpb24gdGhhdCB1bmRlcnN0YW5kcyBzb3VyY2UtYm91bmQgYXV0aG9yaXphdGlvbiArIGV2aWRlbmNlX3Jldi4KQVVUSF9DT05UUkFDVF9NSU4gPSAiMjAyNi0xMi0xN2YiCiMgRmlyc3QgdmVyc2lvbiB3aXRoIHRoZSBhdXRoX2tpbmQvLi4uIGNvbHVtbnMgKHYxN2QpLgpBVVRIX0NPTFVNTlNfTUlOID0gIjIwMjYtMTItMTdkIgojIEZpcnN0IHZlcnNpb24gd2l0aCBvd25lci9DQVMvbW9ub3RvbmljIHNtYXJ0LW9wZXJhdGlvbiBwcm90ZWN0aW9uICh2MTdsKS4KT1BfUFJPVEVDVF9NSU4gPSAiMjAyNi0xMi0xN2wiCiMgS25vd24tYmFkIHJlbGVhc2U6IGl0cyBtaWdyYXRpb24gZmFpbGVkIGFuZCBpdCBsYWNrcyBvcGVyYXRpb24gcHJvdGVjdGlvbi4KT1BfS05PV05fQkFEID0geyIyMDI2LTEyLTE3aiJ9CgoKZGVmIF9lbWl0KHBheWxvYWQ6IGRpY3QpIC0+IE5vbmU6CiAgICBwcmludChqc29uLmR1bXBzKHBheWxvYWQsIGVuc3VyZV9hc2NpaT1GYWxzZSkpCgoKZGVmIF9jYW5vbmljYWxfdGFnKHZhbHVlOiBzdHIpIC0+IGJvb2w6CiAgICBtID0gVEFHX1JFLm1hdGNoKHZhbHVlIG9yICIiKQogICAgaWYgbm90IG06CiAgICAgICAgcmV0dXJuIEZhbHNlCiAgICB0cnk6CiAgICAgICAgX2R0LmRhdGUuZnJvbWlzb2Zvcm1hdChtLmdyb3VwKDEpKQogICAgZXhjZXB0IFZhbHVlRXJyb3I6CiAgICAgICAgcmV0dXJuIEZhbHNlCiAgICByZXR1cm4gVHJ1ZQoKCmRlZiBfdGFibGVfZXhpc3RzKGNvbm46IHNxbGl0ZTMuQ29ubmVjdGlvbiwgbmFtZTogc3RyKSAtPiBib29sOgogICAgcm93ID0gY29ubi5leGVjdXRlKAogICAgICAgICJTRUxFQ1QgMSBGUk9NIHNxbGl0ZV9tYXN0ZXIgV0hFUkUgdHlwZT0ndGFibGUnIEFORCBuYW1lPT8iLCAobmFtZSwpCiAgICApLmZldGNob25lKCkKICAgIHJldHVybiByb3cgaXMgbm90IE5vbmUKCgpkZWYgX2NvbHVtbnMoY29ubjogc3FsaXRlMy5Db25uZWN0aW9uLCB0YWJsZTogc3RyKSAtPiBzZXRbc3RyXToKICAgIHJldHVybiB7c3RyKHJbMV0pIGZvciByIGluIGNvbm4uZXhlY3V0ZShmIlBSQUdNQSB0YWJsZV9pbmZvKHt0YWJsZX0pIikuZmV0Y2hhbGwoKX0KCgpkZWYgX3NjaGVtYV9wcm9ibGVtKGNvbm46IHNxbGl0ZTMuQ29ubmVjdGlvbiwgdGFyZ2V0OiBzdHIpIC0+IGRpY3QgfCBOb25lOgogICAgIiIiUmV0dXJuIGEgZmFpbC1jbG9zZWQgc2NoZW1hIHByb2JsZW0gZm9yIHRoZSB0YXJnZXQncyBleHBlY3RhdGlvbnMuCgogICAgTmV3ZXIgY29sdW1ucyBhcmUgaGFybWxlc3Mgd2hlbiByb2xsaW5nIGJhY2sgdG8gYW4gb2xkZXIgYmluYXJ5OyB3ZSB0aGVyZWZvcmUKICAgIG9ubHkgcmVxdWlyZSB3aGF0IHRoZSBUQVJHRVQgdmVyc2lvbiBtdXN0IGJlIGFibGUgdG8gcmVhZC9pbnRlcnByZXQuIEEgdjE3ZQogICAgZGF0YWJhc2UgaXMgdmFsaWQgZm9yIHRhcmdldCB2MTdlLCB3aGlsZSBhIHRhcmdldCA+PSB2MTdmIG11c3QgaGF2ZSB0aGUgZnVsbAogICAgdjE3ZiBjb2x1bW5zL3RhYmxlcy4KICAgICIiIgogICAgaWYgbm90IF90YWJsZV9leGlzdHMoY29ubiwgImRlZmVycmVkX2Rvd25sb2FkcyIpOgogICAgICAgIHJldHVybiB7InJlYXNvbiI6ICLmlbDmja7lupPnvLrlsJEgZGVmZXJyZWRfZG93bmxvYWRzIOihqO+8jOaXoOazleehruiupOaXp+eJiOacrOWQr+WKqOWQjuS4jeS8muiHquWKqOWPkemAge+8m+WBnOatouW5tuS6uuW3peWkjeaguOOAgiJ9CiAgICBjb2xzID0gX2NvbHVtbnMoY29ubiwgImRlZmVycmVkX2Rvd25sb2FkcyIpCiAgICBjb3JlID0geyJzdGF0dXMiLCAicG9saWN5X3N0YXRlIiwgInBvbGljeV9yZWFzb24iLCAiY2xhaW1fYXQiLCAiY2xhaW1fb3duZXIiLCAicHJpb3JpdHkifQogICAgaWYgbm90IGNvcmUuaXNzdWJzZXQoY29scyk6CiAgICAgICAgcmV0dXJuIHsKICAgICAgICAgICAgInJlYXNvbiI6ICJkZWZlcnJlZF9kb3dubG9hZHMg57y65bCR5a6J5YWo5Zue5rua5omA6ZyA5YiX77yIcG9saWN5X3N0YXRlIOetie+8ie+8jOaXoOazleehruiupOeKtuaAge+8m+WBnOatouW5tuS6uuW3peWkjeaguOOAgiIsCiAgICAgICAgICAgICJtaXNzaW5nIjogc29ydGVkKGNvcmUgLSBjb2xzKSwKICAgICAgICB9CiAgICBpZiB0YXJnZXQgPj0gQVVUSF9DT0xVTU5TX01JTjoKICAgICAgICBhdXRoX2NvbHMgPSB7ImF1dGhfa2luZCIsICJhdXRoX2F0IiwgImF1dGhfaGFzaCIsICJhdXRoX3BvbGljeV92ZXJzaW9uIiwKICAgICAgICAgICAgICAgICAgICAgImF1dGhfc2F2ZXBhdGgiLCAiYXV0aF9jYXRlZ29yeSJ9CiAgICAgICAgaWYgbm90IGF1dGhfY29scy5pc3N1YnNldChjb2xzKToKICAgICAgICAgICAgcmV0dXJuIHsKICAgICAgICAgICAgICAgICJyZWFzb24iOiAi55uu5qCH54mI5pys6KaB5rGC5o6I5p2D5a2X5q6177yIYXV0aF9raW5kL2F1dGhfaGFzaCDnrYnvvInvvIzmlbDmja7lupPnvLrlsJHov5nkupvliJfvvJvlgZzmraLlubbkurrlt6XlpI3moLjjgIIiLAogICAgICAgICAgICAgICAgIm1pc3NpbmciOiBzb3J0ZWQoYXV0aF9jb2xzIC0gY29scyksCiAgICAgICAgICAgIH0KICAgIGlmIHRhcmdldCA+PSBBVVRIX0NPTlRSQUNUX01JTjoKICAgICAgICB2MTdmX2NvbHMgPSB7ImF1dGhfc291cmNlX2lkIiwgImV2aWRlbmNlX3JldiJ9CiAgICAgICAgaWYgbm90IHYxN2ZfY29scy5pc3N1YnNldChjb2xzKToKICAgICAgICAgICAgcmV0dXJuIHsKICAgICAgICAgICAgICAgICJyZWFzb24iOiAi55uu5qCH54mI5pys6KaB5rGCIHYxN2Yg5p2l5rqQL+ivgeaNruaOiOadg+Wtl+aute+8iGF1dGhfc291cmNlX2lkL2V2aWRlbmNlX3Jldu+8ie+8jOaVsOaNruW6k+e8uuWwke+8m+WBnOatouW5tuS6uuW3peWkjeaguOOAgiIsCiAgICAgICAgICAgICAgICAibWlzc2luZyI6IHNvcnRlZCh2MTdmX2NvbHMgLSBjb2xzKSwKICAgICAgICAgICAgfQogICAgICAgIGZvciB0YWJsZSBpbiAoImRldGFpbF9wZW5kaW5nIiwgInNvdXJjZV9yb3VuZHMiKToKICAgICAgICAgICAgaWYgbm90IF90YWJsZV9leGlzdHMoY29ubiwgdGFibGUpOgogICAgICAgICAgICAgICAgcmV0dXJuIHsicmVhc29uIjogZiLnm67moIfniYjmnKzopoHmsYIge3RhYmxlfSDooajvvIzmlbDmja7lupPnvLrlsJHvvJvlgZzmraLlubbkurrlt6XlpI3moLjjgIIiLCAibWlzc2luZyI6IFt0YWJsZV19CiAgICAgICAgc2lfY29scyA9IF9jb2x1bW5zKGNvbm4sICJzb3VyY2VfaXRlbXMiKQogICAgICAgIGlmICJzaXplX2NvbmZsaWN0IiBub3QgaW4gc2lfY29sczoKICAgICAgICAgICAgcmV0dXJuIHsicmVhc29uIjogIuebruagh+eJiOacrOimgeaxgiBzb3VyY2VfaXRlbXMuc2l6ZV9jb25mbGljdCDliJfvvIzmlbDmja7lupPnvLrlsJHvvJvlgZzmraLlubbkurrlt6XlpI3moLjjgIIiLAogICAgICAgICAgICAgICAgICAgICJtaXNzaW5nIjogWyJzb3VyY2VfaXRlbXMuc2l6ZV9jb25mbGljdCJdfQogICAgICAgIGRzX2NvbHMgPSBfY29sdW1ucyhjb25uLCAiZGV0YWlsX3N0YXRlIikKICAgICAgICBtaXNzaW5nID0geyJhdHRlbXB0ZWRfc2lnbmFsX2tleSIsICJhdHRlbXB0ZWRfc2lnbmFsX2F0In0gLSBkc19jb2xzCiAgICAgICAgaWYgbWlzc2luZzoKICAgICAgICAgICAgcmV0dXJuIHsicmVhc29uIjogIuebruagh+eJiOacrOimgeaxgiBkZXRhaWxfc3RhdGUg55qE5bCd6K+V5L+h5Y+35YiX77yM5pWw5o2u5bqT57y65bCR77yb5YGc5q2i5bm25Lq65bel5aSN5qC444CCIiwKICAgICAgICAgICAgICAgICAgICAibWlzc2luZyI6IHNvcnRlZChtaXNzaW5nKX0KICAgIHJldHVybiBOb25lCgoKZGVmIGdhdGUoZGJfcGF0aDogc3RyLCB0YXJnZXQ6IHN0ciwgbWluX3NhZmU6IHN0cikgLT4gaW50OgogICAgaWYgbm90IF9jYW5vbmljYWxfdGFnKHRhcmdldCkgb3Igbm90IF9jYW5vbmljYWxfdGFnKG1pbl9zYWZlKToKICAgICAgICBfZW1pdCh7Im9rIjogRmFsc2UsICJhY3Rpb24iOiAiaW52YWxpZF90YWciLCAidGFyZ2V0IjogdGFyZ2V0LCAibWluX3NhZmUiOiBtaW5fc2FmZSwKICAgICAgICAgICAgICAgInJlYXNvbiI6ICLniYjmnKzlv4XpobvmmK/op4TojIMgdGFnIFlZWVktTU0tREQ85bCP5YaZ5a2X5q+NPu+8m+aLkue7nSBsYXRlc3QvbWFpbi92IOWJjee8gOetieWIq+WQjeOAgiJ9KQogICAgICAgIHJldHVybiAyCiAgICBpZiB0YXJnZXQgPCBtaW5fc2FmZToKICAgICAgICBfZW1pdCh7CiAgICAgICAgICAgICJvayI6IEZhbHNlLAogICAgICAgICAgICAiYWN0aW9uIjogImZvcmJpZF9yb2xsYmFjayIsCiAgICAgICAgICAgICJ0YXJnZXQiOiB0YXJnZXQsCiAgICAgICAgICAgICJtaW5fc2FmZSI6IG1pbl9zYWZlLAogICAgICAgICAgICAicmVhc29uIjogKAogICAgICAgICAgICAgICAgZiLlm57mu5rnm67moIcge3RhcmdldH0g5L2O5LqO5pyA5L2O5a6J5YWo54mI5pysIHttaW5fc2FmZX3vvJrml6fniYjmnKzku43luKYgcUIg5o6n5Yi25oiW5pyq5Y+X5L+d5oqk55qE6Ieq5Yqo5Y+R6YCB77yMIgogICAgICAgICAgICAgICAgIuemgeatouiHquWKqOWbnua7mu+8m+ivt+WBnOatouacjeWKoeW5tuS6uuW3peWkjeaguOOAgiIKICAgICAgICAgICAgKSwKICAgICAgICB9KQogICAgICAgIHJldHVybiAzCgogICAgdHJ5OgogICAgICAgIGNvbm4gPSBzcWxpdGUzLmNvbm5lY3QoZGJfcGF0aCwgdGltZW91dD0xMC4wKQogICAgZXhjZXB0IHNxbGl0ZTMuRXJyb3IgYXMgZXhjOgogICAgICAgIF9lbWl0KHsib2siOiBGYWxzZSwgImFjdGlvbiI6ICJkYl91bmF2YWlsYWJsZSIsICJ0YXJnZXQiOiB0YXJnZXQsICJlcnJvciI6IHN0cihleGMpfSkKICAgICAgICByZXR1cm4gMwogICAgdHJ5OgogICAgICAgIHByb2JsZW0gPSBfc2NoZW1hX3Byb2JsZW0oY29ubiwgdGFyZ2V0KQogICAgICAgIGlmIHByb2JsZW06CiAgICAgICAgICAgIF9lbWl0KHsib2siOiBGYWxzZSwgImFjdGlvbiI6ICJzY2hlbWFfdW5rbm93biIsICJ0YXJnZXQiOiB0YXJnZXQsICoqcHJvYmxlbX0pCiAgICAgICAgICAgIHJldHVybiAzCgogICAgICAgIGlmIHRhcmdldCBpbiBPUF9LTk9XTl9CQUQ6CiAgICAgICAgICAgIF9lbWl0KHsKICAgICAgICAgICAgICAgICJvayI6IEZhbHNlLAogICAgICAgICAgICAgICAgImFjdGlvbiI6ICJmb3JiaWRfcm9sbGJhY2tfa25vd25fYmFkIiwKICAgICAgICAgICAgICAgICJ0YXJnZXQiOiB0YXJnZXQsCiAgICAgICAgICAgICAgICAicmVhc29uIjogKAogICAgICAgICAgICAgICAgICAgICJ2MjAyNi0xMi0xN2og5bey55+l5Y2H57qn6L+B56e75aSx6LSl5LiU57y65bCR5pON5L2c5b2S5bGeL0NBUy/ljZXosIPnirbmgIHkv53miqTvvIznpoHmraLlm57mu5rliLDor6XniYjmnKzvvJsiCiAgICAgICAgICAgICAgICAgICAgIuivt+mAieaLqSB2MTdrIOaIluabtOaWsOeahOWuieWFqOeJiOacrO+8jOaIluWBnOatouacjeWKoeS6uuW3peWkjeaguOOAgiIKICAgICAgICAgICAgICAgICksCiAgICAgICAgICAgIH0pCiAgICAgICAgICAgIHJldHVybiAzCgogICAgICAgIGlmIHRhcmdldCA8IE9QX1BST1RFQ1RfTUlOIGFuZCBfdGFibGVfZXhpc3RzKGNvbm4sICJzbWFydF9vcGVyYXRpb25zIik6CiAgICAgICAgICAgIGNvbHMgPSBfY29sdW1ucyhjb25uLCAic21hcnRfb3BlcmF0aW9ucyIpCiAgICAgICAgICAgIGlmIHsic3RhdHVzIn0gPD0gY29sczoKICAgICAgICAgICAgICAgIHVucmVzb2x2ZWQgPSBpbnQoY29ubi5leGVjdXRlKAogICAgICAgICAgICAgICAgICAgICJTRUxFQ1QgQ09VTlQoKikgRlJPTSBzbWFydF9vcGVyYXRpb25zIFdIRVJFIHN0YXR1cyBJTiAoJ2luX3Byb2dyZXNzJywndW5jZXJ0YWluJykiCiAgICAgICAgICAgICAgICApLmZldGNob25lKClbMF0pCiAgICAgICAgICAgICAgICBpZiB1bnJlc29sdmVkOgogICAgICAgICAgICAgICAgICAgIF9lbWl0KHsKICAgICAgICAgICAgICAgICAgICAgICAgIm9rIjogRmFsc2UsCiAgICAgICAgICAgICAgICAgICAgICAgICJhY3Rpb24iOiAiZm9yYmlkX3JvbGxiYWNrX3VucmVzb2x2ZWQiLAogICAgICAgICAgICAgICAgICAgICAgICAidGFyZ2V0IjogdGFyZ2V0LAogICAgICAgICAgICAgICAgICAgICAgICAidW5yZXNvbHZlZCI6IHVucmVzb2x2ZWQsCiAgICAgICAgICAgICAgICAgICAgICAgICJyZWFzb24iOiAoCiAgICAgICAgICAgICAgICAgICAgICAgICAgICBmIuWtmOWcqCB7dW5yZXNvbHZlZH0g5p2h5pyq56Gu6K6k77yIaW5fcHJvZ3Jlc3MvdW5jZXJ0YWlu77yJ55qE5pm66IO95Y+R6YCB6K6w5b2V77yMIgogICAgICAgICAgICAgICAgICAgICAgICAgICAgZiLnm67moIcge3RhcmdldH0g57y65bCR5pON5L2c5b2S5bGeL0NBUy/ljZXosIPnirbmgIHkv53miqTvvJvnpoHmraLlm57mu5rvvIwiCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAi6K+35YWI5Zyo5b2T5YmN54mI5pys5qC45a+55Y+R6YCB5Y6G5Y+y77yM5oiW5YGc5q2i5pyN5Yqh5Lq65bel5aSN5qC477yI5LiN6KaB5riF56m65pyq56Gu6K6k6K6w5b2V77yJ44CCIgogICAgICAgICAgICAgICAgICAgICAgICApLAogICAgICAgICAgICAgICAgICAgIH0pCiAgICAgICAgICAgICAgICAgICAgcmV0dXJuIDMKCiAgICAgICAgIyDml6flpZHnuqbvvIg8IHYxN2bvvInnmoQgd29ya2VyIOS4jeagoemqjOadpea6kOe7keWumi9ldmlkZW5jZV9yZXbvvJvku7vkvZUgd2FpdGluZyDnmoQKICAgICAgICAjIGF1dGhvcml6ZWQg6KGM6YO95Y+v6IO96KKr5a6D5Lus6Ieq5Yqo5Y+R6YCB77yM5b+F6aG75YWI6Zi75pat44CCdjE3ZSDkvZzkuLrnm67moIflkIzmoLfpgILnlKjjgIIKICAgICAgICBuZWVkc19ibG9jayA9IHRhcmdldCA8IEFVVEhfQ09OVFJBQ1RfTUlOIG9yIHRhcmdldCA8PSBtaW5fc2FmZQogICAgICAgIGJsb2NrZWQgPSAwCiAgICAgICAgaWYgbmVlZHNfYmxvY2s6CiAgICAgICAgICAgIGN1ciA9IGNvbm4uZXhlY3V0ZSgKICAgICAgICAgICAgICAgICJVUERBVEUgZGVmZXJyZWRfZG93bmxvYWRzICIKICAgICAgICAgICAgICAgICJTRVQgcG9saWN5X3N0YXRlPSdibG9ja2VkJywgIgogICAgICAgICAgICAgICAgIiAgICBwb2xpY3lfcmVhc29uPSflm57mu5rliY3pmLvmlq3vvJrpnIDkurrlt6XlpI3moLjlkI7ph43mlrDmjojmnYMnLCAiCiAgICAgICAgICAgICAgICAiICAgIHByaW9yaXR5PTAsIGNsYWltX2F0PTAsIGNsYWltX293bmVyPU5VTEwgIgogICAgICAgICAgICAgICAgIldIRVJFIHN0YXR1cz0nd2FpdGluZycgQU5EIHBvbGljeV9zdGF0ZT0nYXV0aG9yaXplZCciCiAgICAgICAgICAgICkKICAgICAgICAgICAgYmxvY2tlZCA9IGludChjdXIucm93Y291bnQgb3IgMCkKICAgICAgICAgICAgY29ubi5jb21taXQoKQogICAgICAgICAgICByZW1haW5pbmcgPSBjb25uLmV4ZWN1dGUoCiAgICAgICAgICAgICAgICAiU0VMRUNUIENPVU5UKCopIEZST00gZGVmZXJyZWRfZG93bmxvYWRzIFdIRVJFIHN0YXR1cz0nd2FpdGluZycgQU5EIHBvbGljeV9zdGF0ZT0nYXV0aG9yaXplZCciCiAgICAgICAgICAgICkuZmV0Y2hvbmUoKVswXQogICAgICAgICAgICBpZiByZW1haW5pbmc6CiAgICAgICAgICAgICAgICBfZW1pdCh7CiAgICAgICAgICAgICAgICAgICAgIm9rIjogRmFsc2UsCiAgICAgICAgICAgICAgICAgICAgImFjdGlvbiI6ICJibG9ja19pbmNvbXBsZXRlIiwKICAgICAgICAgICAgICAgICAgICAidGFyZ2V0IjogdGFyZ2V0LAogICAgICAgICAgICAgICAgICAgICJibG9ja2VkIjogYmxvY2tlZCwKICAgICAgICAgICAgICAgICAgICAicmVtYWluaW5nX2F1dGhvcml6ZWQiOiByZW1haW5pbmcsCiAgICAgICAgICAgICAgICB9KQogICAgICAgICAgICAgICAgcmV0dXJuIDMKICAgICAgICAgICAgX2VtaXQoewogICAgICAgICAgICAgICAgIm9rIjogVHJ1ZSwKICAgICAgICAgICAgICAgICJhY3Rpb24iOiAiYmxvY2tfcGVuZGluZ19hdXRob3JpemVkIiwKICAgICAgICAgICAgICAgICJ0YXJnZXQiOiB0YXJnZXQsCiAgICAgICAgICAgICAgICAibWluX3NhZmUiOiBtaW5fc2FmZSwKICAgICAgICAgICAgICAgICJibG9ja2VkIjogYmxvY2tlZCwKICAgICAgICAgICAgICAgICJyZW1haW5pbmdfYXV0aG9yaXplZCI6IDAsCiAgICAgICAgICAgIH0pCiAgICAgICAgICAgIHJldHVybiAwCgogICAgICAgIF9lbWl0KHsib2siOiBUcnVlLCAiYWN0aW9uIjogImFsbG93IiwgInRhcmdldCI6IHRhcmdldCwgIm1pbl9zYWZlIjogbWluX3NhZmV9KQogICAgICAgIHJldHVybiAwCiAgICBleGNlcHQgc3FsaXRlMy5FcnJvciBhcyBleGM6CiAgICAgICAgX2VtaXQoeyJvayI6IEZhbHNlLCAiYWN0aW9uIjogImRiX2Vycm9yIiwgInRhcmdldCI6IHRhcmdldCwgImVycm9yIjogc3RyKGV4Yyl9KQogICAgICAgIHJldHVybiAzCiAgICBmaW5hbGx5OgogICAgICAgIGNvbm4uY2xvc2UoKQoKCmRlZiBtYWluKGFyZ3Y6IGxpc3Rbc3RyXSB8IE5vbmUgPSBOb25lKSAtPiBpbnQ6CiAgICBwYXJzZXIgPSBhcmdwYXJzZS5Bcmd1bWVudFBhcnNlcihkZXNjcmlwdGlvbj0iU3VrLVRvciDlm57mu5rlronlhajpl7giKQogICAgcGFyc2VyLmFkZF9hcmd1bWVudCgiLS1kYiIsIHJlcXVpcmVkPVRydWUpCiAgICBwYXJzZXIuYWRkX2FyZ3VtZW50KCItLXRhcmdldCIsIHJlcXVpcmVkPVRydWUpCiAgICBwYXJzZXIuYWRkX2FyZ3VtZW50KCItLW1pbi1zYWZlIiwgZGVmYXVsdD0iMjAyNi0xMi0xN2MiKQogICAgYXJncyA9IHBhcnNlci5wYXJzZV9hcmdzKGFyZ3YpCiAgICByZXR1cm4gZ2F0ZShhcmdzLmRiLCBhcmdzLnRhcmdldCwgYXJncy5taW5fc2FmZSkKCgppZiBfX25hbWVfXyA9PSAiX19tYWluX18iOgogICAgc3lzLmV4aXQobWFpbigpKQo='
 
-[[ -n "$TAG" ]] || { echo "用法：$0 TAG（例如 2026-11-24a）" >&2; exit 2; }
+[[ -n "$TAG" ]] || { echo "用法：$0 TAG EXPECTED_DIGEST（例如 2026-12-23h sha256:...）" >&2; exit 2; }
 [[ "$TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]$ ]] || { echo "非法 tag：$TAG" >&2; exit 2; }
 [[ "$MIN_SAFE_TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]$ ]] || { echo "非法 MIN_SAFE_TAG：$MIN_SAFE_TAG" >&2; exit 2; }
+[[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "升级必须提供 CI 发布的 EXPECTED_DIGEST（sha256:...）" >&2; exit 2; }
+[[ "$SUK_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "非法 SUK_DIR：$SUK_DIR" >&2; exit 2; }
 
-echo "==> 升级 $HOST → $IMAGE:$TAG（最低安全回滚版本 $MIN_SAFE_TAG）"
-ssh -p "$SSH_PORT" -o BatchMode=yes "$HOST" \
-  "IMAGE='$IMAGE' TAG='$TAG' HEALTH_TIMEOUT='$HEALTH_TIMEOUT' MIN_SAFE_TAG='$MIN_SAFE_TAG' SUK_DIR='$SUK_DIR' GATE_B64='$GATE_B64' bash -s" <<'REMOTE'
-set -euo pipefail
-cd "$SUK_DIR"
+echo "==> 升级 $HOST → $IMAGE:$TAG（不可变 digest；最低安全回滚版本 $MIN_SAFE_TAG）"
 
-prev="$(cat .suk-image 2>/dev/null || true)"
+ssh -p "$SSH_PORT" -o BatchMode=yes "$HOST" "mkdir -p '$SUK_DIR'"
+ssh -p "$SSH_PORT" -o BatchMode=yes "$HOST" "cat > '$SUK_DIR/.suk-release_remote.py.tmp'" < scripts/release_remote.py
+ssh -p "$SSH_PORT" -o BatchMode=yes "$HOST" "mv '$SUK_DIR/.suk-release_remote.py.tmp' '$SUK_DIR/.suk-release_remote.py' && chmod 700 '$SUK_DIR/.suk-release_remote.py'"
 
-stop_service() {
-  # 停止容器而不是删除容器/数据；保留现场供人工复核。
-  docker compose stop suk >/dev/null 2>&1 || docker stop suk >/dev/null 2>&1 || true
-}
-
-run_gate() {
-  local target="$1"
-  printf '%s' "$GATE_B64" | base64 -d | \
-    docker run --rm -i --entrypoint python -v "$SUK_DIR/data:/data" \
-      "$IMAGE:$TAG" - --db /data/suk.db --target "$target" --min-safe "$MIN_SAFE_TAG"
-}
-
-rollback() {
-  if [[ -z "$prev" ]]; then
-    echo "!! 没有可回滚的上一版 tag；停止服务等待人工复核" >&2
-    stop_service
-    return 1
-  fi
-  stop_service
-  echo "==> 回滚安全闸：检查 $prev（worker 已停止）" >&2
-  if ! run_gate "$prev"; then
-    echo "!! 安全闸拒绝自动回滚到 $prev；已停止服务，等待人工复核（未启动旧版本 worker）" >&2
-    stop_service
-    return 1
-  fi
-  echo "==> 回滚到 $prev" >&2
-  if ! docker pull "$IMAGE:$prev" >/dev/null; then
-    echo "!! 拉取回滚镜像失败；停止服务等待人工复核" >&2
-    stop_service
-    return 1
-  fi
-  if ! docker tag "$IMAGE:$prev" "$IMAGE:latest"; then
-    stop_service
-    return 1
-  fi
-  if ! docker compose up -d --force-recreate; then
-    echo "!! 回滚容器启动失败；停止服务等待人工复核" >&2
-    stop_service
-    return 1
-  fi
-  local prev_id
-  prev_id="$(docker image inspect "$IMAGE:$prev" --format '{{.Id}}')"
-  for _ in $(seq 1 30); do
-    local st rid
-    st="$(docker inspect -f '{{.State.Health.Status}}' suk 2>/dev/null || echo starting)"
-    rid="$(docker inspect -f '{{.Image}}' suk 2>/dev/null || true)"
-    if [[ "$st" == healthy && "$rid" == "$prev_id" ]]; then
-      echo "$prev" > .suk-image
-      echo "==> 已回滚到 $prev" >&2
-      return 0
-    fi
-    sleep 2
-  done
-  echo "!! 回滚后仍未健康或镜像不符；停止服务等待人工复核" >&2
-  stop_service
-  return 1
-}
-
-echo "==> pull $IMAGE:$TAG"
-docker pull "$IMAGE:$TAG"
-
-# 关键：先按 tag 拉，再本地 retag latest。直接 pull latest 会拿到旧 manifest。
-docker tag "$IMAGE:$TAG" "$IMAGE:latest"
-target_id="$(docker image inspect "$IMAGE:$TAG" --format '{{.Id}}')"
-docker compose up -d --force-recreate
-
-deadline=$((SECONDS + HEALTH_TIMEOUT))
-status=starting
-while (( SECONDS < deadline )); do
-  status="$(docker inspect -f '{{.State.Health.Status}}' suk 2>/dev/null || echo missing)"
-  [[ "$status" == healthy ]] && break
-  sleep 3
-done
-
-running_id="$(docker inspect -f '{{.Image}}' suk 2>/dev/null || true)"
-if [[ "$status" == healthy && "$running_id" != "$target_id" ]]; then
-  echo "!! 容器仍在跑旧镜像（$running_id），期望 $target_id" >&2
-  status=stale-image
-fi
-
-if [[ "$status" != healthy ]]; then
-  echo "!! 健康检查未通过（$status），最后 80 行日志：" >&2
-  docker logs --tail 80 suk >&2 || true
-  if ! rollback; then
-    echo "!! 升级失败且无法安全回滚；服务已停止，请人工复核后再决定是否启动" >&2
-  fi
-  exit 1
-fi
-
-# 只有新版本健康后才推进 previous；失败时保留原来的 .suk-previous 语义。
-if [[ -n "$prev" ]]; then
-  printf '%s\n' "$prev" > .suk-previous
-fi
-printf '%s\n' "$TAG" > .suk-image
-docker inspect -f '{{.Config.Image}} {{.Image}}' suk
-echo "==> 升级完成：$TAG"
-REMOTE
+ssh -p "$SSH_PORT" -o BatchMode=yes "$HOST"   "IMAGE='$IMAGE' TAG='$TAG' EXPECTED_DIGEST='$EXPECTED_DIGEST' MIN_SAFE_TAG='$MIN_SAFE_TAG' SUK_DIR='$SUK_DIR' HEALTH_TIMEOUT='$HEALTH_TIMEOUT' GATE_B64='$GATE_B64' python3 '$SUK_DIR/.suk-release_remote.py' --action upgrade --image '$IMAGE' --tag '$TAG' --expected-digest '$EXPECTED_DIGEST' --min-safe '$MIN_SAFE_TAG' --suk-dir '$SUK_DIR' --health-timeout '$HEALTH_TIMEOUT'"

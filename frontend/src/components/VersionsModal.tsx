@@ -656,6 +656,16 @@ export function VersionsModal({
     >
       {error ? <p className="error">{error}</p> : null}
       {!data && !error ? <Spinner label="加载版本列表…" /> : null}
+      {data?.identity && data.identity.status === "verified" && data.identity.keys.length > 1 ? (
+        <p className="muted small">
+          已确认同一作品别名：{data.identity.keys.join(" / ")}。仅做只读合并展示，原始记录与番号不变。
+        </p>
+      ) : null}
+      {data?.identity && data.identity.status === "ambiguous" ? (
+        <p className="muted small">
+          可能重复，待核验：{data.identity.requested_key} 只按原始番号查询，未自动合并。
+        </p>
+      ) : null}
       {data ? (
         <div className="versions-tools">
           <button className="ghost-btn" onClick={checkLive} disabled={checking || browseOnly}>

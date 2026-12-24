@@ -306,6 +306,8 @@ impl SubmitDisposition {
 }
 
 mod external_api;
+mod identity;
 mod javbus;
 pub use external_api::*;
+pub use identity::*;
 pub use javbus::*;

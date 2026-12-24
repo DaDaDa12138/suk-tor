@@ -411,7 +411,8 @@ describe("SourceHealthPanel workbench", () => {
     const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
     await waitFor(() => expect(detail.textContent).toContain("来源关系 32"));
     expect(detail.textContent).toContain("独立版本 28");
-    expect(detail.textContent).toContain("作品组 12");
+    expect(detail.textContent).toContain("原始组 12");
+    expect(detail.textContent).toContain("逻辑组 12");
     expect(detail.textContent).toContain("当前筛选命中 8");
     const preferred = within(detail).getByRole("button", { name: "优选" });
     expect(preferred).toHaveAttribute("aria-pressed", "true");
