@@ -137,3 +137,42 @@ def test_legacy_normalized_work_auth_binds_selected_hash_exact_key(monkeypatch) 
     assert deferred._auth_code_key(row) == norm
     fallback = deferred._work_candidate_pool(norm, [sid], exact=True)
     assert {c["row"]["infohash"] for c in fallback} == {h2}
+
+
+def test_resolve_many_matches_single_resolution_and_precomputes_norms() -> None:
+    """Batch resolution must equal per-key resolution; it also normalizes each
+    stored key once instead of re-normalizing every key for every requested row."""
+    sid = _source()
+    tag = uuid.uuid4().hex[:6]
+    raw, norm = f"AS{tag}-679", f"AS{tag}679"
+    repo.upsert_items(
+        [_item(_hash(), raw), {**_item(_hash(), norm), "code_key": norm}],
+        source_id=sid,
+    )
+    keys = [raw, norm, f"AS{tag}-999", "not a code"]
+    batch = identity.resolve_many(keys)
+    assert set(batch) == set(keys)
+    for key in keys:
+        single = identity.resolve_alias(key)
+        assert batch[key]["status"] == single["status"]
+        assert batch[key]["keys"] == single["keys"]
+        assert batch[key]["canonical_key"] == single["canonical_key"]
+    assert batch[raw]["status"] == "verified"
+    assert set(batch[raw]["keys"]) == {raw, norm}
+
+    with db.session() as conn:
+        stored = len(identity._all_keys(conn))
+    calls: list[str] = []
+    real_norm = identity._norm
+
+    def counting(value):
+        calls.append(str(value))
+        return real_norm(value)
+
+    identity._norm = counting
+    try:
+        identity.resolve_many(keys)
+    finally:
+        identity._norm = real_norm
+    # One normalization pass over stored keys, not one per (row x stored key).
+    assert len(calls) <= stored + 8 * len(keys)

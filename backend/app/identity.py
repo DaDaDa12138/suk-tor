@@ -71,7 +71,10 @@ def _all_keys(conn: Any) -> list[str]:
     ]
 
 
-def _resolve_with(conn: Any, code_key: str, all_keys: list[str]) -> dict[str, Any]:
+def _resolve_with(
+    conn: Any, code_key: str, all_keys: list[str],
+    norm_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
     raw = str(code_key or "").strip()
     if not raw or raw.startswith("h:"):
         return {
@@ -84,7 +87,13 @@ def _resolve_with(conn: Any, code_key: str, all_keys: list[str]) -> dict[str, An
         }
     normalized = _norm(raw) or raw.upper()
     variants = _key_variants(raw)
-    candidates = sorted(k for k in all_keys if k in variants or _norm(k) == normalized)
+    # normalize_query() is regex-heavy; resolve_many() precomputes the
+    # per-key norm once so a batch does not re-normalize every stored key
+    # for every requested row (O(rows x keys)).
+    candidates = sorted(
+        k for k in all_keys
+        if k in variants or (norm_map[k] if norm_map is not None else _norm(k)) == normalized
+    )
     if not candidates:
         return {
             "status": "unresolved",
@@ -176,11 +185,15 @@ def resolve_many(code_keys: list[str], *, conn: Any | None = None) -> dict[str, 
     if not requested:
         return {}
     if conn is not None:
-        all_keys = _all_keys(conn)
-        return {key: _resolve_with(conn, key, all_keys) for key in requested}
+        return _resolve_many_with(conn, requested)
     with db.session() as connection:
-        all_keys = _all_keys(connection)
-        return {key: _resolve_with(connection, key, all_keys) for key in requested}
+        return _resolve_many_with(connection, requested)
+
+
+def _resolve_many_with(conn: Any, requested: list[str]) -> dict[str, dict[str, Any]]:
+    all_keys = _all_keys(conn)
+    norm_map = {k: _norm(k) for k in all_keys}
+    return {key: _resolve_with(conn, key, all_keys, norm_map) for key in requested}
 
 
 def keys_for(code_key: str, *, conn: Any | None = None) -> list[str]:
