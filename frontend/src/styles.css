@@ -2767,6 +2767,10 @@ section h4 { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; }
   z-index: 55;
   width: 440px;
   max-width: calc(100vw - 48px);
+  /* 桌面浮层锚在 .toolbar（position:relative）下方；窗口矮时自身滚动，不把底部按钮挤出视口 */
+  max-height: calc(100dvh - 240px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: var(--s4);
   border: 1px solid var(--line);
   border-radius: var(--r-card);

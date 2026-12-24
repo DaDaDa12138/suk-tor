@@ -6,6 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
+- **桌面筛选浮层锚定修复（v2026-12-23s）**：r 的筛选浮层是 `.toolbar` 的兄弟节点，`position:absolute` 相对视口定位落在文档 y≈908px，桌面打开时页面被 focus 滚走、浮层在右下角被裁；现把浮层移进 `.toolbar`（`position:relative`），并给桌面面板加 `max-height: calc(100dvh - 240px)` 与自身滚动。≤1024px 全屏 dialog、筛选语义、接口与数据不变，无 schema 迁移与配置变更。
 - **下载状态双层语义、超大版本二次确认、筛选工作区与按需兜底（v2026-12-23r）**：列表/版本接口新增 `download_state`（never/active/completed/removed/added/unknown）、`exact_downloaded` 与 `same_code_history`，区分「当前版本已发送」与「同番号其它版本历史」；新增只读 `GET /api/downloads/history` 与 `hide_exact_downloaded`/`hide_code_history` 过滤。1–10 GiB 仍是默认优选；≥10 GiB 不再一律拒绝，自动模式只返回 `oversize_available`，用户明确选中后返回 `confirmation_required`（HMAC token 绑定 user/hash/source/大小/证据/范围/qB 目标，300 秒过期，逐项重核后才发送），确认框显示大小/来源/hash/核验时间/保存目标。≤1024px 筛选面板改为唯一全屏 dialog（平板两列、手机一列、body 独立滚动、底部固定清除/应用/关闭），chip 行横向滚动。卡片可按当前版本选择来源（`source_relations` 有界 DTO，主来源 pill + N，桌面 popover / 移动底部 sheet，不改全局来源筛选）。JavBus 正式源只在用户明确发送且所选来源无合格候选时按需兜底，严格校验番号/磁链/hash/大小/授权，幂等写入所选来源，仍回到同一 selector/确认/qB 最终核验；响应带 `fallback_*` 观测字段。无 schema 迁移与配置变更。
 - **列表批量身份解析去重复归一化（v2026-12-23q）**：`identity.resolve_many()` 之前对每行遍历全部 `code_key` 重新 `normalize_query()`（生产约 1.7 万 key × 行数）；现一次归一化后复用，feed `limit=48` 服务端耗时约 2.9s → 0.9s。无 schema 迁移。
 - **版本弹窗拿到磁力记录与 HD/字幕三态（v2026-12-23p）**：`serialize()` 之前漏输出 `magnet_id`/`is_hd`/`has_subtitle`，版本工作台对所有版本都显示「HD 未知 · 字幕未知」；现 feed 与 `/api/codes/{code}` 一致输出，NULL 仍保留为未知。无 schema 迁移与配置变更。
@@ -110,18 +111,18 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23r**（下载状态双层语义、超大版本二次确认、统一筛选工作区、卡片来源选择与 JavBus 按需兜底；JavBus 作品级元数据、真实读快照、身份别名与不可变发布回滚继续生效。）
+当前正式版本：**v2026-12-23s**（桌面筛选浮层锚定修复；下载状态双层语义、超大版本二次确认、统一筛选工作区、卡片来源选择与 JavBus 按需兜底继续生效。）
 
 ```bash
-# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23r）；
+# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23s）；
 # CI 通过后生成不可变 digest，再用该 digest 升级（不要用本地镜像或 latest 发布）
-HOST=root@your-server scripts/upgrade.sh 2026-12-23r sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
+HOST=root@your-server scripts/upgrade.sh 2026-12-23s sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                               # 回到上一个已验证且不同的安全版本
-scripts/release.sh 2026-12-23r                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
+scripts/release.sh 2026-12-23s                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
 scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>                        # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23r` / `v2026-12-23r`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23s` / `v2026-12-23s`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
 
 ## 目录
 
@@ -140,6 +141,7 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-23s 发布说明](docs/RELEASE-NOTES-v2026-12-23s.md)：桌面筛选浮层锚定修复（r 的桌面定位缺陷）。
 - [v2026-12-23r 发布说明](docs/RELEASE-NOTES-v2026-12-23r.md)：下载状态双层语义、超大版本二次确认、统一筛选工作区、卡片来源选择与 JavBus 按需兜底。
 - [v2026-12-23q 发布说明](docs/RELEASE-NOTES-v2026-12-23q.md)：列表批量身份解析不再按「行 × 全部 key」重复归一化。
 - [v2026-12-23p 发布说明](docs/RELEASE-NOTES-v2026-12-23p.md)：版本弹窗拿到磁力记录与 HD/字幕三态。

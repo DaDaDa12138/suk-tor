@@ -214,16 +214,6 @@ export function FeedToolbar(props: FeedToolbarProps) {
             当前原始分组 {total} · 已加载 {itemsCount} 条（{bytes(totalSize)}）
           </span>
         ) : null}
-      </div>
-
-      {pref === "preferred" && minSize >= 10 * 1024 ** 3 ? (
-        <div className="filter-conflict" role="status">
-          当前「优选」只包含 1–10 GiB（10 GiB 不含），与「≥ 10 GiB」体积筛选冲突，结果为空。
-          <button className="ghost-btn small" onClick={() => setMinSize(0)}>
-            清除体积筛选
-          </button>
-        </div>
-      ) : null}
 
       {filtersOpen ? (
         <>
@@ -452,6 +442,17 @@ export function FeedToolbar(props: FeedToolbarProps) {
           </div>
         </>
       ) : null}
+      </div>
+
+      {pref === "preferred" && minSize >= 10 * 1024 ** 3 ? (
+        <div className="filter-conflict" role="status">
+          当前「优选」只包含 1–10 GiB（10 GiB 不含），与「≥ 10 GiB」体积筛选冲突，结果为空。
+          <button className="ghost-btn small" onClick={() => setMinSize(0)}>
+            清除体积筛选
+          </button>
+        </div>
+      ) : null}
+
 
       {chips.length ? (
         <div className="filter-chips" aria-label="当前筛选">

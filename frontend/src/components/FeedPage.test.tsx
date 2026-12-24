@@ -135,6 +135,8 @@ describe("FeedPage", () => {
     await screen.findByText("SSIS-001 テスト");
     await user.click(container.querySelector(".filter-toggle") as HTMLElement);
     expect(screen.getByRole("dialog", { name: "更多筛选" })).toBeInTheDocument();
+    // 浮层必须锚在 .toolbar（position:relative）里，否则桌面端会落到视口外
+    expect(container.querySelector(".toolbar #filter-sheet")).not.toBeNull();
     await user.click(screen.getByLabelText("隐藏已浏览"));
     await waitFor(() =>
       expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ hide_viewed: true }),
