@@ -327,6 +327,7 @@ export function VersionsModal({
     }
   };
 
+  const aliasVerified = Boolean(data?.identity && data.identity.status === "verified" && data.identity.keys.length > 1);
   const browseOnly = scopeView !== "hit";
   const baseItems = useMemo(() => {
     if (!data) return [];
@@ -479,6 +480,8 @@ export function VersionsModal({
           <div className="version-meta muted small">
             {bytes(item.size_bytes)} · {item.source_kind || "来源未知"} · {time.note}
             {release ? ` · 作品发售 ${dateOnly(release)}` : ""}
+            {item.source_code_key ? ` · 来源原始番号 ${item.source_code_key}` : " · 来源原始番号未记录"}
+            {item.projection_changed ? " · 全局展示番号已被其他来源改写" : ""}
           </div>
           <div className="version-meta muted small">
             质量依据：{evidence}
@@ -648,7 +651,7 @@ export function VersionsModal({
   return (
     <Modal
       title={data?.code ?? codeKey}
-      subtitle={`${eligible.length} 个符合 1–10 GiB · 共 ${scopedRows.length} 个独立 infohash${windowScoped ? (scopeView === "hit" ? " · 当前筛选命中" : scopeView === "window" ? " · 本窗口全部事件（只读）" : " · 全部已知（只读）") : ""}${browseOnly ? " · 浏览只读，不参与发送" : ""}${sourceId ? " · 仅当前来源" : " · 多来源需先选择"} · 做种阈值 ${threshold ?? "—"}`}
+      subtitle={`${eligible.length} 个符合 1–10 GiB · 共 ${scopedRows.length} 个独立 infohash${windowScoped ? (scopeView === "hit" ? (aliasVerified ? " · 当前筛选命中（含已确认别名，只读）" : " · 当前筛选命中（当前原始组）") : scopeView === "window" ? " · 本窗口全部事件（只读）" : " · 全部已知（只读）") : ""}${browseOnly ? " · 浏览只读，不参与发送" : ""}${sourceId ? " · 仅当前来源" : " · 多来源需先选择"} · 做种阈值 ${threshold ?? "—"}`}
       onClose={onClose}
       wide
       fixed
@@ -656,9 +659,10 @@ export function VersionsModal({
     >
       {error ? <p className="error">{error}</p> : null}
       {!data && !error ? <Spinner label="加载版本列表…" /> : null}
-      {data?.identity && data.identity.status === "verified" && data.identity.keys.length > 1 ? (
+      {aliasVerified ? (
         <p className="muted small">
-          已确认同一作品别名：{data.identity.keys.join(" / ")}。仅做只读合并展示，原始记录与番号不变。
+          已确认同一作品别名：{data?.identity?.keys.join(" / ")}。当前原始组 {data?.identity?.requested_key}；
+          别名版本仅做只读合并展示，原始记录与番号不变；浏览不会扩大发送范围或改变授权。
         </p>
       ) : null}
       {data?.identity && data.identity.status === "ambiguous" ? (

@@ -165,6 +165,9 @@ export function FeedPage({
   const [healthSourceId, setHealthSourceId] = useState<number | null>(initialHealthSource);
   const [sourceCov, setSourceCov] = useState<SourceCoverageReport | null>(null);
   const [covOpen, setCovOpen] = useState(false);
+  const [covLoading, setCovLoading] = useState(false);
+  const [covError, setCovError] = useState<string | null>(null);
+  const [covNonce, setCovNonce] = useState(0);
   const [fetching, setFetching] = useState(false);
   const [activated, setActivated] = useState(active);
   // 手机上「列数」只给 1/2 列（4/5/6 在窄屏只会把封面压更小）
@@ -244,14 +247,27 @@ export function FeedPage({
   useEffect(() => {
     if (!sourceId) {
       setSourceCov(null);
+      setCovLoading(false);
+      setCovError(null);
       return;
     }
     let cancelled = false;
+    setSourceCov(null);
+    setCovLoading(true);
+    setCovError(null);
     api.sourceCoverage(sourceId, coverageFilters)
-      .then((cov) => { if (!cancelled) setSourceCov(cov); })
-      .catch(() => { if (!cancelled) setSourceCov(null); });
+      .then((cov) => {
+        if (!cancelled) { setSourceCov(cov); setCovError(null); }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setSourceCov(null);
+          setCovError((err as Error).message || "覆盖统计读取失败");
+        }
+      })
+      .finally(() => { if (!cancelled) setCovLoading(false); });
     return () => { cancelled = true; };
-  }, [sourceId, coverageFilters]);
+  }, [sourceId, coverageFilters, covNonce]);
   const fetchPage = useCallback(
     (page: number, cursor = "") =>
       api.feed({
@@ -764,59 +780,81 @@ export function FeedPage({
         onNotify={(message, kind) => toast(kind === "warn" ? "err" : "ok", message)}
       />
 
-      {sourceId && sourceCov ? (
-        <div className="source-coverage-strip" role="status">
-          <div className="scs-main">
-            <span><b>{sourceCov.views.selected ?? total}</b> 当前可见作品</span>
-            <span className="scs-sep">/</span>
-            <span><b>{sourceCov.relations}</b> 来源记录</span>
-            <span className="scs-sep">/</span>
-            <span><b>{sourceCov.distinct_hashes}</b> 独立版本</span>
-            <button
-              type="button"
-              className="ghost-btn"
-              aria-expanded={covOpen}
-              onClick={() => setCovOpen((value) => !value)}
-            >
-              为何数量不同
-            </button>
-          </div>
-          {covOpen ? (
-            <div className="scs-detail">
-              <p>
-                当前视图命中 {sourceCov.views.selected ?? total} 组（全部 {sourceCov.views.total} 组 /
-                优选 {sourceCov.views.preferred} 组 / 未入选 {sourceCov.views.excluded} 组）。
-                来源关系、独立版本、作品组是三个不同单位，不能相加。
-              </p>
-              <ul>
-                <li>
-                  来源关系 {sourceCov.relations} → 原始作品组 {sourceCov.groups} →
-                  已确认逻辑组 {sourceCov.logical_groups ?? sourceCov.groups}
-                  {sourceCov.verified_alias_groups ? `（${sourceCov.verified_alias_groups} 组有别名证据）` : ""}；
-                  独立版本 {sourceCov.distinct_hashes} 个 hash。
-                </li>
-                <li>
-                  默认来源视图 {sourceCov.funnel?.default_groups ?? sourceCov.views.default} 组；
-                  用户筛选排除 {sourceCov.funnel?.user_filtered_groups ?? 0} 组；
-                  筛选后 {sourceCov.funnel?.filtered_groups ?? sourceCov.views.total} 组；
-                  隐藏已下载 {sourceCov.funnel?.downloaded_hidden_groups ?? 0} 组。
-                </li>
-                <li>
-                  优选口径排除 {sourceCov.funnel?.preferred_excluded_groups ?? 0} 组；
-                  当前视图口径再排除 {sourceCov.funnel?.view_excluded_groups ?? 0} 组。
-                  {sourceCov.identity ? `身份别名：已确认 ${sourceCov.identity.verified_alias_relations} 条关系、歧义 ${sourceCov.identity.ambiguous_relations} 条关系、缺番号 ${sourceCov.identity.missing_code_relations} 条关系。` : ""}
-                </li>
-                <li>
-                  体积证据（来源关系数）：冲突 {sourceCov.size.conflict} / 未知 {sourceCov.size.unknown} /
-                  不在 1–10 GiB {sourceCov.size.out_of_range} / 合规 {sourceCov.size.in_range}。
-                </li>
-                <li>
-                  时间证据：可信 {sourceCov.time.trusted} / 未知 {sourceCov.time.unknown} /
-                  冲突 {sourceCov.time.conflict}；活跃度：未知 {sourceCov.availability.unknown} /
-                  已知 {sourceCov.availability.known}（来源关系数）。
-                </li>
-              </ul>
+      {sourceId && (sourceCov || covLoading || covError) ? (
+        <div className="source-coverage-strip" role="status" aria-live="polite">
+          {covLoading ? (
+            <div className="scs-main"><span className="muted">正在按当前来源与筛选读取覆盖统计…</span></div>
+          ) : covError ? (
+            <div className="scs-main">
+              <span>覆盖统计暂不可用：{covError}</span>
+              <button type="button" className="ghost-btn" onClick={() => setCovNonce((n) => n + 1)}>重试</button>
             </div>
+          ) : sourceCov ? (
+            <>
+              <div className="scs-main">
+                <span><b>{sourceCov.views.selected ?? total}</b> 当前原始分组</span>
+                <span className="scs-sep">/</span>
+                <span><b>{sourceCov.logical_groups ?? sourceCov.groups}</b> 来源逻辑作品<small>（全来源）</small></span>
+                <span className="scs-sep">/</span>
+                <span><b>{sourceCov.distinct_hashes}</b> 独立版本</span>
+                <span className="scs-sep">/</span>
+                <span><b>{sourceCov.relations}</b> 来源关系</span>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  aria-expanded={covOpen}
+                  onClick={() => setCovOpen((value) => !value)}
+                >
+                  为何数量不同
+                </button>
+              </div>
+              {covOpen ? (
+                <div className="scs-detail">
+                  <p>
+                    当前列表按全局番号键折叠，<b>{sourceCov.views.selected ?? total}</b> 是当前筛选下的原始分组数
+                    （全部 {sourceCov.views.total} 组 / 优选 {sourceCov.views.preferred} 组 / 未入选 {sourceCov.views.excluded} 组）。
+                    「来源逻辑作品」为全来源口径，当前筛选下的逻辑组未单独计算；列表并未按逻辑作品合并。
+                  </p>
+                  <ul>
+                    <li>
+                      来源关系 {sourceCov.relations} → 全局投影原始组 {sourceCov.groups} → 已确认逻辑组 {sourceCov.logical_groups ?? sourceCov.groups}
+                      {sourceCov.verified_alias_groups ? `（${sourceCov.verified_alias_groups} 组有别名证据）` : ""}；
+                      独立版本 {sourceCov.distinct_hashes} 个 hash。
+                    </li>
+                    <li>
+                      来源自己的番号组 {sourceCov.source_groups ?? "未记录"}；
+                      被其他来源改写全局番号投影的关系 {sourceCov.projection_changed_relations ?? 0} 条；
+                      原始来源证据与全局展示键分开保存。
+                    </li>
+                    <li>
+                      默认来源视图 {sourceCov.funnel?.default_groups ?? sourceCov.views.default} 组；
+                      用户筛选排除 {sourceCov.funnel?.user_filtered_groups == null ? "不适用" : sourceCov.funnel.user_filtered_groups} 组；
+                      筛选后 {sourceCov.funnel?.filtered_groups ?? sourceCov.views.total} 组；
+                      隐藏已下载 {sourceCov.funnel?.downloaded_hidden_groups == null ? "不适用" : sourceCov.funnel.downloaded_hidden_groups} 组。
+                    </li>
+                    <li>
+                      优选口径排除 {sourceCov.funnel?.preferred_excluded_groups == null ? "不适用" : sourceCov.funnel.preferred_excluded_groups} 组；
+                      当前视图与全部差异 {sourceCov.funnel?.view_excluded_groups == null ? "不适用" : sourceCov.funnel.view_excluded_groups} 组。
+                      {sourceCov.identity ? `身份别名：已确认 ${sourceCov.identity.verified_alias_relations} 条关系、歧义 ${sourceCov.identity.ambiguous_relations} 条关系、缺番号 ${sourceCov.identity.missing_code_relations} 条关系。` : ""}
+                    </li>
+                    <li>
+                      体积证据（来源关系数）：冲突 {sourceCov.size.conflict} / 未知 {sourceCov.size.unknown} /
+                      不在 1–10 GiB {sourceCov.size.out_of_range} / 合规 {sourceCov.size.in_range}。
+                    </li>
+                    <li>
+                      时间证据：可信 {sourceCov.time.trusted} / 未知 {sourceCov.time.unknown} /
+                      冲突 {sourceCov.time.conflict}；活跃度：未知 {sourceCov.availability.unknown} /
+                      已知 {sourceCov.availability.known}（来源关系数）。
+                    </li>
+                  </ul>
+                  <p className="muted small">
+                    统计更新于 {sourceCov.as_of ? new Date(sourceCov.as_of * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "未记录"}
+                    {sourceCov.data_version != null ? ` · 数据版本 ${sourceCov.data_version}` : ""}
+                    {sourceCov.views_consistent === false ? " · 优选与未入选之和不等于全部，视图口径不一致" : ""}
+                  </p>
+                </div>
+              ) : null}
+            </>
           ) : null}
         </div>
       ) : null}

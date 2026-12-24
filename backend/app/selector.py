@@ -126,7 +126,8 @@ def candidate_rows(code_key: str, *, limit: int = MAX_PER_CODE) -> list[dict[str
 
 
 def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = None,
-                 alias_keys: list[str] | None = None) -> list[dict[str, Any]]:
+                 alias_keys: list[str] | None = None,
+                 exact_key: str | None = None) -> list[dict[str, Any]]:
     """Every stored version for a code, including out-of-range/unknown sizes.
 
     No size-desc LIMIT: a pile of oversized rows must never push a valid 8 GiB/1080p
@@ -134,14 +135,17 @@ def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = Non
     rows that this source actually observed.
 
     ``alias_keys`` is only passed by browse endpoints after the read-only
-    identity resolver has verified the group.  Deferred/send callers keep the
-    default exact-key behavior and therefore never gain a new send scope.
+    identity resolver has verified the group.  ``exact_key`` is for send/deferred
+    authorization: it matches only that stored key and never expands format aliases.
     """
     raw = (code_key or "").strip().upper()
     key = normalize_query(raw) or raw
     if not key:
         return []
-    query_keys = [str(k).strip().upper() for k in dict.fromkeys(alias_keys or [key, raw]) if str(k).strip()]
+    if exact_key is not None:
+        query_keys = [str(exact_key).strip().upper()]
+    else:
+        query_keys = [str(k).strip().upper() for k in dict.fromkeys(alias_keys or [key, raw]) if str(k).strip()]
     marks = ",".join("?" for _ in query_keys)
     sql = """SELECT t.*, (
                    SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
@@ -830,7 +834,7 @@ def resolve_candidate(
         if sid not in {int(r["source_id"]) for r in relations}:
             return {"ok": False, "http": 409, "error_code": "source_mismatch",
                     "error": "所选来源已禁用或没有这条种子的证据"}
-    versions = version_rows(code_key, limit=1000, source_id=sid)
+    versions = version_rows(code_key, limit=1000, source_id=sid, exact_key=code_key)
     row = next((r for r in versions if str(r.get("infohash") or "").lower() == infohash), None)
     if row is None:
         # Owner-only legacy row without a source_items relation.

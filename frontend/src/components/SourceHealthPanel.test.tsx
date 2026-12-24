@@ -400,7 +400,9 @@ describe("SourceHealthPanel workbench", () => {
     const user = userEvent.setup();
     const onPref = vi.fn();
     sourceCoverage.mockResolvedValue({
-      source_id: 2, relations: 32, distinct_hashes: 28, groups: 12, missing_torrents: 0, identity_issue: 0,
+      source_id: 2, relations: 32, distinct_hashes: 28, groups: 12, source_groups: 12,
+      projection_changed_relations: 1, as_of: NOW, data_version: 7, views_consistent: true,
+      missing_torrents: 0, identity_issue: 0,
       size: { conflict: 1, unknown: 2, out_of_range: 3, in_range: 26 },
       time: { conflict: 0, trusted: 20, unknown: 12 },
       availability: { unknown: 28, known: 4 },
@@ -411,13 +413,51 @@ describe("SourceHealthPanel workbench", () => {
     const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
     await waitFor(() => expect(detail.textContent).toContain("来源关系 32"));
     expect(detail.textContent).toContain("独立版本 28");
-    expect(detail.textContent).toContain("原始组 12");
-    expect(detail.textContent).toContain("逻辑组 12");
+    expect(detail.textContent).toContain("来源原始组 12");
+    expect(detail.textContent).toContain("全局投影组 12");
+    expect(detail.textContent).toContain("逻辑组（全来源）12");
     expect(detail.textContent).toContain("当前筛选命中 8");
+    expect(detail.textContent).toContain("有 1 条关系的全局番号投影已被其他来源改写");
     const preferred = within(detail).getByRole("button", { name: "优选" });
     expect(preferred).toHaveAttribute("aria-pressed", "true");
     await user.click(within(detail).getByRole("button", { name: "未入选" }));
     expect(onPref).toHaveBeenCalledWith("excluded");
+  });
+
+  it("覆盖统计的旧响应不会覆盖新筛选结果", async () => {
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const first = deferred<Record<string, unknown>>();
+    const second = deferred<Record<string, unknown>>();
+    const coverage = (relations: number) => ({
+      source_id: 2, relations, distinct_hashes: relations, groups: 1, source_groups: 1,
+      logical_groups: 1, projection_changed_relations: 0, as_of: NOW, data_version: 7,
+      views_consistent: true, missing_torrents: 0, identity_issue: 0,
+      size: { conflict: 0, unknown: 0, out_of_range: 0, in_range: relations },
+      time: { conflict: 0, trusted: relations, unknown: 0 },
+      availability: { unknown: relations, known: 0 },
+      views: { default: 1, total: 1, preferred: 1, excluded: 0, selected: 1 },
+      filters: {},
+    });
+    sourceCoverage.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    const view = render(
+      <ToastHost><SourceHealthPanel onClose={() => undefined} coverageFilters={{ preferred: "preferred" }} /></ToastHost>,
+    );
+    const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(1));
+    view.rerender(
+      <ToastHost><SourceHealthPanel onClose={() => undefined} coverageFilters={{ preferred: "excluded" }} /></ToastHost>,
+    );
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(2));
+    await act(async () => { second.resolve(coverage(222)); });
+    await waitFor(() => expect(detail.textContent).toContain("来源关系 222"));
+    await act(async () => { first.resolve(coverage(111)); });
+    await act(async () => { await Promise.resolve(); });
+    expect(detail.textContent).toContain("来源关系 222");
+    expect(detail.textContent).not.toContain("来源关系 111");
   });
 
   it("只读失败时保留上次成功数据和获取时间", async () => {

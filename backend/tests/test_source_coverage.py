@@ -110,6 +110,12 @@ def test_coverage_api_selects_requested_view() -> None:
     assert data["filters"]["include_downloaded"] is False
     assert "with_downloaded" in data["views"]
     assert "funnel" in data
+    assert data["views_consistent"] is True
+    assert data["as_of"] > 0
+    assert len(data["query_signature"]) == 16
+
+    data = asyncio.run(get(f"/api/sources/{sid}/coverage?days=7&window_anchor=123"))
+    assert data["filters"]["window_anchor"] == 123
 
 
 def test_code_versions_accept_hyphenated_code_key() -> None:
@@ -175,6 +181,9 @@ def test_search_expands_only_verified_alias() -> None:
 
     feed = asyncio.run(get_feed())
     assert feed["total"] == 2
+    assert feed["as_of"] > 0
+    assert feed["data_version"] >= 0
+    assert len(feed["query_signature"]) == 16
     assert {row["identity"]["status"] for row in feed["items"]} == {"verified"}
     assert {frozenset(row["identity"]["keys"]) for row in feed["items"]} == {frozenset([code, code_norm])}
 
@@ -186,9 +195,17 @@ def test_search_expands_only_verified_alias() -> None:
     resolved = identity.resolve_alias(code_norm)
     assert resolved["status"] == "ambiguous"
     rows, total = repo_list.list_torrents(
-        source_id=sid, query=code_norm, count_only=True, limit=1
+        source_id=sid, query=code_norm, count_only=False, limit=20
     )
-    assert total == 0
+    # Ambiguous identity must not expand to the other variant; only rows with
+    # the exact requested key are returned.
+    # The group is still returned once (one representative), but the other
+    # variant h1 must not be pulled in.
+    assert total == 1
+    assert {row["infohash"] for row in rows} == {h2}
+    feed2 = asyncio.run(get_feed())
+    assert feed2["total"] == 1
+    assert feed2["items"][0]["identity"]["status"] == "ambiguous"
 
 
 def test_versions_and_live_accept_verified_alias() -> None:
@@ -314,3 +331,196 @@ def test_javbus_evidence_v1_repairs_refresh_time_and_text_size_conflict() -> Non
         assert row["size_conflict"] == 0
         marker = conn.execute("SELECT value FROM settings WHERE key='migration.javbus_evidence_v1'").fetchone()
         assert marker["value"].startswith("time=1,size=1")
+
+
+def test_source_code_key_survives_another_source_projection() -> None:
+    """The source-local key is the source's own evidence; the global torrent key
+    may change when another source updates it."""
+    sid_a = _source()
+    sid_b = _source()
+    h = _hash()
+    tag = uuid.uuid4().hex[:6]
+    code = f"PR{tag}-001"
+    code_norm = f"PR{tag}001"
+    repo.upsert_items([_item(h, code, 8 * GIB, seeders=1)], source_id=sid_a)
+    repo.upsert_items(
+        [{**_item(h, code_norm, 8 * GIB, seeders=2), "code_key": code_norm}],
+        source_id=sid_b,
+    )
+    with db.session() as conn:
+        a = conn.execute(
+            "SELECT source_code_key FROM source_items WHERE source_id=? AND infohash=?",
+            (sid_a, h),
+        ).fetchone()
+        t = conn.execute("SELECT code_key FROM torrents WHERE infohash=?", (h,)).fetchone()
+    assert a["source_code_key"] == code
+    assert t["code_key"] == code_norm
+    cov = repo_list.source_coverage(sid_a, include_downloaded=True)
+    assert cov["source_groups"] == 1
+    assert cov["groups"] == 1
+    assert cov["projection_changed_relations"] == 1
+    assert cov["identity"]["projection_changed_relations"] == 1
+
+
+def test_source_coverage_uses_one_snapshot_under_concurrent_writer(monkeypatch) -> None:
+    """A commit after the coverage aggregate starts must not leak into the view
+    counts from the same response; the next request sees it."""
+    import threading
+
+    sid = _source()
+    h1 = _hash()
+    code = f"SN{uuid.uuid4().hex[:6]}-001"
+    repo.upsert_items([_item(h1, code, 8 * GIB, seeders=1)], source_id=sid)
+    h2 = _hash()
+    original = repo_list.list_torrents
+    fired = {"done": False}
+
+    def wrapper(*args, **kwargs):
+        if not fired["done"]:
+            fired["done"] = True
+
+            def write():
+                repo.upsert_items([_item(h2, f"SN{uuid.uuid4().hex[:6]}-002", 8 * GIB, seeders=2)], source_id=sid)
+
+            t = threading.Thread(target=write)
+            t.start()
+            t.join()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(repo_list, "list_torrents", wrapper)
+    cov = repo_list.source_coverage(sid, include_downloaded=True)
+    assert fired["done"]
+    assert cov["relations"] == 1
+    assert cov["views"]["total"] == 1
+    assert cov["views"]["with_downloaded"] == 1
+    monkeypatch.setattr(repo_list, "list_torrents", original)
+    cov2 = repo_list.source_coverage(sid, include_downloaded=True)
+    assert cov2["relations"] == 2
+    assert cov2["views"]["total"] == 2
+
+
+def test_javbus_size_repair_does_not_rewrite_another_javbus_primary_source() -> None:
+    """A repair is scoped to the exact source_id; a second JavBus source that
+    happens to own the global torrent row keeps its own evidence."""
+    import json
+    suffix = uuid.uuid4().hex
+    sid_a = int(sources.save_source({
+        "name": f"JavBus repair A {suffix}", "kind": "javbus",
+        "url": f"https://example.invalid/{suffix}/a",
+    }, allow_formal=True)["id"])
+    sid_b = int(sources.save_source({
+        "name": f"JavBus repair B {suffix}", "kind": "javbus",
+        "url": f"https://example.invalid/{suffix}/b",
+    }, allow_formal=True)["id"])
+    h = _hash()
+    decimal = 6_350_000_000
+    binary = int(round(6.35 * 1024 ** 3))
+    with db.session() as conn:
+        conn.execute(
+            """INSERT INTO torrents(infohash,title,view_url,published_at,first_seen,last_seen,source_id,size_bytes)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (h, "Synthetic", "https://example.invalid/v", 1, 1, 1, sid_b, decimal),
+        )
+        for sid, conflict in ((sid_a, 1), (sid_b, 0)):
+            conn.execute(
+                """INSERT INTO source_items(source_id,infohash,title,url,size_bytes,size_raw,
+                        size_conflict,version_title_raw)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (sid, h, "Synthetic", "https://example.invalid/v", decimal,
+                 "6.35GB", conflict, "Synthetic"),
+            )
+        repaired = db._migrate_javbus_size_evidence(conn)
+        assert repaired == 1
+        a = conn.execute(
+            "SELECT size_bytes,size_conflict FROM source_items WHERE source_id=? AND infohash=?",
+            (sid_a, h),
+        ).fetchone()
+        b = conn.execute(
+            "SELECT size_bytes,size_conflict FROM source_items WHERE source_id=? AND infohash=?",
+            (sid_b, h),
+        ).fetchone()
+        torrent = conn.execute(
+            "SELECT size_bytes,source_id FROM torrents WHERE infohash=?", (h,)
+        ).fetchone()
+        assert a["size_bytes"] == binary and a["size_conflict"] == 0
+        assert b["size_bytes"] == decimal and b["size_conflict"] == 0
+        assert torrent["size_bytes"] == decimal and torrent["source_id"] == sid_b
+        event = conn.execute(
+            "SELECT detail FROM audit_events WHERE action='javbus.size.repair' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        detail = json.loads(event["detail"])
+        assert detail["scope"] == "exact source_id only"
+        assert detail["revision"] == "javbus_size_binary_v1"
+        assert detail["samples"][0]["before"] == decimal
+
+
+def test_javbus_share_day_is_stable_across_refresh_rounds() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    suffix = uuid.uuid4().hex
+    sid = int(sources.save_source({
+        "name": f"JavBus share fixture {suffix}",
+        "kind": "javbus",
+        "url": f"https://example.invalid/{suffix}/javbus",
+    }, allow_formal=True)["id"])
+    h = _hash()
+    share = int(datetime(2026, 10, 6, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+    item = {
+        **_item(h, "START-679", 8 * GIB, known=False),
+        "torrent_posted_at": 0,
+        "source_published_at": share,
+        "time_kind": "source_published",
+        "time_precision": "day",
+        "time_source": "javbus_share_date",
+        "time_raw": "2026-10-06",
+    }
+    repo.upsert_items([item], source_id=sid)
+    repo.upsert_items([item], source_id=sid)
+    with db.session() as conn:
+        si = dict(conn.execute(
+            "SELECT posted_at, time_kind, time_precision, time_source, time_conflict, time_raw "
+            "FROM source_items WHERE source_id=? AND infohash=?", (sid, h)).fetchone())
+    assert si == {
+        "posted_at": share, "time_kind": "source_published", "time_precision": "day",
+        "time_source": "javbus_share_date", "time_conflict": 0, "time_raw": "2026-10-06",
+    }
+    # A changed share day is a genuine conflict: keep the first observation,
+    # mark the conflict, and retain both raw values instead of overwriting.
+    repo.upsert_items([{**item, "source_published_at": share + 86400,
+                        "time_raw": "2026-10-07"}], source_id=sid)
+    with db.session() as conn:
+        si = dict(conn.execute(
+            "SELECT posted_at, time_conflict, time_raw FROM source_items "
+            "WHERE source_id=? AND infohash=?", (sid, h)).fetchone())
+    assert si["posted_at"] == share
+    assert si["time_conflict"] == 1
+    assert "2026-10-06" in si["time_raw"] and "2026-10-07" in si["time_raw"] and "|" in si["time_raw"]
+
+
+def test_javbus_legacy_marker_audit_is_recovered_once() -> None:
+    import json
+
+    with db.session() as conn:
+        conn.execute("DELETE FROM settings WHERE key='migration.javbus_evidence_v1'")
+        conn.execute("DELETE FROM audit_events WHERE action='javbus.evidence.repair'")
+        conn.execute("INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+                     ("migration.javbus_evidence_v1", "time=3,size=2", 1))
+    with db.session() as conn:
+        db._migrate_javbus_evidence_v1(conn)
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT result, detail FROM audit_events WHERE action='javbus.evidence.repair'"
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["result"] == "time=3,size=2"
+    detail = json.loads(rows[0]["detail"])
+    assert detail["repaired_time"] == 3 and detail["repaired_size"] == 2
+    assert detail["audit_recovered_from_marker"] is True and detail["samples"] == []
+    # Second init does not duplicate the recovered audit record.
+    with db.session() as conn:
+        db._migrate_javbus_evidence_v1(conn)
+        count = conn.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE action='javbus.evidence.repair'"
+        ).fetchone()[0]
+    assert count == 1

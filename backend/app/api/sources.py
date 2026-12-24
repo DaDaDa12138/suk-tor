@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -171,6 +173,11 @@ async def get_source_coverage(
     cov["filters"]["preferred"] = preferred
     cov["filters"]["watch"] = bool(watch)
     cov["filters"]["window_anchor"] = cov["filters"].get("window_anchor", window_anchor)
+    sig_payload = {"source_id": source_id, "filters": cov["filters"],
+                   "selected": selected, "view": key}
+    cov["query_signature"] = hashlib.sha256(
+        json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()[:16]
     return cov
 
 @router.get("/api/sources")

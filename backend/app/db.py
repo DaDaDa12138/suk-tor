@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -68,7 +69,33 @@ def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
 
     The marker makes this a one-shot repair; later rounds detect real changes.
     """
-    if conn.execute("SELECT 1 FROM settings WHERE key='migration.javbus_evidence_v1'").fetchone():
+    existing = conn.execute(
+        "SELECT value FROM settings WHERE key='migration.javbus_evidence_v1'"
+    ).fetchone()
+    if existing:
+        marker = str(existing["value"] or "")
+        match = re.fullmatch(r"time=(\d+),size=(\d+)", marker)
+        if match and (int(match.group(1)) or int(match.group(2))):
+            already = conn.execute(
+                "SELECT 1 FROM audit_events WHERE action='javbus.evidence.repair' AND result=? LIMIT 1",
+                (marker,),
+            ).fetchone()
+            if not already:
+                conn.execute(
+                    "INSERT INTO audit_events(at, actor, action, target, result, detail) VALUES(?,?,?,?,?,?)",
+                    (int(time.time()), "system", "javbus.evidence.repair", "source_items",
+                     marker, json.dumps({
+                         "revision": "javbus_evidence_v1",
+                         "reason": "legacy_refresh_time_and_decimal_size_artifacts",
+                         "scope": "sources.kind='javbus'",
+                         "repaired_time": int(match.group(1)),
+                         "repaired_size": int(match.group(2)),
+                         "samples": [],
+                         "raw_values_preserved": True,
+                         "audit_recovered_from_marker": True,
+                         "note": "v2026-12-23k marker did not retain per-row samples; counts are recorded only",
+                     }, ensure_ascii=False)),
+                )
         return
     rows = conn.execute(
         """SELECT si.source_id, si.infohash, si.posted_at, si.time_conflict,
@@ -78,17 +105,29 @@ def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
     ).fetchall()
     repaired_time = 0
     repaired_size = 0
+    samples: list[dict[str, Any]] = []
     for row in rows:
         raw_time = row["time_raw"] or ""
         parsed = _parse_javbus_share_raw(raw_time)
-        if parsed and int(row["posted_at"] or 0) != parsed[0]:
-            conn.execute(
-                """UPDATE source_items SET posted_at=?, time_kind='source_published',
-                       time_precision=?, time_source='javbus_share_date', time_conflict=0
-                   WHERE source_id=? AND infohash=?""",
-                (parsed[0], parsed[1], row["source_id"], row["infohash"]),
+        time_changed = False
+        if parsed:
+            same = (
+                int(row["posted_at"] or 0) == parsed[0]
+                and not int(row["time_conflict"] or 0)
+                and str(row["time_kind"] or "") == "source_published"
+                and str(row["time_precision"] or "") == parsed[1]
+                and str(row["time_source"] or "") == "javbus_share_date"
             )
-            repaired_time += 1
+            if not same:
+                conn.execute(
+                    """UPDATE source_items SET posted_at=?, time_kind='source_published',
+                           time_precision=?, time_source='javbus_share_date', time_conflict=0
+                       WHERE source_id=? AND infohash=?""",
+                    (parsed[0], parsed[1], row["source_id"], row["infohash"]),
+                )
+                repaired_time += 1
+                time_changed = True
+        size_changed = False
         if int(row["size_conflict"] or 0) == 1:
             match = _SIZE_RAW_RE.match(str(row["size_raw"] or "").strip())
             if match:
@@ -102,10 +141,38 @@ def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
                         (row["source_id"], row["infohash"]),
                     )
                     repaired_size += 1
+                    size_changed = True
+        if (time_changed or size_changed) and len(samples) < 40:
+            samples.append({
+                "source_id": int(row["source_id"]),
+                "infohash": str(row["infohash"]),
+                "time_before": int(row["posted_at"] or 0),
+                "time_after": int(parsed[0]) if time_changed and parsed else int(row["posted_at"] or 0),
+                "time_raw": raw_time,
+                "time_conflict_before": int(row["time_conflict"] or 0),
+                "size_before": int(row["size_bytes"] or 0),
+                "size_raw": str(row["size_raw"] or ""),
+                "size_conflict_before": int(row["size_conflict"] or 0),
+                "reason": ("single_parseable_share_raw" if time_changed else "decimal_to_binary_size"),
+            })
+    marker = f"time={repaired_time},size={repaired_size}"
     conn.execute(
         "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
-        ("migration.javbus_evidence_v1", f"time={repaired_time},size={repaired_size}", int(time.time())),
+        ("migration.javbus_evidence_v1", marker, int(time.time())),
     )
+    if repaired_time or repaired_size:
+        conn.execute(
+            "INSERT INTO audit_events(at, actor, action, target, result, detail) VALUES(?,?,?,?,?,?)",
+            (int(time.time()), "system", "javbus.evidence.repair", "source_items",
+             marker, json.dumps({
+                 "reason": "legacy_refresh_time_and_decimal_size_artifacts",
+                 "scope": "sources.kind='javbus'",
+                 "repaired_time": repaired_time,
+                 "repaired_size": repaired_size,
+                 "samples": samples,
+                 "raw_values_preserved": True,
+             }, ensure_ascii=False)),
+        )
 
 
 def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
@@ -125,6 +192,7 @@ def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
               AND si.size_raw IS NOT NULL AND si.size_raw<>''"""
     ).fetchall()
     repaired = 0
+    samples: list[dict[str, Any]] = []
     for row in rows:
         match = _SIZE_RAW_RE.match(str(row["size_raw"]).strip())
         if not match:
@@ -141,16 +209,35 @@ def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
             (binary, row["source_id"], row["infohash"], decimal),
         )
         repaired += cur.rowcount
+        if cur.rowcount and len(samples) < 40:
+            samples.append({
+                "source_id": int(row["source_id"]),
+                "infohash": str(row["infohash"]),
+                "before": decimal,
+                "after": binary,
+                "size_raw": str(row["size_raw"]),
+                "revision": "javbus_size_binary_v1",
+            })
         # A torrent whose primary source is this same JavBus source must not keep
         # the old decimal value while its source evidence moves to binary units.
         # Other primary sources (e.g. JavDB) keep their own binary evidence.
         if cur.rowcount:
             conn.execute(
                 """UPDATE torrents SET size_bytes=?
-                    WHERE infohash=? AND size_bytes=?
-                      AND source_id IN (SELECT id FROM sources WHERE kind='javbus')""",
-                (binary, row["infohash"], decimal),
+                    WHERE infohash=? AND size_bytes=? AND source_id=?""",
+                (binary, row["infohash"], decimal, row["source_id"]),
             )
+    if repaired:
+        conn.execute(
+            "INSERT INTO audit_events(at, actor, action, target, result, detail) VALUES(?,?,?,?,?,?)",
+            (int(time.time()), "system", "javbus.size.repair", "source_items",
+             f"repaired={repaired}",
+             json.dumps({"revision": "javbus_size_binary_v1",
+                         "reason": "decimal_legacy_units_to_bytes_v3_binary",
+                         "scope": "exact source_id only", "repaired": repaired,
+                         "samples": samples},
+                        ensure_ascii=False)),
+        )
     return repaired
 
 
@@ -168,6 +255,18 @@ def connect() -> sqlite3.Connection:
 
 
 _ATOMIC_CONN: ContextVar[sqlite3.Connection | None] = ContextVar("suk_atomic_conn", default=None)
+_SNAPSHOT_CONN: ContextVar[sqlite3.Connection | None] = ContextVar("suk_snapshot_conn", default=None)
+_SNAPSHOT_TASK: ContextVar[int | None] = ContextVar("suk_snapshot_task", default=None)
+_SNAPSHOT_META: ContextVar[dict[str, Any] | None] = ContextVar("suk_snapshot_meta", default=None)
+
+
+def _current_task_id() -> int | None:
+    """Identify the asyncio task so a child task never reuses a parent snapshot."""
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None
+    return id(task) if task is not None else None
 
 
 @contextmanager
@@ -182,6 +281,8 @@ def atomic() -> Iterator[sqlite3.Connection]:
     if outer is not None:
         yield outer
         return
+    if _SNAPSHOT_CONN.get() is not None and _SNAPSHOT_TASK.get() == _current_task_id():
+        raise RuntimeError("atomic() cannot run inside a read snapshot")
     conn = connect()
     token = _ATOMIC_CONN.set(conn)
     try:
@@ -202,6 +303,11 @@ def session() -> Iterator[sqlite3.Connection]:
         # Join the outer atomic transaction; commit/rollback belongs to atomic().
         yield outer
         return
+    snap = _SNAPSHOT_CONN.get()
+    if snap is not None and _SNAPSHOT_TASK.get() == _current_task_id():
+        # Read-only callers join the snapshot; writes fail through query_only.
+        yield snap
+        return
     conn = connect()
     try:
         yield conn
@@ -211,6 +317,67 @@ def session() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+@contextmanager
+def read_snapshot() -> Iterator[sqlite3.Connection]:
+    """Explicit read transaction for multi-query views.
+
+    Unlike atomic()/session(), a pure SELECT does not start a SQLite transaction
+    by itself. This opens BEGIN before the first read so every SELECT in the block
+    observes one snapshot, even if another connection commits concurrently. The
+    connection is query_only: accidental writes fail instead of silently leaving
+    the snapshot. Nested calls in the same asyncio task share the transaction;
+    a child task gets its own connection because ContextVar copies are not locks.
+    """
+    outer = _ATOMIC_CONN.get()
+    if outer is not None:
+        raise RuntimeError("read_snapshot() cannot run inside a write transaction")
+    task = _current_task_id()
+    current = _SNAPSHOT_CONN.get()
+    if current is not None and _SNAPSHOT_TASK.get() == task:
+        yield current
+        return
+    conn = connect()
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        # Establish the snapshot before the caller's first query.
+        conn.execute("SELECT 1").fetchone()
+        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+    except Exception:
+        conn.close()
+        raise
+    token = _SNAPSHOT_CONN.set(conn)
+    token_task = _SNAPSHOT_TASK.set(task)
+    token_meta = _SNAPSHOT_META.set({"as_of": int(time.time()), "data_version": data_version})
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _SNAPSHOT_CONN.reset(token)
+        _SNAPSHOT_TASK.reset(token_task)
+        _SNAPSHOT_META.reset(token_meta)
+        try:
+            conn.execute("PRAGMA query_only=OFF")
+        except sqlite3.Error:
+            pass
+        conn.close()
+
+
+def snapshot_info(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Consistency metadata captured when this snapshot was opened."""
+    meta = _SNAPSHOT_META.get()
+    if meta is not None and _SNAPSHOT_TASK.get() == _current_task_id():
+        return dict(meta)
+    try:
+        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+    except sqlite3.Error:
+        data_version = 0
+    return {"as_of": int(time.time()), "data_version": data_version}
 
 
 # FTS5 的 trigram 分词器要 SQLite 3.34+ 且编译了 FTS5；拿不到就退回 LIKE。
@@ -418,9 +585,28 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("time_conflict", "ALTER TABLE source_items ADD COLUMN time_conflict INTEGER NOT NULL DEFAULT 0"),
         ("size_raw", "ALTER TABLE source_items ADD COLUMN size_raw TEXT"),
         ("time_raw", "ALTER TABLE source_items ADD COLUMN time_raw TEXT"),
+        ("source_code_key", "ALTER TABLE source_items ADD COLUMN source_code_key TEXT"),
     ):
         if name not in si_cols:
             conn.execute(ddl)
+    # Backfill the source-local code key once. The global torrents.code_key can
+    # later be changed by another source; this column keeps what this source saw.
+    from .numbering import parse_code
+    for row in conn.execute(
+        """SELECT si.source_id, si.infohash, si.version_title_raw, si.title,
+                  t.code_key AS global_code_key
+             FROM source_items si LEFT JOIN torrents t ON t.infohash=si.infohash
+            WHERE COALESCE(si.source_code_key,'')=''"""
+    ).fetchall():
+        parsed = parse_code(row["version_title_raw"] or "") or parse_code(row["title"] or "")
+        # Keep the source's own displayed form (e.g. START-679), not the
+        # normalized search key, so legacy source groups match new rows.
+        key = parsed[0] if parsed else (row["global_code_key"] or "")
+        if key:
+            conn.execute(
+                "UPDATE source_items SET source_code_key=? WHERE source_id=? AND infohash=?",
+                (key, row["source_id"], row["infohash"]),
+            )
     _migrate_javbus_size_evidence(conn)
     _migrate_javbus_evidence_v1(conn)
     ds_cols = {r["name"] for r in conn.execute("PRAGMA table_info(detail_state)")}

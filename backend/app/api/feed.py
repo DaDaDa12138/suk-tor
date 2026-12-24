@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import auth, covers, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, watchlist
+from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, watchlist
 
 router = APIRouter()
 
@@ -94,6 +94,14 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         # representative hash change inside a code group must not duplicate or
         # jump the card.
         "group_key": group_key,
+        "source_code_key": (row.get("site_source_code_key")
+                            if row.get("site_first_at") is not None
+                            else row.get("source_code_key")) or "",
+        "projection_changed": bool(
+            (row.get("site_source_code_key") if row.get("site_first_at") is not None else row.get("source_code_key"))
+            and row.get("code_key")
+            and (row.get("site_source_code_key") if row.get("site_first_at") is not None else row.get("source_code_key")) != row.get("code_key")
+        ),
         # Folded time-sorted groups expose the exact group time used for ordering,
         # which version supplied it, and its semantic type. -1 is the SQL NULL sort
         # sentinel for "published time unknown" and must not be displayed as a time.
@@ -319,6 +327,11 @@ async def get_feed(
             })
 
     def _work() -> Response:
+        with db.read_snapshot() as snap_conn:
+            meta = db.snapshot_info(snap_conn)
+            return _work_read(meta)
+
+    def _work_read(meta: dict[str, int]) -> Response:
         # 番号站的源按「站点视图」（site_codes）筛：番号先被别的源收录，也要能在这里看到，
         # 否则首页永远缺一块，看起来就像「没有更新」。
         code_source_id = 0
@@ -472,7 +485,29 @@ async def get_feed(
             "sort_fallback": sort_fallback,
             "window_anchor": eff_anchor,
             "history": history,
+            "as_of": meta.get("as_of", 0),
+            "data_version": meta.get("data_version", 0),
         }
+        sig_payload = {
+            "source_id": source_id, "q": q.strip(), "page": page, "limit": limit,
+            "sort": eff_sort, "days": days, "window_anchor": eff_anchor,
+            "preferred": preferred if preferred in ("preferred", "excluded") else "",
+            "history": history, "discover": discover, "watch": watch,
+            "include_downloaded": include_downloaded,
+            "hide_downloaded": hide_downloaded, "hide_viewed": hide_viewed,
+            "all_versions": all_versions, "code": code.strip(),
+            "category": category, "scope": scope, "tag": tag.strip()[:40],
+            "maker": maker.strip()[:80], "min_rating": min_rating,
+            "max_rating": max_rating, "unrated": unrated,
+            "lang": lang if lang in ("zh", "src") else "",
+            "min_seeders": min_seeders, "cover": cover,
+            "min_size": min_size, "max_size": max_size, "min_year": min_year,
+            "filter": filter if filter in ("0", "1", "2") else "",
+            "hide_before": hide_before, "cursor": cursor,
+        }
+        payload["query_signature"] = hashlib.sha256(
+            json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()[:16]
         if discover:
             counts = repo_list.discover_facets(
                 days=days, anchor=eff_anchor, source_id=source_id, discover=discover,
@@ -495,7 +530,10 @@ async def get_feed(
             payload["discover_anchor"] = eff_anchor
             payload["discover_days"] = days
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        etag = _etag_for(body)
+        # as_of is the snapshot open time, not data identity; keep it out of the
+        # ETag so unchanged reads still revalidate to 304.
+        etag_payload = {k: v for k, v in payload.items() if k != "as_of"}
+        etag = _etag_for(json.dumps(etag_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         headers = {
             "ETag": etag,
             # 每次都回来问一句，但内容没变就只有 304 的头

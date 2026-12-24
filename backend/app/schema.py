@@ -320,6 +320,8 @@ CREATE INDEX IF NOT EXISTS idx_sc_source ON site_codes(source_id, site_rank_at D
 CREATE TABLE IF NOT EXISTS source_items (
     source_id INTEGER NOT NULL,
     infohash  TEXT NOT NULL,
+    -- 本源自己看到的番号 key；不随其他来源更新 torrents.code_key 而改变。
+    source_code_key TEXT,
     first_at  INTEGER,
     -- 本源的上架时间：nyaa 用种子发布时刻；番号站没有精确值，用本源首次看到的时间。
     posted_at INTEGER,

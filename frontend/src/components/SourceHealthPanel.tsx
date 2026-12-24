@@ -32,9 +32,49 @@ function num(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : "未记录";
 }
 
+function funnelNum(value: unknown): string {
+  return value == null ? "不适用" : num(value);
+}
+
 function statNum(stats: SourceRound["stats"] | undefined, key: string): number | null {
   const value = stats?.[key];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function roundDeltaText(round: SourceRound | null | undefined): string {
+  const s = round?.stats;
+  if (!s) return "本轮未记录";
+  const parts: string[] = [];
+  const add = (label: string, key: string) => {
+    const value = statNum(s, key);
+    if (value !== null) parts.push(`${label} ${value}`);
+  };
+  add("新 hash", "ingest_new_hashes");
+  add("新来源关系", "ingest_new_relations");
+  add("已有关系更新", "ingest_updated");
+  add("无变化", "ingest_unchanged");
+  return parts.length ? parts.join(" · ") : "本轮未记录";
+}
+
+function roundEvidenceText(round: SourceRound | null | undefined): string {
+  const s = round?.stats;
+  if (!s) return "本轮未记录";
+  const parts: string[] = [];
+  const pair = (label: string, okKey: string, badKey: string) => {
+    const ok = statNum(s, okKey);
+    const bad = statNum(s, badKey);
+    if (ok !== null || bad !== null) {
+      parts.push(`${label} 可解析/一致 ${ok ?? "未记录"} · 异常/冲突 ${bad ?? "未记录"}`);
+    }
+  };
+  pair("体积", "javbus_size_consistent", "javbus_size_mismatch");
+  pair("时间", "javbus_time_ok", "javbus_time_invalid");
+  pair("元数据", "javbus_meta_ok", "javbus_meta_invalid");
+  const missingMeta = statNum(s, "javbus_meta_missing");
+  if (missingMeta !== null) parts.push(`元数据缺失 ${missingMeta}`);
+  const unknownPeers = statNum(s, "javbus_seeders_unknown");
+  if (unknownPeers !== null) parts.push(`活跃度未知 ${unknownPeers}`);
+  return parts.length ? parts.join("；") : "本轮未记录";
 }
 
 function outcomeText(round: SourceRound | null | undefined, item?: SourceHealthItem): string {
@@ -213,6 +253,8 @@ export function SourceHealthPanel({
   const [roundsLoadingMore, setRoundsLoadingMore] = useState(false);
   const [coverage, setCoverage] = useState<SourceCoverageReport | null>(null);
   const [coverageLoading, setCoverageLoading] = useState(false);
+  const [coverageError, setCoverageError] = useState<string | null>(null);
+  const [coverageNonce, setCoverageNonce] = useState(0);
   const [expiredNotice, setExpiredNotice] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [checking, setChecking] = useState<Record<number, number | null>>({});
@@ -350,15 +392,17 @@ export function SourceHealthPanel({
   const selected = data?.items.find((x) => x.id === selectedId) ?? null;
   const coverageKey = JSON.stringify(coverageFilters ?? {});
   useEffect(() => {
-    if (!selected) { setCoverage(null); return; }
+    if (!selected) { setCoverage(null); setCoverageError(null); return; }
     let alive = true;
+    setCoverage(null);
     setCoverageLoading(true);
+    setCoverageError(null);
     api.sourceCoverage(selected.id, coverageFilters ?? {})
-      .then((report) => { if (alive) setCoverage(report); })
-      .catch(() => { if (alive) setCoverage(null); })
+      .then((report) => { if (alive) { setCoverage(report); setCoverageError(null); } })
+      .catch((err) => { if (alive) { setCoverage(null); setCoverageError((err as Error).message || "覆盖统计读取失败"); } })
       .finally(() => { if (alive) setCoverageLoading(false); });
     return () => { alive = false; };
-  }, [selected?.id, coverageKey]);
+  }, [selected?.id, coverageKey, coverageNonce]);
   const currentPref = coverageFilters?.preferred === "preferred"
     ? "preferred"
     : coverageFilters?.preferred === "excluded" ? "excluded" : "all";
@@ -654,6 +698,15 @@ export function SourceHealthPanel({
 
                   <div className="src-detail-current" role="group" aria-label="当前状态">
                     <h4>当前结果</h4>
+                    <div className="src-round-summary" aria-label="本轮摘要">
+                      <span>最近真实尝试 <b>{activeRound ? dateTime(activeRound.at) : (selected.last_attempt_at ? dateTime(selected.last_attempt_at) : "尚无记录")}</b></span>
+                      <span>最近成功 <b>{selected.last_ok_at ? dateTime(selected.last_ok_at) : "尚无成功记录"}</b></span>
+                      <span>本轮实际新增/更新 <b>{roundDeltaText(activeRound)}</b></span>
+                      <span>下次最早允许 <b>{selected.next_allowed_at ? dateTime(selected.next_allowed_at) : "无额外限制"}</b></span>
+                      <span>下次计划 <b>{!selected.enabled ? "已禁用" : selected.next_run_at ? dateTime(selected.next_run_at) : selected.next_allowed_at ? `最早可尝试 ${dateTime(selected.next_allowed_at)}，计划待调度` : "计划待调度"}</b></span>
+                      <span>当前阻塞 <b>{selected.retry_reason ?? "无"}</b></span>
+                      <span>本轮证据质量 <b>{roundEvidenceText(activeRound)}</b></span>
+                    </div>
                     <dl className="src-health-facts">
                       <div><dt>当前状态</dt><dd>{selected.status_label}</dd></div>
                       <div><dt>最近结果</dt><dd>{outcomeText(roundList[0] ?? selected.latest_round, selected)}</dd></div>
@@ -692,15 +745,23 @@ export function SourceHealthPanel({
                       <h4>数据覆盖</h4>
                       <span className="muted small">来源关系 / 独立版本 / 原始组 / 逻辑组 / 当前命中，分开计数</span>
                     </div>
-                    {coverageLoading && !coverage ? <p className="muted small">正在读取覆盖数据…</p> : coverage ? (
+                    {coverageLoading && !coverage ? <p className="muted small">正在读取覆盖数据…</p> : coverageError ? (
+                      <p className="muted small">覆盖数据暂不可用：{coverageError} <button type="button" className="ghost-btn" onClick={() => setCoverageNonce((n) => n + 1)}>重试</button></p>
+                    ) : coverage ? (
                       <>
                         <div className="src-health-coverage-item">
                           <span>来源关系 <b>{num(coverage.relations)}</b></span>
                           <span>独立版本 <b>{num(coverage.distinct_hashes)}</b></span>
-                          <span>原始组 <b>{num(coverage.groups)}</b></span>
-                          <span>逻辑组 <b>{num(coverage.logical_groups ?? coverage.groups)}</b></span>
+                          <span>来源原始组 <b>{num(coverage.source_groups)}</b></span>
+                          <span>全局投影组 <b>{num(coverage.groups)}</b></span>
+                          <span>逻辑组（全来源）<b>{num(coverage.logical_groups ?? coverage.groups)}</b></span>
                           <span>当前筛选命中 <b>{num(coverage.views.selected)}</b></span>
                         </div>
+                        <p className="muted small">
+                          当前筛选命中按全局番号键折叠；来源原始组按本源保存的番号，不随其他来源更新。
+                          {coverage.projection_changed_relations ? ` 有 ${coverage.projection_changed_relations} 条关系的全局番号投影已被其他来源改写。` : ""}
+                          {coverage.as_of ? ` 统计更新于 ${dateTime(coverage.as_of)}。` : ""}
+                        </p>
                         <div className="src-coverage-pref">
                           {(["preferred", "all", "excluded"] as const).map((value) => (
                             <button
@@ -737,13 +798,15 @@ export function SourceHealthPanel({
                             <span>含已下载 <b>{num(coverage.views.with_downloaded)}</b></span>
                             <span>优选 <b>{num(coverage.views.preferred)}</b></span>
                             <span>未入选 <b>{num(coverage.views.excluded)}</b></span>
+                            {coverage.views_consistent === false ? <span className="src-health-warn">优选 + 未入选 ≠ 全部</span> : null}
                           </div>
                           {coverage.funnel ? (
                             <div className="src-health-coverage-item">
-                              <span>用户筛选排除 <b>{num(coverage.funnel.user_filtered_groups)}</b> 组</span>
-                              <span>隐藏已下载 <b>{num(coverage.funnel.downloaded_hidden_groups)}</b> 组</span>
-                              <span>优选口径排除 <b>{num(coverage.funnel.preferred_excluded_groups)}</b> 组</span>
-                              <span>当前视图再排除 <b>{num(coverage.funnel.view_excluded_groups)}</b> 组</span>
+                              <span>用户筛选排除 <b>{funnelNum(coverage.funnel.user_filtered_groups)}</b> 组</span>
+                              <span>隐藏已下载 <b>{funnelNum(coverage.funnel.downloaded_hidden_groups)}</b> 组</span>
+                              <span>优选口径排除 <b>{funnelNum(coverage.funnel.preferred_excluded_groups)}</b> 组</span>
+                              <span>当前视图与全部差异 <b>{funnelNum(coverage.funnel.view_excluded_groups)}</b> 组</span>
+                              {coverage.funnel.notes?.length ? <span className="muted">{coverage.funnel.notes.join("；")}</span> : null}
                               {coverage.identity ? (
                                 <span className="muted">
                                   身份别名：已确认 {num(coverage.identity.verified_alias_relations)} 条关系 /
@@ -782,6 +845,19 @@ export function SourceHealthPanel({
                     {roundState?.loading && roundList.length === 0 ? <Spinner label="正在读取轮次…" /> : null}
                     {roundList.length === 0 && !roundState?.loading ? (
                       <p className="muted small">尚无轮次记录（旧版本可能未写入轮次，或该来源尚未运行）。</p>
+                    ) : null}
+                    {roundList.length > 1 ? (
+                      <div className="src-round-compare" aria-label="最近轮次对比">
+                        <h5>最近 {Math.min(3, roundList.length)} 轮对比</h5>
+                        <ul>
+                          {roundList.slice(0, 3).map((round) => (
+                            <li key={round.id ?? round.at}>
+                              <span>{dateTime(round.at)} · {outcomeText(round)}</span>
+                              <span className="muted">{roundDeltaText(round)}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     ) : null}
                     <ul className="src-round-list">
                       {roundList.map((round) => {

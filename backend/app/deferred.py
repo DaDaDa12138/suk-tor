@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 from weakref import WeakKeyDictionary
 
-from . import db, feed, qbit, redact, repo, selector, settings_store
+from . import db, feed, identity, qbit, redact, repo, selector, settings_store
 
 logger = logging.getLogger(__name__)
 
@@ -777,6 +777,39 @@ def _auth_sources(row: dict[str, Any]) -> list[int]:
     return out
 
 
+def _auth_code_key(row: dict[str, Any]) -> str:
+    """Exact code key for an already authorized work-code wait.
+
+    New records store the exact key chosen at confirmation. Legacy records
+    stored a normalized key; for those, bind only to the selected hash's own
+    stored key when it normalizes to the same value. Never expand through
+    browse aliases: if that proof is unavailable, fail closed.
+    """
+    auth = str(row.get("auth_code_key") or row.get("code_key") or "")
+    if not auth:
+        return ""
+    selected = str(row.get("selected_hash") or "")
+    if not selected:
+        return auth
+    with db.session() as conn:
+        exact = conn.execute(
+            "SELECT 1 FROM torrents WHERE infohash=? AND code_key=? LIMIT 1",
+            (selected, auth),
+        ).fetchone()
+        if exact:
+            return auth
+        normalized = selector.normalize_query(auth) or auth
+        if auth != normalized:
+            return auth
+        current = conn.execute(
+            "SELECT code_key FROM torrents WHERE infohash=? LIMIT 1", (selected,)
+        ).fetchone()
+    key = str(current["code_key"] or "") if current else ""
+    if key and (selector.normalize_query(key) or key) == normalized:
+        return key
+    return auth
+
+
 def _work_auth_valid(row: dict[str, Any]) -> bool:
     """work_code 授权只绑定番号范围与快照规则；选中的 hash 每次发送前重算。"""
     if str(row.get("scope") or "") != WORK_CODE_SCOPE:
@@ -1103,13 +1136,26 @@ def _work_enabled_sources() -> list[int]:
     return sorted(int(s["id"]) for s in sources_mod.list_sources(only_enabled=True))
 
 
-def _work_candidate_pool(code_key: str, source_ids: list[int]) -> list[dict[str, Any]]:
-    """本地 DB 聚合：仅已启用且已授权的来源，按 hash 去重，选该 hash 的最佳来源证据。"""
+def _work_candidate_pool(code_key: str, source_ids: list[int], *, exact: bool = False) -> list[dict[str, Any]]:
+    """本地 DB 聚合：仅已启用且已授权的来源，按 hash 去重，选该 hash 的最佳来源证据。
+
+    ``exact`` is used for an already authorized wait/send: it never expands the
+    key through browse aliases, so a record cannot drift to another raw group.
+    """
     allowed = set(int(x) for x in source_ids)
     if not allowed or not code_key:
         return []
     pool: dict[str, dict[str, Any]] = {}
-    for base in selector.version_rows(code_key, limit=1000):
+    alias_keys: list[str] | None = None
+    if not exact:
+        resolved = identity.resolve_alias(code_key)
+        if resolved.get("status") == "verified":
+            alias_keys = list(resolved.get("keys") or [])
+    for base in selector.version_rows(
+        code_key, limit=1000,
+        alias_keys=alias_keys,
+        exact_key=code_key if exact else None,
+    ):
         infohash = str(base.get("infohash") or "").lower()
         if not infohash:
             continue
@@ -1157,6 +1203,7 @@ async def work_candidates(code_key: str, source_ids: list[int] | None = None,
         item = {
             "infohash": h,
             "source_id": int(cand["source_id"]),
+            "code_key": str(row.get("code_key") or ""),
             "evidence_rev": cand["evidence_rev"],
             "title": str(row.get("title") or ""),
             "title_zh": row.get("title_zh"),
@@ -1320,7 +1367,8 @@ async def confirm_work_codes(items: list[dict[str, Any]], *, operator: str = "",
             chosen = fresh.get("chosen")
             if not chosen or (chosen["infohash"] != shown["infohash"]
                               or int(chosen["source_id"]) != int(shown["source_id"])
-                              or chosen["evidence_rev"] != shown["evidence_rev"]):
+                              or chosen["evidence_rev"] != shown["evidence_rev"]
+                              or str(chosen.get("code_key") or "") != str(shown.get("code_key") or "")):
                 results.append({**base, "ok": False, "code_error": "preview_changed",
                                 "error": "候选或来源证据已变化，请重新预览后再确认"})
                 continue
@@ -1376,7 +1424,8 @@ async def confirm_work_codes(items: list[dict[str, Any]], *, operator: str = "",
                         at, at, at, at,
                         at, str(chosen["infohash"]), WORK_RULE_VERSION, dest_savepath, dest_category,
                         int(chosen["source_id"]), str(chosen["evidence_rev"]),
-                        code_key, WORK_RULE_VERSION, json.dumps(preview.get("sources") or sources_now),
+                        str(chosen.get("code_key") or code_key), WORK_RULE_VERSION,
+                        json.dumps(preview.get("sources") or sources_now),
                         selector.MIN_BYTES, selector.MAX_BYTES, _min_seeders(),
                         expires_at, str(operator or ""), str(chosen["infohash"]),
                         int(chosen["source_id"]), str(chosen["evidence_rev"]),
@@ -1663,8 +1712,8 @@ async def _tick_work_rows(client: qbit.QbitClient, rows: list[dict[str, Any]], a
         if not allowed:
             _block_row(key, "不符合当前策略：授权的来源均已禁用，保留记录但不发送")
             continue
-        code_key = str(row.get("auth_code_key") or row.get("code_key") or "")
-        pool = _work_candidate_pool(code_key, allowed)
+        code_key = _auth_code_key(row)
+        pool = _work_candidate_pool(code_key, allowed, exact=True)
         pools.append((row, pool))
         hashes.extend(str(c["row"]["infohash"]).lower() for c in pool)
     if not pools:
@@ -1686,7 +1735,7 @@ async def _tick_work_rows(client: qbit.QbitClient, rows: list[dict[str, Any]], a
         if sent + sent_now >= MAX_SEND_PER_TICK:
             break
         key = str(row["infohash"])
-        code_key = str(row.get("auth_code_key") or row.get("code_key") or "")
+        code_key = _auth_code_key(row)
         allowed = [s for s in _auth_sources(row) if s in enabled]
         candidates: list[dict[str, Any]] = []
         for cand in pool:
@@ -1752,7 +1801,7 @@ async def _tick_work_rows(client: qbit.QbitClient, rows: list[dict[str, Any]], a
                            error="发送前复检：候选来源不在授权范围或证据版本变化，重新选择",
                            now=at, checked=True, seeders_known=chosen["live"] is not None)
                 continue
-            fresh = selector.version_rows(code_key, limit=1000)
+            fresh = selector.version_rows(code_key, limit=1000, exact_key=code_key)
             still_exists = any(
                 str(r.get("infohash") or "").lower() == selected_hash
                 and selector.source_relations(selected_hash)

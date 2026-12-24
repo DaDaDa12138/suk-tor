@@ -115,8 +115,13 @@ export type SourceCoverageReport = {
   relations: number;
   distinct_hashes: number;
   groups: number;
+  source_groups?: number;
+  projection_changed_relations?: number;
   logical_groups?: number;
   verified_alias_groups?: number;
+  as_of?: number;
+  data_version?: number;
+  views_consistent?: boolean;
   missing_torrents: number;
   identity_issue: number;
   size: { conflict: number; unknown: number; out_of_range: number; in_range: number };
@@ -129,6 +134,7 @@ export type SourceCoverageReport = {
     verified_alias_relations: number;
     ambiguous_relations: number;
     missing_code_relations: number;
+    projection_changed_relations?: number;
   };
   views: {
     default: number;
@@ -141,17 +147,18 @@ export type SourceCoverageReport = {
   };
   funnel?: {
     source_relations: number;
-    raw_groups?: number;
-    folding_reduction?: number;
+    raw_groups?: number | null;
+    folding_reduction?: number | null;
     default_groups: number;
-    user_filtered_groups?: number;
+    user_filtered_groups?: number | null;
     filtered_groups: number;
     with_downloaded_groups: number;
-    downloaded_hidden_groups: number;
+    downloaded_hidden_groups?: number | null;
     preferred_groups: number;
     selected_groups: number;
-    preferred_excluded_groups: number;
-    view_excluded_groups: number;
+    preferred_excluded_groups?: number | null;
+    view_excluded_groups?: number | null;
+    notes?: string[];
   };
   filters: Record<string, unknown>;
 };
@@ -540,6 +547,10 @@ export type Torrent = {
   completed: number;
   /** false = 来源未提供可信活跃度（未知），0 不等于没有做种 */
   seeders_known?: boolean;
+  /** 本源保存的原始番号键；不随其他来源改写全局展示键 */
+  source_code_key?: string | null;
+  /** 全局展示番号与本源原始番号不一致 */
+  projection_changed?: boolean;
   /** 只读身份别名解释；不合并原始记录，也不改变发送范围 */
   identity?: {
     status: "verified" | "ambiguous" | "unresolved";

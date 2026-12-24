@@ -65,6 +65,11 @@ fixture 仅含最小脱敏 HTML 与合成代码：不含 Cookie、URL、账号�
 - `contracts/identity-fixtures/alias-cases.json` 是 Python/Rust 共用中性 fixture；`rust/suk-core/tests/identity_contract.rs` 与 `backend/tests/test_identity_contract.py` 对齐验证。
 - 当前仍只做只读解释，不写库、不改 `code_key`、不参与排序/发送；Python 保持生产主路径，R1a 继续默认关闭。
 
+## v2026-12-23l 作用域说明
+
+- 本版本没有新增 Rust 运行时路径；exact-key 授权、只读快照与证据审计都在 Python 生产路径完成。
+- `suk-core::identity` 的三态契约与 `contracts/identity-fixtures/alias-cases.json` 保持不变；前端继续 React/TS，R1a 继续默认关闭。
+
 ## R1a：只读 scrape 解析 shadow（v2026-12-21c 引入，v2026-12-22a 更新成熟度）
 
 - 范围：`rust/suk-scrape` 只解析 bencode/tracker scrape 字节，fail-closed 校验输入上限、嵌套深度、整数范围、重复 key 与 infohash 长度；Python `peers.parse_scrape` 仍是生产主路径。

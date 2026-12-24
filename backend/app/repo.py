@@ -486,15 +486,16 @@ def upsert_items(
                     si_tags, item.get("work_title"),
                     si_vtitle, si_q_ev_json, si_q_conflict, si_t_conflict,
                     str(item.get("size_raw") or "")[:120], si_time_raw,
-                    si_size_conflict,
+                    si_size_conflict, code_key or "",
                 ))
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
                                             time_kind, time_precision, time_source,
                                             size_bytes, magnet, version_tags, work_title,
                                             version_title_raw, quality_evidence, quality_conflict,
-                                            time_conflict, size_raw, time_raw, size_conflict)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                            time_conflict, size_raw, time_raw, size_conflict,
+                                            source_code_key)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url),
@@ -524,7 +525,8 @@ def upsert_items(
                      posted_at = excluded.posted_at,
                      time_kind = excluded.time_kind,
                      time_precision = excluded.time_precision,
-                     time_source = excluded.time_source
+                     time_source = excluded.time_source,
+                     source_code_key = COALESCE(NULLIF(excluded.source_code_key,''), source_items.source_code_key)
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
                       OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')
                       OR COALESCE(source_items.size_bytes, 0) <> COALESCE(excluded.size_bytes, source_items.size_bytes, 0)
@@ -540,7 +542,8 @@ def upsert_items(
                       OR COALESCE(source_items.time_precision,'') <> COALESCE(excluded.time_precision,'')
                       OR COALESCE(source_items.time_source,'') <> COALESCE(excluded.time_source,'')
                       OR COALESCE(source_items.time_conflict,0) <> COALESCE(excluded.time_conflict,0)
-                      OR COALESCE(source_items.time_raw,'') <> COALESCE(excluded.time_raw,'')""",
+                      OR COALESCE(source_items.time_raw,'') <> COALESCE(excluded.time_raw,'')
+                      OR COALESCE(source_items.source_code_key,'') <> COALESCE(excluded.source_code_key,'')""",
                 rows,
             )
     if source_id:
@@ -868,7 +871,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
                 f"""SELECT infohash, first_at, posted_at, title, url, time_kind, time_precision,
                            time_source, size_bytes, magnet, version_tags, work_title, size_conflict,
                            version_title_raw, quality_evidence, quality_conflict, time_conflict,
-                           size_raw, time_raw
+                           size_raw, time_raw, source_code_key
                     FROM source_items WHERE source_id=? AND infohash IN ({marks})""",
                 tuple([int(source_id)] + chunk),
             ).fetchall():
@@ -894,6 +897,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["time_raw"] = ""
             row["magnet"] = ""
             row["view_url"] = ""
+            row["source_code_key"] = ""
             row["size_bytes"] = 0
             row["size_conflict"] = 0
             row["torrent_posted_at"] = None
@@ -917,6 +921,7 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
         row["time_raw"] = item.get("time_raw") or ""
         row["magnet"] = item.get("magnet") or ""
         row["view_url"] = item.get("url") or ""
+        row["source_code_key"] = item.get("source_code_key") or ""
         # Conflicting time evidence is not trusted: keep raw evidence only.
         if int(item.get("time_conflict") or 0):
             row["torrent_posted_at"] = None

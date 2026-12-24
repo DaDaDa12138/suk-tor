@@ -320,3 +320,14 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **一次性证据修复**：`db._migrate_javbus_evidence_v1` 只对 `sources.kind='javbus'` 的既有 `source_items` 生效，且由 `migration.javbus_evidence_v1` 标记只执行一次。单一 `time_raw` 可恢复 `posted_at`/时间精度并清除误报的 `time_conflict`；`size_conflict=1` 且 `size_bytes` 等于同一 `size_raw` 二进制解析值的行清除误冲突。含 `|` 的冲突值、非法值、真实 0 与其他来源不处理。
 - **搜索兼容**：`repo_list.list_torrents` 的 FTS 与短查询分支都追加原始 `code_key` 精确匹配；身份解析得到单 key 时也参与 `IN`，`START-679`/`START679` 等写法可命中同一已存记录。搜索不改 `code_key`、不合并记录。
 - **验证**：后端 756 passed；只读生产副本修复 time=47、size=17，source 14 的 47 条关系冲突归零，coverage 与 feed 在 include_downloaded/preferred 组合下均为 7 个作品组。
+
+
+## 24. v2026-12-23l 真实读快照、来源证据审计与别名作用域
+
+- **显式只读快照**：`db.read_snapshot()` 先 `PRAGMA query_only=ON`，再 `BEGIN` 并执行一次 `SELECT 1`；块内所有 SELECT 共用同一 SQLite 快照。同 asyncio task 嵌套复用，子 task 独立连接；异常回滚并关闭。`session()` 在快照内加入只读连接；`atomic()` 在快照内拒绝。`snapshot_info(conn)` 返回快照打开时的 `as_of` 与 `data_version`。
+- **覆盖与列表**：`repo_list.source_coverage` 在单个 `read_snapshot()` 内完成聚合、身份解析、视图计数与 `list_torrents`。返回 `source_groups`（按 `source_items.source_code_key`）、`projection_changed_relations`、`as_of`、`data_version`、`views_consistent`；`funnel` 不再用 `max(0, …)` 掩盖不满足单调关系的筛选，返回 `null` 表示不适用。`GET /api/sources/{id}/coverage` 回显有效 `window_anchor`、显式 false/0、`query_signature`；`/api/feed` 在快照内完成列表、证据叠加与身份解析，返回 `as_of`、`data_version`、`query_signature`，ETag 排除 `as_of`。
+- **来源投影**：`source_items.source_code_key` 保存来源自己看到的番号 key；`repo.upsert_items` 写入，`apply_source_evidence` 与 `/api/feed` 暴露 `source_code_key`/`projection_changed`。其他来源改写全局 `torrents.code_key` 时，来源原始组不再漂移；`source_groups` 与全局 `groups`、全来源 `logical_groups` 分单位展示。
+- **证据审计**：JavBus time/size 迁移保留原始 raw、前后值、原因、revision、scope 与最多 40 条样本；旧 k marker 缺审计时只补一次计数记录（`audit_recovered_from_marker`），不伪造旧样本。`size` 迁移只更新精确 `source_id` 的 torrent，不误伤其他同 kind 来源。`shareDate` 日精度跨轮稳定，日期变化保留冲突与双 raw。
+- **作用域隔离**：`selector.version_rows(exact_key=...)` 与 `resolve_candidate` 使用 exact key；`deferred` 浏览/预览可用 verified alias，确认保存 chosen exact key，复检与发送前复核 exact。旧 normalized `work_code` 授权通过 `selected_hash` 恢复该 hash 自己的 exact key，无法证明时 fail closed；不自动扩权、不改写旧记录。
+- **前端**：覆盖条显示当前原始分组/来源逻辑作品（全来源）/独立版本/来源关系；来源工作台显示来源原始组、全局投影组、逻辑组（全来源）、当前筛选命中、投影改写、`as_of`、轮次证据质量与最近 3 轮；版本弹窗区分当前筛选命中（含只读别名）与当前原始组。覆盖请求支持 loading、错误重试与旧响应取消。
+- **验证与性能**：后端 769 passed，前端 164 passed，Rust 24 tests；隔离旧库副本 integrity ok、二次 init 幂等。15 runs 副本基准：coverage 20 SQL / p50 223.62ms、feed 14 SQL / p50 201.48ms、source_health 39 SQL / p50 315.63ms；写 1000 行 0.123s。生产 k 只读基线 coverage p50 513.57ms、feed p50 476.31ms。

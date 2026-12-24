@@ -210,8 +210,8 @@ export function FeedToolbar(props: FeedToolbarProps) {
         </button>
 
         {total > 0 ? (
-          <span className="toolbar-summary muted small" title="已加载条目合计">
-            {total} 条 · 已加载 {itemsCount} 条（{bytes(totalSize)}）
+          <span className="toolbar-summary muted small" title="列表按原始番号组折叠；已加载条目合计">
+            当前原始分组 {total} · 已加载 {itemsCount} 条（{bytes(totalSize)}）
           </span>
         ) : null}
       </div>
