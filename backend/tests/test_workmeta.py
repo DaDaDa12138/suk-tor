@@ -359,3 +359,25 @@ def test_workmeta_revision_tracks_evidence_and_removed_relations() -> None:
             "SELECT COUNT(*) FROM source_work_relations WHERE source_id=? AND work_key='WORK-001'",
             (sid,),
         ).fetchone()[0] == 0
+
+
+def test_scope_versions_query_matches_code_key_that_keeps_source_separators() -> None:
+    """搜索框里的 SDAM188 / SDAM-188 都要能命中库里保留来源写法的 code_key，
+    否则列表找得到组、版本工作台却说当前筛选命中 0。"""
+    from app import selector
+
+    now = 1_800_000_000
+    rows = [{
+        "infohash": _hash(), "code": "SDAM-188", "code_key": "SDAM-188", "source_id": 1,
+        "source_enabled": True, "evidence_source": "source", "evidence_rev": "r1",
+        "title": "Synthetic title", "version_tags": "", "size_bytes": 4 * GIB,
+        "seeders": 10, "leechers": 0, "completed": 1, "category_id": "2_2",
+        "source_scope": "censored", "tags": "", "maker": "", "title_zh": "",
+        "time_kind": "source_published", "time_precision": "second",
+        "torrent_posted_at": now - 3600, "source_published_at": now - 3600,
+        "first_seen": now - 3600,
+    }]
+    for q in ("SDAM188", "SDAM-188", "sdam-188"):
+        scoped = selector.scope_versions(rows, query=q, now=now)
+        assert len(scoped) == 1, q
+    assert selector.scope_versions(rows, query="OTHER-001", now=now) == []

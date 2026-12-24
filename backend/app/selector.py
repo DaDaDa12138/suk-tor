@@ -28,6 +28,22 @@ MAX_PER_CODE = 24
 LIVE_FRESH_SEC = 1800
 MAX_TITLE_LEN = 300
 
+
+def _code_matches_query(code_key: str, norm: str, needle: str) -> bool:
+    """番号搜索：库里的 code_key 可能保留来源写法（START-679），
+    用户输入的归一形式不带分隔符（START679），两边都要能对上。"""
+    ck = str(code_key or "").lower()
+    if not ck:
+        return False
+    if needle and needle in ck:
+        return True
+    if not norm:
+        return False
+    if ck.startswith(norm) or norm in ck:
+        return True
+    compact = re.sub(r"[^a-z0-9]", "", ck)
+    return compact.startswith(norm) or norm in compact
+
 _HASH_RE = re.compile(r"^[0-9a-f]{40}$")
 _RES_RE = re.compile(
     r"(?<![a-z0-9])(2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|sd)(?![a-z0-9])", re.I
@@ -620,7 +636,7 @@ def scope_versions(
                 matched = needle in str(title or "").lower() or needle in str(title_zh or "").lower()
                 if not matched and re.fullmatch(r"[0-9a-fA-F]{40}", q):
                     matched = str(r.get("infohash") or "").lower() == needle
-                if not matched and norm and code_key.lower().startswith(norm):
+                if not matched and norm and _code_matches_query(code_key, norm, needle):
                     matched = True
             else:
                 title = r.get("title")
@@ -628,7 +644,7 @@ def scope_versions(
                 matched = (needle in str(title or "").lower()
                            or needle in str(title_zh or "").lower()
                            or needle in str(r.get("infohash") or "").lower()
-                           or (bool(norm) and norm in code_key.lower()))
+                           or (bool(norm) and _code_matches_query(code_key, norm, needle)))
             if not matched:
                 continue
         if discover and not discovery.membership(
