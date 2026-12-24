@@ -174,6 +174,10 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "cover_status": row.get("cover_status") or "pending",
         "code": row.get("code"),
         "code_key": row.get("code_key"),
+        # 版本级证据：磁力记录 id、HD / 字幕三态（1/0/NULL，NULL=来源没说过）
+        "magnet_id": row.get("magnet_id") or "",
+        "is_hd": row.get("is_hd"),
+        "has_subtitle": row.get("has_subtitle"),
         # 同一份文件（同番号 + 同体积桶）的其它种子：详情页把它们收成「同尺寸 ×N」
         "payload_key": row.get("payload_key"),
         "payload_count": int(row.get("payload_count") or 1),

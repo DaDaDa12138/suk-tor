@@ -381,3 +381,29 @@ def test_scope_versions_query_matches_code_key_that_keeps_source_separators() ->
         scoped = selector.scope_versions(rows, query=q, now=now)
         assert len(scoped) == 1, q
     assert selector.scope_versions(rows, query="OTHER-001", now=now) == []
+
+
+def test_codes_versions_expose_magnet_id_and_tristate_flags() -> None:
+    """版本弹窗读 /api/codes/{code} 的行，必须拿到 magnet_id 与 HD/字幕三态；
+    否则即使 source_items 有值，UI 仍显示「HD 未知 · 字幕未知」。"""
+    import asyncio
+    import httpx
+    from app.main import app
+
+    sid = _source()
+    h = _hash()
+    repo.upsert_items([_item(h, "FLAG-001", magnet_id="m-1", is_hd=True, has_subtitle=False)],
+                      source_id=sid)
+
+    async def get(path: str) -> httpx.Response:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://suk.test") as client:
+            return await client.get(path)
+
+    res = asyncio.run(get(f"/api/codes/FLAG-001?source_id={sid}&include_downloaded=true"))
+    assert res.status_code == 200, res.text
+    rows = res.json()["items"]
+    assert len(rows) == 1
+    assert rows[0]["magnet_id"] == "m-1"
+    assert rows[0]["is_hd"] == 1
+    assert rows[0]["has_subtitle"] == 0
