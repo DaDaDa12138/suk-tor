@@ -298,3 +298,10 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **不可变发布与回滚**：`scripts/release_remote.py` 以 `image@sha256:...` 部署，`.suk-release.json` 保存 current/previous 的 tag、digest、image_id；同 tag 同 digest 仅重启且不推进 previous，同 tag 不同 digest 拒绝，新 tag 新 digest 健康后推进 previous。回滚只接受不同 digest、≥最低安全版本、通过停服务/回滚闸与健康校验的目标；`upgrade.sh`/`rollback.sh` 保留停服务与 `worker 已停止` 闸门，`run_gate` 使用 `--network none`。本地 `release.sh` 只产出 `candidate-...`，CI `release.yml` 在完整 CI 后发布并拒绝移动已存在 tag。
 - **Rust 契约**：`suk-core::identity` 镜像身份别名三态与证据不变量，`contracts/identity-fixtures/alias-cases.json` 为 Python/Rust 共用中性 fixture；仍为只读解析，不参与排序、发送或写库。
 - **验证**：后端 753 passed，前端 159 passed（tsc/build 通过），Rust fmt/clippy/test 通过；新增游标原子性、身份契约、覆盖快照/显式 false/无效参数与发布回滚失败路径测试。
+
+
+## 21. v2026-12-23i 发布工具链补丁
+
+- `scripts/release_remote.py` 的 digest 解析兼容 buildx 0.13：`{{json .Manifest.Digest}}` 优先，`--format` 被忽略时从 `Digest:` 表格回退；同 tag 不同 digest 在停止服务前拒绝。
+- `Release image` 工作流在 Release 创建后用 `gh release edit` 追加 `nick404/suk@sha256:...`；已发布 tag 仍不可移动。
+- 应用行为与 v2026-12-23h 相同；h 镜像已发布但未部署，生产从 g 直升 i，首次升级 previous 为空，i 健康后写入 g。

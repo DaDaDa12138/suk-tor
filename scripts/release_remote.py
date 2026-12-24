@@ -35,6 +35,27 @@ IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 STATE_SCHEMA = 1
 
 
+def _digest_from_inspect(text: str) -> str | None:
+    """Accept raw, JSON-quoted, or plain-table buildx output.
+
+    Older buildx releases ignore ``--format`` and print the human table;
+    newer ones return a JSON string for ``{{json .Manifest.Digest}}``.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if DIGEST_RE.match(raw):
+        return raw
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, str) and DIGEST_RE.match(value):
+        return value
+    match = re.search(r"(?m)^Digest:\s+(sha256:[0-9a-f]{64})\s*$", raw)
+    return match.group(1) if match else None
+
+
 class ReleaseError(RuntimeError):
     pass
 
@@ -151,14 +172,18 @@ class Docker:
             raise ReleaseError(f"pull failed: {ref}: {proc.stderr.strip()[-400:]}")
 
     def remote_digest(self, ref: str) -> str | None:
-        proc = self._run(
-            ["docker", "buildx", "imagetools", "inspect", ref,
-             "--format", "{{.Manifest.Digest}}"]
-        )
+        for fmt in ("{{json .Manifest.Digest}}", "{{.Manifest.Digest}}"):
+            proc = self._run(
+                ["docker", "buildx", "imagetools", "inspect", ref, "--format", fmt]
+            )
+            if proc.returncode == 0:
+                digest = _digest_from_inspect(proc.stdout or "")
+                if digest:
+                    return digest
+        proc = self._run(["docker", "buildx", "imagetools", "inspect", ref])
         if proc.returncode != 0:
             return None
-        value = (proc.stdout or "").strip()
-        return value if DIGEST_RE.match(value) else None
+        return _digest_from_inspect(proc.stdout or "")
 
     def inspect_image(self, ref: str) -> dict[str, Any]:
         proc = self._run(["docker", "image", "inspect", ref, "--format", "{{json .}}"])

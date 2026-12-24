@@ -68,7 +68,14 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
-          append_body: |
-            ## 镜像
-
-            `nick404/suk@${{ steps.build.outputs.digest }}`
+      - name: Record image digest in release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          body="$(gh release view "v$TAG" --json body --jq .body)"
+          if ! grep -q "$DIGEST" <<<"$body"; then
+            printf '%s\n\n## 镜像\n\n`nick404/suk@%s`\n' "$body" "$DIGEST" > /tmp/release-body.md
+            gh release edit "v$TAG" --notes-file /tmp/release-body.md
+          fi

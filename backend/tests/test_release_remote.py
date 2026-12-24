@@ -288,6 +288,15 @@ def test_state_mismatch_with_running_container_is_refused(tmp_path):
         m.load_state()
 
 
+def test_digest_parser_accepts_raw_json_and_table_output():
+    digest = "sha256:" + "1" * 64
+    assert rr._digest_from_inspect(digest) == digest
+    assert rr._digest_from_inspect('"' + digest + '"') == digest
+    table = f"Name: x\nMediaType: application/vnd.oci.image.index.v1+json\nDigest:    {digest}\n"
+    assert rr._digest_from_inspect(table) == digest
+    assert rr._digest_from_inspect("not a digest") is None
+
+
 def test_invalid_release_state_file_is_refused(tmp_path):
     docker = FakeDocker()
     docker.add("2026-12-23g", A, image_id("a"))
