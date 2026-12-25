@@ -6181,6 +6181,7 @@ section.panel {
 }
 .dh-group-note { margin: 0; }
 .dh-table-wrap { overflow-x: auto; }
+.dh-scroll-hint { display: none; }
 .dh-table-wrap .download-history-table { min-width: 560px; }
 
 .source-relations { display: grid; gap: 10px; }
@@ -6195,6 +6196,7 @@ section.panel {
 
 @media (max-width: 640px) {
   .dh-table-wrap .download-history-table { min-width: 480px; }
+  .dh-scroll-hint { display: block; margin: 0; }
 }
 
 /* ---- v2026-12-23t: 平板首屏压缩（不裁封面，只压重复块与留白） ---- */

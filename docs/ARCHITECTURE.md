@@ -400,3 +400,7 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - 现象：`SourceRelationsModal` 的 4 列表格（实测 598px）直接放在 `.source-relations`（`overflow: visible`）里，320 / 393 视口被弹窗裁掉「大小 / 证据」「发送前预检」两列，且无滚动条。
 - 修复：表格外包 `<div className="dh-table-wrap">`（与 `DownloadHistoryModal` 同一容器，`overflow-x: auto`；≤640px 表格 `min-width: 480px`），复用既有 CSS，无新增样式。
 - 验证：前端 27 files / 204 passed（新增「关系表包在横向滚动容器里」），`tsc` 通过；320×800 实测 `.dh-table-wrap` 宽 262 / `scrollWidth` 480，滚到最右可见 4 列。无后端与数据改动。
+
+## 34. v2026-12-23z 来源关系表窄屏滑动提示
+
+纯展示补丁：`SourceRelationsModal` 在关系表上方增加 `.dh-scroll-hint`（默认 `display:none`，≤640px 显示），提示窄屏表格可横向滑动。表格容器（`.dh-table-wrap`，`overflow-x:auto`）、列、分页、数据与接口不变；无 schema 迁移，无契约变更。

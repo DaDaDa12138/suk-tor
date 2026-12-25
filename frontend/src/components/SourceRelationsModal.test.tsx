@@ -169,5 +169,6 @@ describe("SourceRelationsModal", () => {
     await waitFor(() => expect(document.querySelector(".source-relations-table")).toBeTruthy());
     const table = document.querySelector(".source-relations-table");
     expect(table?.parentElement?.className).toContain("dh-table-wrap");
+    expect(screen.getByText(/左右滑动查看全部列/)).toBeTruthy();
   });
 });

@@ -99,6 +99,8 @@ export function SourceRelationsModal({
           <p className="muted">这个版本没有可展示的来源关系。</p>
         ) : null}
         {items.length ? (
+          <>
+          <p className="muted small dh-scroll-hint">表格较宽，左右滑动查看全部列 →</p>
           <div className="dh-table-wrap">
           <table className="download-history-table source-relations-table">
             <thead>
@@ -139,6 +141,7 @@ export function SourceRelationsModal({
             </tbody>
           </table>
           </div>
+          </>
         ) : null}
         {total > PAGE ? (
           <div className="source-relations-pager">
