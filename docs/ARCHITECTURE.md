@@ -412,3 +412,9 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **P0 来源作品资料工作台**：`GET /api/sources/{id}/works` 新增 `status` 过滤、`summary`（by_status/with_versions/metadata_only/filtered_total）、字段证据 attempt/observed_at/truncated；新增 `GET /api/sources/{id}/works/{work_key}` 返回单作品资料、字段证据与本地版本。前端 `SourceWorkbenchModal` 从来源健康工作台与种子库卡片来源选择器两处打开：状态 tab、本地搜索、有界分页、字段证据展开、本地版本、空态/失败/取消/重试；≥1024 双栏、<1024 钻取、≤640 全屏单列 + 横滑表格 + 44px + safe-area。
 - **Rust 契约**：`suk-core::workmeta` 提供 `FieldStatus`（8 值）、`decide`、`MetadataStatus`/`merged_metadata_status`、`PropertyIdentity`/`property_identity`，与 Python `field_merge`/`merged_metadata_status`/`property_identity` 共用 `contracts/javbus-fixtures/workmeta-cases.json`；不参与网络/写库/授权/发送。
 - **验证**：后端 841 passed（新增 `test_workmeta_merge.py` 10 例、`test_workmeta_contract.py` 5 例）；Rust `cargo test --locked` + clippy + fmt；前端 28 files/210 passed + tsc + build。
+
+## 36. v2026-12-23ab 作品资料工作台窄屏搜索框高度
+
+- 现象：`SourceWorkbenchModal` 在 ≤640px 工具栏改为纵向后，`.wk-search { flex: 1 1 220px }` 的 `flex-basis` 变成高度 220px，搜索框与状态 tab 之间约 176px 空白，首屏只剩搜索框与 tab。
+- 修复：`styles.css` 的 `@media (max-width: 640px)` 内新增 `.wk-search { flex: none; }`（320×800 实测搜索框 220→44px、工具栏 274→98px）。
+- 无组件、接口、数据、schema 或 Rust 契约改动。

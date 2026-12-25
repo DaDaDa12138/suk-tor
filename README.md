@@ -6,6 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
+- **作品资料工作台窄屏搜索框高度（v2026-12-23ab）**：≤640px 工具栏纵向排列后 `.wk-search { flex: 1 1 220px }` 的 `flex-basis` 变成高度 220px，搜索框与状态 tab 之间出现约 176px 空白；现加 `.wk-search { flex: none; }`，320px 实测工具栏 274 → 98px、搜索框 220 → 44px。桌面/平板布局、数据、接口不变。
 - **JavBus 作品资料闭环与来源作品资料工作台（v2026-12-23aa）**：修复两处作品资料缺陷——①详情匹配后先检查 `gid`/`uc`，缺任一即抛 `detail_structure_unknown`，导致上游允许为 null 的索引把有效作品资料整条挡掉；现在先构建并保存作品资料，缺索引只跳过磁力阶段并记 `javbus_versions_blocked`，不抛错、不造版本、不扩大请求；②`upsert_javbus_works` 原来无条件覆盖作品标量并 DELETE/重建子表，部分详情会擦掉可信历史；现在字段级合并：只有 `valid`/`empty`/`excluded` 能替换旧值，`missing`/`invalid`/`unknown`/`conflict` 只写 `attempt_status`/`attempt_at`，显式空数组仍权威清空关系，被截断列表与旧值取并集，`metadata_revision` 只在合并后 `canonical_hash` 变化时 +1。新增只读「来源作品资料工作台」（来源健康工作台与种子库来源选择器两个入口）：本地搜索、元数据状态筛选与有界分页、字段证据（为何不完整/最近尝试）、本地版本证据、空态/失败/取消/重试，1024 双栏、834 单列钻取、手机列表→详情→返回，44px、safe-area、320 无溢出。`suk-core::workmeta` 新增同输入的 Python/Rust 合并契约与共享 fixture（`javbus_workmeta_v1`）。无真实抓取/发送授权变更。
 - **来源关系表窄屏滑动提示（v2026-12-23z）**：y 让来源关系表在窄屏可横向滚动，但屏幕上没有任何提示（320px 只看到被截断的两列）；现表格上方加一行仅 ≤640px 显示的「表格较宽，左右滑动查看全部列 →」，桌面不显示，表格/分页/数据不变。
 - **来源关系表窄屏横向滚动（v2026-12-23y）**：来源关系只读弹窗的 4 列表格（598px）此前直接放在 `overflow: visible` 的容器里，320 / 393 视口被裁掉「大小 / 证据」「发送前预检」两列且无法滚动；现包进与下载历史弹窗相同的 `.dh-table-wrap`（`overflow-x: auto`），窄屏可横向滚动看全 4 列，桌面不变。
@@ -119,18 +120,18 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23aa**（JavBus 作品资料闭环：缺磁力索引不再阻挡资料、字段级合并与观测状态、来源作品资料工作台、Rust 合并契约；来源关系表窄屏滑动提示、横向滚动与窄屏来源选择器挂到 body；列表筛选与分页真正可用；下载记录筛选进入 scope 与来源覆盖；下载记录统一、筛选工作台与列表性能继续生效。）
+当前正式版本：**v2026-12-23ab**（作品资料工作台窄屏搜索框高度修复；JavBus 作品资料闭环：缺磁力索引不再阻挡资料、字段级合并与观测状态、来源作品资料工作台、Rust 合并契约；来源关系表窄屏滑动提示、横向滚动与窄屏来源选择器挂到 body；列表筛选与分页真正可用；下载记录筛选进入 scope 与来源覆盖；下载记录统一、筛选工作台与列表性能继续生效。）
 
 ```bash
-# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23aa）；
+# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23ab）；
 # CI 通过后生成不可变 digest，再用该 digest 升级（不要用本地镜像或 latest 发布）
-HOST=root@your-server scripts/upgrade.sh 2026-12-23aa sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
+HOST=root@your-server scripts/upgrade.sh 2026-12-23ab sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                               # 回到上一个已验证且不同的安全版本
-scripts/release.sh 2026-12-23aa                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
+scripts/release.sh 2026-12-23ab                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
 scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>                        # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23aa` / `v2026-12-23aa`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23ab` / `v2026-12-23ab`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
 
 ## 目录
 
@@ -149,6 +150,7 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-23ab 发布说明](docs/RELEASE-NOTES-v2026-12-23ab.md)：作品资料工作台窄屏搜索框高度修复。
 - [v2026-12-23aa 发布说明](docs/RELEASE-NOTES-v2026-12-23aa.md)：JavBus 作品资料闭环、字段级合并与来源作品资料工作台。
 - [v2026-12-23z 发布说明](docs/RELEASE-NOTES-v2026-12-23z.md)：来源关系表窄屏滑动提示。
 - [v2026-12-23y 发布说明](docs/RELEASE-NOTES-v2026-12-23y.md)：来源关系表窄屏横向滚动。
