@@ -425,4 +425,64 @@ describe("TorrentCard v2026-12-23r 来源选择与下载历史", () => {
     );
     expect(screen.getByRole("button", { name: /身份待核实/ })).toBeTruthy();
   });
+  it("窄屏（≤640px）来源选择器挂到 body，不再被卡片的 transform/overflow 裁剪", () => {
+    const original = window.matchMedia;
+    const mq = { matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    (window as unknown as { matchMedia: unknown }).matchMedia = vi.fn().mockReturnValue(mq);
+    try {
+      render(
+        <TorrentCard
+          item={torrent({
+            source_relations: [
+              {
+                source_id: 11, display_name: "JavBus 正式源", kind: "javbus", enabled: true, via: "owner",
+                has_magnet: true, size_bytes: 5 * 1024 ** 3, evidence_status: "verified", can_send: true,
+                selected: true, reason: "",
+              },
+            ],
+          })}
+          blur={false}
+          busy={false}
+          onOpen={() => {}}
+          onDownload={() => {}}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /JavBus 正式源/ }));
+      const picker = document.querySelector(".src-picker");
+      expect(picker?.parentElement).toBe(document.body);
+    } finally {
+      (window as unknown as { matchMedia: unknown }).matchMedia = original;
+    }
+  });
+
+  it("宽屏来源选择器留在卡片内（不走 portal）", () => {
+    const original = window.matchMedia;
+    const mq = { matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    (window as unknown as { matchMedia: unknown }).matchMedia = vi.fn().mockReturnValue(mq);
+    try {
+      render(
+        <TorrentCard
+          item={torrent({
+            source_relations: [
+              {
+                source_id: 11, display_name: "JavBus 正式源", kind: "javbus", enabled: true, via: "owner",
+                has_magnet: true, size_bytes: 5 * 1024 ** 3, evidence_status: "verified", can_send: true,
+                selected: true, reason: "",
+              },
+            ],
+          })}
+          blur={false}
+          busy={false}
+          onOpen={() => {}}
+          onDownload={() => {}}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /JavBus 正式源/ }));
+      const picker = document.querySelector(".src-picker");
+      expect(picker).not.toBeNull();
+      expect(picker?.parentElement).not.toBe(document.body);
+    } finally {
+      (window as unknown as { matchMedia: unknown }).matchMedia = original;
+    }
+  });
 });

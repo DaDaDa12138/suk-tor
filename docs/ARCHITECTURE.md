@@ -388,3 +388,9 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **分组游标总数**：`_grouped_page` 的 `total` 改为 `int(g_rows[0]["_total"]) if g_rows else None`（游标页同样复用第一页窗口计数），仅空尾页回退 `COUNT(*) … GROUP BY group_expr`。
 - **前端查询状态**：`useFeedPagination` 新增 `loadKind`（initial/scope/refresh）、`errorKind`/`moreErrorKind`、`resultSig`/`stale`、`cancel()`、`FEED_TIMEOUT_MS=30_000`；切筛选保留旧 items 并置 `stale`，新结果回来整体替换；`seq` + `AbortController` 防过期覆盖与重复请求；下一页失败只写 `moreError`。`api.req()` 支持 `timeoutMs` 与外部 `signal`，超时/取消分别抛 `code=timeout|cancelled` 的 `ApiError`。`FeedPage` 横幅显示「上一次筛选结果」/刷新中/失败 + 重试 + `恢复上一有效筛选`（按 `resultSig` 取 `FeedState` 快照），底部显示「已加载 N / 共 M 条」；覆盖条在新筛选期间保留旧数字并标 `按新筛选更新中…`。
 - **验证**：后端 826 passed（新增 `test_excluded_scope.py` 8 例），前端 27 files/201 passed + build；快照库 excluded count 702ms / 首页 48 条 1311ms / 全版本 1647ms，preferred 857ms，默认 537ms。无 schema 迁移。
+
+## 32. v2026-12-23x 窄屏来源选择器挂到 body
+
+- 现象：≤640px 的 `.src-picker` 是 `position: fixed` 的底部浮层，但 DOM 在 `.card` 内；`.card:hover { transform: translateY(-2px) }` 与 `.feed-block { contain: layout }` 都会成为 fixed 的包含块，`.card { overflow: hidden }` 再把浮层下半截裁掉。w 加了「静态证据」说明与「查看来源证据详情」按钮后内容变高，320px 下按钮落到裁剪区外（`elementFromPoint` 命中卡片的发送按钮），不可点。
+- 修复：`TorrentCard.tsx` 新增 `PickerPortal`（`matchMedia("(max-width: 640px)")` + `change` 监听，窄屏 `createPortal(children, document.body)`）；宽屏仍渲染在原位置（卡片内 popover），role/aria 与回调不变。
+- 验证：前端 27 files / 203 passed（新增窄屏 portal 与宽屏不 portal 两例），`tsc` 通过；320×800 本地实测选择器相对视口定位、父节点为 BODY，按钮点击打开来源关系弹窗。无后端、数据与 schema 改动。

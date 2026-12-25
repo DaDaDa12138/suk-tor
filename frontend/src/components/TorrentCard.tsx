@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { asset } from "../api";
 import type { Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
@@ -19,6 +20,26 @@ import {
   smartTarget,
   useSmart,
 } from "../smart";
+
+/**
+ * v2026-12-23w：≤640px 时来源选择器是「底部浮层」（position: fixed）。
+ * 但它挂在卡片里，卡片的 hover transform 与 .feed-block 的 contain: layout 都会
+ * 成为 fixed 的包含块，卡片 overflow: hidden 再把下半截裁掉 —— 320px 下
+ * 「查看来源证据详情」按钮点不到。窄屏改挂到 body，fixed 才真正相对视口。
+ */
+function PickerPortal({ children }: { children: ReactNode }) {
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(max-width: 640px)");
+    const sync = () => setNarrow(mq.matches);
+    sync();
+    mq.addEventListener?.("change", sync);
+    return () => mq.removeEventListener?.("change", sync);
+  }, []);
+  if (!narrow || typeof document === "undefined") return <>{children}</>;
+  return createPortal(children, document.body);
+}
 
 export type DownloadBadge = { badge: string; button: string; hint: string; soft?: boolean; disabled?: boolean; pending?: boolean };
 
@@ -524,6 +545,7 @@ export function TorrentCard({
               {relTotal > 1 ? <span className="src-pill-more" title={`共 ${relTotal} 个来源，卡片展示前 ${relations.length} 个`}>+{relTotal - 1}</span> : null}
             </button>
             {srcOpen ? (
+              <PickerPortal>
               <div
                 className="src-picker"
                 role="listbox"
@@ -574,6 +596,7 @@ export function TorrentCard({
                   {relTotal > relations.length ? `查看全部关系（共 ${relTotal} 个）` : "查看来源证据详情"}
                 </button>
               </div>
+              </PickerPortal>
             ) : null}
           </div>
         ) : null}
