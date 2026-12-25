@@ -19,6 +19,7 @@ sukebei 的标题是自由文本，同一部片可能写成 `FC2-PPV-5004007`、
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 import unicodedata
 
 _FC2 = re.compile(r"FC2[\s_-]*PPV[\s_-]*(\d{5,8})", re.I)
@@ -93,8 +94,15 @@ def parse_code(title: str) -> tuple[str, str] | None:
     return None
 
 
+@lru_cache(maxsize=65536)
 def normalize_query(text: str) -> str | None:
-    """把用户输入的关键词归一成 code_key；不像番号就返回 None（用于搜索）。"""
+    """把用户输入的关键词归一成 code_key；不像番号就返回 None（用于搜索）。
+
+    Pure function, and identity resolution calls it once per stored code key per
+    request (~17k times, ~0.2s in the feed path) — the cache turns that into a
+    dict lookup.  Only strings flow in and out, so sharing the cache across
+    requests cannot leak anything.
+    """
     if not text:
         return None
     raw = text.strip()

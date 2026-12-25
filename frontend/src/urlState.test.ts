@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { FEED_DEFAULTS, readFeedState } from "./urlState";
+import { FEED_DEFAULTS, readFeedState, takeFeedNotice } from "./urlState";
 
 describe("优选视图默认值", () => {
   beforeEach(() => {
@@ -33,9 +33,9 @@ describe("优选视图默认值", () => {
   });
 
   it("历史筛选与密度写入 URL 并可还原", () => {
-    window.history.replaceState({}, "", "/?history=same_code_new&density=compact");
+    window.history.replaceState({}, "", "/?history=other&density=compact");
     const state = readFeedState();
-    expect(state.history).toBe("same_code_new");
+    expect(state.history).toBe("other");
     expect(state.density).toBe("compact");
   });
 });
@@ -55,18 +55,41 @@ describe("作品属性筛选", () => {
   });
 });
 
-describe("下载历史筛选 dl (v2026-12-23r)", () => {
+describe("下载记录筛选统一与旧 URL 迁移 (v2026-12-23t)", () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.history.replaceState({}, "", "/");
   });
 
-  it("URL 的 dls=exact|history 可还原，非法值回落为空", () => {
+  it("history 新值可还原，非法值回落为空", () => {
+    for (const value of ["in_qb", "current", "other", "no_history", "unknown", "not_current"]) {
+      window.history.replaceState({}, "", `/?history=${value}`);
+      expect(readFeedState().history).toBe(value);
+    }
+    window.history.replaceState({}, "", "/?history=bogus");
+    expect(readFeedState().history).toBe("");
+  });
+
+  it("旧 dls=exact|history 显式迁移，不再写回 dls", () => {
     window.history.replaceState({}, "", "/?dls=exact");
-    expect(readFeedState().dl).toBe("exact");
+    expect(readFeedState().history).toBe("not_current");
     window.history.replaceState({}, "", "/?dls=history");
-    expect(readFeedState().dl).toBe("history");
+    expect(readFeedState().history).toBe("no_history");
     window.history.replaceState({}, "", "/?dls=bogus");
-    expect(readFeedState().dl).toBe("");
+    expect(readFeedState().history).toBe("");
+  });
+
+  it("旧 history=same_code_new 迁移为 other；与旧 dls 冲突时保留 history 并给提示", () => {
+    window.history.replaceState({}, "", "/?history=same_code_new");
+    expect(readFeedState().history).toBe("other");
+    window.history.replaceState({}, "", "/?history=current&dls=history");
+    expect(readFeedState().history).toBe("current");
+    expect(takeFeedNotice()).toContain("不能同时满足");
+    expect(takeFeedNotice()).toBe("");
+  });
+
+  it("showdl=0 迁移为 no_history", () => {
+    window.history.replaceState({}, "", "/?showdl=0");
+    expect(readFeedState().history).toBe("no_history");
   });
 });

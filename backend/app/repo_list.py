@@ -18,12 +18,36 @@ import time
 from typing import Any
 
 from . import db, discovery, identity, workmeta
+from . import history as history_facts
 from .numbering import parse_code
 
 # 只要在 qBittorrent 里存在过就算「下过」，包括后来被删掉的（removed）。
 # 与 repo.DONE_STATUSES 同源，改动要两边一起。
 DONE_STATUSES = ("added", "exists", "completed", "removed")
 _STATUS_SQL = "(" + ", ".join("'" + name + "'" for name in DONE_STATUSES) + ")"
+
+# The per-row overlay of the folded list. Kept in one place so the single-query
+# path and the two-step grouped path (see _grouped_page) select exactly the same
+# columns: the API contract must not depend on which path served the page.
+_ROW_TAIL_SQL = f"""EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=x.infohash
+                                   AND d.status IN {_STATUS_SQL}) AS downloaded,
+                       (SELECT d.status FROM download_log d
+                         WHERE d.infohash = x.infohash
+                         ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS download_status,
+                       (SELECT d.finished_at FROM download_log d
+                         WHERE d.infohash = x.infohash AND d.finished_at IS NOT NULL
+                         ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS download_finished_at,
+                       (SELECT MAX(COALESCE(d.progress, 0)) FROM download_log d
+                         WHERE d.infohash = x.infohash) AS download_progress,
+                       EXISTS(SELECT 1 FROM downloaded_codes dc
+                               WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_downloaded,
+                       (SELECT dc.status FROM downloaded_codes dc
+                         WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_status,
+                       EXISTS(SELECT 1 FROM deferred_downloads df
+                               WHERE df.infohash = x.infohash AND df.status = 'waiting') AS deferred_waiting,
+                       (SELECT COUNT(*) FROM torrents v
+                         WHERE v.code_key IS NOT NULL AND v.code_key = x.code_key) AS variants,
+                       (SELECT s.kind FROM sources s WHERE s.id = x.source_id) AS source_kind"""
 
 # v2026-12-23r: one boolean can't carry "this hash" vs "same code, other hash".
 # download_state is exact-hash only; same_code_history is a separate, explainable
@@ -53,81 +77,20 @@ def _download_state(status: Any, progress: Any = 0) -> str:
 
 
 def attach_download_semantics(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Attach exact-hash state and same-code history to list rows in bounded queries.
+    """Attach exact-hash state and unified work-history facts to list rows.
 
-    - ``download_state`` / ``exact_downloaded`` describe THIS infohash only.
-    - ``same_code_history`` counts OTHER hashes of the same work code. It is a
-      hint, not a completion badge for this card, and never borrows evidence
-      across sources. Ambiguous identity stays ambiguous (no key merging).
+    ``download_state`` / ``exact_downloaded`` describe THIS infohash only.
+    ``current_hash_*`` / ``work_history_exists`` / ``known_other_hash_count`` /
+    ``ledger_only`` / ``unknown_hash_history`` / ``ambiguous`` come from the
+    shared :mod:`app.history` definition (verified alias groups only).
     """
     if not rows:
         return rows
-    keys = sorted({str(r.get("code_key") or "") for r in rows if r.get("code_key")})
-    groups: dict[str, tuple[str, ...]] = {}
-    ambiguous: dict[str, bool] = {}
-    if keys:
-        resolved = identity.resolve_many(keys)
-        for k in keys:
-            info = resolved.get(k) or {}
-            status = str(info.get("status") or "")
-            ambiguous[k] = status == "ambiguous"
-            if status == "verified":
-                groups[k] = tuple(sorted({str(x) for x in (info.get("keys") or [k])}))
-            else:
-                groups[k] = (k,)
-    all_keys = sorted({k for gk in groups.values() for k in gk})
-    dl_by_key: dict[str, dict[str, int]] = {}
-    led_by_key: dict[str, tuple[str, int]] = {}
-    if all_keys:
-        marks = ",".join("?" for _ in all_keys)
-        with db.session() as conn:
-            for r in conn.execute(
-                f"""SELECT t.code_key AS code_key, d.infohash AS infohash, MAX(d.added_at) AS last_at
-                      FROM download_log d JOIN torrents t ON t.infohash = d.infohash
-                     WHERE d.status IN {_STATUS_SQL} AND t.code_key IN ({marks})
-                     GROUP BY t.code_key, d.infohash""",
-                all_keys,
-            ):
-                dl_by_key.setdefault(str(r["code_key"]), {})[
-                    str(r["infohash"] or "").lower()
-                ] = int(r["last_at"] or 0)
-            for r in conn.execute(
-                f"SELECT code_key, infohash, last_at FROM downloaded_codes WHERE code_key IN ({marks})",
-                all_keys,
-            ):
-                led_by_key[str(r["code_key"])] = (
-                    str(r["infohash"] or "").lower(), int(r["last_at"] or 0))
-    hist: dict[tuple[str, ...], tuple[set[str], int]] = {}
-    for gk in set(groups.values()):
-        hashes: set[str] = set()
-        last = 0
-        for k in gk:
-            for ih, at in dl_by_key.get(k, {}).items():
-                hashes.add(ih)
-                last = max(last, at)
-            led = led_by_key.get(k)
-            if led:
-                if led[0]:
-                    hashes.add(led[0])
-                last = max(last, led[1])
-        hist[gk] = (hashes, last)
     for row in rows:
-        h = str(row.get("infohash") or "").lower()
         state = _download_state(row.get("download_status"), row.get("download_progress"))
         row["download_state"] = state
         row["exact_downloaded"] = state in ("completed", "removed", "added", "active")
-        key = str(row.get("code_key") or "")
-        gk = groups.get(key, (key,) if key else ())
-        hashes, last = hist.get(gk, (set(), 0))
-        others = hashes - {h}
-        row["same_code_history"] = {
-            "exists": bool(others) or bool(h and h in hashes),
-            "count": len(others),
-            "current_hash_in_history": bool(h and h in hashes),
-            "last_at": int(last),
-            "ambiguous": bool(ambiguous.get(key, False)),
-        }
-    return rows
+    return history_facts.attach(rows)
 
 
 def _relation_reason(reasons: list[str]) -> str:
@@ -136,6 +99,102 @@ def _relation_reason(reasons: list[str]) -> str:
 
     text = selector._reason_text({"reasons": reasons})  # noqa: SLF001
     return text
+
+
+def _relation_items(
+    row: dict[str, Any],
+    rels: list[dict[str, Any]],
+    primary: int,
+    threshold: int,
+    now_i: int,
+) -> list[dict[str, Any]]:
+    """Build per-source evidence entries for one row (current hash only).
+
+    ``can_send`` is a *static* pre-check from stored evidence (size/magnet/
+    conflict/source enabled) — it is NOT a live seeder measurement; the
+    client must present it as "static candidate" and the send path re-probes.
+    """
+    from . import selector
+
+    h = str(row.get("infohash") or "").lower()
+    items: list[dict[str, Any]] = []
+    for rel in rels:
+        sid = int(rel["source_id"] or 0)
+        enabled = bool(rel["enabled"])
+        size = int(rel["size_bytes"] or 0)
+        magnet = str(rel["magnet"] or "")
+        conflict = int(rel["size_conflict"] or 0)
+        probe = {
+            "infohash": h,
+            "code": row.get("code") or "",
+            "code_key": row.get("code_key") or "",
+            "title": rel.get("title") or "",
+            "size_bytes": size,
+            "size_conflict": conflict,
+            "magnet": magnet,
+            "source_id": sid,
+            "source_kind": rel.get("kind") or "",
+            "source_enabled": enabled,
+            "evidence_source": "source",
+        }
+        ev = selector.evaluate([probe], {}, threshold=threshold, now=now_i)[0]
+        can_send = bool(ev.get("eligible")) or bool(ev.get("oversize_confirmable"))
+        reason = ""
+        if not enabled:
+            reason = "来源已停用"
+        elif not magnet:
+            reason = "该来源没有磁链"
+        elif not can_send:
+            blocking = [
+                r for r in (ev.get("reasons") or [])
+                if r not in ("not_probed", "probe_expired", "seeders_below_threshold")
+            ]
+            reason = _relation_reason(blocking) if blocking else "当前不可发送"
+        if conflict:
+            status = "conflict"
+        elif not enabled or not magnet:
+            status = "unavailable"
+        elif size > 0:
+            status = "verified"
+        else:
+            status = "unknown"
+        items.append({
+            "source_id": sid,
+            "display_name": str(rel.get("name") or f"来源 #{sid}"),
+            "kind": str(rel.get("kind") or ""),
+            "enabled": enabled,
+            "via": "owner" if sid == primary else "relation",
+            "has_magnet": bool(magnet),
+            "size_bytes": size,
+            "title": str(rel.get("title") or ""),
+            "first_at": int(rel.get("first_at") or 0) or None,
+            "posted_at": int(rel.get("posted_at") or 0) or None,
+            "evidence_status": status,
+            "evidence_basis": "static",
+            "can_send": can_send,
+            "selected": sid == primary,
+            "reason": reason,
+            "needs_confirmation": bool(ev.get("oversize_confirmable")),
+        })
+    items.sort(key=lambda x: (0 if x["selected"] else 1, -int(x["size_bytes"] or 0), int(x["source_id"])))
+    return items
+
+
+def _source_rows_for(conn: Any, hashes: list[str]) -> dict[str, list[dict[str, Any]]]:
+    found: dict[str, list[dict[str, Any]]] = {}
+    marks = ",".join("?" for _ in hashes)
+    for r in conn.execute(
+        f"""SELECT si.infohash AS infohash, si.source_id AS source_id,
+                   si.size_bytes AS size_bytes, si.magnet AS magnet,
+                   si.size_conflict AS size_conflict, si.title AS title,
+                   si.first_at AS first_at, si.posted_at AS posted_at,
+                   s.name AS name, s.kind AS kind, s.enabled AS enabled
+              FROM source_items si JOIN sources s ON s.id = si.source_id
+             WHERE si.infohash IN ({marks})""",
+        tuple(hashes),
+    ).fetchall():
+        found.setdefault(str(r["infohash"]).lower(), []).append(dict(r))
+    return found
 
 
 def attach_source_relations(
@@ -148,8 +207,10 @@ def attach_source_relations(
     """Attach bounded per-source relations for card pills / source selectors.
 
     One grouped query for all rows (no per-card N+1). Every entry carries its
-    own source evidence (size, magnet, conflict) and a server-side ``can_send``
-    with a reason; the client only renders what the server decided.
+    own source evidence (size, magnet, conflict) and a server-side static
+    ``can_send`` with a reason; the client only renders what the server decided.
+    ``source_relations_total`` is the true count — the capped list is never
+    presented as the total.
     """
     if not rows:
         return rows
@@ -161,80 +222,53 @@ def attach_source_relations(
         return rows
     now_i = int(now if now is not None else time.time())
     threshold = selector.min_seeders()
-    found: dict[str, list[dict[str, Any]]] = {}
     with db.session() as conn:
-        marks = ",".join("?" for _ in hashes)
-        for r in conn.execute(
-            f"""SELECT si.infohash AS infohash, si.source_id AS source_id,
-                       si.size_bytes AS size_bytes, si.magnet AS magnet,
-                       si.size_conflict AS size_conflict, si.title AS title,
-                       s.name AS name, s.kind AS kind, s.enabled AS enabled
-                  FROM source_items si JOIN sources s ON s.id = si.source_id
-                 WHERE si.infohash IN ({marks})""",
-            tuple(hashes),
-        ).fetchall():
-            found.setdefault(str(r["infohash"]).lower(), []).append(dict(r))
+        found = _source_rows_for(conn, hashes)
     for row in rows:
         h = str(row.get("infohash") or "").lower()
         primary = int(source_id or row.get("source_id") or 0)
-        items: list[dict[str, Any]] = []
-        for rel in found.get(h, []):
-            sid = int(rel["source_id"] or 0)
-            enabled = bool(rel["enabled"])
-            size = int(rel["size_bytes"] or 0)
-            magnet = str(rel["magnet"] or "")
-            conflict = int(rel["size_conflict"] or 0)
-            probe = {
-                "infohash": h,
-                "code": row.get("code") or "",
-                "code_key": row.get("code_key") or "",
-                "title": rel.get("title") or "",
-                "size_bytes": size,
-                "size_conflict": conflict,
-                "magnet": magnet,
-                "source_id": sid,
-                "source_kind": rel.get("kind") or "",
-                "source_enabled": enabled,
-                "evidence_source": "source",
-            }
-            ev = selector.evaluate([probe], {}, threshold=threshold, now=now_i)[0]
-            can_send = bool(ev.get("eligible")) or bool(ev.get("oversize_confirmable"))
-            reason = ""
-            if not enabled:
-                reason = "来源已停用"
-            elif not magnet:
-                reason = "该来源没有磁链"
-            elif not can_send:
-                blocking = [
-                    r for r in (ev.get("reasons") or [])
-                    if r not in ("not_probed", "probe_expired", "seeders_below_threshold")
-                ]
-                reason = _relation_reason(blocking) if blocking else "当前不可发送"
-            if conflict:
-                status = "conflict"
-            elif not enabled or not magnet:
-                status = "unavailable"
-            elif size > 0:
-                status = "verified"
-            else:
-                status = "unknown"
-            items.append({
-                "source_id": sid,
-                "display_name": str(rel.get("name") or f"来源 #{sid}"),
-                "kind": str(rel.get("kind") or ""),
-                "enabled": enabled,
-                "via": "owner" if sid == primary else "relation",
-                "has_magnet": bool(magnet),
-                "size_bytes": size,
-                "evidence_status": status,
-                "can_send": can_send,
-                "selected": sid == primary,
-                "reason": reason,
-                "needs_confirmation": bool(ev.get("oversize_confirmable")),
-            })
-        items.sort(key=lambda x: (0 if x["selected"] else 1, -int(x["size_bytes"] or 0), int(x["source_id"])))
+        items = _relation_items(row, found.get(h, []), primary, threshold, now_i)
+        row["source_relations_total"] = len(items)
+        row["source_relations_truncated"] = len(items) > limit
         row["source_relations"] = items[:limit]
     return rows
+
+
+def list_source_relations(
+    infohash: str,
+    source_id: int | None = None,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Bounded full relation list for one exact hash ("查看全部关系")."""
+    from . import selector
+
+    h = str(infohash or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", h):
+        return {"infohash": h, "total": 0, "items": [], "limit": limit, "offset": offset}
+    limit = max(1, min(int(limit or 50), 100))
+    offset = max(0, int(offset or 0))
+    now_i = int(now if now is not None else time.time())
+    threshold = selector.min_seeders()
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT infohash, code, code_key, title, source_id FROM torrents WHERE infohash = ?", (h,)
+        ).fetchone()
+        if row is None:
+            return {"infohash": h, "total": 0, "items": [], "limit": limit, "offset": offset}
+        rels = _source_rows_for(conn, [h]).get(h, [])
+    rowd = dict(row)
+    items = _relation_items(rowd, rels, int(source_id or rowd.get("source_id") or 0), threshold, now_i)
+    return {
+        "infohash": h,
+        "total": len(items),
+        "items": items[offset:offset + limit],
+        "limit": limit,
+        "offset": offset,
+        "evidence_basis": "static",
+    }
 
 
 # 上一次查询耗时（毫秒），由 repo.list_torrents 的包装层读取
@@ -364,6 +398,107 @@ def discover_facets(
     return out
 
 
+def _grouped_page(
+    conn: Any,
+    *,
+    join: str,
+    join_params: list[Any],
+    params: list[Any],
+    clause: str,
+    group_expr: str,
+    time_expr: str,
+    kind_expr: str,
+    group_prec_expr: str,
+    rating_cols: str,
+    cursor_vals: list[Any] | None,
+    limit: int,
+    offset: int,
+) -> tuple[list[Any], int, float, float]:
+    """Two-step folded page: pick the work groups first, then their rows.
+
+    The folded list shows one card per code ordered by the group's max time. A
+    single window query has to sort *every* filtered row twice (seeders order
+    for the representative, time order for the group columns) before it can
+    order the page; with ~40k filtered rows that was ~0.8s. Here SQLite does one
+    GROUP BY that also yields the total through ``COUNT(*) OVER ()``, and the
+    window functions only see the few dozen groups on the current page.
+
+    Ordering is ``_k1 DESC, _k2 ASC`` (the group key is unique, so the rowid
+    tie-break of the single-query path can never fire between two groups).
+    """
+    started = time.perf_counter()
+    g_cursor_where = ""
+    g_cursor_params: list[Any] = []
+    if cursor_vals:
+        g_cursor_where = " WHERE (g._k1 < ? OR (g._k1 = ? AND g._k2 > ?))"
+        g_cursor_params = [cursor_vals[0], cursor_vals[0], cursor_vals[1]]
+    g_rows = conn.execute(
+        f"""SELECT g._k1 AS _k1, g._k2 AS _k2, g._total AS _total FROM (
+                SELECT {group_expr} AS _k2, MAX({time_expr}) AS _k1,
+                       COUNT(*) OVER () AS _total
+                  FROM torrents t{join}{clause}
+                 GROUP BY 1) g{g_cursor_where}
+             ORDER BY g._k1 DESC, g._k2 ASC LIMIT ?{"" if cursor_vals else " OFFSET ?"}""",
+        [*join_params, *params, *g_cursor_params, limit, *([] if cursor_vals else [offset])],
+    ).fetchall()
+    count_ms = (time.perf_counter() - started) * 1000
+    total = int(g_rows[0]["_total"]) if (g_rows and not cursor_vals) else None
+    if total is None:
+        total = int(conn.execute(
+            f"SELECT COUNT(*) AS c FROM (SELECT 1 FROM torrents t{join}{clause}"
+            f" GROUP BY {group_expr})",
+            join_params + params,
+        ).fetchone()["c"])
+    rows_started = time.perf_counter()
+    rows: list[Any] = []
+    if g_rows:
+        gkeys = [str(r["_k2"]) for r in g_rows]
+        marks = ",".join("?" for _ in gkeys)
+        # When there is no WHERE yet, the group filter must open its own clause:
+        # appended to the last LEFT JOIN's ON it would be a join condition and
+        # filter nothing (every row still came back for an unfiltered list).
+        g_in = f"{group_expr} IN ({marks})"
+        inner = (
+            "SELECT t.rowid AS _rid, t.infohash, t.code_key, t.source_id"
+            + rating_cols
+            + f""", ROW_NUMBER() OVER (
+                       PARTITION BY {group_expr}
+                       ORDER BY t.seeders DESC, t.size_bytes DESC, t.rowid ASC) AS _rn"""
+            + f", MAX({time_expr}) OVER (PARTITION BY {group_expr}) AS _g_time"
+            + f", MAX({time_expr}) OVER (PARTITION BY {group_expr}) AS _k1"
+            + f", {group_expr} AS _k2"
+            + f", FIRST_VALUE(t.infohash) OVER (PARTITION BY {group_expr}"
+              f" ORDER BY {time_expr} DESC, t.infohash ASC) AS _g_hash"
+            + f", FIRST_VALUE({kind_expr}) OVER (PARTITION BY {group_expr}"
+              f" ORDER BY {time_expr} DESC, t.infohash ASC) AS _g_kind"
+            + f", FIRST_VALUE({group_prec_expr}) OVER (PARTITION BY {group_expr}"
+              f" ORDER BY {time_expr} DESC, t.infohash ASC) AS _g_prec"
+            + ", wrel.release_at AS work_release_at"
+            + f" FROM torrents t{join}{clause}"
+            + (f" AND {g_in}" if clause else f" WHERE {g_in}")
+        )
+        fetched = conn.execute(
+            f"""SELECT t2.*, x._k1 AS _k1, x._k2 AS _k2, x._rid AS _rid,
+                       x.work_release_at AS work_release_at,
+                       x.rating AS rating, x.rating_votes AS rating_votes,
+                       x.rating_at AS rating_at, x.rating_status AS rating_status,
+                       x.rating_attempt_status AS rating_attempt_status,
+                       x.rating_attempted_at AS rating_attempted_at,
+                       x.rating_error AS rating_error,
+                       x.rating_retry_after AS rating_retry_after,
+                       x._g_time AS _g_time, x._g_hash AS _g_hash,
+                       x._g_kind AS _g_kind, x._g_prec AS _g_prec,
+                       {_ROW_TAIL_SQL}
+                FROM ({inner}) x JOIN torrents t2 ON t2.rowid = x._rid
+                WHERE x._rn = 1""",
+            [*join_params, *params, *gkeys],
+        ).fetchall()
+        order_map = {str(r["_k2"]): i for i, r in enumerate(g_rows)}
+        rows = sorted(fetched, key=lambda r: order_map.get(str(r["_k2"]), len(order_map)))
+    rows_ms = (time.perf_counter() - rows_started) * 1000
+    return rows, total, count_ms, rows_ms
+
+
 def list_torrents(
     *,
     page: int = 1,
@@ -419,7 +554,7 @@ def list_torrents(
         preferred = ""
     work_prop_mode = "any" if str(work_prop_mode or "").lower() == "any" else "all"
     work_tokens = [x.strip() for x in str(work_prop or "").split(",") if x.strip()]
-    if history not in ("", "no_history", "same_code_new", "in_qb"):
+    if history not in ("", "no_history", "same_code_new", "in_qb", "current", "other", "unknown", "not_current"):
         history = ""
     source_view = bool(source_id or code_source_id)
     eff_size = "si.size_bytes" if source_view else "t.size_bytes"
@@ -797,48 +932,51 @@ def list_torrents(
             f"""NOT EXISTS (SELECT 1 FROM download_log d
                             WHERE d.infohash = t.infohash AND d.status IN {_STATUS_SQL})"""
         )
-    if hide_exact_downloaded:
-        # 明确语义：只隐藏「当前这个 hash」已发送/已完成的版本。
-        where.append(
-            f"""NOT EXISTS (SELECT 1 FROM download_log d
-                            WHERE d.infohash = t.infohash AND d.status IN {_STATUS_SQL})"""
-        )
-    if hide_code_history:
-        # 隐藏「该番号有任何历史」的版本（含其它 hash）。同番号身份用 code_key；
-        # 别名归一化不在 SQL 里做，避免把未经核验的别名硬合并。
-        where.append(
-            "NOT EXISTS (SELECT 1 FROM downloaded_codes dc"
-            " WHERE dc.code_key IS NOT NULL AND dc.code_key = t.code_key)"
-            " AND NOT EXISTS (SELECT 1 FROM download_log d JOIN torrents t9"
-            " ON t9.infohash = d.infohash WHERE t9.code_key = t.code_key"
-            f" AND d.status IN {_STATUS_SQL})"
-        )
-    # History is an exact ledger/qB snapshot filter. "no_history" means neither
-    # a same-code ledger row nor a download_log row for this exact hash. The
-    # "same_code_new" branch requires the work's code and excludes this exact
-    # hash's own ledger rows; old history without an exact hash never binds.
-    if history == "no_history":
-        where.append(
-            "NOT EXISTS (SELECT 1 FROM downloaded_codes dc"
-            " WHERE dc.code_key IS NOT NULL AND dc.code_key = t.code_key)"
-            " AND NOT EXISTS (SELECT 1 FROM download_log d"
-            " WHERE d.infohash = t.infohash AND d.status IN " + _STATUS_SQL + ")"
-        )
-    elif history == "same_code_new":
-        where.append(
-            "(" + _code_ok + " AND EXISTS (SELECT 1 FROM downloaded_codes dc"
-            " WHERE dc.code_key IS NOT NULL AND dc.code_key = t.code_key)"
-            " AND NOT EXISTS (SELECT 1 FROM download_log d"
-            " WHERE d.infohash = t.infohash AND d.status IN " + _STATUS_SQL + "))"
-        )
-    elif history == "in_qb":
-        clean_qb = sorted({str(h).lower() for h in (qb_hashes or [])
-                           if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{40}", h.lower())})
-        if clean_qb:
+    if hide_exact_downloaded or hide_code_history or history:
+        with db.session() as _hconn:
+            _hs = history_facts.scope(_hconn)
+        _seen = _hs["seen_hashes"]
+        _done = _hs["done_hashes"]
+        _hkeys = _hs["history_keys"]
+        _hhashes = _hs["history_hashes"]
+        _unknown = _hs["unknown_keys"]
+        if hide_exact_downloaded:
+            # Hide versions whose exact hash has a confirmed (done) send.
+            where.append("t.infohash NOT IN (SELECT value FROM json_each(?))")
+            params.append(_done)
+        if hide_code_history or history == "no_history":
+            # Hide rows whose verified work group has any history (any hash).
+            where.append(
+                "(t.code_key IS NULL OR t.code_key NOT IN (SELECT value FROM json_each(?)))"
+                " AND t.infohash NOT IN (SELECT value FROM json_each(?))"
+            )
+            params.extend([_hkeys, _hhashes])
+        elif history == "same_code_new" or history == "other":
+            # Work has history, but this exact hash has never been seen.
+            where.append(
+                "((t.code_key IS NOT NULL AND t.code_key IN (SELECT value FROM json_each(?)))"
+                " OR t.infohash IN (SELECT value FROM json_each(?)))"
+                " AND t.infohash NOT IN (SELECT value FROM json_each(?))"
+            )
+            params.extend([_hkeys, _hhashes, _seen])
+        elif history == "current":
             where.append("t.infohash IN (SELECT value FROM json_each(?))")
-            params.append(json.dumps(clean_qb))
-        else:
-            where.append("0 = 1")
+            params.append(_seen)
+        elif history == "unknown":
+            where.append("t.code_key IS NOT NULL AND t.code_key IN (SELECT value FROM json_each(?))")
+            params.append(_unknown)
+        elif history == "not_current":
+            # Legacy dls=exact: this exact hash has no confirmed (done) send.
+            where.append("t.infohash NOT IN (SELECT value FROM json_each(?))")
+            params.append(_done)
+        elif history == "in_qb":
+            clean_qb = sorted({str(h).lower() for h in (qb_hashes or [])
+                               if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{40}", h.lower())})
+            if clean_qb:
+                where.append("t.infohash IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(clean_qb))
+            else:
+                where.append("0 = 1")
     if cover == "yes":
         where.append("t.cover_status = 'ok'")
     elif cover == "no":
@@ -1177,6 +1315,14 @@ def list_torrents(
     else:
         src = f"SELECT t.*{site_cols}{rating_cols}{rn_col}{group_time_cols}{key_cols}, wrel.release_at AS work_release_at FROM torrents t{join}{clause}"
     pick = "" if all_versions else (" AND x.is_primary = 1" if fast else " AND x._rn = 1")
+    # v2026-12-23t: the folded list ordered by time can be served by two steps
+    # (group keys + total first, then only the page's representatives). It needs
+    # the group/time expressions built above, so it is limited to the plain list
+    # views with a time sort; site views, all_versions and search stay as-is.
+    grouped = (
+        narrow and not all_versions and not source_view and not code_source_id
+        and sort in ("date", "published", "first_seen")
+    )
 
     started = time.perf_counter()
     with db.session() as conn:
@@ -1194,6 +1340,14 @@ def list_torrents(
                 f"SELECT COUNT(*) AS c FROM torrents t{join}{fast_where}",
                 join_params + params,
             ).fetchone()["c"]
+        elif grouped:
+            grouped_rows, total, _g_count_ms, _g_rows_ms = _grouped_page(
+                conn,
+                join=join, join_params=join_params, params=params, clause=clause,
+                group_expr=group_expr, time_expr=time_expr, kind_expr=kind_expr,
+                group_prec_expr=group_prec_expr, rating_cols=rating_cols,
+                cursor_vals=(vals if cursor else None), limit=limit, offset=offset,
+            )
         else:
             # 折叠模式下总数 = 过滤后的番号数（没有番号的按 infohash 各算一条），
             # 比再跑一遍窗口函数快十几倍
@@ -1205,7 +1359,10 @@ def list_torrents(
             ).fetchone()["c"]
         count_ms = (time.perf_counter() - count_started) * 1000
         rows_started = time.perf_counter()
-        if narrow:
+        if grouped:
+            rows = grouped_rows
+            count_ms, rows_ms = _g_count_ms, _g_rows_ms
+        elif narrow:
             parts = [
                 "t2.*", "x._k1 AS _k1", "x._k2 AS _k2", "x._rid AS _rid",
                 "x.work_release_at AS work_release_at",
@@ -1241,30 +1398,13 @@ def list_torrents(
         else:
             select_cols = "x.*"
             from_sql = f"({src}) x"
-        rows = conn.execute(
-            f"""SELECT {select_cols}, EXISTS(SELECT 1 FROM download_log d WHERE d.infohash=x.infohash
-                                   AND d.status IN {_STATUS_SQL}) AS downloaded,
-                       (SELECT d.status FROM download_log d
-                         WHERE d.infohash = x.infohash
-                         ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS download_status,
-                       (SELECT d.finished_at FROM download_log d
-                         WHERE d.infohash = x.infohash AND d.finished_at IS NOT NULL
-                         ORDER BY d.added_at DESC, d.rowid DESC LIMIT 1) AS download_finished_at,
-                       (SELECT MAX(COALESCE(d.progress, 0)) FROM download_log d
-                         WHERE d.infohash = x.infohash) AS download_progress,
-                       EXISTS(SELECT 1 FROM downloaded_codes dc
-                               WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_downloaded,
-                       (SELECT dc.status FROM downloaded_codes dc
-                         WHERE dc.code_key IS NOT NULL AND dc.code_key = x.code_key) AS code_status,
-                       EXISTS(SELECT 1 FROM deferred_downloads df
-                               WHERE df.infohash = x.infohash AND df.status = 'waiting') AS deferred_waiting,
-                       (SELECT COUNT(*) FROM torrents v
-                         WHERE v.code_key IS NOT NULL AND v.code_key = x.code_key) AS variants,
-                       (SELECT s.kind FROM sources s WHERE s.id = x.source_id) AS source_kind
-                FROM {from_sql} WHERE 1=1{pick}{cursor_where} ORDER BY {order} LIMIT ?{"" if cursor_where else " OFFSET ?"}""",
-            [*join_params, *params, *cursor_params, limit, *([] if cursor_where else [offset])],
-        ).fetchall()
-        rows_ms = (time.perf_counter() - rows_started) * 1000
+        if not grouped:
+            rows = conn.execute(
+                f"""SELECT {select_cols}, {_ROW_TAIL_SQL}
+                    FROM {from_sql} WHERE 1=1{pick}{cursor_where} ORDER BY {order} LIMIT ?{"" if cursor_where else " OFFSET ?"}""",
+                [*join_params, *params, *cursor_params, limit, *([] if cursor_where else [offset])],
+            ).fetchall()
+            rows_ms = (time.perf_counter() - rows_started) * 1000
     rows = [dict(r) for r in rows]
     if rows:
         rows[-1]["_cursor"] = json.dumps(["v4", cursor_sig, rows[-1].get("_k1"), rows[-1].get("_k2"), rows[-1].get("_rid"), anchor])

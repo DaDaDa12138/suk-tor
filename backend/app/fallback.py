@@ -80,13 +80,25 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
     if not good:
         info.update(fallback_result="identity_mismatch", fallback_reason="identity_mismatch")
         return _finish(info, started)
+    revoked = False
     try:
-        repo.upsert_items(good, source_id=sid)
-        if work is not None:
-            repo.upsert_javbus_works(sid, [work])
+        # Both writes (items + work metadata/evidence) land in ONE transaction.
+        # Re-check authorization inside the transaction: a source disabled while
+        # the HTTP fetch was in flight must not be written to.
+        with db.atomic() as conn:
+            row = conn.execute("SELECT kind, enabled FROM sources WHERE id = ?", (sid,)).fetchone()
+            if row is None or str(row["kind"] or "") != "javbus" or not int(row["enabled"] or 0):
+                revoked = True
+            else:
+                repo.upsert_items(good, source_id=sid)
+                if work is not None:
+                    repo.upsert_javbus_works(sid, [work])
     except Exception as exc:  # noqa: BLE001
         logger.warning("javbus fallback persist failed: %s", type(exc).__name__)
         info.update(fallback_result="unavailable", fallback_reason="persist_failed")
+        return _finish(info, started)
+    if revoked:
+        info.update(fallback_result="authorization_revoked", fallback_reason="authorization_revoked")
         return _finish(info, started)
     info.update(fallback_result="ok", fallback_count=len(good))
     info["hashes"] = [str(i["infohash"]) for i in good]

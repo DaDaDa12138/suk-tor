@@ -8,9 +8,11 @@ import type { QuickView } from "../quickViews";
 import { VersionsModal } from "./VersionsModal";
 import { OversizeConfirm, type OversizeConfirmData } from "./OversizeConfirm";
 import { DownloadHistoryModal } from "./DownloadHistoryModal";
+import { SourceRelationsModal } from "./SourceRelationsModal";
 import { SourceHealthPanel } from "./SourceHealthPanel";
 import { useToast } from "../ui";
 import { feedQueryFrom, feedQuerySignature } from "../feedQuery";
+import { takeFeedNotice } from "../urlState";
 import { torrentGroupKey } from "../feedList";
 import { activeFilters } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
@@ -133,6 +135,12 @@ export function FeedPage({
   onToggleFollow?: (codeKey: string) => void;
 }) {
   const toast = useToast();
+  // 旧 URL 参数迁移/冲突的一次性提示（v2026-12-23t 统一下载记录筛选）。
+  useEffect(() => {
+    const notice = takeFeedNotice();
+    if (notice) toast("info", notice);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // 初始值来自 URL（优先）或 localStorage，刷新/分享链接都能还原同一视图。
   const feedApi = useFeedFilters(undefined, tagJump);
   const {
@@ -172,6 +180,7 @@ export function FeedPage({
   // v2026-12-23r：按卡片选择来源（只影响该卡片的发送来源，不改全局 feed 来源筛选）
   const [pickedSource, setPickedSource] = useState<Record<string, number>>({});
   const [historyTarget, setHistoryTarget] = useState<{ codeKey?: string; infohash?: string; title?: string } | null>(null);
+  const [relationsTarget, setRelationsTarget] = useState<Torrent | null>(null);
   const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string } | null>(null);
   const oversizeRetry = useRef<((token: string) => Promise<void>) | null>(null);
   const [showTop, setShowTop] = useState(false);
@@ -872,13 +881,15 @@ export function FeedPage({
           ) : sourceCov ? (
             <>
               <div className="scs-main">
-                <span><b>{sourceCov.views.selected ?? total}</b> 当前原始分组</span>
-                <span className="scs-sep">/</span>
-                <span><b>{sourceCov.logical_groups ?? sourceCov.groups}</b> 来源逻辑作品<small>（全来源）</small></span>
-                <span className="scs-sep">/</span>
-                <span><b>{sourceCov.distinct_hashes}</b> 独立版本</span>
-                <span className="scs-sep">/</span>
-                <span><b>{sourceCov.relations}</b> 来源关系</span>
+                <span><b>{sourceCov.views.selected ?? total}</b> 当前作品</span>
+                <span className="scs-sep">·</span>
+                <span><b>{sourceCov.distinct_hashes}</b> 版本</span>
+                <span className="scs-extra">
+                  <span className="scs-sep">/</span>
+                  <span><b>{sourceCov.logical_groups ?? sourceCov.groups}</b> 来源逻辑作品</span>
+                  <span className="scs-sep">/</span>
+                  <span><b>{sourceCov.relations}</b> 来源关系</span>
+                </span>
                 <button
                   type="button"
                   className="ghost-btn"
@@ -996,6 +1007,7 @@ export function FeedPage({
                   onOpenHistory={(picked) => {
                     setHistoryTarget({ codeKey: picked.code_key || picked.code || undefined, infohash: picked.infohash, title: picked.title });
                   }}
+                  onOpenRelations={(picked) => setRelationsTarget(picked)}
                 />
               ))}
             </div>
@@ -1137,6 +1149,22 @@ export function FeedPage({
             setDiscDays(1);
             setDiscAnchor(Math.floor(Date.now() / 1000));
             setDiscOpen(true);
+          }}
+        />
+      ) : null}
+
+      {relationsTarget ? (
+        <SourceRelationsModal
+          infohash={relationsTarget.infohash}
+          codeLabel={relationsTarget.code || relationsTarget.code_key || undefined}
+          title={relationsTarget.title}
+          selectedSourceId={pickedSource[relationsTarget.infohash] ?? undefined}
+          sources={sources}
+          onClose={() => setRelationsTarget(null)}
+          onOpenVersions={() => {
+            const picked = relationsTarget;
+            setRelationsTarget(null);
+            setVersions(picked);
           }}
         />
       ) : null}

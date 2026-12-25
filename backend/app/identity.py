@@ -74,6 +74,7 @@ def _all_keys(conn: Any) -> list[str]:
 def _resolve_with(
     conn: Any, code_key: str, all_keys: list[str],
     norm_map: dict[str, str] | None = None,
+    index: tuple[set[str], dict[str, list[str]]] | None = None,
 ) -> dict[str, Any]:
     raw = str(code_key or "").strip()
     if not raw or raw.startswith("h:"):
@@ -90,10 +91,17 @@ def _resolve_with(
     # normalize_query() is regex-heavy; resolve_many() precomputes the
     # per-key norm once so a batch does not re-normalize every stored key
     # for every requested row (O(rows x keys)).
-    candidates = sorted(
-        k for k in all_keys
-        if k in variants or (norm_map[k] if norm_map is not None else _norm(k)) == normalized
-    )
+    if index is not None:
+        # resolve_many() builds this once per batch: normalized value -> stored
+        # keys.  Without it every requested row scanned all ~17k stored keys,
+        # which is what made the folded feed pay ~0.25s per page for identity.
+        keys_set, by_norm = index
+        candidates = sorted(set(by_norm.get(normalized, ())) | (variants & keys_set))
+    else:
+        candidates = sorted(
+            k for k in all_keys
+            if k in variants or (norm_map[k] if norm_map is not None else _norm(k)) == normalized
+        )
     if not candidates:
         return {
             "status": "unresolved",
@@ -193,7 +201,11 @@ def resolve_many(code_keys: list[str], *, conn: Any | None = None) -> dict[str, 
 def _resolve_many_with(conn: Any, requested: list[str]) -> dict[str, dict[str, Any]]:
     all_keys = _all_keys(conn)
     norm_map = {k: _norm(k) for k in all_keys}
-    return {key: _resolve_with(conn, key, all_keys, norm_map) for key in requested}
+    by_norm: dict[str, list[str]] = {}
+    for key in all_keys:
+        by_norm.setdefault(norm_map[key], []).append(key)
+    index = (set(all_keys), by_norm)
+    return {key: _resolve_with(conn, key, all_keys, norm_map, index) for key in requested}
 
 
 def keys_for(code_key: str, *, conn: Any | None = None) -> list[str]:

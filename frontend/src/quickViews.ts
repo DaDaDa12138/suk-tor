@@ -30,7 +30,8 @@ export const QUICK_VIEW_PIN_LIMIT = 3;
 export const QUICK_VIEW_NAME_LIMIT = 24;
 
 const SORTS = new Set(["date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size"]);
-const HISTORIES = new Set(["", "no_history", "same_code_new", "in_qb"]);
+const HISTORIES = new Set(["", "in_qb", "current", "other", "no_history", "unknown", "not_current"]);
+const LEGACY_HISTORY: Record<string, string> = { same_code_new: "other" };
 const PREFS = new Set(["preferred", "all", "excluded"]);
 const SIZES = new Set([0, 1024 ** 3, 3 * 1024 ** 3, 5 * 1024 ** 3, 10 * 1024 ** 3]);
 const DISCOVER_CATS = new Set(["all", "new_work", "new_version", "new_relation", "downloaded_new"]);
@@ -51,7 +52,8 @@ export function sanitizeQuickFilters(input: unknown): QuickFilters {
   const q = str(raw.q, 120);
   const sort = SORTS.has(String(raw.sort)) ? String(raw.sort) : FEED_DEFAULTS.sort;
   const size = Number(raw.size);
-  const history = HISTORIES.has(String(raw.history)) ? String(raw.history) : "";
+  const histRaw = LEGACY_HISTORY[String(raw.history)] ?? String(raw.history);
+  const history = HISTORIES.has(histRaw) ? histRaw : "";
   const pref = PREFS.has(String(raw.pref)) ? String(raw.pref) : FEED_DEFAULTS.pref;
   const out: QuickFilters = {
     q,
@@ -194,7 +196,7 @@ export function describeQuickView(view: QuickView, names: { source?: string; cat
   if (f.cover) out.push("只看有封面");
   if (f.tag) out.push("标签：" + f.tag);
   if (!f.showDl) out.push("隐藏已下载");
-  if (f.history) out.push(({ no_history: "未有番号历史", same_code_new: "同番号新版本", in_qb: "当前 qB 中" } as Record<string, string>)[f.history] || f.history);
+  if (f.history) out.push(`下载记录：${({ in_qb: "在 qB 中（只读）", current: "当前版本曾添加", other: "其他版本历史", no_history: "无已知历史", unknown: "未知/待核实", not_current: "当前版本未确认发送" } as Record<string, string>)[f.history] || f.history}`);
   if (f.viewed) out.push("隐藏已浏览");
   if (f.allVer) out.push("所有版本");
   if (f.minYear > 0) out.push(f.minYear + " 年后");

@@ -134,13 +134,48 @@ describe("FeedPage", () => {
     );
     await screen.findByText("SSIS-001 テスト");
     await user.click(container.querySelector(".filter-toggle") as HTMLElement);
-    expect(screen.getByRole("dialog", { name: "更多筛选" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "筛选工作台" })).toBeInTheDocument();
     // 浮层必须锚在 .toolbar（position:relative）里，否则桌面端会落到视口外
     expect(container.querySelector(".toolbar #filter-sheet")).not.toBeNull();
+    const before = feed.mock.calls.length;
     await user.click(screen.getByLabelText("隐藏已浏览"));
+    // v2026-12-23t：只改草稿，不发请求、不写 URL
+    expect(feed.mock.calls.length).toBe(before);
+    expect(screen.getAllByText("已修改 1 项").length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: "应用筛选" }));
     await waitFor(() =>
       expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ hide_viewed: true }),
     );
+  });
+
+  it("取消筛选工作台：草稿不生效，也不产生请求", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(container.querySelector(".filter-toggle") as HTMLElement);
+    const sheet = screen.getByRole("dialog", { name: "筛选工作台" });
+    const before = feed.mock.calls.length;
+    await user.selectOptions(within(sheet).getByRole("combobox", { name: "下载记录" }), "current");
+    expect(feed.mock.calls.length).toBe(before);
+    await user.click(within(sheet).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("dialog", { name: "筛选工作台" })).toBeNull();
+    expect(feed.mock.calls.length).toBe(before);
+    await user.click(container.querySelector(".filter-toggle") as HTMLElement);
+    expect(
+      (screen.getByRole("dialog", { name: "筛选工作台" }).querySelector("select[title]") as HTMLSelectElement),
+    ).toBeTruthy();
   });
 
   it("点采集源状态打开健康面板", async () => {
@@ -207,9 +242,13 @@ describe("FeedPage", () => {
     );
     await screen.findByText("SSIS-001 テスト");
     await user.click(screen.getByRole("button", { name: /^筛选/ }));
-    const sheet = screen.getByRole("dialog", { name: "更多筛选" });
+    const sheet = screen.getByRole("dialog", { name: "筛选工作台" });
+    const before = feed.mock.calls.length;
     await user.selectOptions(within(sheet).getByLabelText("体积"), String(10 * 1024 ** 3));
-    expect(screen.getByText(/当前「优选」只包含 1–10 GiB/)).toBeInTheDocument();
+    // 草稿里就给出冲突提示；尚未应用，所以还没有新请求
+    expect(screen.getByText(/草稿里「优选」只包含 1–10 GiB/)).toBeInTheDocument();
+    expect(feed.mock.calls.length).toBe(before);
+    await user.click(within(sheet).getByRole("button", { name: "应用筛选" }));
     await waitFor(() =>
       expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ preferred: "preferred", min_size: 10 * 1024 ** 3 }),
     );

@@ -746,6 +746,7 @@ def _download_history_impl(code_key: str, infohash: str, limit: int) -> dict[str
                 "progress": float(r["progress"] or 0),
                 "ledger_only": False,
                 "current": bool(h and ih == h),
+                "group": "current" if (h and ih == h) else "other",
             })
         for r in ledger:
             ih = str(r["infohash"] or "").lower()
@@ -766,9 +767,13 @@ def _download_history_impl(code_key: str, infohash: str, limit: int) -> dict[str
                 "progress": 0.0,
                 "ledger_only": True,
                 "current": bool(h and ih == h),
+                "group": "ledger",
             })
     items.sort(key=lambda x: (x["added_at"], x["infohash"]), reverse=True)
     items = items[: int(limit)]
+    groups = {"current": 0, "other": 0, "ledger": 0}
+    for it in items:
+        groups[it.get("group") or "other"] += 1
     return {
         "ok": True,
         "readonly": True,
@@ -776,6 +781,7 @@ def _download_history_impl(code_key: str, infohash: str, limit: int) -> dict[str
         "identity": {"status": status, "keys": keys},
         "ambiguous": ambiguous,
         "count": len(items),
+        "groups": groups,
         "items": items,
     }
 

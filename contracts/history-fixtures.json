@@ -1,0 +1,27 @@
+{
+  "contract": "download_history_contract_v1",
+  "history_cases": [
+    {"name": "completed_exact", "input": {"current_hash_seen": true, "current_hash_confirmed": true, "work_history_exists": true, "known_other_hash_count": 0, "ledger_only": false, "unknown_hash_history": false, "ambiguous": false}, "expected": "known"},
+    {"name": "other_version_only", "input": {"current_hash_seen": false, "current_hash_confirmed": false, "work_history_exists": true, "known_other_hash_count": 1, "ledger_only": false, "unknown_hash_history": false, "ambiguous": false}, "expected": "known"},
+    {"name": "no_history", "input": {"current_hash_seen": false, "current_hash_confirmed": false, "work_history_exists": false, "known_other_hash_count": 0, "ledger_only": false, "unknown_hash_history": false, "ambiguous": false}, "expected": "none"},
+    {"name": "ledger_only_empty_hash", "input": {"current_hash_seen": false, "current_hash_confirmed": false, "work_history_exists": true, "known_other_hash_count": 0, "ledger_only": true, "unknown_hash_history": true, "ambiguous": false}, "expected": "unverified"},
+    {"name": "ledger_only_with_hash", "input": {"current_hash_seen": false, "current_hash_confirmed": false, "work_history_exists": true, "known_other_hash_count": 1, "ledger_only": true, "unknown_hash_history": false, "ambiguous": false}, "expected": "unverified"},
+    {"name": "ambiguous_wins", "input": {"current_hash_seen": true, "current_hash_confirmed": true, "work_history_exists": true, "known_other_hash_count": 0, "ledger_only": false, "unknown_hash_history": false, "ambiguous": true}, "expected": "ambiguous"},
+    {"name": "unknown_hash_only", "input": {"current_hash_seen": false, "current_hash_confirmed": false, "work_history_exists": true, "known_other_hash_count": 0, "ledger_only": false, "unknown_hash_history": true, "ambiguous": false}, "expected": "unverified"}
+  ],
+  "readiness_cases": [
+    {"name": "static_candidate", "input": {"can_send": true, "needs_confirmation": false, "probe_fresh": true}, "expected": "static_candidate"},
+    {"name": "needs_probe", "input": {"can_send": true, "needs_confirmation": false, "probe_fresh": false}, "expected": "needs_probe"},
+    {"name": "needs_confirmation", "input": {"can_send": true, "needs_confirmation": true, "probe_fresh": true}, "expected": "needs_confirmation"},
+    {"name": "needs_confirmation_beats_probe", "input": {"can_send": true, "needs_confirmation": true, "probe_fresh": false}, "expected": "needs_confirmation"},
+    {"name": "unavailable", "input": {"can_send": false, "needs_confirmation": false, "probe_fresh": true}, "expected": "unavailable"},
+    {"name": "unavailable_beats_confirmation", "input": {"can_send": false, "needs_confirmation": true, "probe_fresh": false}, "expected": "unavailable"}
+  ],
+  "confirmation_cases": [
+    {"name": "one_gib", "size_bytes": 1073741824, "expected": "none"},
+    {"name": "just_below_ten_gib", "size_bytes": 10737418239, "expected": "none"},
+    {"name": "exactly_ten_gib", "size_bytes": 10737418240, "expected": "oversize"},
+    {"name": "above_ten_gib", "size_bytes": 58516832256, "expected": "oversize"},
+    {"name": "unknown_size", "size_bytes": 0, "expected": "none"}
+  ]
+}

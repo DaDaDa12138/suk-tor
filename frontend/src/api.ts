@@ -161,7 +161,7 @@ export type FeedQuery = {
   filter?: string;
   lang?: string;
   include_downloaded?: boolean;
-  history?: "no_history" | "same_code_new" | "in_qb";
+  history?: "no_history" | "same_code_new" | "in_qb" | "current" | "other" | "unknown" | "not_current";
   /** v2026-12-23r: 隐藏精确已发送 / 隐藏有同番号历史（互斥，默认都不传） */
   hide_exact_downloaded?: boolean;
   hide_code_history?: boolean;
@@ -572,6 +572,13 @@ export const api = {
     if (params.infohash) q.set("infohash", params.infohash);
     if (params.limit) q.set("limit", String(params.limit));
     return req<import("./types").DownloadHistoryResponse>(`/api/downloads/history${q.toString() ? `?${q}` : ""}`);
+  },
+  torrentRelations(infohash: string, sourceId?: number, limit = 50, offset = 0) {
+    const q = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (sourceId) q.set("source_id", String(sourceId));
+    return req<import("./types").SourceRelationsResponse>(
+      `/api/torrents/${encodeURIComponent(infohash)}/relations?${q.toString()}`,
+    );
   },
   downloads() {
     return req<DownloadsResponse>("/api/downloads");

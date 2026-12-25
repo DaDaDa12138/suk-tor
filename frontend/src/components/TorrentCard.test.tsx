@@ -402,7 +402,7 @@ describe("TorrentCard v2026-12-23r 来源选择与下载历史", () => {
         onOpenHistory={(it) => opened.push(it.infohash)}
       />,
     );
-    const hint = screen.getByRole("button", { name: /该番号有 2 个其它版本历史/ });
+    const hint = screen.getByRole("button", { name: /有其它版本记录（2）/ });
     expect(screen.queryByText("✓ 当前版本已下载")).toBeNull();
     fireEvent.click(hint);
     expect(opened).toEqual(["a".repeat(40)]);
@@ -423,6 +423,6 @@ describe("TorrentCard v2026-12-23r 来源选择与下载历史", () => {
         onOpenHistory={() => {}}
       />,
     );
-    expect(screen.getByRole("button", { name: /可能存在同番号历史/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /身份待核实/ })).toBeTruthy();
   });
 });

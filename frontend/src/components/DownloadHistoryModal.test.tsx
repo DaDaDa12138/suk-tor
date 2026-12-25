@@ -37,10 +37,13 @@ describe("DownloadHistoryModal", () => {
     expect(screen.getByText(/只读本地发送台账/)).toBeTruthy();
     await waitFor(() => expect(screen.getByText("已完成")).toBeTruthy());
     expect(screen.getByText("已从 qB 移除")).toBeTruthy();
-    expect(screen.getByText("当前版本")).toBeTruthy();
+    expect(screen.getAllByText(/当前版本/).length).toBeGreaterThan(0);
     expect(screen.getByText("仅台账")).toBeTruthy();
     expect(screen.getByText("JavBus 正式源")).toBeTruthy();
     expect(screen.getByText(/共 2 条本地历史记录/)).toBeTruthy();
+    // 分组：当前版本 / 其他已核实版本 / 仅台账
+    expect(screen.getByRole("heading", { name: /当前版本/ })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: /仅台账（版本未核实）/ })).toBeTruthy();
     expect(downloadHistory).toHaveBeenCalledWith({ code_key: "ABC-001", infohash: "b".repeat(40), limit: 50 });
   });
 
@@ -50,7 +53,7 @@ describe("DownloadHistoryModal", () => {
       ambiguous: true, count: 0, items: [],
     });
     render(<DownloadHistoryModal codeKey="XYZ-001" onClose={() => {}} />);
-    await waitFor(() => expect(screen.getByText(/可能存在同番号历史/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/身份待核实：番号身份尚未核验/)).toBeTruthy());
     expect(screen.getByText(/没有找到这个版本或番号的下载历史/)).toBeTruthy();
   });
 

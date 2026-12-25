@@ -171,6 +171,7 @@ export function TorrentCard({
   onPickSource,
   pickedSourceId,
   onOpenHistory,
+  onOpenRelations,
 }: {
   item: Torrent;
   blur: boolean;
@@ -199,6 +200,7 @@ export function TorrentCard({
   onPickSource?: (item: Torrent, sourceId: number) => void;
   pickedSourceId?: number;
   onOpenHistory?: (item: Torrent) => void;
+  onOpenRelations?: (item: Torrent) => void;
 }) {
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -219,12 +221,40 @@ export function TorrentCard({
   const showZh = lang !== "src" && Boolean(translatedTitle);
   const pendingZh = lang !== "src" && !translatedTitle && (translationStatus === "pending" || !translationStatus);
   const relations = item.source_relations ?? [];
+  const relTotal = Math.max(item.source_relations_total ?? 0, relations.length);
   const [srcOpen, setSrcOpen] = useState(false);
   const pickedRel =
     relations.find((r) => r.source_id === pickedSourceId) ??
     relations.find((r) => r.selected) ??
     relations[0];
-const dl = downloadBadge(item);
+  // v2026-12-23t：主状态只讲当前 hash；其它版本/台账/身份歧义用可点开的软提示。
+  const historyHint = (() => {
+    const ambiguous = item.ambiguous ?? item.same_code_history?.ambiguous ?? item.identity?.status === "ambiguous";
+    if (ambiguous) {
+      return {
+        text: "身份待核实",
+        title: "番号身份尚未核验（歧义）；只读下载历史不会自动合并其它别名，点此查看",
+        soft: true,
+      };
+    }
+    if (item.ledger_only || item.unknown_hash_history) {
+      return {
+        text: "仅历史台账·版本未核实",
+        title: "本地台账有同番号记录但没有可核验的版本 hash；点此查看只读历史",
+        soft: true,
+      };
+    }
+    const others = item.known_other_hash_count ?? item.same_code_history?.count ?? 0;
+    if (others > 0) {
+      return {
+        text: `有其它版本记录（${others}）`,
+        title: "同番号其它版本有下载历史（只读本地台账，不触 qB）；点此查看",
+        soft: false,
+      };
+    }
+    return null;
+  })();
+  const dl = downloadBadge(item);
   const target = smartTarget(item, allVersions);
   const smart = useSmart(target.key);
   const smartBusy = isSmartBusy(smart);
@@ -491,7 +521,7 @@ const dl = downloadBadge(item);
               }}
             >
               <span className="src-pill-name">{pickedRel.display_name}</span>
-              {relations.length > 1 ? <span className="src-pill-more">+{relations.length - 1}</span> : null}
+              {relTotal > 1 ? <span className="src-pill-more" title={`共 ${relTotal} 个来源，卡片展示前 ${relations.length} 个`}>+{relTotal - 1}</span> : null}
             </button>
             {srcOpen ? (
               <div
@@ -529,6 +559,20 @@ const dl = downloadBadge(item);
                     </span>
                   </button>
                 ))}
+                <p className="src-picker-note">
+                  静态证据：这里的「可发送」是发送前预检（含静态体积/冲突核验），不代表实时做种；真正发送前会按同一来源范围复核。
+                </p>
+                <button
+                  type="button"
+                  className="src-picker-all"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setSrcOpen(false);
+                    onOpenRelations?.(item);
+                  }}
+                >
+                  {relTotal > relations.length ? `查看全部关系（共 ${relTotal} 个）` : "查看来源证据详情"}
+                </button>
               </div>
             ) : null}
           </div>
@@ -632,29 +676,17 @@ const dl = downloadBadge(item);
           ) : null}
         </div>
 
-        {item.same_code_history?.ambiguous ? (
+        {historyHint ? (
           <button
             type="button"
-            className="card-history-hint soft"
-            title="番号身份尚未核验（歧义）；只读下载历史不会自动合并其它别名"
+            className={`card-history-hint${historyHint.soft ? " soft" : ""}`}
+            title={historyHint.title}
             onClick={(event) => {
               event.stopPropagation();
               onOpenHistory?.(item);
             }}
           >
-            ⚠ 可能存在同番号历史
-          </button>
-        ) : item.same_code_history?.exists && (item.same_code_history.count ?? 0) > 0 ? (
-          <button
-            type="button"
-            className="card-history-hint"
-            title="同番号其它版本有下载历史（只读本地台账，不触 qB）；点此查看"
-            onClick={(event) => {
-              event.stopPropagation();
-              onOpenHistory?.(item);
-            }}
-          >
-            ⚠ 该番号有 {item.same_code_history.count} 个其它版本历史
+            {historyHint.text}
           </button>
         ) : null}
 

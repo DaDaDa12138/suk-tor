@@ -12,7 +12,7 @@ import re
 import time
 from typing import Any, Iterable
 
-from . import db, discovery, evidence, peers, redact, repo
+from . import db, discovery, evidence, history as history_facts, peers, redact, repo
 from .numbering import normalize_query
 
 logger = logging.getLogger(__name__)
@@ -621,17 +621,24 @@ def scope_versions(
                 continue
         elif hide_downloaded and bool(r.get("_dl_done")):
             continue
-        if hide_exact_downloaded and bool(r.get("_dl_done")):
+        if hide_exact_downloaded and history_facts.current_confirmed(r):
             continue
-        if hide_code_history and (bool(r.get("code_downloaded")) or bool(r.get("_dl_done"))):
+        if hide_code_history and history_facts.has_history(r):
             continue
         if history == "no_history":
-            if (code_key and bool(r.get("code_downloaded"))) or bool(r.get("_dl_done")):
+            if history_facts.has_history(r):
                 continue
-        elif history == "same_code_new":
-            if not code_key or code_key.startswith("h:") or not bool(r.get("code_downloaded")):
+        elif history in ("same_code_new", "other"):
+            if not history_facts.has_history(r) or history_facts.current_seen(r):
                 continue
-            if bool(r.get("_dl_done")):
+        elif history == "current":
+            if not history_facts.current_seen(r):
+                continue
+        elif history == "unknown":
+            if not history_facts.is_unknown(r):
+                continue
+        elif history == "not_current":
+            if history_facts.current_confirmed(r):
                 continue
         elif history == "in_qb":
             qb_set = {str(h).lower() for h in (qb_hashes or [])}

@@ -482,10 +482,24 @@ export type SourceRelation = {
   has_magnet: boolean;
   size_bytes: number;
   evidence_status: "verified" | "conflict" | "unavailable" | "unknown" | string;
+  /** v2026-12-23t: static evidence pre-check — NOT a live seeder measurement */
+  evidence_basis?: "static" | string;
   can_send: boolean;
   selected: boolean;
   reason: string;
   needs_confirmation?: boolean;
+  title?: string;
+  first_at?: number | null;
+  posted_at?: number | null;
+};
+
+export type SourceRelationsResponse = {
+  infohash: string;
+  total: number;
+  items: SourceRelation[];
+  limit: number;
+  offset: number;
+  evidence_basis?: string;
 };
 
 export type RecommendedVersion = {
@@ -716,8 +730,21 @@ export type Torrent = {
     last_at: number | null;
     ambiguous: boolean;
   };
+  /** v2026-12-23t 统一下载历史事实（与列表 SQL、版本弹窗、历史 API 同源） */
+  current_hash_seen?: boolean;
+  current_hash_confirmed?: boolean;
+  current_hash_completed?: boolean;
+  current_hash_state?: "never" | "active" | "completed" | "removed" | "added" | "unknown";
+  work_history_exists?: boolean;
+  known_other_hash_count?: number;
+  ledger_only?: boolean;
+  unknown_hash_history?: boolean;
+  ambiguous?: boolean;
   /** 该 hash 的启用来源关系（最多 8 条，含能否发送与原因） */
   source_relations?: SourceRelation[];
+  /** v2026-12-23t: 真实关系总数与是否截断（截断列表不得冒充总数） */
+  source_relations_total?: number;
+  source_relations_truncated?: boolean;
   /** 发售日在未来（预发布），列表里单独提示 */
   upcoming?: boolean;
   viewed?: boolean;
@@ -2043,6 +2070,8 @@ export type DownloadHistoryItem = {
   size_bytes?: number | null;
   source_id?: number | null;
   source_name?: string | null;
+  /** v2026-12-23t：当前版本 / 其他已核实版本 / 仅台账 */
+  group?: "current" | "other" | "ledger" | string;
 };
 
 export type DownloadHistoryResponse = {
@@ -2052,6 +2081,7 @@ export type DownloadHistoryResponse = {
   identity?: { status?: string; keys?: string[]; reason?: string } | null;
   ambiguous?: boolean;
   count: number;
+  groups?: { current?: number; other?: number; ledger?: number };
   items: DownloadHistoryItem[];
 };
 

@@ -21,10 +21,12 @@ export type FeedState = {
   tag: string;
   /** 隐藏已下载（含同番号下过）的种子；v19b 起历史筛选优先，默认保留 true */
   showDl: boolean;
-  /** v2026-12-23r 下载历史筛选："" = 显示全部；exact = 隐藏精确已发送；history = 隐藏有同番号历史 */
-  dl: "" | "exact" | "history";
-  /** 历史筛选：空 = 全部；no_history = 未有该番号历史；same_code_new = 同番号新版本；in_qb = 当前 qB 中 */
-  history: "" | "no_history" | "same_code_new" | "in_qb";
+  /**
+   * v2026-12-23t 统一下载记录筛选（原 history/dls 两组控件合并）：
+   * "" 全部 · in_qb 在 qB 中 · current 当前版本曾添加 · other 其他版本历史
+   * · no_history 无已知历史 · unknown 未知/待核实 · not_current 当前版本未确认发送
+   */
+  history: HistoryFilter;
   /** 卡片密度 */
   density: "comfortable" | "compact";
   /** 隐藏点开过详情页的种子 */
@@ -48,6 +50,48 @@ export type FeedState = {
   workPropMode: "all" | "any";
 };
 
+export type HistoryFilter =
+  | ""
+  | "in_qb"
+  | "current"
+  | "other"
+  | "no_history"
+  | "unknown"
+  | "not_current";
+
+/** v2026-12-23t：旧 URL 参数（history=same_code_new / dls=exact|history）的显式迁移 */
+const LEGACY_HISTORY: Record<string, HistoryFilter> = {
+  no_history: "no_history",
+  same_code_new: "other",
+  in_qb: "in_qb",
+  current: "current",
+  other: "other",
+  unknown: "unknown",
+  not_current: "not_current",
+};
+export const HISTORY_LABELS: Record<HistoryFilter, string> = {
+  "": "全部下载记录",
+  in_qb: "在 qB 中（只读）",
+  current: "当前版本曾添加",
+  other: "其他版本历史",
+  no_history: "无已知历史",
+  unknown: "未知 / 待核实",
+  not_current: "当前版本未确认发送",
+};
+const LEGACY_DLS: Record<string, HistoryFilter> = {
+  exact: "not_current",
+  history: "no_history",
+};
+
+let feedNotice = "";
+
+/** 取出一次性迁移/冲突提示（读取后清空）。 */
+export function takeFeedNotice(): string {
+  const text = feedNotice;
+  feedNotice = "";
+  return text;
+}
+
 export const FEED_DEFAULTS: FeedState = {
   q: "",
   sort: "date",
@@ -64,7 +108,6 @@ export const FEED_DEFAULTS: FeedState = {
   // v3：v2 时期布尔默认值写错（Boolean(undefined)=false），已把 showDl=false
   // 持久化进老用户的 localStorage；换 key 让这批人回到「显示已下载」的默认。
   showDl: true,
-  dl: "",
   history: "",
   density: "comfortable",
   viewed: false,
@@ -110,11 +153,22 @@ export function readFeedState(): FeedState {
 
   const params = new URLSearchParams(window.location.search);
   const sort = params.get("sort") ?? stored.sort ?? FEED_DEFAULTS.sort;
-  const histRaw = params.get("history") ?? stored.history ?? "";
-  const history = (["no_history", "same_code_new", "in_qb"].includes(histRaw) ? histRaw : "") as FeedState["history"];
+  const histRaw = String(params.get("history") ?? stored.history ?? "");
+  const dlsRaw = String(params.get("dls") ?? (stored as { dl?: string }).dl ?? "");
   // v3 老用户存过 showdl=0：等价语义迁移为「未有该番号历史」，不再靠后端隐藏。
   const legacyHidden = (params.has("showdl") ? params.get("showdl") === "0" : stored.showDl === false);
-  const migratedHistory = history || (legacyHidden ? "no_history" : "");
+  let migratedHistory: HistoryFilter = LEGACY_HISTORY[histRaw] ?? "";
+  const legacyDls: HistoryFilter = LEGACY_DLS[dlsRaw] ?? "";
+  if (legacyDls) {
+    if (!migratedHistory) {
+      migratedHistory = legacyDls;
+    } else if (migratedHistory !== legacyDls) {
+      // 两个旧参数互相排斥（例如「同番号新版本」+「隐藏有同番号历史」会永远为空）：
+      // 明确告诉用户保留的是哪一条，而不是静默给出误导性空列表。
+      feedNotice = `旧链接的下载记录筛选「${legacyDls}」与「${migratedHistory}」不能同时满足，已保留「${migratedHistory}」。`;
+    }
+  }
+  if (!migratedHistory && legacyHidden) migratedHistory = "no_history";
   const seeders = num(params.get("seeders"), stored.seeders ?? 0);
   const size = num(params.get("size"), stored.size ?? 0);
 
@@ -130,9 +184,6 @@ export function readFeedState(): FeedState {
     flt: params.get("flt") ?? stored.flt ?? FEED_DEFAULTS.flt,
     days: Math.floor(num(params.get("days"), stored.days ?? 0)),
     showDl: true,
-    dl: (params.get("dls") === "exact" || params.get("dls") === "history"
-      ? params.get("dls")
-      : (stored.dl === "exact" || stored.dl === "history" ? stored.dl : "")) as FeedState["dl"],
     history: migratedHistory,
     density: params.get("density") === "compact" || (!params.has("density") && stored.density === "compact") ? "compact" : "comfortable",
     allVer: params.has("allver") ? params.get("allver") === "1" : stored.allVer ?? FEED_DEFAULTS.allVer,
@@ -174,7 +225,6 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
   if (state.days > 0) params.set("days", String(state.days));
   if (state.tag) params.set("tag", state.tag);
   if (state.history) params.set("history", state.history);
-  if (state.dl) params.set("dls", state.dl);
   if (state.density === "compact") params.set("density", "compact");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));
@@ -209,7 +259,6 @@ export function feedShareUrl(state: FeedState): string {
   if (state.days > 0) params.set("days", String(state.days));
   if (state.tag) params.set("tag", state.tag);
   if (state.history) params.set("history", state.history);
-  if (state.dl) params.set("dls", state.dl);
   if (state.density === "compact") params.set("density", "compact");
   if (state.allVer) params.set("allver", "1");
   if (state.minYear) params.set("year", String(state.minYear));

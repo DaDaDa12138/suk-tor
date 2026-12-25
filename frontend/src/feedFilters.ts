@@ -1,4 +1,4 @@
-import type { FeedState } from "./urlState";
+import { HISTORY_LABELS, type FeedState } from "./urlState";
 
 /**
  * 当前生效的筛选条件 → 可读的 chip 列表。
@@ -96,22 +96,14 @@ export function activeFilters(
   }
   // showDl / viewed 是「反向开关」：默认展示、默认不隐藏，关闭/开启才算筛选
   if (state.history) {
-    const labels: Record<string, string> = {
-      no_history: "未有该番号历史",
-      same_code_new: "同番号新版本",
-      in_qb: "当前 qB 中",
-    };
-    out.push({ key: "history", label: labels[state.history] ?? state.history, patch: { history: "" } });
+    out.push({
+      key: "history",
+      label: `下载记录：${HISTORY_LABELS[state.history] ?? state.history}`,
+      patch: { history: "" },
+    });
   }
   if (!state.showDl) {
     out.push({ key: "showDl", label: "隐藏已下载", patch: { showDl: true } });
-  }
-  if (state.dl) {
-    out.push({
-      key: "dl",
-      label: state.dl === "exact" ? "隐藏精确已发送" : "隐藏有同番号历史",
-      patch: { dl: "" },
-    });
   }
   if (state.viewed) {
     out.push({ key: "viewed", label: "隐藏已浏览", patch: { viewed: false } });

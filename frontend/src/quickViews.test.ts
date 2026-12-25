@@ -125,6 +125,6 @@ describe("quickViews model", () => {
     expect(lines).toContain("只看关注");
     expect(lines).toContain("来源：JavDB 主源");
     expect(lines).toContain("≥ 3 做种");
-    expect(lines).toContain("当前 qB 中");
+    expect(lines).toContain("下载记录：在 qB 中（只读）");
   });
 });

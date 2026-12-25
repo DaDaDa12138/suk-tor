@@ -265,3 +265,48 @@ def test_smart_send_reports_fallback_failure_text(monkeypatch) -> None:
     assert body["fallback_result"] == "no_magnet"
     assert "没有可核验的磁链" in body["error"]
     assert fake.add_calls == 0
+
+
+def test_fallback_persists_items_and_work_in_one_transaction(monkeypatch) -> None:
+    """Both writes share one transaction: a work-metadata failure rolls items back."""
+    jb = _jb_source()
+    _fake_api(monkeypatch)
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise RuntimeError("work upsert failed")
+
+    monkeypatch.setattr(repo, "upsert_javbus_works", boom)
+    out = asyncio.run(fallback.javbus_fallback(jb, "FBL001"))
+    assert out["fallback_result"] == "unavailable"
+    assert out["fallback_reason"] == "persist_failed"
+    assert "hashes" not in out
+    with db.session() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) c FROM source_items WHERE source_id=? AND infohash=?", (jb, HASH)
+        ).fetchone()["c"] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) c FROM torrents WHERE infohash=?", (HASH,)
+        ).fetchone()["c"] == 0
+
+
+def test_fallback_rechecks_authorization_after_fetch(monkeypatch) -> None:
+    """A source disabled while the HTTP fetch is in flight must not be written to."""
+    jb = _jb_source()
+    _fake_api(monkeypatch)
+    real_fetch = sites_javbus.fetch_work
+
+    async def revoke_after(src: dict[str, Any], code: str) -> dict[str, Any]:
+        out = await real_fetch(src, code)
+        with db.session() as conn:
+            conn.execute("UPDATE sources SET enabled=0 WHERE id=?", (jb,))
+        return out
+
+    monkeypatch.setattr(sites_javbus, "fetch_work", revoke_after)
+    out = asyncio.run(fallback.javbus_fallback(jb, "FBL001"))
+    assert out["fallback_attempted"] is True
+    assert out["fallback_result"] == "authorization_revoked"
+    assert "hashes" not in out
+    with db.session() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) c FROM source_items WHERE source_id=? AND infohash=?", (jb, HASH)
+        ).fetchone()["c"] == 0

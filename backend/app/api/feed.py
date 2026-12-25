@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, watchlist, workmeta
+from .. import history as history_facts
 
 router = APIRouter()
 
@@ -210,8 +211,23 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
             "exists": False, "count": 0, "current_hash_in_history": False,
             "last_at": 0, "ambiguous": False,
         },
+        # v2026-12-23t: unified download-history facts (same verified identity
+        # mapping as the list SQL predicates, versions modal and history API).
+        "current_hash_seen": bool(row.get("current_hash_seen")),
+        "current_hash_confirmed": bool(row.get("current_hash_confirmed")),
+        "current_hash_completed": bool(row.get("current_hash_completed")),
+        "current_hash_state": row.get("current_hash_state") or row.get("download_state") or "never",
+        "work_history_exists": bool(row.get("work_history_exists")),
+        "known_other_hash_count": int(row.get("known_other_hash_count") or 0),
+        "ledger_only": bool(row.get("ledger_only")),
+        "unknown_hash_history": bool(row.get("unknown_hash_history")),
+        "ambiguous": bool(row.get("ambiguous")),
         # v2026-12-23r: bounded per-source relations for the card pill / selector.
+        # v2026-12-23t: the true total and a truncation flag — the capped list
+        # is never presented as the complete set of relations.
         "source_relations": row.get("source_relations") or [],
+        "source_relations_total": int(row.get("source_relations_total") or 0),
+        "source_relations_truncated": bool(row.get("source_relations_truncated")),
         # 番号维度台账的最终状态：completed / added / removed
         "code_status": row.get("code_status"),
         # JavDB 的预售条目：发行日期在未来，展示层标一下，别让人以为时间错了
@@ -330,7 +346,7 @@ async def get_feed(
                 return JSONResponse(status_code=400, content={
                     "ok": False, "code": "work_prop_invalid", "error": "invalid work_prop", "detail": "invalid work_prop",
                 })
-    history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    history = history if history in ("no_history", "same_code_new", "in_qb", "current", "other", "unknown", "not_current") else ""
     watch_user = (auth.current_user(request) or "local") if watch else ""
     watch_keys = watchlist.watch_codes(watch_user) if watch else None
     watch_rev = watchlist.watch_revision(watch_user) if watch else ""
@@ -436,6 +452,10 @@ async def get_feed(
             ) if code_keys else {}
         else:
             versions_by_code = repo.versions_for_codes(code_keys, source_id=source_id or None) if code_keys else {}
+        if versions_by_code:
+            _vrows = [v for vs in versions_by_code.values() for v in vs]
+            if _vrows:
+                history_facts.attach(_vrows)
         items = []
         pref_view = preferred if preferred in ("preferred", "excluded") else ""
         identities = identity.resolve_many(code_keys) if code_keys else {}
@@ -624,7 +644,7 @@ async def get_code(
         disc = discovery.normalize_discover(discover)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    history = history if history in ("no_history", "same_code_new", "in_qb", "current", "other", "unknown", "not_current") else ""
     pref_view = preferred if preferred in ("preferred", "excluded") else ""
     lang_view = lang if lang in ("zh", "src") else ""
     filter_view = filter if filter in ("0", "1", "2") else ""
@@ -812,6 +832,24 @@ async def get_torrent(infohash: str, refresh: bool = False, source_id: int | Non
         }
     )
     return data
+
+
+@router.get("/api/torrents/{infohash}/relations")
+async def get_torrent_relations(
+    infohash: str,
+    source_id: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Bounded full source-relation list for one exact hash (read-only).
+
+    The card payload keeps at most 8 entries; this endpoint is the explicit
+    "查看全部关系" entry.  ``can_send`` is a static evidence pre-check, not a
+    live seeder measurement.
+    """
+    return await asyncio.to_thread(
+        repo_list.list_source_relations, infohash, source_id, limit=limit, offset=offset
+    )
 
 
 @router.post("/api/covers/retry")
