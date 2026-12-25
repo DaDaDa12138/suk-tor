@@ -12,6 +12,7 @@ const sourceRound = vi.fn();
 const externalApiCandidate = vi.fn();
 const sourceCoverage = vi.fn();
 const sourceWorks = vi.fn();
+const sourceWork = vi.fn();
 
 vi.mock("../api", () => ({
   api: {
@@ -22,6 +23,7 @@ vi.mock("../api", () => ({
     externalApiCandidate: (...args: unknown[]) => externalApiCandidate(...args),
     sourceCoverage: (...args: unknown[]) => sourceCoverage(...args),
     sourceWorks: (...args: unknown[]) => sourceWorks(...args),
+    sourceWork: (...args: unknown[]) => sourceWork(...args),
   },
 }));
 
@@ -498,6 +500,41 @@ describe("SourceHealthPanel workbench", () => {
     await user.click(within(detail).getByRole("button", { name: "查看仅元数据作品" }));
     expect(await within(detail).findByText("仅元数据作品")).toBeInTheDocument();
     expect(sourceWorks).toHaveBeenCalledWith(2, { metadata_only: true, limit: 50 });
+  });
+
+  it("从来源工作台打开作品资料工作台（只读本地库）", async () => {
+    const user = userEvent.setup();
+    sourceCoverage.mockResolvedValue({
+      source_id: 2, relations: 47, distinct_hashes: 47, groups: 8, source_groups: 7,
+      logical_groups: 7, projection_changed_relations: 2, as_of: NOW, data_version: 2,
+      views_consistent: true, missing_torrents: 0, identity_issue: 0,
+      size: { conflict: 0, unknown: 0, out_of_range: 1, in_range: 46 },
+      time: { conflict: 0, trusted: 47, unknown: 0 },
+      availability: { unknown: 26, known: 21 },
+      metadata: {
+        works: 7, metadata_only: 1, with_versions: 6,
+        fields: { title: { valid: 7 } }, properties: { genre: 3 },
+        capabilities: [], field_labels: { title: "标题" },
+      },
+      views: { default: 7, total: 8, preferred: 8, excluded: 0, selected: 8 },
+      filters: {},
+    });
+    sourceWorks.mockResolvedValue({
+      items: [{
+        source_id: 2, work_key: "TARGET-002", work_id: "TARGET-002", title: "仅元数据作品",
+        release_date: "2026-01-01", metadata_status: "detail", properties: [], tags: [],
+        similar: [], version_count: 0, metadata_only: true, fields: {},
+      }],
+      total: 1, limit: 20, offset: 0,
+      status_options: ["detail"], status_labels: { detail: "详情资料齐全" },
+      summary: { total: 1, by_status: { detail: 1 }, with_versions: 0, metadata_only: 1, filtered_total: 1 },
+      capabilities: [], field_labels: { title: "标题" },
+    });
+    render(<ToastHost><SourceHealthPanel onClose={() => undefined} coverageFilters={{ preferred: "all" }} /></ToastHost>);
+    const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    await user.click(await within(detail).findByRole("button", { name: "打开作品资料工作台" }));
+    expect(await screen.findByText("来源作品资料工作台")).toBeInTheDocument();
+    expect(await screen.findByText(/本来源作品 1 条/)).toBeInTheDocument();
   });
 
   it("只读失败时保留上次成功数据和获取时间", async () => {

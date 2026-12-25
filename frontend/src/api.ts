@@ -709,14 +709,41 @@ export const api = {
       signal ? { signal } : undefined,
     );
   },
-  sourceWorks(sourceId: number, params: { q?: string; role?: string; property_id?: string; metadata_only?: boolean; limit?: number; offset?: number } = {}) {
+  sourceWorks(
+    sourceId: number,
+    params: {
+      q?: string;
+      role?: string;
+      property_id?: string;
+      metadata_only?: boolean;
+      status?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ) {
     const qs = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined || value === "") continue;
       qs.set(key, String(value));
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return req<import("./types").SourceWorksResponse>(`/api/sources/${sourceId}/works${suffix}`);
+    return req<import("./types").SourceWorksResponse>(
+      `/api/sources/${sourceId}/works${suffix}`,
+      opts.signal ? { signal: opts.signal } : undefined,
+      opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined,
+    );
+  },
+  sourceWork(
+    sourceId: number,
+    workKey: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ) {
+    return req<import("./types").SourceWorkDetailResponse>(
+      `/api/sources/${sourceId}/works/${encodeURIComponent(workKey)}`,
+      opts.signal ? { signal: opts.signal } : undefined,
+      opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined,
+    );
   },
   sourceCoverage(
     sourceId: number,

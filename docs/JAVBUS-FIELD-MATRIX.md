@@ -1,4 +1,4 @@
-# JavBus 公开 API 字段契约矩阵（v2026-12-23m）
+# JavBus 公开 API 字段契约矩阵（v2026-12-23aa）
 
 本文件与 `backend/app/javbus_field_inventory.json` 同步；机器可读版本是契约测试的输入。字段处置以 policy 为准，不能把「已解析」当作「已持久化/已展示」。
 
@@ -130,6 +130,8 @@
 | `gid_uc` | valid/missing/invalid/conflict/unknown/excluded/not_supported | 仅本轮磁力请求使用；不持久化 |
 | `star_profile` | valid/missing/invalid/conflict/unknown/excluded/not_supported | 不调用 /api/stars；人物资料不采集 |
 
+状态口径自 v2026-12-23aa 起新增 `empty`（上游明确返回空数组，例如 `similarMovies: []` / `genres: []`），与「字段缺失 `missing`」区分；完整 8 值：`valid` / `missing` / `invalid` / `conflict` / `unknown` / `excluded` / `not_supported` / `empty`。
+
 ## 4. 处置定义
 
 - `stored`：normalized field persisted in source_work_* / source_items
@@ -156,3 +158,36 @@
 - 上游 types/router/parser：见仓库 main 分支 `api/types.ts`、`api/router.ts`、`api/javbus-parser.ts`
 - 当前适配器：`backend/app/sites_javbus.py`、`backend/app/workmeta.py`
 - 机器可读清单：`backend/app/javbus_field_inventory.json`
+
+## 7. v2026-12-23aa 观测状态与合并政策
+
+### 7.1 字段状态与权威性
+
+| 状态 | 含义 | 可否覆盖已存值 |
+| --- | --- | --- |
+| `valid` | 本次响应给出可用值 | 是 |
+| `empty` | 本次响应明确给出空数组（`[]`） | 是（权威清空列表） |
+| `excluded` | 策略性登记（如样本数量、内部索引） | 是 |
+| `missing` | 字段缺失/未观测（不等于空） | 否，仅记录尝试 |
+| `invalid` | 字段存在但值不可用 | 否，仅记录尝试 |
+| `conflict` | 两个来源值冲突 | 否，仅记录尝试 |
+| `unknown` | 尚未观测（如未获授权的尝试） | 否，仅记录尝试 |
+| `not_supported` | 上游该路由不支持此字段 | 否，仅记录尝试 |
+
+只有 `valid` / `empty` / `excluded`（`AUTHORITATIVE_STATUSES`）可以替换已存值；其余状态只更新 `attempt_status` / `attempt_at`，不得擦除旧的 `valid` 值。
+
+### 7.2 合并规则（`workmeta.merge_work`）
+
+- **新权威 → 新值；旧权威 → 保留旧值；两边都不权威 → 存新值**（`field_merge` / Rust `decide`）。
+- **显式空数组权威清空**：`similarMovies: []`、`genres: []` 等 `empty` 会替换旧列表（`similarMovies: []` 仍会删除关联关系）。
+- **截断列表 union**：`truncated=true` 的 `valid` 列表与旧值取并集，不因上游截断（>40 关联、>20 演员、>20 标签）而静默删关系/属性。
+- **修订号**：合并后的规范化 `canonical_hash` 变化才 +1；重复观测不增 `metadata_revision`。每字段保留 `observed_at`（所存值的时间）与 `attempt_at`（最近一次尝试的时间）。
+- **元数据状态**：`date` + `video_length` 都 valid → `detail`；否则任一侧曾为 `detail`/`partial` → `partial`；旧状态存在且新观测为 `list_only`/`unknown` → 保留旧状态。
+- **版本耦合解除**：作品资料先于版本阶段生成并入库；缺 `gid`/`uc` 只记 `javbus_versions_blocked`，不抛 `detail_structure_unknown`、不造版本行、不放弃作品资料。
+- **源级隔离**：`source_work_*` 全部带 `source_id`，合并只读同一来源同一 `work_key` 的旧值。
+
+### 7.3 共享契约
+
+- 机器可读：`backend/app/javbus_field_inventory.json` 的 `field_statuses` / `authoritative_statuses` / `merge_policy`。
+- 共享 fixture：`contracts/javbus-fixtures/workmeta-cases.json`（`contract: "javbus_workmeta_v1"`，65 个字段合并用例、120 个元数据状态用例、5 个属性身份用例）。
+- Python 断言：`backend/tests/test_workmeta_contract.py`；Rust 断言：`rust/suk-core/tests/workmeta_contract.rs`（`suk-core::workmeta` 仅纯决策，不参与网络/写库/授权/发送）。

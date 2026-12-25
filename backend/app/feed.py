@@ -486,6 +486,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             jb_failed = int(stats.get("javbus_details_failed") or 0)
             jb_mag_failed = int(stats.get("javbus_magnets_failed") or 0)
             jb_ok = int(stats.get("javbus_details_ok") or 0)
+            # Details whose gid/uc magnet index is absent are a version-stage
+            # limitation, not a failed detail: their work metadata is persisted
+            # (metadata-only) and they never become a version/send candidate.
+            jb_blocked = int(stats.get("javbus_versions_blocked") or 0)
             if (jb_failed or jb_mag_failed) and not items:
                 raise cr.CollectorStop(
                     "detail_partial", stage="magnet" if jb_mag_failed and not jb_failed else "detail",
@@ -495,6 +499,8 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 )
             if jb_failed or jb_mag_failed:
                 stats["partial_error"] = 1
+            # jb_blocked is a settled version-stage outcome, not a partial
+            # failure: metadata was persisted and the round is ok_metadata.
         oversize = 0
         # Out-of-range/unknown-size versions are stored with exclusion reasons instead of
         # being discarded here; selector enforces 1 GiB <= size < 10 GiB at recommendation
@@ -677,6 +683,8 @@ def _round_outcome(kind: str, stats: dict[str, Any], new_count: int) -> str:
     if stats.get("feed_ok_empty"):
         return "ok_legal_empty"
     if stats.get("feed_metadata_only"):
+        return "ok_metadata"
+    if kind == "javbus" and int(stats.get("javbus_versions_blocked") or 0) > 0 and new_count == 0:
         return "ok_metadata"
     if kind == "javdb":
         if int(stats.get("details_success") or 0) > 0 or new_count > 0:

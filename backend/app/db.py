@@ -175,6 +175,29 @@ def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_javbus_workmeta_v2(conn: sqlite3.Connection) -> None:
+    """Add merge/attempt columns for work metadata evidence (v2026-12-23aa).
+
+    Existing rows keep their stored evidence; the new columns start NULL/0 and
+    the workbench shows "not recorded" rather than inventing an attempt time.
+    """
+    sw = {row["name"] for row in conn.execute("PRAGMA table_info(source_works)")}
+    for name, ddl in (
+        ("attempt_status", "ALTER TABLE source_works ADD COLUMN attempt_status TEXT"),
+        ("attempt_at", "ALTER TABLE source_works ADD COLUMN attempt_at INTEGER"),
+    ):
+        if name not in sw:
+            conn.execute(ddl)
+    sf = {row["name"] for row in conn.execute("PRAGMA table_info(source_work_fields)")}
+    for name, ddl in (
+        ("truncated", "ALTER TABLE source_work_fields ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0"),
+        ("attempt_status", "ALTER TABLE source_work_fields ADD COLUMN attempt_status TEXT"),
+        ("attempt_at", "ALTER TABLE source_work_fields ADD COLUMN attempt_at INTEGER"),
+    ):
+        if name not in sf:
+            conn.execute(ddl)
+
+
 def _migrate_javbus_workmeta_v1(conn: sqlite3.Connection) -> None:
     """Backfill source-scoped work rows from existing JavBus relations.
 
@@ -748,6 +771,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _migrate_javbus_size_evidence(conn)
     _migrate_javbus_evidence_v1(conn)
     _migrate_javbus_workmeta_v1(conn)
+    _migrate_javbus_workmeta_v2(conn)
     ds_cols = {r["name"] for r in conn.execute("PRAGMA table_info(detail_state)")}
     for name, ddl in (
         ("attempted_signal_key", "ALTER TABLE detail_state ADD COLUMN attempted_signal_key TEXT"),

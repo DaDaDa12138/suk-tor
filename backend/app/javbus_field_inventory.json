@@ -1,6 +1,6 @@
 {
   "contract": "javbus_public_api",
-  "contract_version": "2026-12-23m",
+  "contract_version": "2026-12-23aa",
   "upstream": {
     "source": "JavBus public API adapter (upstream TypeScript types/router/parser)",
     "reviewed_on": "2026-12-24",
@@ -1030,7 +1030,10 @@
     "Property ids are stable upstream ids when present; legacy string properties keep legacy=1 and are not clickable filters.",
     "false and unknown are distinct: is_hd/has_subtitle use 1/0/NULL.",
     "Metadata-only works are valid source_works rows with zero source_work_versions and never become fake torrents.",
-    "Version/send authorization remains bound to exact source work/hash evidence; metadata browse never grants send scope."
+    "Version/send authorization remains bound to exact source work/hash evidence; metadata browse never grants send scope.",
+    "Field statuses: valid/missing/invalid/conflict/unknown/excluded/not_supported/empty; only valid/empty/excluded may replace a stored value.",
+    "Every observation stores attempt_status/attempt_at separately from the stored value's observed_at; metadata_revision bumps only on merged-hash change.",
+    "Work metadata is independent of version capability: missing gid/uc records javbus_versions_blocked and adds no version row."
   ],
   "work_fields": [
     "title",
@@ -1049,5 +1052,39 @@
     "samples",
     "gid_uc",
     "star_profile"
-  ]
+  ],
+  "field_statuses": [
+    "valid",
+    "missing",
+    "invalid",
+    "conflict",
+    "unknown",
+    "excluded",
+    "not_supported",
+    "empty"
+  ],
+  "authoritative_statuses": [
+    "valid",
+    "empty",
+    "excluded"
+  ],
+  "merge_policy": {
+    "authoritative": [
+      "valid",
+      "empty",
+      "excluded"
+    ],
+    "attempt_only": [
+      "missing",
+      "invalid",
+      "unknown",
+      "conflict",
+      "not_supported"
+    ],
+    "rule": "Only valid/empty/excluded observations replace a stored value; attempt-only observations are recorded as attempt_status/attempt_at and never erase a trusted value.",
+    "empty_vs_missing": "empty = explicit authoritative empty list (e.g. similarMovies: []); missing = field omitted/not observed.",
+    "truncated_lists": "A truncated valid list is unioned with the stored set instead of replacing it, so relations/properties are not silently dropped.",
+    "revision": "metadata_revision bumps only when the merged canonical metadata hash changes.",
+    "version_coupling": "Work metadata is saved before any version request; a missing gid/uc counts as javbus_versions_blocked and never discards work metadata or creates versions."
+  }
 }

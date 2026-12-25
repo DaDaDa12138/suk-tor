@@ -1,0 +1,1810 @@
+{
+  "contract": "javbus_workmeta_v1",
+  "note": "Neutral synthetic merge/observation decisions only; no real site data, credentials, or identifiers. Shared by backend/tests/test_workmeta_contract.py and rust/suk-core/tests/workmeta_contract.rs.",
+  "field_statuses": [
+    "valid",
+    "missing",
+    "invalid",
+    "conflict",
+    "unknown",
+    "excluded",
+    "not_supported",
+    "empty"
+  ],
+  "authoritative_statuses": [
+    "valid",
+    "empty",
+    "excluded"
+  ],
+  "merge_cases": [
+    {
+      "name": "valid<-valid",
+      "new_status": "valid",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-valid_trunc",
+      "new_status": "valid",
+      "old_status": "valid",
+      "truncated": true,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": true,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-missing",
+      "new_status": "valid",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-invalid",
+      "new_status": "valid",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-conflict",
+      "new_status": "valid",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-unknown",
+      "new_status": "valid",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-excluded",
+      "new_status": "valid",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-not_supported",
+      "new_status": "valid",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "valid<-empty",
+      "new_status": "valid",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "valid"
+      }
+    },
+    {
+      "name": "missing<-valid",
+      "new_status": "missing",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "missing<-missing",
+      "new_status": "missing",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "missing",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "missing<-invalid",
+      "new_status": "missing",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "missing",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "missing<-conflict",
+      "new_status": "missing",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "missing",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "missing<-unknown",
+      "new_status": "missing",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "missing",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "missing<-excluded",
+      "new_status": "missing",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "missing<-not_supported",
+      "new_status": "missing",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "missing",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "missing<-empty",
+      "new_status": "missing",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "missing"
+      }
+    },
+    {
+      "name": "invalid<-valid",
+      "new_status": "invalid",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "invalid<-missing",
+      "new_status": "invalid",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "invalid",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "invalid<-invalid",
+      "new_status": "invalid",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "invalid",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "invalid<-conflict",
+      "new_status": "invalid",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "invalid",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "invalid<-unknown",
+      "new_status": "invalid",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "invalid",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "invalid<-excluded",
+      "new_status": "invalid",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "invalid<-not_supported",
+      "new_status": "invalid",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "invalid",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "invalid<-empty",
+      "new_status": "invalid",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "invalid"
+      }
+    },
+    {
+      "name": "conflict<-valid",
+      "new_status": "conflict",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "conflict<-missing",
+      "new_status": "conflict",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "conflict",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "conflict<-invalid",
+      "new_status": "conflict",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "conflict",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "conflict<-conflict",
+      "new_status": "conflict",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "conflict",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "conflict<-unknown",
+      "new_status": "conflict",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "conflict",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "conflict<-excluded",
+      "new_status": "conflict",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "conflict<-not_supported",
+      "new_status": "conflict",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "conflict",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "conflict<-empty",
+      "new_status": "conflict",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "conflict"
+      }
+    },
+    {
+      "name": "unknown<-valid",
+      "new_status": "unknown",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "unknown<-missing",
+      "new_status": "unknown",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "unknown",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "unknown<-invalid",
+      "new_status": "unknown",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "unknown",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "unknown<-conflict",
+      "new_status": "unknown",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "unknown",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "unknown<-unknown",
+      "new_status": "unknown",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "unknown",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "unknown<-excluded",
+      "new_status": "unknown",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "unknown<-not_supported",
+      "new_status": "unknown",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "unknown",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "unknown<-empty",
+      "new_status": "unknown",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "unknown"
+      }
+    },
+    {
+      "name": "excluded<-valid",
+      "new_status": "excluded",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "excluded<-missing",
+      "new_status": "excluded",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "excluded<-invalid",
+      "new_status": "excluded",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "excluded<-conflict",
+      "new_status": "excluded",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "excluded<-unknown",
+      "new_status": "excluded",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "excluded<-excluded",
+      "new_status": "excluded",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "excluded<-not_supported",
+      "new_status": "excluded",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "excluded<-empty",
+      "new_status": "excluded",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "excluded"
+      }
+    },
+    {
+      "name": "not_supported<-valid",
+      "new_status": "not_supported",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "valid",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "not_supported<-missing",
+      "new_status": "not_supported",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "not_supported",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "not_supported<-invalid",
+      "new_status": "not_supported",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "not_supported",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "not_supported<-conflict",
+      "new_status": "not_supported",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "not_supported",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "not_supported<-unknown",
+      "new_status": "not_supported",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "not_supported",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "not_supported<-excluded",
+      "new_status": "not_supported",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "excluded",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "not_supported<-not_supported",
+      "new_status": "not_supported",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "not_supported",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "not_supported<-empty",
+      "new_status": "not_supported",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "old",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "not_supported"
+      }
+    },
+    {
+      "name": "empty<-valid",
+      "new_status": "empty",
+      "old_status": "valid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    },
+    {
+      "name": "empty<-missing",
+      "new_status": "empty",
+      "old_status": "missing",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    },
+    {
+      "name": "empty<-invalid",
+      "new_status": "empty",
+      "old_status": "invalid",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    },
+    {
+      "name": "empty<-conflict",
+      "new_status": "empty",
+      "old_status": "conflict",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    },
+    {
+      "name": "empty<-unknown",
+      "new_status": "empty",
+      "old_status": "unknown",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    },
+    {
+      "name": "empty<-excluded",
+      "new_status": "empty",
+      "old_status": "excluded",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    },
+    {
+      "name": "empty<-not_supported",
+      "new_status": "empty",
+      "old_status": "not_supported",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    },
+    {
+      "name": "empty<-empty",
+      "new_status": "empty",
+      "old_status": "empty",
+      "truncated": false,
+      "expect": {
+        "winner": "new",
+        "status": "empty",
+        "union": false,
+        "attempt_status": "empty"
+      }
+    }
+  ],
+  "metadata_status_cases": [
+    {
+      "name": "date=valid,dur=valid,new=detail,old=None",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": null,
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=detail,old=detail",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "detail",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=detail,old=partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=detail,old=list_only",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "list_only",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=detail,old=backfill_partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "backfill_partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=partial,old=None",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": null,
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=partial,old=detail",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "detail",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=partial,old=partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=partial,old=list_only",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "list_only",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=partial,old=backfill_partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "backfill_partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=list_only,old=None",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": null,
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=list_only,old=detail",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "detail",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=list_only,old=partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=list_only,old=list_only",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "list_only",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=list_only,old=backfill_partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "backfill_partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=unknown,old=None",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": null,
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=unknown,old=detail",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "detail",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=unknown,old=partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=unknown,old=list_only",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "list_only",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=valid,new=unknown,old=backfill_partial",
+      "date": "valid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "backfill_partial",
+      "expect": "detail"
+    },
+    {
+      "name": "date=valid,dur=missing,new=detail,old=None",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=detail,old=detail",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=detail,old=partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=detail,old=list_only",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=detail,old=backfill_partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=partial,old=None",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=partial,old=detail",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=partial,old=partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=partial,old=list_only",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=partial,old=backfill_partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=list_only,old=None",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": null,
+      "expect": "list_only"
+    },
+    {
+      "name": "date=valid,dur=missing,new=list_only,old=detail",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=list_only,old=partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=list_only,old=list_only",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=valid,dur=missing,new=list_only,old=backfill_partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=unknown,old=None",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": null,
+      "expect": "unknown"
+    },
+    {
+      "name": "date=valid,dur=missing,new=unknown,old=detail",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=unknown,old=partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=valid,dur=missing,new=unknown,old=list_only",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=valid,dur=missing,new=unknown,old=backfill_partial",
+      "date": "valid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=detail,old=None",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=detail,old=detail",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=detail,old=partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=detail,old=list_only",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=detail,old=backfill_partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=partial,old=None",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=partial,old=detail",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=partial,old=partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=partial,old=list_only",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=partial,old=backfill_partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=list_only,old=None",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": null,
+      "expect": "list_only"
+    },
+    {
+      "name": "date=missing,dur=valid,new=list_only,old=detail",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=list_only,old=partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=list_only,old=list_only",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=missing,dur=valid,new=list_only,old=backfill_partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=unknown,old=None",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": null,
+      "expect": "unknown"
+    },
+    {
+      "name": "date=missing,dur=valid,new=unknown,old=detail",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=unknown,old=partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=valid,new=unknown,old=list_only",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=missing,dur=valid,new=unknown,old=backfill_partial",
+      "date": "missing",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=detail,old=None",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=detail,old=detail",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=detail,old=partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=detail,old=list_only",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=detail,old=backfill_partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=partial,old=None",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=partial,old=detail",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=partial,old=partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=partial,old=list_only",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=partial,old=backfill_partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=list_only,old=None",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": null,
+      "expect": "list_only"
+    },
+    {
+      "name": "date=missing,dur=missing,new=list_only,old=detail",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=list_only,old=partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=list_only,old=list_only",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=missing,dur=missing,new=list_only,old=backfill_partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=unknown,old=None",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": null,
+      "expect": "unknown"
+    },
+    {
+      "name": "date=missing,dur=missing,new=unknown,old=detail",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=unknown,old=partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=missing,dur=missing,new=unknown,old=list_only",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=missing,dur=missing,new=unknown,old=backfill_partial",
+      "date": "missing",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=detail,old=None",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=detail,old=detail",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=detail,old=partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=detail,old=list_only",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=detail,old=backfill_partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "detail",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=partial,old=None",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=partial,old=detail",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=partial,old=partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=partial,old=list_only",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=partial,old=backfill_partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "partial",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=list_only,old=None",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": null,
+      "expect": "list_only"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=list_only,old=detail",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=list_only,old=partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=list_only,old=list_only",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=list_only,old=backfill_partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "list_only",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=unknown,old=None",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": null,
+      "expect": "unknown"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=unknown,old=detail",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=unknown,old=partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=unknown,old=list_only",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=invalid,dur=valid,new=unknown,old=backfill_partial",
+      "date": "invalid",
+      "duration": "valid",
+      "new_status": "unknown",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=detail,old=None",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=detail,old=detail",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=detail,old=partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=detail,old=list_only",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=detail,old=backfill_partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "detail",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=partial,old=None",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": null,
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=partial,old=detail",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=partial,old=partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=partial,old=list_only",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "list_only",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=partial,old=backfill_partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "partial",
+      "old_status": "backfill_partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=list_only,old=None",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": null,
+      "expect": "list_only"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=list_only,old=detail",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=list_only,old=partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=list_only,old=list_only",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=list_only,old=backfill_partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "list_only",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=unknown,old=None",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": null,
+      "expect": "unknown"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=unknown,old=detail",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "detail",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=unknown,old=partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "partial",
+      "expect": "partial"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=unknown,old=list_only",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "list_only",
+      "expect": "list_only"
+    },
+    {
+      "name": "date=invalid,dur=missing,new=unknown,old=backfill_partial",
+      "date": "invalid",
+      "duration": "missing",
+      "new_status": "unknown",
+      "old_status": "backfill_partial",
+      "expect": "backfill_partial"
+    }
+  ],
+  "property_cases": [
+    {
+      "name": "Synthetic Director",
+      "property_id": "d1",
+      "legacy": false,
+      "expect": {
+        "kind": "stable",
+        "property_id": "d1"
+      }
+    },
+    {
+      "name": "Synthetic Director",
+      "property_id": "",
+      "legacy": false,
+      "expect": {
+        "kind": "legacy",
+        "name_key": "synthetic director"
+      }
+    },
+    {
+      "name": "Synthetic Director",
+      "property_id": null,
+      "legacy": false,
+      "expect": {
+        "kind": "legacy",
+        "name_key": "synthetic director"
+      }
+    },
+    {
+      "name": "Synthetic Studio",
+      "property_id": "p9",
+      "legacy": true,
+      "expect": {
+        "kind": "legacy",
+        "name_key": "synthetic studio"
+      }
+    },
+    {
+      "name": "Synthetic Genre",
+      "property_id": "  g1  ",
+      "legacy": false,
+      "expect": {
+        "kind": "stable",
+        "property_id": "g1"
+      }
+    }
+  ]
+}

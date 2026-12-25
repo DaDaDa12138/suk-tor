@@ -60,24 +60,32 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
         logger.warning("javbus fallback failed: %s", type(exc).__name__)
         info.update(fallback_result="unavailable", fallback_reason="error")
         return _finish(info, started)
-    if not isinstance(res, dict) or not res.get("ok"):
-        reason = str((res or {}).get("reason") or "unavailable")
-        if reason in ("no_work", "no_magnet", "invalid_code", "identity_mismatch",
-                      "authorization_revoked", "auth_fail", "detail_structure_unknown"):
-            info.update(fallback_result=reason, fallback_reason=reason)
-        else:
-            info.update(fallback_result="unavailable", fallback_reason=reason[:40])
-        return _finish(info, started)
-    items = [i for i in (res.get("items") or []) if isinstance(i, dict)]
+    res = res if isinstance(res, dict) else {}
+    reason = str(res.get("reason") or "")
     work = res.get("work") if isinstance(res.get("work"), dict) else None
-    if not items:
-        info.update(fallback_result="no_magnet", fallback_reason="no_magnet")
-        return _finish(info, started)
+    items = [i for i in (res.get("items") or []) if isinstance(i, dict)]
+    # A valid work detail with no usable magnet index / no magnet is NOT a
+    # failed lookup: keep the work metadata (metadata-only, never a version,
+    # never a send candidate) and report the version-stage reason separately.
+    metadata_only = False
+    if not res.get("ok"):
+        if reason in ("no_work", "invalid_code", "identity_mismatch",
+                      "authorization_revoked", "auth_fail"):
+            info.update(fallback_result=reason, fallback_reason=reason)
+            return _finish(info, started)
+        if work is not None and reason in ("detail_structure_unknown", "no_magnet"):
+            metadata_only = True
+        elif reason in ("detail_structure_unknown", "no_magnet"):
+            info.update(fallback_result=reason, fallback_reason=reason)
+            return _finish(info, started)
+        else:
+            info.update(fallback_result="unavailable", fallback_reason=(reason or "unavailable")[:40])
+            return _finish(info, started)
     # Identity: every row must carry the requested code (normalized) and a hash.
     wanted = _norm(code)
     good = [i for i in items if _norm(i.get("code") or i.get("code_key")) == wanted
             and str(i.get("infohash") or "")]
-    if not good:
+    if not good and not metadata_only:
         info.update(fallback_result="identity_mismatch", fallback_reason="identity_mismatch")
         return _finish(info, started)
     revoked = False
@@ -90,7 +98,8 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
             if row is None or str(row["kind"] or "") != "javbus" or not int(row["enabled"] or 0):
                 revoked = True
             else:
-                repo.upsert_items(good, source_id=sid)
+                if good:
+                    repo.upsert_items(good, source_id=sid)
                 if work is not None:
                     repo.upsert_javbus_works(sid, [work])
     except Exception as exc:  # noqa: BLE001
@@ -99,6 +108,11 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
         return _finish(info, started)
     if revoked:
         info.update(fallback_result="authorization_revoked", fallback_reason="authorization_revoked")
+        return _finish(info, started)
+    if metadata_only or not good:
+        stage_reason = reason if reason in ("detail_structure_unknown", "no_magnet") else "no_magnet"
+        info.update(fallback_result=stage_reason, fallback_reason=stage_reason)
+        info["fallback_metadata_only"] = 1
         return _finish(info, started)
     info.update(fallback_result="ok", fallback_count=len(good))
     info["hashes"] = [str(i["infohash"]) for i in good]

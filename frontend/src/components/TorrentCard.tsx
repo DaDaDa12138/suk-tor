@@ -193,6 +193,7 @@ export function TorrentCard({
   pickedSourceId,
   onOpenHistory,
   onOpenRelations,
+  onOpenWorkbench,
 }: {
   item: Torrent;
   blur: boolean;
@@ -222,6 +223,8 @@ export function TorrentCard({
   pickedSourceId?: number;
   onOpenHistory?: (item: Torrent) => void;
   onOpenRelations?: (item: Torrent) => void;
+  /** v2026-12-23aa：打开该来源的作品资料工作台（只读本地库） */
+  onOpenWorkbench?: (item: Torrent, sourceId: number) => void;
 }) {
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -595,6 +598,19 @@ export function TorrentCard({
                 >
                   {relTotal > relations.length ? `查看全部关系（共 ${relTotal} 个）` : "查看来源证据详情"}
                 </button>
+                {onOpenWorkbench ? (
+                  <button
+                    type="button"
+                    className="src-picker-all src-picker-work"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setSrcOpen(false);
+                      onOpenWorkbench(item, pickedRel.source_id);
+                    }}
+                  >
+                    查看该来源作品资料
+                  </button>
+                ) : null}
               </div>
               </PickerPortal>
             ) : null}

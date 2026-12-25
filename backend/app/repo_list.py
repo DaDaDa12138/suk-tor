@@ -1606,45 +1606,73 @@ def _funnel(relations: int, groups: int, default_groups: int, filtered_groups: i
     }
 
 
+WORK_METADATA_STATUSES = ("detail", "partial", "list_only", "backfill_partial")
+
+
 def list_source_works(source_id: int, *, query: str = "", role: str = "",
                       property_id: str = "", metadata_only: bool = False,
-                      limit: int = 50, offset: int = 0) -> dict[str, Any]:
+                      status: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
     """Read source-scoped works for the workbench, in one explicit snapshot.
 
     This is deliberately separate from version listing: a work with no known
     version is still a valid metadata-only row and is never turned into a fake
     torrent.  Raw upstream JSON, gid/uc and person profiles are not returned.
+    ``status`` filters on the work-level metadata_status; the returned summary
+    always covers the source scope up to the other active filters so the
+    workbench tabs can show how many works sit in each metadata state.
     """
     limit = max(1, min(100, int(limit or 50)))
     offset = max(0, int(offset or 0))
     q = str(query or "").strip()
     role = str(role or "").strip()
     pid = str(property_id or "").strip()
+    status = str(status or "").strip()
     if role and role not in workmeta.PROPERTY_ROLES:
         role = ""
-    where = ["w.source_id = ?"]
-    params: list[Any] = [int(source_id)]
+    if status and status not in WORK_METADATA_STATUSES:
+        status = ""
+    base_where = ["w.source_id = ?"]
+    base_params: list[Any] = [int(source_id)]
     if q:
-        where.append("(w.title LIKE ? OR w.work_id LIKE ?)")
-        params.extend([f"%{q}%", f"%{q}%"])
+        base_where.append("(w.title LIKE ? OR w.work_id LIKE ?)")
+        base_params.extend([f"%{q}%", f"%{q}%"])
     if role:
-        where.append("""EXISTS (SELECT 1 FROM source_work_properties p
+        base_where.append("""EXISTS (SELECT 1 FROM source_work_properties p
                               WHERE p.source_id=w.source_id AND p.work_key=w.work_key
                                 AND p.role=?)""")
-        params.append(role)
+        base_params.append(role)
     if pid:
-        where.append("""EXISTS (SELECT 1 FROM source_work_properties p
+        base_where.append("""EXISTS (SELECT 1 FROM source_work_properties p
                               WHERE p.source_id=w.source_id AND p.work_key=w.work_key
                                 AND p.property_id=? AND p.legacy=0)""")
-        params.append(pid)
+        base_params.append(pid)
     if metadata_only:
-        where.append("""NOT EXISTS (SELECT 1 FROM source_work_versions v
+        base_where.append("""NOT EXISTS (SELECT 1 FROM source_work_versions v
                                 WHERE v.source_id=w.source_id AND v.work_key=w.work_key)""")
+    where = list(base_where)
+    params = list(base_params)
+    if status:
+        where.append("w.metadata_status = ?")
+        params.append(status)
     clause = " WHERE " + " AND ".join(where)
+    base_clause = " WHERE " + " AND ".join(base_where)
     with db.read_snapshot() as conn:
         meta = db.snapshot_info(conn)
         total = int(conn.execute(
             f"SELECT COUNT(*) FROM source_works w{clause}", params
+        ).fetchone()[0])
+        by_status = {k: 0 for k in WORK_METADATA_STATUSES}
+        for r in conn.execute(
+            f"""SELECT w.metadata_status AS s, COUNT(*) AS c FROM source_works w{base_clause}
+                 GROUP BY w.metadata_status""", base_params,
+        ):
+            key = str(r["s"] or "unknown")
+            by_status[key] = by_status.get(key, 0) + int(r["c"])
+        with_versions = int(conn.execute(
+            f"""SELECT COUNT(*) FROM source_works w{base_clause}
+                  AND EXISTS (SELECT 1 FROM source_work_versions v
+                               WHERE v.source_id=w.source_id AND v.work_key=w.work_key)""",
+            base_params,
         ).fetchone()[0])
         rows = [dict(r) for r in conn.execute(
             f"""SELECT w.*, (SELECT COUNT(*) FROM source_work_versions v
@@ -1680,12 +1708,18 @@ def list_source_works(source_id: int, *, query: str = "", role: str = "",
             ):
                 similar.setdefault(r["work_key"], []).append(str(r["related_work_key"]))
             for r in conn.execute(
-                f"""SELECT work_key, field, status, source, reason FROM source_work_fields
+                f"""SELECT work_key, field, status, source, reason, observed_at,
+                           attempt_status, attempt_at, truncated
+                      FROM source_work_fields
                      WHERE source_id=? AND work_key IN ({marks})""",
                 [int(source_id), *keys],
             ):
                 fields.setdefault(r["work_key"], {})[r["field"]] = {
                     "status": r["status"], "source": r["source"] or "", "reason": r["reason"] or "",
+                    "observed_at": int(r["observed_at"] or 0),
+                    "attempt_status": r["attempt_status"] or "",
+                    "attempt_at": int(r["attempt_at"] or 0),
+                    "truncated": bool(r["truncated"]),
                 }
             for r in rows:
                 r["properties"] = props.get(r["work_key"], [])
@@ -1698,10 +1732,89 @@ def list_source_works(source_id: int, *, query: str = "", role: str = "",
             dto["source_id"] = int(source_id)
             dto["fields"] = r.get("fields") or {}
             items.append(dto)
+    summary = {
+        "total": int(sum(by_status.values())),
+        "by_status": by_status,
+        "with_versions": with_versions,
+        "metadata_only": int(sum(by_status.values())) - with_versions,
+        "filtered_total": total,
+    }
     return {
         "source_id": int(source_id), "items": items, "total": total,
         "limit": limit, "offset": offset, "as_of": meta["as_of"],
-        "data_version": meta["data_version"],
+        "data_version": meta["data_version"], "status": status,
+        "status_options": list(WORK_METADATA_STATUSES), "summary": summary,
+    }
+
+
+def get_source_work(source_id: int, work_key: str) -> dict[str, Any] | None:
+    """One work with full field evidence and local version rows (read-only)."""
+    key = workmeta.work_key_for(work_key)
+    if not key:
+        return None
+    with db.read_snapshot() as conn:
+        meta = db.snapshot_info(conn)
+        row = conn.execute(
+            "SELECT * FROM source_works WHERE source_id=? AND work_key=?",
+            (int(source_id), key),
+        ).fetchone()
+        if row is None:
+            return None
+        work = dict(row)
+        work["properties"] = [dict(r) for r in conn.execute(
+            """SELECT role, property_id, name, legacy FROM source_work_properties
+                WHERE source_id=? AND work_key=? ORDER BY role, name""",
+            (int(source_id), key),
+        )]
+        work["tags"] = [str(r["tag"]) for r in conn.execute(
+            "SELECT tag FROM source_work_tags WHERE source_id=? AND work_key=? ORDER BY tag",
+            (int(source_id), key),
+        )]
+        work["similar"] = [str(r["related_work_key"]) for r in conn.execute(
+            """SELECT related_work_key FROM source_work_relations
+                WHERE source_id=? AND work_key=? AND relation='similar'
+                ORDER BY related_work_key""",
+            (int(source_id), key),
+        )]
+        fields: dict[str, dict[str, Any]] = {}
+        for r in conn.execute(
+            """SELECT field, status, source, reason, raw_value, observed_at, revision,
+                      attempt_status, attempt_at, truncated
+                 FROM source_work_fields WHERE source_id=? AND work_key=?""",
+            (int(source_id), key),
+        ):
+            fields[str(r["field"])] = {
+                "status": r["status"], "source": r["source"] or "", "reason": r["reason"] or "",
+                "raw_value": r["raw_value"], "observed_at": int(r["observed_at"] or 0),
+                "revision": int(r["revision"] or 1),
+                "attempt_status": r["attempt_status"] or "", "attempt_at": int(r["attempt_at"] or 0),
+                "truncated": bool(r["truncated"]),
+            }
+        versions = [{
+            "infohash": r["infohash"], "first_at": r["first_at"], "last_at": r["last_at"],
+            "title": r["title"], "version_title_raw": r["version_title_raw"],
+            "size_bytes": r["size_bytes"], "size_raw": r["size_raw"],
+            "magnet_id": r["magnet_id"], "is_hd": r["is_hd"], "has_subtitle": r["has_subtitle"],
+            "version_tags": r["version_tags"], "time_kind": r["time_kind"],
+            "posted_at": r["posted_at"], "has_local_item": bool(r["has_item"]),
+        } for r in conn.execute(
+            """SELECT v.infohash, v.first_at, v.last_at, si.title, si.version_title_raw,
+                      si.size_bytes, si.size_raw, si.magnet_id, si.is_hd, si.has_subtitle,
+                      si.version_tags, si.time_kind, si.posted_at,
+                      (si.infohash IS NOT NULL) AS has_item
+                 FROM source_work_versions v
+                 LEFT JOIN source_items si
+                   ON si.source_id=v.source_id AND si.infohash=v.infohash
+                WHERE v.source_id=? AND v.work_key=?
+                ORDER BY v.first_at DESC, v.infohash""",
+            (int(source_id), key),
+        )]
+    dto = workmeta.public_work(work, version_count=len(versions))
+    dto["source_id"] = int(source_id)
+    dto["fields"] = fields
+    return {
+        "source_id": int(source_id), "work": dto, "fields": fields, "versions": versions,
+        "as_of": meta["as_of"], "data_version": meta["data_version"],
     }
 
 

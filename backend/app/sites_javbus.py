@@ -217,10 +217,14 @@ def _movie_list(data: Any, expected_page: int, stats: dict[str, Any] | None = No
         if not mid or not _ID_RE.match(mid) or not title:
             _bump(stats, "javbus_movies_rejected")
             continue
-        tags = raw.get("tags")
-        tags = [t for t in tags if isinstance(t, str) and 0 < len(t) <= 40][:20] if isinstance(tags, list) else []
+        raw_tags = raw.get("tags")
+        tags_known = isinstance(raw_tags, list)
+        clean_tags = ([t for t in raw_tags if isinstance(t, str) and 0 < len(t) <= 40]
+                      if tags_known else [])
+        tags = clean_tags[:20]
         img = _text(raw.get("img"), 500)
-        movies.append({"id": mid, "title": title, "date": date, "tags": tags, "img": img})
+        movies.append({"id": mid, "title": title, "date": date, "tags": tags, "img": img,
+                       "tags_known": tags_known, "tags_truncated": len(clean_tags) > 20})
     return movies, pager
 
 
@@ -444,7 +448,7 @@ def _work_meta(movie: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
 
     def mark(field: str, status: str, reason: str = "", raw: Any = None) -> None:
         fields[field] = {"status": status, "source": "javbus_api",
-                         "reason": reason, "raw_value": raw}
+                         "reason": reason, "raw_value": raw, "truncated": False}
 
     title = _text(detail.get("title"), 1000) or _text(movie.get("title"), 1000)
     title_source = "detail" if detail_ok and _text(detail.get("title"), 1000) else "list"
@@ -496,12 +500,16 @@ def _work_meta(movie: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
         raw = detail.get(raw_key)
         items = _prop_items(raw, None, limit=limit, bump=False)
         field = "genres" if role == "genre" else "stars"
-        if raw is None or raw == []:
+        if raw is None:
             mark(field, "missing")
         elif not isinstance(raw, list):
             mark(field, "invalid", "属性列表结构无效", None)
+        elif raw == []:
+            mark(field, "empty", "", 0)
         elif items:
             mark(field, "valid", "", len(items))
+            if len(raw) > limit:
+                fields[field]["truncated"] = True
         else:
             mark(field, "invalid", "属性列表无有效条目", None)
         for item in items:
@@ -510,7 +518,14 @@ def _work_meta(movie: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
     movie_tags = [str(t).strip() for t in (movie.get("tags") or [])
                   if isinstance(t, str) and t.strip()][:20]
     tags = list(dict.fromkeys(movie_tags))
-    mark("list_tags", "valid" if tags else "missing", "", len(tags) if tags else None)
+    if not movie.get("tags_known", True):
+        mark("list_tags", "missing")
+    elif not tags:
+        mark("list_tags", "empty", "", 0)
+    else:
+        mark("list_tags", "valid", "", len(tags))
+        if movie.get("tags_truncated"):
+            fields["list_tags"]["truncated"] = True
 
     raw_img = detail.get("img") or movie.get("img")
     img_url = _text(raw_img, 500)
@@ -547,6 +562,8 @@ def _work_meta(movie: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
         mark("similar_movies", "missing")
     elif not isinstance(raw_similar, list):
         mark("similar_movies", "invalid", "关联作品结构无效", None)
+    elif raw_similar == []:
+        mark("similar_movies", "empty", "", 0)
     else:
         for entry in raw_similar[:40]:
             if not isinstance(entry, dict):
@@ -555,8 +572,12 @@ def _work_meta(movie: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
             if key:
                 similar.append(key)
         similar = list(dict.fromkeys(similar))
-        mark("similar_movies", "valid" if similar else ("missing" if not raw_similar else "invalid"),
-             "仅关联本地已存在作品", len(similar))
+        if similar:
+            mark("similar_movies", "valid", "仅关联本地已存在作品", len(similar))
+            if len(raw_similar) > 40:
+                fields["similar_movies"]["truncated"] = True
+        else:
+            mark("similar_movies", "invalid", "关联作品无有效 ID", None)
 
     raw_samples = detail.get("samples")
     sample_count = None
@@ -709,17 +730,21 @@ async def fetch_work(source: dict[str, Any], code_key: str, *,
         )
         if not isinstance(detail, dict) or str(detail.get("id") or "") != mid:
             return {"ok": False, "reason": "identity_mismatch", "items": [], "work": None}
+        # Work metadata is valid on its own: the gid/uc magnet index is a
+        # version-stage precondition (upstream allows null), not a reason to
+        # discard an otherwise valid detail.  Keep the work and classify the
+        # version stage separately.
+        work = _work_meta(match, detail)
         gid = _text(detail.get("gid"), 120)
         uc = _text(detail.get("uc"), 120)
         if not gid or not uc:
-            return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": None}
+            return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": work}
         magnets = await _get_json(
             f"{origin}/api/magnets/{quote(mid, safe='')}?gid={quote(gid, safe='')}&uc={quote(uc, safe='')}",
             token=token, stage="magnet",
         )
         if not isinstance(magnets, list) or len(magnets) > 200:
-            return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": None}
-        work = _work_meta(match, detail)
+            return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": work}
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
         for magnet in magnets[:MAX_MAGNETS_PER_WORK]:
@@ -803,13 +828,11 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
                 if not isinstance(detail, dict) or str(detail.get("id") or "") != mid:
                     raise cr.CollectorStop("identity_mismatch", stage="detail",
                                             message="JavBus API 详情身份与列表不一致")
-                gid = _text(detail.get("gid"), 120)
-                uc = _text(detail.get("uc"), 120)
-                if not gid or not uc:
-                    raise cr.CollectorStop("detail_structure_unknown", stage="detail",
-                                            message="JavBus API 详情缺少磁力索引")
-                _bump(stats_out, "javbus_details_ok")
+                # Work metadata is valid even when the detail has no magnet
+                # index (upstream gid/uc are nullable).  Persist the work
+                # first; the version stage is settled separately below.
                 work = _work_meta(movie, detail)
+                _bump(stats_out, "javbus_details_ok")
                 if work["work_key"]:
                     existing = work_by_key.get(work["work_key"])
                     if existing is not None:
@@ -817,6 +840,16 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
                     else:
                         work_by_key[work["work_key"]] = work
                         works.append(work)
+                gid = _text(detail.get("gid"), 120)
+                uc = _text(detail.get("uc"), 120)
+                if not gid or not uc:
+                    # Valid work metadata, but this detail cannot be turned
+                    # into versions: count it separately and move on.  Never
+                    # guess an index, never fabricate a version.
+                    _bump(stats_out, "javbus_versions_blocked")
+                    idx += 1
+                    next_offset = idx
+                    continue
             except cr.CollectorStop as exc:
                 _bump(stats_out, "javbus_details_failed")
                 if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":

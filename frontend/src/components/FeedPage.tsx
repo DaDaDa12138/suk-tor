@@ -10,6 +10,7 @@ import { OversizeConfirm, type OversizeConfirmData } from "./OversizeConfirm";
 import { DownloadHistoryModal } from "./DownloadHistoryModal";
 import { SourceRelationsModal } from "./SourceRelationsModal";
 import { SourceHealthPanel } from "./SourceHealthPanel";
+import { SourceWorkbenchModal } from "./SourceWorkbenchModal";
 import { useToast } from "../ui";
 import { feedQueryFrom, feedQuerySignature } from "../feedQuery";
 import { takeFeedNotice, type FeedState } from "../urlState";
@@ -197,6 +198,7 @@ export function FeedPage({
   const [pickedSource, setPickedSource] = useState<Record<string, number>>({});
   const [historyTarget, setHistoryTarget] = useState<{ codeKey?: string; infohash?: string; title?: string } | null>(null);
   const [relationsTarget, setRelationsTarget] = useState<Torrent | null>(null);
+  const [workbench, setWorkbench] = useState<{ sourceId: number; workKey?: string } | null>(null);
   const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string } | null>(null);
   const oversizeRetry = useRef<((token: string) => Promise<void>) | null>(null);
   const [showTop, setShowTop] = useState(false);
@@ -1083,6 +1085,7 @@ export function FeedPage({
                     setHistoryTarget({ codeKey: picked.code_key || picked.code || undefined, infohash: picked.infohash, title: picked.title });
                   }}
                   onOpenRelations={(picked) => setRelationsTarget(picked)}
+                  onOpenWorkbench={(_picked, sourceId) => setWorkbench({ sourceId })}
                 />
               ))}
             </div>
@@ -1259,6 +1262,15 @@ export function FeedPage({
             setRelationsTarget(null);
             setVersions(picked);
           }}
+        />
+      ) : null}
+
+      {workbench ? (
+        <SourceWorkbenchModal
+          sourceId={workbench.sourceId}
+          sourceName={sources.find((src) => src.id === workbench.sourceId)?.name}
+          initialWorkKey={workbench.workKey}
+          onClose={() => setWorkbench(null)}
         />
       ) : null}
 

@@ -383,6 +383,8 @@ CREATE TABLE IF NOT EXISTS source_works (
     metadata_hash TEXT,
     observed_at INTEGER,
     updated_at INTEGER,
+    attempt_status TEXT,
+    attempt_at INTEGER,
     PRIMARY KEY (source_id, work_key)
 );
 CREATE INDEX IF NOT EXISTS idx_sw_release ON source_works(source_id, release_at);
@@ -446,8 +448,10 @@ CREATE TABLE IF NOT EXISTS source_work_versions (
 );
 CREATE INDEX IF NOT EXISTS idx_swv_hash ON source_work_versions(source_id, infohash);
 
--- Per-field evidence.  status is one of valid/missing/invalid/conflict/unknown/
--- excluded/not_supported; persisted and displayed are derived counts, not values.
+-- Per-field evidence.  status is one of valid/empty/missing/invalid/conflict/
+-- unknown/excluded/not_supported; persisted and displayed are derived counts,
+-- not values.  attempt_status/attempt_at record the newest observation even
+-- when it did not replace the stored trusted value (v2026-12-23aa).
 CREATE TABLE IF NOT EXISTS source_work_fields (
     source_id INTEGER NOT NULL,
     work_key TEXT NOT NULL,
@@ -458,6 +462,9 @@ CREATE TABLE IF NOT EXISTS source_work_fields (
     raw_value TEXT,
     observed_at INTEGER,
     revision INTEGER NOT NULL DEFAULT 1,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    attempt_status TEXT,
+    attempt_at INTEGER,
     PRIMARY KEY (source_id, work_key, field)
 );
 CREATE INDEX IF NOT EXISTS idx_swf_status ON source_work_fields(source_id, field, status);

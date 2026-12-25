@@ -386,6 +386,32 @@ describe("TorrentCard v2026-12-23r 来源选择与下载历史", () => {
     expect(picked).toEqual([12]);
   });
 
+  it("来源选择器提供「查看该来源作品资料」入口（只读本地资料）", () => {
+    const calls: Array<[string, number]> = [];
+    const item = torrent({
+      source_relations: [
+        {
+          source_id: 14, display_name: "JavBus 正式源", kind: "javbus", enabled: true, via: "owner",
+          has_magnet: true, size_bytes: 5 * 1024 ** 3, evidence_status: "verified", can_send: true,
+          selected: true, reason: "",
+        },
+      ],
+    });
+    render(
+      <TorrentCard
+        item={item}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={() => {}}
+        onOpenWorkbench={(picked, sid) => calls.push([picked.infohash, sid])}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /JavBus 正式源/ }));
+    fireEvent.click(screen.getByRole("button", { name: "查看该来源作品资料" }));
+    expect(calls).toEqual([[item.infohash, 14]]);
+  });
+
   it("同番号其它版本历史是软提示按钮，不盖封面徽章，点击打开只读历史", () => {
     const opened: string[] = [];
     render(

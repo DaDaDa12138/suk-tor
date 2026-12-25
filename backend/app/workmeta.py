@@ -12,9 +12,24 @@ import json
 from typing import Any
 
 PROPERTY_ROLES = ("director", "producer", "publisher", "series", "genre", "star")
+WORK_STATUS_LABELS = {
+    "detail": "详情资料齐全",
+    "partial": "仅部分详情",
+    "list_only": "仅列表资料",
+    "backfill_partial": "回填（仅旧资料）",
+    "unknown": "未知状态",
+}
+
 FIELD_STATUSES = (
     "valid", "missing", "invalid", "conflict", "unknown", "excluded", "not_supported",
+    "empty",
 )
+# A field observation that may replace an older trusted value.  "empty" is an
+# explicit authoritative empty list (e.g. similarMovies: []); "excluded" is a
+# policy-recorded value such as the sample count.  Everything else (missing,
+# invalid, unknown, conflict, not_supported) is only an attempt and must not
+# erase a previously valid value.
+AUTHORITATIVE_STATUSES = ("valid", "empty", "excluded")
 # Every field in the JavBus work contract has an explicit disposition.  A field
 # absent from this list is a contract drift, not an implicit "store everything".
 WORK_FIELDS = (
@@ -131,8 +146,212 @@ def normalize_fields(fields: Any) -> dict[str, dict[str, Any]]:
             "source": str(row.get("source") or "")[:40],
             "reason": str(row.get("reason") or "")[:120],
             "raw_value": raw,
+            "truncated": bool(row.get("truncated")),
         }
     return out
+
+
+def property_identity(property_id: Any, name: Any, legacy: bool = False) -> dict[str, Any]:
+    """Property identity shared with the Rust contract: stable id or legacy name key.
+
+    A non-empty trimmed id is stable; an empty id or the legacy flag means no
+    stable identity and the case-folded name (max 120 chars) is the key.  Never
+    invents an id for a legacy entry.
+    """
+    pid = str(property_id or "").strip()[:80]
+    clean_name = str(name or "").strip()[:120]
+    if legacy or not pid:
+        return {"kind": "legacy", "name_key": clean_name.casefold()[:120]}
+    return {"kind": "stable", "property_id": pid}
+
+
+_ROLE_FIELD = {
+    "director": "director", "producer": "producer", "publisher": "publisher",
+    "series": "series", "genre": "genres", "star": "stars",
+}
+_LIST_FIELDS = ("genres", "stars", "list_tags", "similar_movies")
+
+
+def _choose(new_status: str, old_status: str) -> str:
+    """Pick the value that survives a merge: trusted new value, else old."""
+    if new_status in AUTHORITATIVE_STATUSES:
+        return "new"
+    if old_status in AUTHORITATIVE_STATUSES:
+        return "old"
+    return "new"
+
+
+def field_merge(new_status: str, old_status: str, truncated: bool = False) -> dict[str, Any]:
+    """Pure per-field merge decision shared with the Rust contract.
+
+    Returns the winner ("new"/"old"), the stored status, whether a truncated
+    valid list is unioned with the old set, and the attempt status (always the
+    new observation).  Mirrors ``rust/suk-core/src/workmeta.rs::decide``.
+    """
+    winner = _choose(new_status, old_status)
+    status = new_status if winner == "new" else old_status
+    union = winner == "new" and bool(truncated) and status == "valid"
+    return {"winner": winner, "status": status, "union": union,
+            "attempt_status": new_status}
+
+
+def merged_metadata_status(date_status: str, duration_status: str,
+                           new_ms: str, old_ms: str | None) -> str:
+    """Pure work-level status decision shared with the Rust contract."""
+    if date_status == "valid" and duration_status == "valid":
+        return "detail"
+    if new_ms in ("detail", "partial") or old_ms in ("detail", "partial"):
+        return "partial"
+    if old_ms and new_ms in ("list_only", "unknown"):
+        return old_ms
+    return new_ms
+
+
+def _props_of(src: dict[str, Any], role: str) -> list[dict[str, Any]]:
+    return [dict(p) for p in (src.get("properties") or [])
+            if isinstance(p, dict) and p.get("role") == role]
+
+
+def _union_props(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, str, str, int]] = set()
+    out: list[dict[str, Any]] = []
+    for p in [*old, *new]:
+        key = (str(p.get("role") or ""), str(p.get("property_id") or ""),
+               str(p.get("name") or ""), 1 if p.get("legacy") else 0)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def merge_work(old: dict[str, Any] | None, new: dict[str, Any], *, now: int) -> dict[str, Any]:
+    """Field-accurate merge of a new observation into stored work metadata.
+
+    Only authoritative new values replace old ones; a missing/invalid/partial
+    response never erases a trusted value.  The newest attempt is recorded on
+    every field (attempt_status/attempt_at) while observed_at keeps the time of
+    the value that is actually stored.  Truncated lists are unioned instead of
+    replacing the stored set so relations/properties are not silently dropped.
+    """
+    old = old or {}
+    old_fields = old.get("fields") if isinstance(old.get("fields"), dict) else {}
+    new_fields = normalize_fields(new.get("fields"))
+    fields: dict[str, dict[str, Any]] = {}
+    use_new: dict[str, bool] = {}
+    union_flags: dict[str, bool] = {}
+    for field in WORK_FIELDS:
+        nf = new_fields.get(field) or {}
+        of = old_fields.get(field) if isinstance(old_fields.get(field), dict) else {}
+        ns = str(nf.get("status") or "unknown")
+        os_ = str(of.get("status") or "")
+        fm = field_merge(ns, os_, bool(nf.get("truncated")))
+        use_new[field] = fm["winner"] == "new"
+        union_flags[field] = bool(fm["union"])
+        if use_new[field]:
+            fields[field] = {
+                "status": ns, "source": nf.get("source", ""), "reason": nf.get("reason", ""),
+                "raw_value": nf.get("raw_value"), "truncated": bool(nf.get("truncated")),
+                "observed_at": int(now), "revision": None,
+                "attempt_status": ns, "attempt_at": int(now),
+            }
+        else:
+            fields[field] = {
+                "status": os_, "source": of.get("source", ""), "reason": of.get("reason", ""),
+                "raw_value": of.get("raw_value"), "truncated": bool(of.get("truncated")),
+                "observed_at": int(of.get("observed_at") or 0),
+                "revision": int(of.get("revision") or 1),
+                "attempt_status": ns, "attempt_at": int(now),
+            }
+
+    def keep_list(field: str, new_list: list[Any], old_list: list[Any]) -> list[Any]:
+        if not use_new[field]:
+            return list(old_list)
+        if union_flags[field]:
+            return list(dict.fromkeys([*old_list, *new_list]))
+        return list(dict.fromkeys(new_list))
+
+    if use_new["title"]:
+        title = str(new.get("title") or "")
+        title_source = str(new.get("title_source") or "")
+    else:
+        title = str(old.get("title") or "")
+        title_source = str(old.get("title_source") or "")
+
+    if use_new["date"]:
+        release_date = new.get("release_date")
+        release_date_raw = new.get("release_date_raw")
+        release_precision = new.get("release_precision") or "unknown"
+        release_at = new.get("release_at")
+    else:
+        release_date = old.get("release_date")
+        release_date_raw = old.get("release_date_raw")
+        release_precision = old.get("release_precision") or "unknown"
+        release_at = old.get("release_at")
+
+    if use_new["video_length"]:
+        duration_min = new.get("duration_min")
+        duration_status = new.get("duration_status") or "unknown"
+    else:
+        duration_min = old.get("duration_min")
+        duration_status = old.get("duration_status") or "unknown"
+
+    if use_new["img"]:
+        cover_ref = new.get("cover_ref")
+        cover_status = new.get("cover_status") or "none"
+    else:
+        cover_ref = old.get("cover_ref")
+        cover_status = old.get("cover_status") or "none"
+
+    if use_new["image_size"]:
+        cover_width = new.get("cover_width")
+        cover_height = new.get("cover_height")
+    else:
+        cover_width = old.get("cover_width")
+        cover_height = old.get("cover_height")
+
+    if use_new["samples"]:
+        sample_count = new.get("sample_count")
+    else:
+        sample_count = old.get("sample_count")
+
+    properties: list[dict[str, Any]] = []
+    for role, field in _ROLE_FIELD.items():
+        new_ps = _props_of(new, role)
+        old_ps = _props_of(old, role)
+        if not use_new[field]:
+            properties.extend(old_ps)
+        elif union_flags[field]:
+            properties.extend(_union_props(old_ps, new_ps))
+        else:
+            properties.extend(new_ps)
+
+    new_tags = [str(t).strip() for t in (new.get("tags") or []) if str(t).strip()]
+    old_tags = [str(t) for t in (old.get("tags") or [])]
+    tags = keep_list("list_tags", new_tags, old_tags)
+
+    new_similar = [str(s).strip() for s in (new.get("similar") or []) if str(s).strip()]
+    old_similar = [str(s) for s in (old.get("similar") or [])]
+    similar = keep_list("similar_movies", new_similar, old_similar)
+
+    new_ms = str(new.get("metadata_status") or "unknown")
+    old_ms = str(old.get("metadata_status") or "")
+    metadata_status = merged_metadata_status(
+        fields["date"]["status"], fields["video_length"]["status"], new_ms, old_ms or None)
+
+    return {
+        "work_key": work_key_for(new.get("work_key") or new.get("work_id") or old.get("work_key")),
+        "work_id": str(new.get("work_id") or old.get("work_id") or ""),
+        "title": title, "title_source": title_source,
+        "release_date": release_date, "release_date_raw": release_date_raw,
+        "release_precision": release_precision, "release_at": release_at,
+        "duration_min": duration_min, "duration_status": duration_status,
+        "cover_ref": cover_ref, "cover_width": cover_width, "cover_height": cover_height,
+        "cover_status": cover_status, "sample_count": sample_count,
+        "metadata_status": metadata_status,
+        "properties": properties, "tags": tags, "similar": similar,
+        "fields": fields,
+    }
 
 
 def public_work(work: dict[str, Any], *, version_count: int = 0) -> dict[str, Any]:
@@ -160,6 +379,8 @@ def public_work(work: dict[str, Any], *, version_count: int = 0) -> dict[str, An
         "metadata_status": work.get("metadata_status") or "unknown",
         "metadata_revision": int(work.get("metadata_revision") or 1),
         "observed_at": work.get("observed_at") or 0,
+        "attempt_status": work.get("attempt_status") or "",
+        "attempt_at": work.get("attempt_at") or 0,
         "properties": props,
         "tags": list(work.get("tags") or []),
         "similar": list(work.get("similar") or []),

@@ -203,6 +203,7 @@ async def list_source_works(
     role: str = "",
     property_id: str = "",
     metadata_only: bool = False,
+    status: str = "",
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
@@ -210,18 +211,38 @@ async def list_source_works(
 
     The route never fetches upstream data and never creates a version.  It is
     the read-only entry used by the workbench and local property filters.
+    ``status`` filters the work-level metadata_status; the summary covers the
+    active source/filter scope so tabs can show all metadata states.
     """
     if not sources.get_source(source_id):
         raise HTTPException(status_code=404, detail="source not found")
     if role and role not in workmeta.PROPERTY_ROLES:
         raise HTTPException(status_code=400, detail="invalid property role")
+    status = str(status or "").strip()
+    if status and status not in repo_list.WORK_METADATA_STATUSES:
+        raise HTTPException(status_code=400, detail="invalid work status")
     data = await asyncio.to_thread(
         repo_list.list_source_works, source_id,
         query=q, role=role, property_id=property_id,
-        metadata_only=metadata_only, limit=limit, offset=offset,
+        metadata_only=metadata_only, status=status, limit=limit, offset=offset,
     )
     data["capabilities"] = list(workmeta.CAPABILITIES)
     data["field_labels"] = workmeta.FIELD_LABELS
+    data["status_labels"] = workmeta.WORK_STATUS_LABELS
+    return data
+
+
+@router.get("/api/sources/{source_id}/works/{work_key}")
+async def get_source_work(source_id: int, work_key: str) -> dict[str, Any]:
+    """One work's metadata, field evidence and local version rows (read-only)."""
+    if not sources.get_source(source_id):
+        raise HTTPException(status_code=404, detail="source not found")
+    data = await asyncio.to_thread(repo_list.get_source_work, source_id, work_key)
+    if data is None:
+        raise HTTPException(status_code=404, detail="work not found")
+    data["capabilities"] = list(workmeta.CAPABILITIES)
+    data["field_labels"] = workmeta.FIELD_LABELS
+    data["status_labels"] = workmeta.WORK_STATUS_LABELS
     return data
 
 

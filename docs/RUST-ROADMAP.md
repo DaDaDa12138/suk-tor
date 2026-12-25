@@ -116,3 +116,11 @@ fixture 仅含最小脱敏 HTML 与合成代码：不含 Cookie、URL、账号�
 - 本版本没有新增 Rust 运行时路径；作品级元数据解析、证据持久化、本地属性筛选与 UI 都在 Python/TypeScript 主路径完成。
 - `suk-core::identity` 与既有 JavBus 纯解析契约保持不变；未启动 R1a，也未把元数据查询/发送决策迁移到 Rust。
 - 字段契约矩阵是 Python 侧 `workmeta` 与上游公开 API 的清单，不作为 Rust 生产解析器的启用依据；只有共享契约稳定且证明收益后才另立 fixture/阶段。
+
+## v2026-12-23aa 作用域说明
+
+- 本版本在 `suk-core` 新增 `workmeta` 纯契约模块：`FieldStatus`（8 值：valid / missing / invalid / conflict / unknown / excluded / not_supported / empty）、`MergeWinner`、`FieldMerge`、`decide(new_status, old_status, truncated)`、`MetadataStatus`、`merged_metadata_status(...)`、`PropertyIdentity` / `property_identity(...)`。
+- 作用：把本轮「作品资料观测状态 + 字段级合并 + 修订/属性身份」的决策固化为 Python/Rust 同输入可对比的契约，避免两侧规则漂移。对应 Python：`backend/app/workmeta.py::field_merge` / `merged_metadata_status` / `property_identity` / `merge_work`。
+- 共享 fixture：`contracts/javbus-fixtures/workmeta-cases.json`（`javbus_workmeta_v1`，65 个字段合并用例、120 个元数据状态用例、5 个属性身份用例）；`backend/tests/test_workmeta_contract.py` 与 `rust/suk-core/tests/workmeta_contract.rs` 断言同一 fixture，任何语义分歧都会让 CI 失败。
+- 边界：Rust 不参与真实网络、写库、授权判断或发送；`suk-core::workmeta` 没有 I/O、没有数据库访问、没有 unsafe。生产写入路径仍是 Python（`repo.upsert_javbus_works` + `workmeta.merge_work`）。
+- 尚未迁移：`canonical_hash` 的 JSON 规范化（仍只有 Python 实现）、`source_work_*` 持久化、`repo_list` 查询与 API DTO 都不在 Rust 契约内；R1a 及之后的迁移决策仍按既有七项指标评估，不以契约代码占比代替功能成果。

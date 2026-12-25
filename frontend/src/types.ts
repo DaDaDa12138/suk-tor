@@ -799,9 +799,29 @@ export type TorrentDetail = Torrent & {
   gallery_status?: "idle" | "pending" | "ok" | "empty" | "error" | "disabled";
 };
 
+export type SourceWorkField = {
+  status: string;
+  source?: string;
+  reason?: string;
+  raw_value?: string | null;
+  observed_at?: number;
+  revision?: number;
+  attempt_status?: string;
+  attempt_at?: number;
+  truncated?: boolean;
+};
+
 export type SourceWork = WorkMetadata & {
   source_id: number;
-  fields: Record<string, { status: string; source?: string; reason?: string; raw_value?: string | null }>;
+  fields: Record<string, SourceWorkField>;
+};
+
+export type SourceWorkSummary = {
+  total: number;
+  by_status: Record<string, number>;
+  with_versions: number;
+  metadata_only: number;
+  filtered_total: number;
 };
 
 export type SourceWorksResponse = {
@@ -811,8 +831,41 @@ export type SourceWorksResponse = {
   offset: number;
   as_of?: number;
   data_version?: number;
+  status?: string;
+  status_options?: string[];
+  status_labels?: Record<string, string>;
+  summary?: SourceWorkSummary;
   capabilities?: { route: string; status: string; scope?: string; note?: string }[];
   field_labels?: Record<string, string>;
+};
+
+export type SourceWorkVersion = {
+  infohash: string;
+  first_at?: number | null;
+  last_at?: number | null;
+  title?: string | null;
+  version_title_raw?: string | null;
+  size_bytes?: number | null;
+  size_raw?: string | null;
+  magnet_id?: string | null;
+  is_hd?: number | null;
+  has_subtitle?: number | null;
+  version_tags?: string | null;
+  time_kind?: string | null;
+  posted_at?: number | null;
+  has_local_item?: boolean;
+};
+
+export type SourceWorkDetailResponse = {
+  source_id: number;
+  work: SourceWork;
+  fields: Record<string, SourceWorkField>;
+  versions: SourceWorkVersion[];
+  as_of?: number;
+  data_version?: number;
+  capabilities?: { route: string; status: string; scope?: string; note?: string }[];
+  field_labels?: Record<string, string>;
+  status_labels?: Record<string, string>;
 };
 
 export type CodeVersions = {

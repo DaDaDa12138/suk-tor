@@ -404,3 +404,11 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 ## 34. v2026-12-23z 来源关系表窄屏滑动提示
 
 纯展示补丁：`SourceRelationsModal` 在关系表上方增加 `.dh-scroll-hint`（默认 `display:none`，≤640px 显示），提示窄屏表格可横向滑动。表格容器（`.dh-table-wrap`，`overflow-x:auto`）、列、分页、数据与接口不变；无 schema 迁移，无契约变更。
+
+## 35. v2026-12-23aa JavBus 作品资料闭环
+
+- **缺陷 A（资料被版本条件阻挡）**：`sites_javbus.fetch()`/`fetch_work()` 原先在详情身份匹配后先查 `gid`/`uc`，缺任一即抛 `detail_structure_unknown` 或返回 `work: None`，`_work_meta()` 不执行。现在 `_work_meta()` 先执行、作品进 `works` 并计 `javbus_details_ok`；缺索引时 `fetch()` 只 `_bump(javbus_versions_blocked)` 并跳过该作品的磁力阶段（不抛错、不造版本、不扩大请求），`fetch_work()` 返回 `ok:false` 但带 `work`，`fallback.javbus_fallback()` 据此落 metadata-only 资料并标 `fallback_metadata_only=1`。
+- **缺陷 B（部分详情擦掉可信资料）**：`repo.upsert_javbus_works` 改为读旧行/子表 → `workmeta.merge_work(old, new, now)` → 用合并结果算 `canonical_hash` 决定 `metadata_revision`（等值不增）→ 写回。`workmeta.field_merge(new, old, truncated)` 规则：`valid`/`empty`/`excluded` 可覆盖，其余状态只写 `attempt_status`/`attempt_at`；`_work_meta` 区分 `[]`（`empty`）与 `None`（`missing`）；截断列表（>40 关联、>20 演员、>20 标签）与旧值取并集，`similarMovies: []` 仍权威清空关系。`source_works` 加 `attempt_status`/`attempt_at`，`source_work_fields` 加 `truncated`/`attempt_status`/`attempt_at`（`_migrate_javbus_workmeta_v2` 幂等补列）。
+- **P0 来源作品资料工作台**：`GET /api/sources/{id}/works` 新增 `status` 过滤、`summary`（by_status/with_versions/metadata_only/filtered_total）、字段证据 attempt/observed_at/truncated；新增 `GET /api/sources/{id}/works/{work_key}` 返回单作品资料、字段证据与本地版本。前端 `SourceWorkbenchModal` 从来源健康工作台与种子库卡片来源选择器两处打开：状态 tab、本地搜索、有界分页、字段证据展开、本地版本、空态/失败/取消/重试；≥1024 双栏、<1024 钻取、≤640 全屏单列 + 横滑表格 + 44px + safe-area。
+- **Rust 契约**：`suk-core::workmeta` 提供 `FieldStatus`（8 值）、`decide`、`MetadataStatus`/`merged_metadata_status`、`PropertyIdentity`/`property_identity`，与 Python `field_merge`/`merged_metadata_status`/`property_identity` 共用 `contracts/javbus-fixtures/workmeta-cases.json`；不参与网络/写库/授权/发送。
+- **验证**：后端 841 passed（新增 `test_workmeta_merge.py` 10 例、`test_workmeta_contract.py` 5 例）；Rust `cargo test --locked` + clippy + fmt；前端 28 files/210 passed + tsc + build。

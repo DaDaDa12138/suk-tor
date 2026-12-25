@@ -588,6 +588,41 @@ def upsert_items(
     return new_hashes
 
 
+def _load_work_for_merge(conn, source_id: int, work_key: str) -> dict[str, Any] | None:
+    """Load the stored work (scalars + children + evidence) for a field merge."""
+    row = conn.execute(
+        "SELECT * FROM source_works WHERE source_id=? AND work_key=?", (source_id, work_key)
+    ).fetchone()
+    if row is None:
+        return None
+    work = dict(row)
+    work["properties"] = [dict(r) for r in conn.execute(
+        """SELECT role, property_id, name, legacy FROM source_work_properties
+            WHERE source_id=? AND work_key=? ORDER BY role, name""", (source_id, work_key))]
+    work["tags"] = [str(r["tag"]) for r in conn.execute(
+        "SELECT tag FROM source_work_tags WHERE source_id=? AND work_key=? ORDER BY tag",
+        (source_id, work_key))]
+    work["similar"] = [str(r["related_work_key"]) for r in conn.execute(
+        """SELECT related_work_key FROM source_work_relations
+            WHERE source_id=? AND work_key=? AND relation='similar' ORDER BY related_work_key""",
+        (source_id, work_key))]
+    fields: dict[str, dict[str, Any]] = {}
+    for r in conn.execute(
+        """SELECT field, status, source, reason, raw_value, observed_at, revision,
+                  truncated, attempt_status, attempt_at
+             FROM source_work_fields WHERE source_id=? AND work_key=?""",
+        (source_id, work_key),
+    ):
+        fields[str(r["field"])] = {
+            "status": r["status"], "source": r["source"] or "", "reason": r["reason"] or "",
+            "raw_value": r["raw_value"], "observed_at": int(r["observed_at"] or 0),
+            "revision": int(r["revision"] or 1), "truncated": bool(r["truncated"]),
+            "attempt_status": r["attempt_status"] or "", "attempt_at": int(r["attempt_at"] or 0),
+        }
+    work["fields"] = fields
+    return work
+
+
 def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
                         stats_out: dict[str, Any] | None = None) -> dict[str, int]:
     """Persist normalized JavBus work metadata and its evidence.
@@ -596,6 +631,13 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
     never creates a torrent/version on its own: metadata-only rows have zero
     ``source_work_versions``.  Call inside the same transaction as upsert_items
     when possible; it joins the caller's session.
+
+    v2026-12-23aa: a new observation is merged field-accurately into the
+    stored work.  Only authoritative new values replace old ones; a partial or
+    invalid response never erases trusted title/date/duration/properties/tags/
+    relations.  The newest attempt is recorded separately (attempt_*), the
+    metadata revision is computed from the merged canonical projection, and an
+    authoritative empty list still clears the stored relations.
     """
     works = [w for w in works if isinstance(w, dict) and workmeta.work_key_for(w.get("work_key") or w.get("work_id"))]
     stats = {
@@ -613,11 +655,15 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
         src = conn.execute("SELECT kind FROM sources WHERE id=?", (source_id,)).fetchone()
         if src is None or str(src["kind"] or "") != "javbus":
             raise ValueError("upsert_javbus_works requires a javbus source")
+        merged_similar: dict[str, list[str]] = {}
 
         for work in works:
             work_key = workmeta.work_key_for(work.get("work_key") or work.get("work_id"))
             work_id = str(work.get("work_id") or work_key)[:64]
-            meta_hash = workmeta.canonical_hash({**work, "work_id": work_id})
+            old_work = _load_work_for_merge(conn, source_id, work_key)
+            merged = workmeta.merge_work(old_work, {**work, "work_id": work_id}, now=now)
+            merged_similar[work_key] = list(merged["similar"])
+            meta_hash = workmeta.canonical_hash(merged)
             old = conn.execute(
                 "SELECT metadata_revision, metadata_hash FROM source_works WHERE source_id=? AND work_key=?",
                 (source_id, work_key),
@@ -631,14 +677,17 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
             else:
                 revision = int(old["metadata_revision"] or 1) + 1
                 stats["works_updated"] += 1
+            for ev in merged["fields"].values():
+                if ev.get("revision") is None:
+                    ev["revision"] = revision
             conn.execute(
                 """INSERT INTO source_works (
                        source_id, work_key, work_id, title, title_source, release_date,
                        release_date_raw, release_precision, release_at, duration_min,
                        duration_status, cover_ref, cover_width, cover_height, cover_status,
                        sample_count, metadata_status, metadata_revision, metadata_hash,
-                       observed_at, updated_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       observed_at, updated_at, attempt_status, attempt_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(source_id, work_key) DO UPDATE SET
                        work_id=excluded.work_id,
                        title=excluded.title,
@@ -658,38 +707,40 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
                        metadata_revision=excluded.metadata_revision,
                        metadata_hash=excluded.metadata_hash,
                        observed_at=excluded.observed_at,
+                       attempt_status=excluded.attempt_status,
+                       attempt_at=excluded.attempt_at,
                        updated_at=CASE WHEN source_works.metadata_hash IS NOT excluded.metadata_hash
                                        THEN excluded.updated_at ELSE source_works.updated_at END""",
                 (
-                    source_id, work_key, work_id, work.get("title") or "",
-                    work.get("title_source") or "", work.get("release_date"),
-                    work.get("release_date_raw"), work.get("release_precision") or "unknown",
-                    work.get("release_at"), work.get("duration_min"),
-                    work.get("duration_status") or "unknown", work.get("cover_ref"),
-                    work.get("cover_width"), work.get("cover_height"),
-                    work.get("cover_status") or "none", work.get("sample_count"),
-                    work.get("metadata_status") or "unknown", revision, meta_hash,
-                    now, now,
+                    source_id, work_key, work_id, merged["title"],
+                    merged["title_source"], merged["release_date"],
+                    merged["release_date_raw"], merged["release_precision"],
+                    merged["release_at"], merged["duration_min"],
+                    merged["duration_status"], merged["cover_ref"],
+                    merged["cover_width"], merged["cover_height"],
+                    merged["cover_status"], merged["sample_count"],
+                    merged["metadata_status"], revision, meta_hash,
+                    now, now, str(work.get("metadata_status") or ""), now,
                 ),
             )
 
-            # Replace the work's normalized child rows atomically with the new snapshot.
+            # Replace the work's normalized child rows atomically with the merged set.
             conn.execute("DELETE FROM source_work_properties WHERE source_id=? AND work_key=?", (source_id, work_key))
             conn.execute("DELETE FROM source_work_tags WHERE source_id=? AND work_key=?", (source_id, work_key))
             conn.execute("DELETE FROM source_work_fields WHERE source_id=? AND work_key=?", (source_id, work_key))
             seen_props: set[tuple[str, str, str, str]] = set()
-            for p in work.get("properties") or []:
+            for p in merged["properties"]:
                 if not isinstance(p, dict):
                     continue
                 role = str(p.get("role") or "")
                 name = str(p.get("name") or "").strip()[:120]
                 if role not in workmeta.PROPERTY_ROLES or not name:
                     continue
-                pid = str(p.get("property_id") or "").strip()[:80]
-                legacy = 1 if (not pid or p.get("legacy")) else 0
-                if legacy:
-                    pid = ""
-                name_key = name.casefold()[:120] if legacy else ""
+                ident = workmeta.property_identity(
+                    p.get("property_id"), name, bool(p.get("legacy")))
+                legacy = 1 if ident["kind"] == "legacy" else 0
+                pid = str(ident.get("property_id") or "")
+                name_key = str(ident.get("name_key") or "")
                 key = (role, pid, name, name_key)
                 if key in seen_props:
                     continue
@@ -711,7 +762,7 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
                         (source_id, role, pid, name, now, now, now),
                     )
 
-            for tag in work.get("tags") or []:
+            for tag in merged["tags"]:
                 tag = str(tag).strip()[:80]
                 if not tag:
                     continue
@@ -721,14 +772,16 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
                 )
                 stats["work_tags"] += 1
 
-            fields = workmeta.normalize_fields(work.get("fields"))
-            for field, ev in fields.items():
+            for field, ev in merged["fields"].items():
                 conn.execute(
                     """INSERT INTO source_work_fields
-                       (source_id, work_key, field, status, source, reason, raw_value, observed_at, revision)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                       (source_id, work_key, field, status, source, reason, raw_value,
+                        observed_at, revision, truncated, attempt_status, attempt_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (source_id, work_key, field, ev["status"], ev["source"], ev["reason"],
-                     ev["raw_value"], now, revision),
+                     ev["raw_value"], int(ev.get("observed_at") or now), int(ev.get("revision") or revision),
+                     1 if ev.get("truncated") else 0,
+                     str(ev.get("attempt_status") or ""), int(ev.get("attempt_at") or 0)),
                 )
                 stats["work_fields"] += 1
 
@@ -751,8 +804,9 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
                         (now, source_id, work_key, infohash),
                     )
         # Relations are inserted after every work row exists, so a similar id that
-        # is also in this batch can link; unknown ids are never fetched.  Rebuild
-        # the current relation set so a removed similar movie does not linger.
+        # is also in this batch can link; unknown ids are never fetched.  The
+        # merged set already applied the authoritative-empty / truncated-union
+        # rules, so a partial list cannot wipe stored relations.
         for work in works:
             work_key = workmeta.work_key_for(work.get("work_key") or work.get("work_id"))
             conn.execute(
@@ -761,7 +815,7 @@ def upsert_javbus_works(source_id: int, works: Iterable[dict[str, Any]],
             )
         for work in works:
             work_key = workmeta.work_key_for(work.get("work_key") or work.get("work_id"))
-            for related in work.get("similar") or []:
+            for related in merged_similar.get(work_key, []):
                 rel_key = workmeta.work_key_for(related)
                 if not rel_key or rel_key == work_key:
                     continue

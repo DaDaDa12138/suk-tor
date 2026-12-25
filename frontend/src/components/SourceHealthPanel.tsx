@@ -3,6 +3,7 @@ import { api } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 import { ExternalApiCandidateBar } from "./ExternalApiCandidate";
+import { SourceWorkbenchModal } from "./SourceWorkbenchModal";
 import type { SourceCoverageReport, SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound, SourceWorksResponse } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
@@ -178,6 +179,7 @@ const TECHNICAL_STATS: Array<[string, string]> = [
   ["javbus_lists", "JavBus 列表"], ["javbus_pages_read", "JavBus 已读页"], ["javbus_movies", "JavBus 作品"],
   ["javbus_movies_rejected", "JavBus 作品被拒"], ["javbus_details_attempted", "JavBus 详情尝试"],
   ["javbus_details_ok", "JavBus 详情成功"], ["javbus_details_failed", "JavBus 详情失败"],
+  ["javbus_versions_blocked", "JavBus 缺磁力索引（仅资料）"],
   ["javbus_magnets", "JavBus 磁力"], ["javbus_magnets_rejected", "JavBus 磁力被拒"],
   ["javbus_magnets_failed", "JavBus 磁力失败"], ["javbus_items", "JavBus 入库条目"],
   ["javbus_cursor_hit", "JavBus 续跑命中"], ["javbus_cursor_reset", "JavBus 游标重置"],
@@ -259,6 +261,7 @@ export function SourceHealthPanel({
   const [worksLoading, setWorksLoading] = useState(false);
   const [worksError, setWorksError] = useState<string | null>(null);
   const [showWorks, setShowWorks] = useState(false);
+  const [workbench, setWorkbench] = useState<{ sourceId: number; sourceName: string; workKey?: string } | null>(null);
   const [expiredNotice, setExpiredNotice] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [checking, setChecking] = useState<Record<number, number | null>>({});
@@ -564,6 +567,7 @@ export function SourceHealthPanel({
   };
 
   return (
+    <>
     <Modal title="采集源状态" subtitle="每个来源当前结果、失败证据与最近轮次" onClose={onClose} wide fixed>
       <div className="src-health src-workbench">
         <div className="src-health-head">
@@ -881,6 +885,13 @@ export function SourceHealthPanel({
                             {showWorks ? "收起仅元数据作品" : "查看仅元数据作品"}
                           </button>
                           {works ? <span className="muted small">共 {works.total} 条，最多显示 50 条</span> : null}
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            onClick={() => setWorkbench({ sourceId: selected.id, sourceName: selected.name })}
+                          >
+                            打开作品资料工作台
+                          </button>
                         </div>
                         {showWorks ? (
                           worksLoading ? <Spinner label="读取仅元数据作品…" /> : worksError ? (
@@ -895,6 +906,17 @@ export function SourceHealthPanel({
                                     <span className="muted small"> · {work.properties.slice(0, 4).map((p) => `${p.role}:${p.name}`).join(" / ")}</span>
                                   ) : null}
                                   <span className="chip">仅元数据</span>
+                                  <button
+                                    type="button"
+                                    className="ghost-btn src-work-open"
+                                    onClick={() => setWorkbench({
+                                      sourceId: selected.id,
+                                      sourceName: selected.name,
+                                      workKey: work.work_key,
+                                    })}
+                                  >
+                                    查看作品资料
+                                  </button>
                                 </li>
                               ))}
                             </ul>
@@ -1166,6 +1188,15 @@ export function SourceHealthPanel({
         ) : null}
       </div>
     </Modal>
+    {workbench ? (
+      <SourceWorkbenchModal
+        sourceId={workbench.sourceId}
+        sourceName={workbench.sourceName}
+        initialWorkKey={workbench.workKey}
+        onClose={() => setWorkbench(null)}
+      />
+    ) : null}
+    </>
   );
 }
 function QualitySummary({ quality, cache }: { quality: SourceQualitySummary; cache?: SourceHealthSnapshot["cache"] }) {

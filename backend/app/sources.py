@@ -208,6 +208,7 @@ _STAT_KEYS = {
     "feed_time_exact_midnight", "feed_time_article_date",
     "javbus_lists", "javbus_pages_read", "javbus_movies", "javbus_movies_rejected",
     "javbus_details_attempted", "javbus_details_ok", "javbus_details_failed",
+    "javbus_versions_blocked",
     "javbus_magnets", "javbus_magnets_rejected", "javbus_magnets_failed", "javbus_items",
     "javbus_cursor_hit", "javbus_cursor_reset", "javbus_cursor_wrapped",
     "javbus_cursor_save_failed",

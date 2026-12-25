@@ -592,6 +592,7 @@ def _coverage(stats: dict[str, int], kind: str = "javdb") -> dict[str, Any]:
             "movies": _stat(stats, "javbus_movies"),
             "details_ok": _stat(stats, "javbus_details_ok"),
             "details_failed": _stat(stats, "javbus_details_failed"),
+            "versions_blocked": _stat(stats, "javbus_versions_blocked"),
             "magnets": _stat(stats, "javbus_magnets"),
             "magnets_rejected": _stat(stats, "javbus_magnets_rejected"),
             "items": _stat(stats, "javbus_items"),

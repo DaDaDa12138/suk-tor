@@ -599,3 +599,4 @@ docker exec -d suk sh -c "python /app/scripts/repair_covers.py --only javdb --li
 `javdb.cookie_enc` 里那份 Cookie，否则 403；脚本内部串行、每条间隔 2s。
 
 - z（2026-12-23z）健康部署后，y 成为 previous；回滚目标为 y。
+- aa（2026-12-23aa）健康部署后，z 成为 previous；回滚目标为 z。
