@@ -106,40 +106,72 @@ function url(path: string): string {
 // 省掉一次 30 KB 的下载和一次 JSON.parse。
 const getCache = new Map<string, { etag: string; data: unknown }>();
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+async function req<T>(path: string, init?: RequestInit, opts?: { timeoutMs?: number }): Promise<T> {
   const token = getToken();
   const isGet = !init?.method || init.method.toUpperCase() === "GET";
   const target = url(path);
   const cached = isGet ? getCache.get(target) : undefined;
-  const res = await fetch(target, {
-    ...init,
-    credentials: "same-origin",
-    headers: {
-      "content-type": "application/json",
-      ...(token ? { "x-suk-token": token } : {}),
-      ...(cached ? { "if-none-match": cached.etag } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (res.status === 304 && cached) return cached.data as T;
-  const text = await res.text();
-  let data: unknown = null;
+  // 超时与取消都走 AbortSignal：调用方给 signal 表示「用户可以取消」，
+  // timeoutMs 到点由这里自己中止，并把两种情况翻译成不同 code，
+  // 免得界面把「超时」「用户取消」「网络断了」混成一条错误。
+  const outer = init?.signal ?? null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  let controller: AbortController | null = null;
+  if (opts?.timeoutMs || outer) {
+    controller = new AbortController();
+    if (outer) {
+      if (outer.aborted) controller.abort();
+      else outer.addEventListener("abort", () => controller?.abort(), { once: true });
+    }
+    if (opts?.timeoutMs) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller?.abort();
+      }, opts.timeoutMs);
+    }
+  }
+  const signal = controller ? controller.signal : undefined;
   try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = text;
+    const res = await fetch(target, {
+      ...init,
+      ...(signal ? { signal } : {}),
+      credentials: "same-origin",
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { "x-suk-token": token } : {}),
+        ...(cached ? { "if-none-match": cached.etag } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+    if (res.status === 304 && cached) return cached.data as T;
+    const text = await res.text();
+    let data: unknown = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
+    if (!res.ok) {
+      const body = data as { detail?: string; error?: string; code?: string } | null;
+      const detail =
+        body?.detail ??
+        body?.error ??
+        (typeof data === "string" ? data : `HTTP ${res.status}`);
+      throw new ApiError(detail, res.status, body?.code, data);
+    }
+    const etag = res.headers.get("etag");
+    if (isGet && etag) getCache.set(target, { etag, data });
+    return data as T;
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(`请求超时（超过 ${Math.round((opts?.timeoutMs ?? 0) / 1000)} 秒）`, 0, "timeout");
+    }
+    if (outer?.aborted) throw new ApiError("已取消本次请求", 0, "cancelled");
+    throw err;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
-  if (!res.ok) {
-    const body = data as { detail?: string; error?: string; code?: string } | null;
-    const detail =
-      body?.detail ??
-      body?.error ??
-      (typeof data === "string" ? data : `HTTP ${res.status}`);
-    throw new ApiError(detail, res.status, body?.code, data);
-  }
-  const etag = res.headers.get("etag");
-  if (isGet && etag) getCache.set(target, { etag, data });
-  return data as T;
 }
 
 export type FeedQuery = {
@@ -262,8 +294,12 @@ export const api = {
       body: JSON.stringify({}),
     }),
   javdbClear: () => req<{ ok: boolean }>("/api/javdb", { method: "DELETE" }),
-  feed(query: FeedQuery) {
-    return req<FeedResponse>(`/api/feed?${feedParams(query).toString()}`);
+  feed(query: FeedQuery, opts: { signal?: AbortSignal; timeoutMs?: number } = {}) {
+    return req<FeedResponse>(
+      `/api/feed?${feedParams(query).toString()}`,
+      opts.signal ? { signal: opts.signal } : undefined,
+      opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined,
+    );
   },
   feedScope(query: FeedQuery, opts: { mode: "work" | "exact"; code_key?: string; infohash?: string }) {
     const params = feedParams(query);
@@ -682,14 +718,22 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return req<import("./types").SourceWorksResponse>(`/api/sources/${sourceId}/works${suffix}`);
   },
-  sourceCoverage(sourceId: number, filters: Record<string, string | number | boolean | undefined> = {}) {
+  sourceCoverage(
+    sourceId: number,
+    filters: Record<string, string | number | boolean | undefined> = {},
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ) {
     const qs = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) {
       if (value === undefined || value === "") continue;
       qs.set(key, String(value));
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return req<SourceCoverageReport>(`/api/sources/${sourceId}/coverage${suffix}`);
+    return req<SourceCoverageReport>(
+      `/api/sources/${sourceId}/coverage${suffix}`,
+      opts.signal ? { signal: opts.signal } : undefined,
+      opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined,
+    );
   },
   sourceRounds(sourceId: number, limit = 10, offset = 0, signal?: AbortSignal) {
     return req<SourceRoundsResponse>(

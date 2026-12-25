@@ -205,6 +205,8 @@ export function useFeedFilters(
     if (patch.history !== undefined) setHistory(patch.history);
     if (patch.density !== undefined) setDensity(patch.density);
     if (patch.viewed !== undefined) setHideViewed(patch.viewed);
+    if (patch.cols !== undefined) setCols(patch.cols);
+    if (patch.lang !== undefined) setLang(patch.lang === "src" ? "src" : "zh");
     if (patch.pref !== undefined) setPref(patch.pref);
     if (patch.watch !== undefined) setWatch(patch.watch);
     if (patch.workProps !== undefined) setWorkProps(patch.workProps);

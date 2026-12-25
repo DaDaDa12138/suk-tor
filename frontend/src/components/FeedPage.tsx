@@ -12,17 +12,33 @@ import { SourceRelationsModal } from "./SourceRelationsModal";
 import { SourceHealthPanel } from "./SourceHealthPanel";
 import { useToast } from "../ui";
 import { feedQueryFrom, feedQuerySignature } from "../feedQuery";
-import { takeFeedNotice } from "../urlState";
+import { takeFeedNotice, type FeedState } from "../urlState";
 import { torrentGroupKey } from "../feedList";
 import { activeFilters } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
-import { useFeedPagination } from "../hooks/useFeedPagination";
+import { useFeedPagination, FEED_TIMEOUT_MS, type FeedErrorKind } from "../hooks/useFeedPagination";
 import {
   getSmart, isSmartBusy, loadSmartRefs, newRequestId, rememberSmartRef,
   setSmart, smartCodeKey, smartResultLine, smartStateFromOperation, smartTarget,
 } from "../smart";
 
 const AUTO_REFRESH_MS = 60_000;
+
+// 错误类型写给人看的短标签：超时 / 取消 / 网络 / 服务端 / 被拒绝 分开显示，
+// 不让用户以为「加载失败」都是同一回事。
+const FEED_ERROR_LABEL: Record<FeedErrorKind, string> = {
+  timeout: "超时",
+  cancelled: "已取消",
+  network: "网络错误",
+  server: "服务端错误",
+  client: "请求被拒绝",
+  unknown: "未知错误",
+};
+function feedErrorSuffix(kind: FeedErrorKind | ""): string {
+  // 超时/取消的文案本身已经说清楚了，不再叠一层括号标签
+  if (!kind || kind === "timeout" || kind === "cancelled") return "";
+  return `（${FEED_ERROR_LABEL[kind]}）`;
+}
 
 /**
  * 分块虚拟化：每 48 条一个 grid 块，离视口超过约 1200px 的块只留一个等高的占位 div。
@@ -272,54 +288,73 @@ export function FeedPage({
     }),
     [feedFilters, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, windowAnchor],
   );
+  // 覆盖摘要：切筛选时保留上一次的数字并标「更新中」，不再先清空——原来每次筛选
+  // 都 setSourceCov(null)，摘要条整块闪掉、布局跟着跳。只有换来源才清空（数字属于
+  // 另一个来源），换筛选只做覆盖式更新。
+  const covSourceRef = useRef(0);
   useEffect(() => {
     if (!sourceId) {
+      covSourceRef.current = 0;
       setSourceCov(null);
       setCovLoading(false);
       setCovError(null);
       return;
     }
+    if (covSourceRef.current !== sourceId) {
+      covSourceRef.current = sourceId;
+      setSourceCov(null);
+    }
     let cancelled = false;
-    setSourceCov(null);
     setCovLoading(true);
     setCovError(null);
-    api.sourceCoverage(sourceId, coverageFilters)
+    api.sourceCoverage(sourceId, coverageFilters, { timeoutMs: FEED_TIMEOUT_MS })
       .then((cov) => {
         if (!cancelled) { setSourceCov(cov); setCovError(null); }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setSourceCov(null);
-          setCovError((err as Error).message || "覆盖统计读取失败");
-        }
+        if (!cancelled) setCovError((err as Error).message || "覆盖统计读取失败");
       })
       .finally(() => { if (!cancelled) setCovLoading(false); });
     return () => { cancelled = true; };
   }, [sourceId, coverageFilters, covNonce]);
+  // 恢复上一有效筛选：每个筛选签名留一份当时的 FeedState 快照（有界），
+  // 新筛选加载失败时按 resultSig 找回最后一份成功的筛选并一键还原。
+  const snapshotBySig = useRef<Map<string, FeedState>>(new Map());
+  useEffect(() => {
+    const map = snapshotBySig.current;
+    map.set(filterSig, feedFilters);
+    if (map.size > 24) {
+      for (const key of [...map.keys()].slice(0, map.size - 12)) map.delete(key);
+    }
+  }, [filterSig, feedFilters]);
   const fetchPage = useCallback(
-    (page: number, cursor = "") =>
-      api.feed({
-        ...feedQueryFrom(
-          { ...feedFilters, q: debounced },
-          {
-            page,
-            limit: pageSize,
-            cursor,
-            hideBefore: hideBeforeRef.current,
-            windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
-            scopeIsCat: isJavdb,
-          },
-        ),
-        discover: discOpen ? discCat : undefined,
-        days: discOpen ? discDays : feedFilters.days,
-      }),
+    (page: number, cursor = "", signal?: AbortSignal) =>
+      api.feed(
+        {
+          ...feedQueryFrom(
+            { ...feedFilters, q: debounced },
+            {
+              page,
+              limit: pageSize,
+              cursor,
+              hideBefore: hideBeforeRef.current,
+              windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
+              scopeIsCat: isJavdb,
+            },
+          ),
+          discover: discOpen ? discCat : undefined,
+          days: discOpen ? discDays : feedFilters.days,
+        },
+        { signal, timeoutMs: FEED_TIMEOUT_MS },
+      ),
     [pageSize, debounced, feedFilters, isJavdb, windowAnchor, discOpen, discCat, discDays, discAnchor],
   );
 
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
-    loading, loadingMore, error, moreError, discoverInfo,
-    loadFirst, loadMore, mergeTop, applyPending,
+    loading, loadKind, loadingMore, error, errorKind, moreError, moreErrorKind,
+    resultSig, stale, discoverInfo,
+    loadFirst, loadMore, mergeTop, applyPending, cancel,
   } = useFeedPagination({
     fetchPage,
     onStats,
@@ -329,6 +364,10 @@ export function FeedPage({
     refreshToken,
     patch,
   });
+
+  // 屏幕上的列表属于上一次筛选（stale）且这次加载失败时，按 resultSig 找回
+  // 最后一次成功的筛选快照，给用户一个「恢复上一有效筛选」的出口。
+  const restoreFilters = stale && resultSig ? snapshotBySig.current.get(resultSig) : undefined;
 
   // 首次切到种子库时才真正发请求：如果直接从 ?tab=settings 打开，不必先拉一遍列表
   useEffect(() => {
@@ -871,9 +910,9 @@ export function FeedPage({
 
       {sourceId && (sourceCov || covLoading || covError) ? (
         <div className="source-coverage-strip" role="status" aria-live="polite">
-          {covLoading ? (
+          {!sourceCov && covLoading ? (
             <div className="scs-main"><span className="muted">正在按当前来源与筛选读取覆盖统计…</span></div>
-          ) : covError ? (
+          ) : !sourceCov && covError ? (
             <div className="scs-main">
               <span>覆盖统计暂不可用：{covError}</span>
               <button type="button" className="ghost-btn" onClick={() => setCovNonce((n) => n + 1)}>重试</button>
@@ -890,6 +929,13 @@ export function FeedPage({
                   <span className="scs-sep">/</span>
                   <span><b>{sourceCov.relations}</b> 来源关系</span>
                 </span>
+                {covLoading ? <span className="scs-updating muted small">· 按新筛选更新中…</span> : null}
+                {covError && !covLoading ? (
+                  <span className="scs-error small">
+                    更新失败：{covError}
+                    <button type="button" className="ghost-btn" onClick={() => setCovNonce((n) => n + 1)}>重试</button>
+                  </span>
+                ) : null}
                 <button
                   type="button"
                   className="ghost-btn"
@@ -956,7 +1002,36 @@ export function FeedPage({
         </button>
       ) : null}
 
-      <div className={`feed${loading ? " loading" : ""}`}>
+      {loading && items.length > 0 && loadKind === "scope" ? (
+        <div className="feed-banner" role="status" aria-live="polite">
+          <span>正在加载新筛选结果… 当前显示的是上一次筛选结果</span>
+          <button type="button" className="ghost-btn" onClick={cancel}>取消</button>
+        </div>
+      ) : null}
+      {loading && items.length > 0 && loadKind === "refresh" ? (
+        <div className="feed-banner quiet" role="status" aria-live="polite">
+          <span>正在刷新当前结果…</span>
+          <button type="button" className="ghost-btn" onClick={cancel}>取消</button>
+        </div>
+      ) : null}
+      {!loading && error && items.length > 0 ? (
+        <div className="feed-banner alert" role="alert">
+          <span>
+            {stale ? "新筛选未加载成功" : "刷新未完成"}：{error}{feedErrorSuffix(errorKind)}
+            {stale ? " · 当前显示的是上一次筛选结果" : " · 下方仍是上一次成功的结果"}
+          </span>
+          <span className="feed-banner-actions">
+            <button type="button" className="ghost-btn" onClick={() => void loadFirst()}>重试</button>
+            {restoreFilters ? (
+              <button type="button" className="ghost-btn" onClick={() => applyFilterPatch(restoreFilters)}>
+                恢复上一有效筛选
+              </button>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+
+      <div className={`feed${loading && items.length === 0 ? " loading" : ""}`}>
         {loading && items.length === 0 ? (
           <div className="grid skeleton-grid">
             {Array.from({ length: 12 }).map((_, index) => (
@@ -1015,10 +1090,22 @@ export function FeedPage({
         ))}
         {!loading && error && items.length === 0 ? (
           <div className="empty-state" role="alert">
-            <p className="error">加载失败：{error}</p>
-            <button className="primary-btn" onClick={() => void loadFirst()}>
-              重试
-            </button>
+            <p className="error">加载失败：{error}{feedErrorSuffix(errorKind)}</p>
+            {errorKind === "timeout" ? (
+              <p className="muted small">服务端在 {Math.round(FEED_TIMEOUT_MS / 1000)} 秒内没有返回，本次请求已中止；可以直接重试。</p>
+            ) : errorKind === "cancelled" ? (
+              <p className="muted small">你已取消本次加载，列表尚未更新。</p>
+            ) : null}
+            <div className="feed-error-actions">
+              <button className="primary-btn" onClick={() => void loadFirst()}>
+                重试
+              </button>
+              {restoreFilters ? (
+                <button className="ghost-btn" onClick={() => applyFilterPatch(restoreFilters)}>
+                  恢复上一有效筛选
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
         {!loading && !error && items.length === 0 ? (
@@ -1057,16 +1144,22 @@ export function FeedPage({
 
       {items.length > 0 ? (
         <div className="feed-foot">
-          {loadingMore ? <span>正在加载…</span> : null}
+          <span className="feed-count">已加载 {items.length} / 共 {total} 条</span>
+          {loadingMore ? <span>正在加载下一页…</span> : null}
+          {loadingMore ? (
+            <button className="ghost-btn" onClick={cancel}>
+              取消
+            </button>
+          ) : null}
           {moreError && !loadingMore ? (
             <>
-              <span className="error">加载失败：{moreError}</span>
+              <span className="error">下一页加载失败：{moreError}{feedErrorSuffix(moreErrorKind)}</span>
               <button className="ghost-btn" onClick={() => void loadMore()}>
-                重试
+                重试下一页
               </button>
             </>
           ) : null}
-          {reachedEnd ? <span>已经到底了 · 共 {total} 条</span> : null}
+          {reachedEnd ? <span>已经到底了 · 已加载 {items.length} / 共 {total} 条</span> : null}
           {!reachedEnd && !loadingMore && !moreError ? (
             <button className="ghost-btn" onClick={() => void loadMore()}>
               加载更多

@@ -442,7 +442,12 @@ def _grouped_page(
         [*join_params, *params, *g_cursor_params, limit, *([] if cursor_vals else [offset])],
     ).fetchall()
     count_ms = (time.perf_counter() - started) * 1000
-    total = int(g_rows[0]["_total"]) if (g_rows and not cursor_vals) else None
+    # ``COUNT(*) OVER ()`` is evaluated over every group *before* the cursor
+    # filter, so the window value is the true total on continuation pages too.
+    # v2026-12-23w: reuse it instead of paying a second full GROUP BY per
+    # "next page" click. Only an empty tail page (no rows, no window value)
+    # falls back to the explicit count so the caller still sees the total.
+    total = int(g_rows[0]["_total"]) if g_rows else None
     if total is None:
         total = int(conn.execute(
             f"SELECT COUNT(*) AS c FROM (SELECT 1 FROM torrents t{join}{clause}"
@@ -758,23 +763,29 @@ def list_torrents(
         # Excluded is the complement of preferred at the *work-group* level:
         # a group with one preferred version is already in the preferred view,
         # so its other versions must not make the same card appear again.
+        #
+        # v2026-12-23w: compute the preferred group keys once and use NOT IN.
+        # The previous correlated NOT EXISTS re-scanned the whole torrents table
+        # for every outer row (EXPLAIN: SCAN t2 inside CORRELATED SCALAR SUBQUERY),
+        # which is O(rows²) and timed out (>60s) on the global scope. The derived
+        # set is the same definition: one grouped scan of the preferred predicate,
+        # then a membership test per row. Semantics are unchanged (the group key
+        # is COALESCE(code_key, 'h:'||infohash), never NULL).
         sibling_pref = preferred_expr.replace("t.", "t2.")
+        gk = "COALESCE(t.code_key, 'h:' || t.infohash)"
         if source_view:
             sibling_pref = sibling_pref.replace("si.", "si2.")
             where.append(
-                "NOT EXISTS (SELECT 1 FROM torrents t2 JOIN source_items si2"
+                f"{gk} NOT IN (SELECT COALESCE(t2.code_key, 'h:' || t2.infohash)"
+                " FROM torrents t2 JOIN source_items si2"
                 " ON si2.infohash = t2.infohash AND si2.source_id = ?"
-                " WHERE COALESCE(t2.code_key, 'h:' || t2.infohash)"
-                " = COALESCE(t.code_key, 'h:' || t.infohash)"
-                f" AND COALESCE({sibling_pref}, 0) = 1)"
+                f" WHERE {sibling_pref} GROUP BY 1)"
             )
             params.append(int(source_id or code_source_id))
         else:
             where.append(
-                "NOT EXISTS (SELECT 1 FROM torrents t2"
-                " WHERE COALESCE(t2.code_key, 'h:' || t2.infohash)"
-                " = COALESCE(t.code_key, 'h:' || t.infohash)"
-                f" AND COALESCE({sibling_pref}, 0) = 1)"
+                f"{gk} NOT IN (SELECT COALESCE(t2.code_key, 'h:' || t2.infohash)"
+                f" FROM torrents t2 WHERE {sibling_pref} GROUP BY 1)"
             )
     if watch_user:
         # Server-derived namespace only. Every list/count/candidate path shares

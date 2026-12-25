@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastHost } from "../ui";
@@ -640,4 +640,59 @@ describe("FeedPage v2026-12-23r 超大确认与卡片来源", () => {
   });
 });
 
+
+  it("切换筛选时保留旧卡片并标明上次结果，失败后可恢复上一有效筛选", async () => {
+    const user = userEvent.setup();
+    let rejectIt: (err: Error) => void = () => undefined;
+    const { container } = render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(container.querySelector(".filter-toggle") as HTMLElement);
+    const sheet = screen.getByRole("dialog", { name: "筛选工作台" });
+    feed.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectIt = reject; }),
+    );
+    await user.selectOptions(within(sheet).getByRole("combobox", { name: "下载记录" }), "other");
+    await user.click(within(sheet).getByRole("button", { name: "应用筛选" }));
+    // 新筛选在途：旧卡片还在，但界面明确说这是上一次筛选结果
+    expect(await screen.findByText(/正在加载新筛选结果/)).toBeInTheDocument();
+    expect(screen.getByText("SSIS-001 テスト")).toBeInTheDocument();
+    await act(async () => { rejectIt(new Error("后端 502")); });
+    expect(await screen.findByText(/新筛选未加载成功：后端 502/)).toBeInTheDocument();
+    expect(screen.getByText("SSIS-001 テスト")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "恢复上一有效筛选" }));
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]?.history).toBeUndefined());
+    await waitFor(() => expect(screen.queryByText(/新筛选未加载成功/)).toBeNull());
+  });
+
+  it("首屏超时单独提示，不与普通失败混在一起", async () => {
+    feed.mockRejectedValueOnce(new Error("请求超时（超过 30 秒）"));
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    expect(await screen.findByText(/加载失败：请求超时（超过 30 秒）/)).toBeInTheDocument();
+    expect(screen.getByText(/30 秒内没有返回，本次请求已中止/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+  });
 });

@@ -30,5 +30,5 @@ t 把「下载记录」筛选统一为 7 个值（`in_qb` / `current` / `other` 
 
 ## 升级与回滚
 
-- 升级：`HOST=root@108.62.161.95 SSH_PORT=8842 scripts/upgrade.sh 2026-12-23v sha256:<CI_DIGEST>`。
+- 升级：`HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/upgrade.sh 2026-12-23v sha256:<CI_DIGEST>`。
 - 回滚：`scripts/rollback.sh` 回到 previous（u，digest `sha256:17ebf87baecad3f496b04de99449720578769c926daae9d2239a1a2eddae27de`）。

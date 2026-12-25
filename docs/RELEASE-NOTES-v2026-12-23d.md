@@ -32,5 +32,5 @@
 - GitHub Release：https://github.com/DaDaDa12138/suk-tor/releases/tag/v2026-12-23d
 - 镜像 digest：`sha256:d04eb0ba34332e34e15abce9dd832b5c18bbbf2d3e3c18d73f05ebb17358361a`（`nick404/suk:2026-12-23d`、`latest`）
 - 生产预检：部署前备份 `/opt/suk/data/backups/suk-2026-12-23d-precheck-1798002764.db`（355,348,480 字节，integrity ok）；sources 11、torrents 52,972、source_items 67,972。
-- 生产部署与只读验证：`HOST=root@108.62.161.95 SSH_PORT=8842 scripts/upgrade.sh 2026-12-23d`；`.suk-image=2026-12-23d`、`.suk-previous=2026-12-23c`；容器 healthy，`/api/health` 返回 `ok=true`；部署后 sources 11、torrents 52,979、source_items 67,979、audit_events 2、integrity ok。候选连接检查仍为「连接可用」，HTTP 200，1194ms，未访问详情或磁力接口。2026-12-23 14:08 复验：镜像仍为 2026-12-23d、容器 healthy、`/api/health` HTTP 200、integrity ok；正常采集后 sources 11、torrents 53,524、source_items 68,538。
+- 生产部署与只读验证：`HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/upgrade.sh 2026-12-23d`；`.suk-image=2026-12-23d`、`.suk-previous=2026-12-23c`；容器 healthy，`/api/health` 返回 `ok=true`；部署后 sources 11、torrents 52,979、source_items 67,979、audit_events 2、integrity ok。候选连接检查仍为「连接可用」，HTTP 200，1194ms，未访问详情或磁力接口。2026-12-23 14:08 复验：镜像仍为 2026-12-23d、容器 healthy、`/api/health` HTTP 200、integrity ok；正常采集后 sources 11、torrents 53,524、source_items 68,538。
 - 截图：`audit-2026-12-23d/screenshots/d/prod/` 下 5 张（桌面查看/编辑、393px 查看/编辑、320px 编辑），均隐藏底部导航、保存栏与浮层后截取。

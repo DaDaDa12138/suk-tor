@@ -53,5 +53,5 @@
 
 ## 升级与回滚
 
-- 升级：`HOST=root@108.62.161.95 SSH_PORT=8842 scripts/upgrade.sh 2026-12-23t sha256:<CI_DIGEST>`。
+- 升级：`HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/upgrade.sh 2026-12-23t sha256:<CI_DIGEST>`。
 - 回滚：`scripts/rollback.sh` 回到 previous（s，digest `sha256:5d6d26e966526496b8a2107422b77422f7af46bf57dcc725381b24068acfd00d`）。

@@ -27,5 +27,5 @@ t 的「超过默认 10 GiB，需要再次确认」弹窗复用了详情弹窗�
 
 ## 升级与回滚
 
-- 升级：`HOST=root@108.62.161.95 SSH_PORT=8842 scripts/upgrade.sh 2026-12-23u sha256:<CI_DIGEST>`。
+- 升级：`HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/upgrade.sh 2026-12-23u sha256:<CI_DIGEST>`。
 - 回滚：`scripts/rollback.sh` 回到 previous（t，digest `sha256:7d437fce40dab57ec14474bbd44a117d2137f72de8d961b099e0faac9f3df1dd`）。

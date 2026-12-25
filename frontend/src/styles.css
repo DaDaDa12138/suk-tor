@@ -6232,3 +6232,45 @@ section.panel {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+
+/* v2026-12-23w: 列表查询状态 —— 切筛选提示、同 scope 刷新、取消/超时/错误，
+   以及翻页的「已加载 / 共 N 条」计数。不改变列表高度基准，避免加载时内容跳动。 */
+.feed-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line, #e5e7eb);
+  border-radius: 10px;
+  background: var(--panel-2, #f6f7f9);
+  color: var(--text, inherit);
+  font-size: 13px;
+}
+.feed-banner.quiet { opacity: 0.85; }
+.feed-banner.alert {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.08);
+  color: #fca5a5;
+}
+.feed-banner-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.feed-banner .ghost-btn { min-height: 36px; }
+.feed-error-actions { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.feed-count { font-variant-numeric: tabular-nums; }
+.scs-updating { margin-left: 4px; }
+.scs-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #fca5a5;
+  font-size: 12px;
+}
+@media (max-width: 560px) {
+  .feed-banner { padding: 8px 10px; font-size: 12px; }
+  .feed-banner .ghost-btn { min-height: 44px; }
+  .feed-error-actions { flex-direction: column; width: 100%; }
+  .feed-error-actions .primary-btn,
+  .feed-error-actions .ghost-btn { width: 100%; min-height: 44px; }
+}

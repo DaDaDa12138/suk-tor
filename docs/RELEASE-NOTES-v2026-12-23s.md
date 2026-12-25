@@ -20,5 +20,5 @@ r 的「统一筛选工作区」在 ≤1024px 用全屏 dialog，但桌面（>10
 
 ## 升级与回滚
 
-- 升级：`HOST=root@108.62.161.95 SSH_PORT=8842 scripts/upgrade.sh 2026-12-23s sha256:<CI_DIGEST>`。
+- 升级：`HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/upgrade.sh 2026-12-23s sha256:<CI_DIGEST>`。
 - 回滚：`scripts/rollback.sh` 回到 previous（r，digest `sha256:fba2996cad31ec461b8d8fc57491f529bd77656d0ada6f2be48a803dce846544`）。

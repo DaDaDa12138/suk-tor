@@ -381,3 +381,10 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - `smart.HISTORY_FILTERS`（`no_history` / `same_code_new` / `in_qb` / `current` / `other` / `unknown` / `not_current`）成为唯一白名单；`smart.normalize_scope()` 与 `api/sources.get_source_coverage()` 都改用它，不再把 t 新增的 `current` / `other` / `unknown` / `not_current` 静默丢成空值。
 - 影响：按「其他版本历史」等新值筛选后，`/api/feed/scope` 的 scope token 指纹、`/api/sources/{id}/coverage` 的 `views` 与 `/api/feed` 列表用同一过滤语义。无 schema 迁移、无 qB 写入路径变化。
 - 验证：后端 819 passed（新增 `test_scope_and_coverage_accept_unified_history_values`）；前端无改动（195 passed 沿 u）。
+
+## 31. v2026-12-23w 列表筛选与分页可用性
+
+- **excluded 超时根因**：`repo_list.list_torrents` 的 `preferred == "excluded"` 分支用 `NOT EXISTS (SELECT 1 FROM torrents t2 WHERE COALESCE(t2.code_key,'h:'||t2.infohash) = COALESCE(t.code_key,'h:'||t.infohash) AND COALESCE(sibling_pref,0)=1)` 判断组内无优选；EXPLAIN 显示 `SCAN t` 之后 `CORRELATED SCALAR SUBQUERY → SCAN t2`，每行全表扫，61k 行快照 >60s 超时。现改为 `NOT IN (SELECT COALESCE(t2.code_key,'h:'||t2.infohash) FROM torrents t2 [JOIN source_items si2 ON si2.infohash=t2.infohash AND si2.source_id=?] WHERE {sibling_pref} GROUP BY 1)`：子查询只算一次（PLAN：`LIST SUBQUERY … SCAN t2 … TEMP B-TREE FOR GROUP BY`），组级补集定义不变（`preferred + excluded = all` 按 folded 组口径）。来源视图继续只用 `si2.source_id` 自己的证据。
+- **分组游标总数**：`_grouped_page` 的 `total` 改为 `int(g_rows[0]["_total"]) if g_rows else None`（游标页同样复用第一页窗口计数），仅空尾页回退 `COUNT(*) … GROUP BY group_expr`。
+- **前端查询状态**：`useFeedPagination` 新增 `loadKind`（initial/scope/refresh）、`errorKind`/`moreErrorKind`、`resultSig`/`stale`、`cancel()`、`FEED_TIMEOUT_MS=30_000`；切筛选保留旧 items 并置 `stale`，新结果回来整体替换；`seq` + `AbortController` 防过期覆盖与重复请求；下一页失败只写 `moreError`。`api.req()` 支持 `timeoutMs` 与外部 `signal`，超时/取消分别抛 `code=timeout|cancelled` 的 `ApiError`。`FeedPage` 横幅显示「上一次筛选结果」/刷新中/失败 + 重试 + `恢复上一有效筛选`（按 `resultSig` 取 `FeedState` 快照），底部显示「已加载 N / 共 M 条」；覆盖条在新筛选期间保留旧数字并标 `按新筛选更新中…`。
+- **验证**：后端 826 passed（新增 `test_excluded_scope.py` 8 例），前端 27 files/201 passed + build；快照库 excluded count 702ms / 首页 48 条 1311ms / 全版本 1647ms，preferred 857ms，默认 537ms。无 schema 迁移。

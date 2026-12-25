@@ -6,6 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
+- **列表筛选与分页真正可用（v2026-12-23w）**：`preferred=excluded`（全局未入选）旧 SQL 用相关子查询逐行全表扫 `t2`，6 万行快照上超过 60 秒超时；现改为「一次性优选组键集合 + `NOT IN`」派生集合反连接（count/行/全版本/来源视图同一改法，组级补集等价），快照库 count 702ms、首页 48 条 1311ms、全版本 1647ms。`_grouped_page` 游标页复用第一页 `COUNT(*) OVER ()` 的 `_total`，空尾页仍保留真实总数。前端把首载 / 切筛选 / 同 scope 刷新 / 下一页 loading 分开：切筛选保留旧内容并明确标「上一次筛选结果」，失败给重试与「恢复上一有效筛选」，下一页失败只记下一页错误，超时（30 秒）/取消/网络/服务端/被拒绝分别提示，底部显示「已加载 N / 共 M 条」，来源覆盖摘要更新期间保留旧数字并标「更新中」。无 schema 迁移。
 - **下载记录筛选进入 scope 与来源覆盖（v2026-12-23v）**：t 的下载记录新值（`current`/`other`/`unknown`/`not_current`）此前在 `smart.normalize_scope()`（一键发送的 scope 指纹）与 `GET /api/sources/{id}/coverage` 的旧白名单里被静默丢弃，导致按「其他版本历史」筛选后一键发送的选版窗口与列表不一致、来源覆盖条仍显示未筛选计数；现两处统一使用 `smart.HISTORY_FILTERS` 的 7 个值（保留 `same_code_new` 兼容别名）。无 schema 迁移。
 - **超大确认框内容高度与文案统一（v2026-12-23u）**：把 t 的超大确认框从「固定 88vh 外框」改为内容高度（`max-height: calc(100dvh - 24px)`，超出时内容区滚动），删除重复的大小值、把「10GB」统一为「10 GiB」、未核验显示「核验时间未知」。只改前端展示，token/二次核验/取消语义不变。
 - **下载记录统一、筛选工作台与列表性能（v2026-12-23t）**：所有列表/计数/版本/历史接口共用 `backend/app/history.py` 的同一份历史事实（verified 别名组共享），新增 `current_hash_seen/confirmed/completed/current_hash_state`、`work_history_exists`、`known_other_hash_count`、`ledger_only`、`unknown_hash_history`、`ambiguous`；`history` 统一为「在 qB 中 / 当前版本曾添加 / 其他版本历史 / 无已知历史 / 未知·待核实 / 当前版本未确认发送」，旧 `dls`/`showdl`/`same_code_new` 显式迁移；历史弹窗按当前版本/其他已核实版本/仅台账分组。筛选面板改为草稿工作台（打开从已生效条件初始化，草稿不发请求，应用一次原子提交并回第一屏，取消/Esc 丢弃，重置独立，底部「已修改 N 项」）；桌面 popover、平板居中双列、手机全屏单列。列表默认 48 条在快照库 p95 1805→1022ms（−43.4%，两步分组分页 + 身份索引 + 归一化缓存）。来源关系新增分页端点与只读详情弹窗；JavBus 兜底写入合并为单事务并在事务内复核授权；Rust `suk-core` 新增历史状态契约与共享 fixture。无 schema 迁移。
@@ -114,18 +115,18 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23v**（下载记录筛选进入 scope 与来源覆盖；超大确认框内容高度与文案统一；下载记录统一、筛选工作台与列表性能；下载状态双层语义、超大版本二次确认、卡片来源选择与 JavBus 按需兜底继续生效。）
+当前正式版本：**v2026-12-23w**（列表筛选与分页真正可用：excluded 超时修复、分组游标复用总数、查询状态分离与恢复上一有效筛选；下载记录筛选进入 scope 与来源覆盖；超大确认框内容高度与文案统一；下载记录统一、筛选工作台与列表性能继续生效。）
 
 ```bash
-# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23v）；
+# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23w）；
 # CI 通过后生成不可变 digest，再用该 digest 升级（不要用本地镜像或 latest 发布）
-HOST=root@your-server scripts/upgrade.sh 2026-12-23v sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
+HOST=root@your-server scripts/upgrade.sh 2026-12-23w sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                               # 回到上一个已验证且不同的安全版本
-scripts/release.sh 2026-12-23v                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
+scripts/release.sh 2026-12-23w                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
 scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>                        # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23v` / `v2026-12-23v`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23w` / `v2026-12-23w`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
 
 ## 目录
 
@@ -144,6 +145,7 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-23w 发布说明](docs/RELEASE-NOTES-v2026-12-23w.md)：列表筛选与分页可用性（excluded 超时、游标总数、查询状态）。
 - [v2026-12-23v 发布说明](docs/RELEASE-NOTES-v2026-12-23v.md)：下载记录筛选进入 scope 指纹与来源覆盖统计。
 - [v2026-12-23u 发布说明](docs/RELEASE-NOTES-v2026-12-23u.md)：超大确认框内容高度与文案统一。
 - [v2026-12-23t 发布说明](docs/RELEASE-NOTES-v2026-12-23t.md)：下载记录统一、筛选工作台与列表性能。
