@@ -39,8 +39,7 @@ export function OversizeConfirm({
   onConfirm: () => void;
 }) {
   const size = data.size_bytes || 0;
-  const gib = size / 1024 ** 3;
-  const checked = data.checked_at ? dateTime(data.checked_at) : "未记录";
+  const checked = data.checked_at ? dateTime(data.checked_at) : "核验时间未知";
   const savepath = data.target?.savepath || "（未设置保存路径）";
   const category = data.target?.category || "（未设置分类）";
   const expires = data.expires_at ? dateTime(data.expires_at) : "";
@@ -49,7 +48,6 @@ export function OversizeConfirm({
       title="超过默认 10 GiB，需要再次确认"
       subtitle="本次尚未提交种子；确认后才会重新核验并送入 qBittorrent"
       onClose={onCancel}
-      fixed
       footer={
         <>
           <button className="ghost-btn" onClick={onCancel}>
@@ -63,14 +61,13 @@ export function OversizeConfirm({
     >
       <div className="oversize-confirm">
         <p className="oversize-note">
-          超过默认 10GB 只是额外确认，不代表大小证据缺失。
+          超过默认 10 GiB 只是额外确认，不代表大小证据缺失。
         </p>
         <dl className="oversize-facts">
           <div>
             <dt>实际大小</dt>
             <dd>
               <strong>{bytes(size)}</strong>
-              <span className="muted small">（{gib.toFixed(2)} GiB）</span>
             </dd>
           </div>
           <div>

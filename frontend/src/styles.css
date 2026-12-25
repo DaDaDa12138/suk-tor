@@ -6221,3 +6221,14 @@ section.panel {
 @media (orientation: portrait) and (min-width: 761px) and (max-width: 900px) {
   .grid:not([class*="density-"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* v2026-12-23u: 短确认框按内容高度，不再占满 88vh；内容过长时自身滚动 */
+.modal:has(.oversize-confirm) {
+  max-height: calc(100dvh - 24px);
+  display: flex;
+  flex-direction: column;
+}
+.modal:has(.oversize-confirm) .modal-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}

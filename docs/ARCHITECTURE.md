@@ -369,3 +369,9 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **兜底事务**：`fallback.javbus_fallback` 在同一个 `db.atomic()` 内先复核来源 `kind/enabled`，再 `upsert_items` + `upsert_javbus_works`；事务内被撤销 → `authorization_revoked`，异常 → `persist_failed`。
 - **Rust 契约**：`rust/suk-core/src/history.rs`（`HistoryState`、`HistoryVerdict`、`SourceEvidence`、`SendReadiness`、`ConfirmationNeed`、`HistoryFacts`、`history_verdict`、`send_readiness`、`confirmation_need`、`OVERSIZE_THRESHOLD_BYTES`）；`contracts/history-fixtures.json` 18 例，Python 镜像在 `backend/app/history.py`。
 - **验证**：后端 818 passed，前端 27 files/195 passed，Rust `cargo test -p suk-core` 通过；无 schema 迁移。
+
+## 29. v2026-12-23u 超大确认框内容高度与文案统一
+
+- `OversizeConfirm` 去掉 `fixed`（详情弹窗用的固定 88vh 外框），Modal 按内容高度渲染；`.modal:has(.oversize-confirm)` 限 `max-height: calc(100dvh - 24px)` 并在内容过长时由 `.modal-body` 自身滚动。
+- 大小只显示 `bytes(size)` 一个值；说明改「超过默认 10 GiB 只是额外确认…」；无核验时间显示「核验时间未知」。无接口、数据、授权语义变化。
+- 验证：前端 27 files/195 passed、tsc 与 build 通过；后端 818 passed（无后端改动）；无 schema 迁移。

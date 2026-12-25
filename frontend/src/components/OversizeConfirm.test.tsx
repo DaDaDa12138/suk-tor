@@ -24,8 +24,8 @@ function data(over: Partial<OversizeConfirmData> = {}): OversizeConfirmData {
 describe("OversizeConfirm", () => {
   it("显示大小/来源/hash/核验时间/qB 目标和说明", () => {
     render(<OversizeConfirm data={data()} onCancel={() => {}} onConfirm={() => {}} />);
-    expect(screen.getByText(/超过默认 10GB 只是额外确认，不代表大小证据缺失/)).toBeTruthy();
-    expect(screen.getByText(/12\.00 GiB/)).toBeTruthy();
+    expect(screen.getByText(/超过默认 10 GiB 只是额外确认，不代表大小证据缺失/)).toBeTruthy();
+    expect(screen.getByText("12.0 GiB")).toBeTruthy();
     expect(screen.getByText(/JavBus 正式源/)).toBeTruthy();
     expect(screen.getByText(/aaaaaaaaaaaa…/)).toBeTruthy();
     expect(screen.getByText("/downloads")).toBeTruthy();
