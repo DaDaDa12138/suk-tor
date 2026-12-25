@@ -58,6 +58,12 @@
 - 共享 fixture `contracts/javbus-fixtures/workmeta-cases.json`（`javbus_workmeta_v1`：65 个字段合并用例、120 个元数据状态用例、5 个属性身份用例）；`backend/tests/test_workmeta_contract.py` 与 `rust/suk-core/tests/workmeta_contract.rs` 断言同一 fixture，语义分歧 CI 即失败。
 - Rust 仍不参与网络、写库、授权或发送；`canonical_hash` 与持久化路径仍只在 Python。
 
+## 发布工具：多字母 tag 后缀
+
+- `2026-12-23aa` 的两位字母后缀此前会被发布链路拒绝（`.github/workflows/release.yml` 的 tag 校验只允许单字母后缀，`Release image` 报 `invalid release tag: 2026-12-23aa`）。本版把校验放宽为 `[a-z]+`，并同步 `scripts/upgrade.sh`、`scripts/rollback.sh`、`scripts/release.sh`、`scripts/release_remote.py`、`scripts/rollback_gate.py`（含嵌入 upgrade/rollback 的 base64 闸门副本）。
+- 版本先后比较改为「日期 → 后缀长度 → 后缀」的键（`2026-12-23z` < `2026-12-23aa`），避免多字母后缀在同一天里被字符串比较误判为更旧（`rollback_gate` 的 `min_safe`/`AUTH_CONTRACT_MIN`/`OP_PROTECT_MIN` 判断与 `release_remote.valid_release` 同步）。
+- 测试：`backend/tests/test_rollback_gate.py` 增加多字母后缀接受与先后顺序用例；`backend/tests/test_release_remote.py::test_canonical_tag_and_valid_release` 增加 `2026-12-23aa`、`2026-12-23AA` 与 `tag_order` 断言。
+
 ## 文档与契约
 
 - `docs/JAVBUS-FIELD-MATRIX.md` 与 `backend/app/javbus_field_inventory.json`：新增 8 个字段状态、`empty` 与 `missing` 区分、`AUTHORITATIVE_STATUSES`、`merge_policy`（权威覆盖 / 尝试单列 / 截断并集 / 修订号 / 版本解耦）。
@@ -66,7 +72,7 @@
 ## 验证
 
 - 新增 `backend/tests/test_workmeta_merge.py`（10 例：A 场景 fetch/fetch_work 缺索引、完整→部分→完整合并、显式空清空、截断并集、重复观测不增修订、源级隔离、works 列表/详情 API）与 `backend/tests/test_workmeta_contract.py`（5 例）。
-- 后端全量：**841 passed**；Rust `suk-core`：`cargo test --locked`、`cargo clippy -D warnings`、`cargo fmt --check` 通过；前端全量：**28 files / 210 passed**，`tsc --noEmit`、`pnpm run build` 通过。
+- 后端全量：**842 passed**；Rust `suk-core`：`cargo test --locked`、`cargo clippy -D warnings`、`cargo fmt --check` 通过；前端全量：**28 files / 210 passed**，`tsc --noEmit`、`pnpm run build` 通过。
 - 本地只做轻量验证；全量测试/构建由 GitHub Actions 执行。
 
 ## 升级与回滚

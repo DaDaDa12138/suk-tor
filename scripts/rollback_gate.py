@@ -28,8 +28,8 @@ import re
 import sqlite3
 import sys
 
-# Canonical image tag used by scripts/upgrade.sh: date + one lowercase suffix.
-TAG_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})([a-z])$")
+# Canonical image tag used by scripts/upgrade.sh: date + lowercase suffix (one or more letters).
+TAG_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})([a-z]+)$")
 # First version that understands source-bound authorization + evidence_rev.
 AUTH_CONTRACT_MIN = "2026-12-17f"
 # First version with the auth_kind/... columns (v17d).
@@ -53,6 +53,11 @@ def _canonical_tag(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _tag_order(value: str) -> tuple[str, int, str]:
+    """Date first, then suffix length, then suffix: z < aa."""
+    return (value[:10], len(value) - 10, value[10:])
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -118,7 +123,7 @@ def gate(db_path: str, target: str, min_safe: str) -> int:
         _emit({"ok": False, "action": "invalid_tag", "target": target, "min_safe": min_safe,
                "reason": "版本必须是规范 tag YYYY-MM-DD<小写字母>；拒绝 latest/main/v 前缀等别名。"})
         return 2
-    if target < min_safe:
+    if _tag_order(target) < _tag_order(min_safe):
         _emit({
             "ok": False,
             "action": "forbid_rollback",
@@ -154,7 +159,7 @@ def gate(db_path: str, target: str, min_safe: str) -> int:
             })
             return 3
 
-        if target < OP_PROTECT_MIN and _table_exists(conn, "smart_operations"):
+        if _tag_order(target) < _tag_order(OP_PROTECT_MIN) and _table_exists(conn, "smart_operations"):
             cols = _columns(conn, "smart_operations")
             if {"status"} <= cols:
                 unresolved = int(conn.execute(
@@ -176,7 +181,8 @@ def gate(db_path: str, target: str, min_safe: str) -> int:
 
         # 旧契约（< v17f）的 worker 不校验来源绑定/evidence_rev；任何 waiting 的
         # authorized 行都可能被它们自动发送，必须先阻断。v17e 作为目标同样适用。
-        needs_block = target < AUTH_CONTRACT_MIN or target <= min_safe
+        needs_block = (_tag_order(target) < _tag_order(AUTH_CONTRACT_MIN)
+                       or _tag_order(target) <= _tag_order(min_safe))
         blocked = 0
         if needs_block:
             cur = conn.execute(

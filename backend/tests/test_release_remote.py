@@ -101,6 +101,10 @@ def manager(tmp_path, docker):
 
 def test_canonical_tag_and_valid_release():
     assert rr.canonical_tag("2026-12-23h")
+    assert rr.canonical_tag("2026-12-23aa")
+    assert not rr.canonical_tag("2026-12-23AA")
+    assert rr.tag_order("2026-12-23aa") > rr.tag_order("2026-12-23z")
+    assert rr.tag_order("2026-12-23aa") > rr.tag_order("2026-12-23a")
     assert not rr.canonical_tag("latest")
     assert not rr.canonical_tag("2026-13-01a")
     assert not rr.valid_release({"tag": "2026-12-23h", "digest": A, "image_id": image_id("a")}, "2026-12-24a")

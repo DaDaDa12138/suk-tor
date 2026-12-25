@@ -141,6 +141,20 @@ def test_rollback_to_v17f_allows_without_mutation_on_v17f_schema(tmp_path, capsy
     assert _rows(path) == before
 
 
+def test_multi_letter_tag_suffix_is_accepted_and_orders_after_single_letter(tmp_path, capsys):
+    path = _db(tmp_path)
+    code, payload = _gate(capsys, path, "2026-12-23aa")
+    assert code == 0
+    assert payload["action"] == "allow"
+    # z < aa: the same-day multi-letter suffix is newer, not older.
+    code2, payload2 = _gate(capsys, path, "2026-12-23z", min_safe="2026-12-23aa")
+    assert code2 == 3 and payload2["action"] == "forbid_rollback"
+    code3, payload3 = _gate(capsys, path, "2026-12-23aa", min_safe="2026-12-23z")
+    assert code3 == 0 and payload3["action"] == "allow"
+    code4, payload4 = _gate(capsys, path, "2026-12-23z", min_safe="2026-12-24a")
+    assert code4 == 3 and payload4["action"] == "forbid_rollback"
+
+
 @pytest.mark.parametrize("alias", ["latest", "main", "v2026-12-17e", "2026-12-17", "2026-12-17E", "2026-13-01a", "2026-12-17e-extra"])
 def test_non_canonical_versions_and_aliases_are_rejected(tmp_path, capsys, alias):
     path = _db(tmp_path)
@@ -182,7 +196,7 @@ def test_both_scripts_embed_same_gate_and_min_safe_version():
         assert base64.b64decode(m.group(1)) == source
         assert "docker compose stop suk" in text  # 无安全回滚目标时必须停服务
         assert "worker 已停止" in text  # 停 worker 后再跑闸门
-        assert "^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]$" in text  # 严格版本/别名校验
+        assert "^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]+$" in text  # 严格版本/别名校验（支持多字母后缀）
 
 
 def _db_with_ops(tmp_path, ops):

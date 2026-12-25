@@ -15,7 +15,7 @@ CANDIDATE_TAG=${CANDIDATE_TAG:-candidate-${TAG}-$(date +%s)}
 
 die() { echo "release: $*" >&2; exit 1; }
 
-[[ "$TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]$ ]] || die "非法正式 tag：$TAG（应为 YYYY-MM-DDx）"
+[[ "$TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]+$ ]] || die "非法正式 tag：$TAG（应为 YYYY-MM-DDx）"
 [[ "$CANDIDATE_TAG" =~ ^candidate-[A-Za-z0-9._-]+$ ]] || die "非法候选 tag：$CANDIDATE_TAG"
 command -v docker >/dev/null || die "找不到 docker"
 

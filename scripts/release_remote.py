@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-TAG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[a-z]$")
+TAG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[a-z]+$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 STATE_SCHEMA = 1
@@ -60,6 +60,15 @@ class ReleaseError(RuntimeError):
     pass
 
 
+def tag_order(value: str) -> tuple[str, int, str]:
+    """Order canonical tags: date first, then suffix length, then suffix.
+
+    Multi-letter suffixes continue after a single letter (z < aa), so plain
+    string comparison would put 2026-12-23aa before 2026-12-23z.
+    """
+    return (value[:10], len(value) - 10, value[10:])
+
+
 def canonical_tag(value: str) -> bool:
     if not TAG_RE.match(value or ""):
         return False
@@ -79,7 +88,7 @@ def valid_release(rel: dict[str, Any] | None, min_safe: str) -> bool:
     return (
         canonical_tag(tag)
         and canonical_tag(min_safe)
-        and tag >= min_safe
+        and tag_order(tag) >= tag_order(min_safe)
         and bool(DIGEST_RE.match(digest))
         and bool(IMAGE_ID_RE.match(image_id))
     )
