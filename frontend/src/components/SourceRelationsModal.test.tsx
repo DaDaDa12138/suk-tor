@@ -141,4 +141,33 @@ describe("SourceRelationsModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
     expect(screen.queryByRole("alert")).toBeNull();
   });
+  it("关系表包在横向滚动容器里（窄屏 4 列不裁切）", async () => {
+    torrentRelations.mockResolvedValue({
+      infohash: HASH,
+      total: 1,
+      limit: 20,
+      offset: 0,
+      evidence_basis: "static",
+      items: [
+        {
+          source_id: 14,
+          display_name: "JavBus 正式源",
+          kind: "javbus",
+          enabled: true,
+          via: "owner",
+          has_magnet: true,
+          size_bytes: 3 * 1024 ** 3,
+          evidence_status: "verified",
+          can_send: true,
+          selected: true,
+          reason: "",
+          needs_confirmation: false,
+        },
+      ],
+    });
+    render(<SourceRelationsModal infohash={HASH} codeLabel="ABC-001" selectedSourceId={14} onClose={() => {}} />);
+    await waitFor(() => expect(document.querySelector(".source-relations-table")).toBeTruthy());
+    const table = document.querySelector(".source-relations-table");
+    expect(table?.parentElement?.className).toContain("dh-table-wrap");
+  });
 });

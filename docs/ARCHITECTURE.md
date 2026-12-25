@@ -394,3 +394,9 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - 现象：≤640px 的 `.src-picker` 是 `position: fixed` 的底部浮层，但 DOM 在 `.card` 内；`.card:hover { transform: translateY(-2px) }` 与 `.feed-block { contain: layout }` 都会成为 fixed 的包含块，`.card { overflow: hidden }` 再把浮层下半截裁掉。w 加了「静态证据」说明与「查看来源证据详情」按钮后内容变高，320px 下按钮落到裁剪区外（`elementFromPoint` 命中卡片的发送按钮），不可点。
 - 修复：`TorrentCard.tsx` 新增 `PickerPortal`（`matchMedia("(max-width: 640px)")` + `change` 监听，窄屏 `createPortal(children, document.body)`）；宽屏仍渲染在原位置（卡片内 popover），role/aria 与回调不变。
 - 验证：前端 27 files / 203 passed（新增窄屏 portal 与宽屏不 portal 两例），`tsc` 通过；320×800 本地实测选择器相对视口定位、父节点为 BODY，按钮点击打开来源关系弹窗。无后端、数据与 schema 改动。
+
+## 33. v2026-12-23y 来源关系表窄屏横向滚动
+
+- 现象：`SourceRelationsModal` 的 4 列表格（实测 598px）直接放在 `.source-relations`（`overflow: visible`）里，320 / 393 视口被弹窗裁掉「大小 / 证据」「发送前预检」两列，且无滚动条。
+- 修复：表格外包 `<div className="dh-table-wrap">`（与 `DownloadHistoryModal` 同一容器，`overflow-x: auto`；≤640px 表格 `min-width: 480px`），复用既有 CSS，无新增样式。
+- 验证：前端 27 files / 204 passed（新增「关系表包在横向滚动容器里」），`tsc` 通过；320×800 实测 `.dh-table-wrap` 宽 262 / `scrollWidth` 480，滚到最右可见 4 列。无后端与数据改动。

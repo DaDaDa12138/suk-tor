@@ -99,6 +99,7 @@ export function SourceRelationsModal({
           <p className="muted">这个版本没有可展示的来源关系。</p>
         ) : null}
         {items.length ? (
+          <div className="dh-table-wrap">
           <table className="download-history-table source-relations-table">
             <thead>
               <tr>
@@ -137,6 +138,7 @@ export function SourceRelationsModal({
               ))}
             </tbody>
           </table>
+          </div>
         ) : null}
         {total > PAGE ? (
           <div className="source-relations-pager">

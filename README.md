@@ -6,6 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
+- **来源关系表窄屏横向滚动（v2026-12-23y）**：来源关系只读弹窗的 4 列表格（598px）此前直接放在 `overflow: visible` 的容器里，320 / 393 视口被裁掉「大小 / 证据」「发送前预检」两列且无法滚动；现包进与下载历史弹窗相同的 `.dh-table-wrap`（`overflow-x: auto`），窄屏可横向滚动看全 4 列，桌面不变。
 - **窄屏来源选择器挂到 body（v2026-12-23x）**：≤640px 的来源选择器是底部浮层（`position: fixed`），但挂在卡片里，卡片的 hover `transform` 与 `.feed-block` 的 `contain: layout` 成为 fixed 包含块，`overflow: hidden` 把浮层下半截裁掉 —— 320px 下「查看来源证据详情」按钮不可见也不可点。现窄屏用 `createPortal` 挂到 `document.body`，宽屏 popover 不变。无接口/数据/schema 变更。
 - **列表筛选与分页真正可用（v2026-12-23w）**：`preferred=excluded`（全局未入选）旧 SQL 用相关子查询逐行全表扫 `t2`，6 万行快照上超过 60 秒超时；现改为「一次性优选组键集合 + `NOT IN`」派生集合反连接（count/行/全版本/来源视图同一改法，组级补集等价），快照库 count 702ms、首页 48 条 1311ms、全版本 1647ms。`_grouped_page` 游标页复用第一页 `COUNT(*) OVER ()` 的 `_total`，空尾页仍保留真实总数。前端把首载 / 切筛选 / 同 scope 刷新 / 下一页 loading 分开：切筛选保留旧内容并明确标「上一次筛选结果」，失败给重试与「恢复上一有效筛选」，下一页失败只记下一页错误，超时（30 秒）/取消/网络/服务端/被拒绝分别提示，底部显示「已加载 N / 共 M 条」，来源覆盖摘要更新期间保留旧数字并标「更新中」。无 schema 迁移。
 - **下载记录筛选进入 scope 与来源覆盖（v2026-12-23v）**：t 的下载记录新值（`current`/`other`/`unknown`/`not_current`）此前在 `smart.normalize_scope()`（一键发送的 scope 指纹）与 `GET /api/sources/{id}/coverage` 的旧白名单里被静默丢弃，导致按「其他版本历史」筛选后一键发送的选版窗口与列表不一致、来源覆盖条仍显示未筛选计数；现两处统一使用 `smart.HISTORY_FILTERS` 的 7 个值（保留 `same_code_new` 兼容别名）。无 schema 迁移。
@@ -116,18 +117,18 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-当前正式版本：**v2026-12-23x**（窄屏来源选择器挂到 body；列表筛选与分页真正可用：excluded 超时修复、分组游标复用总数、查询状态分离与恢复上一有效筛选；下载记录筛选进入 scope 与来源覆盖；下载记录统一、筛选工作台与列表性能继续生效。）
+当前正式版本：**v2026-12-23y**（来源关系表窄屏横向滚动；窄屏来源选择器挂到 body；列表筛选与分页真正可用：excluded 超时修复、分组游标复用总数、查询状态分离与恢复上一有效筛选；下载记录筛选进入 scope 与来源覆盖；下载记录统一、筛选工作台与列表性能继续生效。）
 
 ```bash
-# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23x）；
+# 正式发布：push main 后在 GitHub Actions 手动触发 Release image（tag=2026-12-23y）；
 # CI 通过后生成不可变 digest，再用该 digest 升级（不要用本地镜像或 latest 发布）
-HOST=root@your-server scripts/upgrade.sh 2026-12-23x sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
+HOST=root@your-server scripts/upgrade.sh 2026-12-23y sha256:<CI_DIGEST>  # 远端按 digest 部署、健康检查、失败回滚
 HOST=root@your-server scripts/rollback.sh                               # 回到上一个已验证且不同的安全版本
-scripts/release.sh 2026-12-23x                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
+scripts/release.sh 2026-12-23y                                          # 只构建/推送 candidate-... 候选，不覆盖正式 tag/latest
 scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>                        # 本地冒烟
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23x` / `v2026-12-23x`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-23y` / `v2026-12-23y`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
 
 ## 目录
 
@@ -146,6 +147,7 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
+- [v2026-12-23y 发布说明](docs/RELEASE-NOTES-v2026-12-23y.md)：来源关系表窄屏横向滚动。
 - [v2026-12-23x 发布说明](docs/RELEASE-NOTES-v2026-12-23x.md)：窄屏来源选择器挂到 body。
 - [v2026-12-23w 发布说明](docs/RELEASE-NOTES-v2026-12-23w.md)：列表筛选与分页可用性（excluded 超时、游标总数、查询状态）。
 - [v2026-12-23v 发布说明](docs/RELEASE-NOTES-v2026-12-23v.md)：下载记录筛选进入 scope 指纹与来源覆盖统计。
