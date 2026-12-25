@@ -94,7 +94,7 @@ def normalize_scope(params: dict[str, Any]) -> dict[str, Any]:
     lang = str(params.get("lang") or "")
     preferred = str(params.get("preferred") or "")
     history = str(params.get("history") or "")
-    if history not in ("no_history", "same_code_new", "in_qb"):
+    if history not in HISTORY_FILTERS:
         history = ""
     qb_sig = str(params.get("qb_sig") or "")
     sort = str(params.get("sort") or "date")
@@ -164,6 +164,7 @@ def _scope_sig(body: str) -> str:
     return hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()[:40]
 
 
+HISTORY_FILTERS = ("no_history", "same_code_new", "in_qb", "current", "other", "unknown", "not_current")
 CONFIRM_TTL = 300
 CONFIRM_VERSION = 1
 

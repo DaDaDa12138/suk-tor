@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from .. import auth, config, discovery, feed, net, preflight as preflight_mod, redact, repo_list, sites, source_health, sources, watchlist, workmeta
+from .. import auth, config, discovery, feed, net, preflight as preflight_mod, redact, repo_list, sites, smart, source_health, sources, watchlist, workmeta
 
 router = APIRouter()
 
@@ -125,7 +125,7 @@ async def get_source_coverage(
             role, sep, pid = token.partition(":")
             if not sep or role not in workmeta.PROPERTY_ROLES or not pid.strip():
                 raise HTTPException(status_code=400, detail="invalid work_prop")
-    history = history if history in ("no_history", "same_code_new", "in_qb") else ""
+    history = history if history in smart.HISTORY_FILTERS else ""
     try:
         discover = discovery.normalize_discover(discover)
     except ValueError as exc:

@@ -213,3 +213,46 @@ def test_history_endpoint_groups_current_other_and_ledger(monkeypatch) -> None:
     assert body["groups"]["current"] >= 1
     assert body["groups"]["other"] >= 1
     assert body["groups"]["ledger"] >= 1
+
+
+def test_scope_and_coverage_accept_unified_history_values() -> None:
+    """The scope fingerprint and the coverage funnel must keep the unified
+    history values; dropping them would make the one-click target window and
+    the coverage counts disagree with the list the user is looking at."""
+    import uuid
+
+    from app import smart, sources as sources_mod
+
+    for value in ("no_history", "same_code_new", "in_qb", "current", "other", "unknown", "not_current"):
+        assert smart.normalize_scope({"history": value})["history"] == value
+    assert smart.normalize_scope({"history": "bogus"})["history"] == ""
+
+    suffix = uuid.uuid4().hex[:8]
+    src = sources_mod.save_source({
+        "name": f"History coverage {suffix}",
+        "kind": "nyaa",
+        "url": f"https://example.invalid/{suffix}/rss",
+    })
+    sid = int(src["id"])
+    code_a, code_b = f"HC{suffix}-001", f"HC{suffix}-002"
+    h_a1, h_a2, h_b = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    repo.upsert_items([
+        _item(h_a1, f"{code_a} first", code_a, code_a),
+        _item(h_a2, f"{code_a} second", code_a, code_a),
+        _item(h_b, f"{code_b} only", code_b, code_b),
+    ], source_id=sid)
+    _log(h_a1, "completed")
+
+    def cov(**params: Any) -> dict[str, Any]:
+        qs = "&".join(f"{k}={v}" for k, v in {"include_downloaded": "true", "all_versions": "true", **params}.items())
+        resp = call("GET", f"/api/sources/{sid}/coverage?{qs}")
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    assert cov(history="other")["filters"]["history"] == "other"
+    assert cov(history="other")["views"]["total"] == 1
+    assert cov(history="current")["filters"]["history"] == "current"
+    assert cov(history="current")["views"]["total"] == 1
+    assert cov(history="no_history")["views"]["total"] == 1
+    assert cov(history="unknown")["views"]["total"] == 0
+    assert cov(history="not_current")["views"]["total"] == 2

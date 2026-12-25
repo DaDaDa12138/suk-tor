@@ -375,3 +375,9 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - `OversizeConfirm` 去掉 `fixed`（详情弹窗用的固定 88vh 外框），Modal 按内容高度渲染；`.modal:has(.oversize-confirm)` 限 `max-height: calc(100dvh - 24px)` 并在内容过长时由 `.modal-body` 自身滚动。
 - 大小只显示 `bytes(size)` 一个值；说明改「超过默认 10 GiB 只是额外确认…」；无核验时间显示「核验时间未知」。无接口、数据、授权语义变化。
 - 验证：前端 27 files/195 passed、tsc 与 build 通过；后端 818 passed（无后端改动）；无 schema 迁移。
+
+## 30. v2026-12-23v 下载记录筛选进入 scope 指纹与来源覆盖
+
+- `smart.HISTORY_FILTERS`（`no_history` / `same_code_new` / `in_qb` / `current` / `other` / `unknown` / `not_current`）成为唯一白名单；`smart.normalize_scope()` 与 `api/sources.get_source_coverage()` 都改用它，不再把 t 新增的 `current` / `other` / `unknown` / `not_current` 静默丢成空值。
+- 影响：按「其他版本历史」等新值筛选后，`/api/feed/scope` 的 scope token 指纹、`/api/sources/{id}/coverage` 的 `views` 与 `/api/feed` 列表用同一过滤语义。无 schema 迁移、无 qB 写入路径变化。
+- 验证：后端 819 passed（新增 `test_scope_and_coverage_accept_unified_history_values`）；前端无改动（195 passed 沿 u）。
