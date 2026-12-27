@@ -226,6 +226,10 @@ pub enum CollectorReason {
     ParseError,
     /// Detail page structure is unknown.
     DetailStructureUnknown,
+    /// Response exceeded the size limit.
+    ResponseTooLarge,
+    /// Response contained too many rows.
+    ResponseTooMany,
     /// Detail page result is incomplete.
     DetailPartial,
     /// Persisting to the database failed.
@@ -250,6 +254,8 @@ impl_contract_enum!(CollectorReason, "CollectorReason", {
     IdentityMismatch => "identity_mismatch",
     ParseError => "parse_error",
     DetailStructureUnknown => "detail_structure_unknown",
+    ResponseTooLarge => "response_too_large",
+    ResponseTooMany => "response_too_many",
     DetailPartial => "detail_partial",
     PersistFailed => "persist_failed",
     AuthorizationRevoked => "authorization_revoked",
@@ -260,7 +266,7 @@ impl_contract_enum!(CollectorReason, "CollectorReason", {
 
 impl CollectorReason {
     /// Every collector reason in the same order as Python's `REASONS`.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::RateLimited,
         Self::AuthFail,
         Self::DetailPermissionDenied,
@@ -270,6 +276,8 @@ impl CollectorReason {
         Self::IdentityMismatch,
         Self::ParseError,
         Self::DetailStructureUnknown,
+        Self::ResponseTooLarge,
+        Self::ResponseTooMany,
         Self::DetailPartial,
         Self::PersistFailed,
         Self::AuthorizationRevoked,

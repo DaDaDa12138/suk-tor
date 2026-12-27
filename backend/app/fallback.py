@@ -51,16 +51,13 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
     if not code:
         return _finish(info, started)
     info["fallback_attempted"] = True
-    # One total 20s deadline shared by search/detail/magnet.  The inner deadline
-    # expires just before the outer wait_for so a magnet-stage timeout can still
-    # return the already-parsed work metadata for metadata-only persistence.
-    margin = min(0.1, max(0.0, float(FALLBACK_BUDGET)) * 0.1)
-    inner_budget = max(0.001, float(FALLBACK_BUDGET) - margin)
+    # One absolute 20s network deadline shared by search/detail/magnet.  The
+    # adapter owns the only timer, so a slow cancellation cleanup after a
+    # magnet-stage timeout cannot race an outer wait_for and lose parsed work.
+    network_deadline = started + max(0.0, float(FALLBACK_BUDGET))
     try:
-        with sites_javbus.on_demand_deadline(inner_budget):
-            res = await asyncio.wait_for(
-                sites_javbus.fetch_work(src, code), timeout=FALLBACK_BUDGET,
-            )
+        with sites_javbus.on_demand_deadline_at(network_deadline):
+            res = await sites_javbus.fetch_work(src, code)
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:

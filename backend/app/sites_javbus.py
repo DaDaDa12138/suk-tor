@@ -94,13 +94,20 @@ _ON_DEMAND_DEADLINE: ContextVar[float | None] = ContextVar(
 
 
 @contextmanager
-def on_demand_deadline(seconds: float):
-    """Bound one on-demand lookup across search/detail/magnet stages."""
-    token = _ON_DEMAND_DEADLINE.set(time.monotonic() + max(0.0, float(seconds)))
+def on_demand_deadline_at(deadline: float):
+    """Bind one absolute monotonic deadline across all on-demand network stages."""
+    token = _ON_DEMAND_DEADLINE.set(float(deadline))
     try:
         yield
     finally:
         _ON_DEMAND_DEADLINE.reset(token)
+
+
+@contextmanager
+def on_demand_deadline(seconds: float):
+    """Relative convenience wrapper around the same absolute deadline."""
+    with on_demand_deadline_at(time.monotonic() + max(0.0, float(seconds))):
+        yield
 
 
 def _record_fetch_failure(stats: dict[str, Any] | None, exc: BaseException) -> None:

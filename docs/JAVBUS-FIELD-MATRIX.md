@@ -230,7 +230,7 @@
 
 ### 8.4 验证状态与边界
 
-- **后端验证**：旧候选快照后端全量 **1031 passed**（本地合成测试；含 `test_javbus_magnets.py`、`test_javbus_scheduling.py`、`test_javbus_cursor_atomic.py`、`test_feed_collection_phase2.py`、`test_sites_javbus.py` 等新增/更新用例）。最后 **52 项定向回归**与 1031 有重叠，**不可相加**（覆盖逐来源 SourceOption 证据、满队列失败让槽、按需截止保留元数据等最终收尾）。不并入历史冻结 1000/284/7/7/41。
-- **前端**：**307 passed**，`tsc`/`vite build` 通过（分享日期展示、时间精度证据、SourceOption 逐来源证据与健康面板新磁力统计展示）。
+- **后端验证（旧候选快照，按需双截止修复前）**：后端全量 **1031 passed**（本地合成测试；含 `test_javbus_magnets.py`、`test_javbus_scheduling.py`、`test_javbus_cursor_atomic.py`、`test_feed_collection_phase2.py`、`test_sites_javbus.py` 等新增/更新用例）。最后 **52 项定向回归**与 1031 有重叠，**不可相加**（覆盖逐来源 SourceOption 证据、满队列失败让槽、按需截止保留元数据等）。不并入历史冻结 1000/284/7/7/41；按需双截止修复后的最终测试结果待原作者修复并冻结后补充，**不预填**。
+- **前端（旧候选快照，修复前）**：**307 passed**，`tsc`/`vite build` 通过（分享日期展示、时间精度证据、SourceOption 逐来源证据与健康面板新磁力统计展示）；修复后最终结果待补。
 - **生产探针边界**：已有只读探针记录本库最新 JavBus 分享日 12-24、已配置上游抽样 12-26；这仅记录为**抽样差距**，没有分页全量结论，不表示本补修已上线，也不构成全站最新或完整覆盖保证。
 - **数据/访问边界**：本轮只依据已交付后端、测试与脱敏记录整理文档；未访问生产、凭据、浏览器或真实上游。

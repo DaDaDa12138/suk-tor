@@ -436,7 +436,7 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 
 ## 38. 2026-12-27 JavBus API v2.1.6/main 数据覆盖补修
 
-> 本节依据已交付后端与本地合成测试整理；未访问生产、凭据、浏览器或真实上游。旧候选快照后端全量 **1031 passed**；最后 **52 项定向回归**与 1031 有重叠，不可相加；前端 **307 passed**，`tsc`/`vite build` 通过。
+> 本节依据已交付后端与本地合成测试整理；未访问生产、凭据、浏览器或真实上游。旧候选快照（按需双截止修复前）后端全量 **1031 passed**；最后 **52 项定向回归**与 1031 有重叠，不可相加；前端 **307 passed**，`tsc`/`vite build` 通过；按需双截止修复后的最终测试结果待原作者修复冻结后补充，不预填。
 
 - **上游契约与默认口径**：`ovnrain/javbus-api` main / v2.1.6 的 `GET /api/movies` 支持 `type=normal|uncensored`；SUK 不传 `type`，仍按上游默认 `normal`。列表/详情/磁力请求沿用 `max_pages` 1–3（默认 1）、`max_details` 1–30（默认 12）、256 KiB/12 秒、不跟随跳转、同站冷却/全局锁/`feed.javbus_interval_sec` 既有预算。
 - **磁力请求与响应限制**：`/api/magnets/{movieId}` 必须带 `movieId`+`gid/uc`；显式请求 `sortBy=date&sortOrder=desc`（上游 v2.1.6 默认 size-desc 且缺失值日期比较不完整），但本地验证/排序为权威。响应最多 200 行（`MAX_MAGNETS_RESPONSE=200` 结构保护），超过按结构未知失败；`MAX_MAGNETS_PER_WORK=20` 仅旧游标指纹兼容，不再预截前 20。上游无全站最新磁力端点，不能承诺全站最新或完整覆盖。
@@ -446,4 +446,4 @@ HOST=root@<host> SSH_PORT=<port> scripts/rollback.sh
 - **诊断**：新增 `javbus_magnets_duplicate`、`javbus_magnet_realigned`、`javbus_magnet_anchor_miss`、`javbus_magnet_cursor_reset`、`javbus_magnets_too_many`、`javbus_response_too_large`、`javbus_timeouts` 进入 `sources._STAT_KEYS`、`source_rounds` 与 `/api/sources/health`；旧 `javbus_cursor_realigned/anchor_miss` 保留。前端新字段与分享日期/时间精度证据已接入。
 - **按需搜索状态**：`/api/movies/search` 已由 `fetch_work` 在发送兜底按需调用（search→detail→magnets，仅用户明确发送且所选 JavBus 来源无合格候选时），不参与后台默认采集；本地作品工作台搜索仍读 `source_works`。按需兜底共享总截止时间；超时/失败时保留已解析作品元数据（metadata-only，不造版本、不入发送），取消信号继续向上传播。机器清单/`workmeta.CAPABILITIES` route status 已同步为 `on_demand`。
 - **逐来源证据**：SourceOption 按来源批量读取发售日/时间证据（无 N+1），不跨来源借用；前端按来源展示分享日期/发售日/时间精度证据。
-- **验证与生产抽样边界**：旧候选快照后端全量 **1031 passed**（本地合成测试；含 `test_javbus_magnets.py`、`test_javbus_scheduling.py`、`test_javbus_cursor_atomic.py`、`test_feed_collection_phase2.py`、`test_sites_javbus.py` 等新增/更新用例）；最后 **52 项定向回归**与 1031 有重叠，**不可相加**（覆盖逐来源 SourceOption 证据、满队列失败让槽、按需截止保留元数据等最终收尾）。前端 **307 passed**，`tsc`/`vite build` 通过。上述不属于历史冻结 1000/284/7/7/41。生产只读探针记录本库最新 JavBus 分享日 12-24、已配置上游抽样 12-26，仅记录为**抽样差距**，没有分页全量结论，不表示本补修已上线或构成全站最新保证。
+- **验证与生产抽样边界（旧候选快照，按需双截止修复前）**：后端全量 **1031 passed**（本地合成测试；含 `test_javbus_magnets.py`、`test_javbus_scheduling.py`、`test_javbus_cursor_atomic.py`、`test_feed_collection_phase2.py`、`test_sites_javbus.py` 等新增/更新用例）；最后 **52 项定向回归**与 1031 有重叠，**不可相加**（覆盖逐来源 SourceOption 证据、满队列失败让槽、按需截止保留元数据等最终收尾）。前端 **307 passed**，`tsc`/`vite build` 通过。上述不属于历史冻结 1000/284/7/7/41。按需双截止取消清理修复后的最终测试结果待原作者修复并冻结后补充，**不预填**。生产只读探针记录本库最新 JavBus 分享日 12-24、已配置上游抽样 12-26，仅记录为**抽样差距**，没有分页全量结论，不表示本补修已上线或构成全站最新保证。

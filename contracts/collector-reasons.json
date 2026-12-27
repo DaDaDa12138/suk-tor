@@ -8,6 +8,8 @@
   "identity_mismatch",
   "parse_error",
   "detail_structure_unknown",
+  "response_too_large",
+  "response_too_many",
   "detail_partial",
   "persist_failed",
   "authorization_revoked",

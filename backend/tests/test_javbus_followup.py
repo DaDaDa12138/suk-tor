@@ -164,3 +164,76 @@ def test_on_demand_magnet_deadline_preserves_work_and_cancellation_propagates(
             await task
 
     asyncio.run(cancel_run())
+
+
+def test_on_demand_slow_magnet_cleanup_after_old_margin_keeps_work(
+    local_db, monkeypatch,
+) -> None:
+    sid = 7903
+    _source_row(sid)
+    code = "CLEAN-001"
+    monkeypatch.setattr(fallback, "FALLBACK_BUDGET", 0.15)
+
+    async def fake_json(url: str, **kwargs: Any):
+        if "/api/movies/search" in url:
+            return {"movies": [{"id": code, "title": code, "date": "2026-12-20",
+                                "tags": []}], "pagination": _pager()}
+        if "/api/movies/" in url:
+            return _detail(code)
+        if "/api/magnets/" in url:
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                # Deterministic slow cancellation cleanup (> old 100ms margin).
+                await asyncio.sleep(0.25)
+                raise
+            return [_magnet(code)]
+        raise AssertionError(url)
+
+    monkeypatch.setattr(sites_javbus, "_get_json", fake_json)
+    monkeypatch.setattr(sites_javbus.external_api, "_token", lambda: "synthetic-token")
+    started = time.monotonic()
+    out = asyncio.run(fallback.javbus_fallback(sid, code))
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.25
+    assert elapsed < 1.0
+    assert out["fallback_result"] == "timeout"
+    assert out["fallback_metadata_only"] == 1
+    with db.session() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_works WHERE source_id=? AND work_id=?",
+            (sid, code),
+        ).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("slow_stage", ["search", "detail"])
+def test_on_demand_search_detail_deadline_has_no_work(
+    local_db, monkeypatch, slow_stage: str,
+) -> None:
+    sid = 7904
+    _source_row(sid)
+    code = "EARLY-001"
+    monkeypatch.setattr(fallback, "FALLBACK_BUDGET", 0.12)
+
+    async def fake_json(url: str, **kwargs: Any):
+        if "/api/movies/search" in url:
+            if slow_stage == "search":
+                await asyncio.sleep(1.0)
+            return {"movies": [{"id": code, "title": code, "date": "2026-12-20",
+                                "tags": []}], "pagination": _pager()}
+        if "/api/movies/" in url:
+            if slow_stage == "detail":
+                await asyncio.sleep(1.0)
+            return _detail(code)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(sites_javbus, "_get_json", fake_json)
+    monkeypatch.setattr(sites_javbus.external_api, "_token", lambda: "synthetic-token")
+    out = asyncio.run(fallback.javbus_fallback(sid, code))
+    assert out["fallback_result"] == "timeout"
+    assert not out.get("fallback_metadata_only")
+    with db.session() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_works WHERE source_id=? AND work_id=?",
+            (sid, code),
+        ).fetchone()[0] == 0
