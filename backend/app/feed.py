@@ -505,20 +505,35 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 )
             if failed or stats.get("stop_reason"):
                 stats["partial_error"] = 1
+        jb_zero_failure = False
+        jb_zero_error = ""
         if kind == "javbus":
             jb_failed = int(stats.get("javbus_details_failed") or 0)
             jb_mag_failed = int(stats.get("javbus_magnets_failed") or 0)
             jb_ok = int(stats.get("javbus_details_ok") or 0)
+            jb_too_many = int(stats.get("javbus_magnets_too_many") or 0)
+            jb_too_large = int(stats.get("javbus_response_too_large") or 0)
             # Details whose gid/uc magnet index is absent are a version-stage
             # limitation, not a failed detail: their work metadata is persisted
             # (metadata-only) and they never become a version/send candidate.
             jb_blocked = int(stats.get("javbus_versions_blocked") or 0)
             if (jb_failed or jb_mag_failed) and not items:
-                raise cr.CollectorStop(
-                    "detail_partial", stage="magnet" if jb_mag_failed and not jb_failed else "detail",
-                    message=(f"JavBus API 已尝试 {jb_ok + jb_failed} 个作品，"
-                             f"详情失败 {jb_failed} 个、磁力失败 {jb_mag_failed} 个，"
-                             f"本次未得到可用磁力"),
+                # Zero-output failure is reported honestly, but must not discard
+                # works/checkpoint progress (per-work backoff, cursor advancement).
+                jb_zero_failure = True
+                stats["stop_reason"] = "detail_partial"
+                stats["stop_stage"] = "magnet" if jb_mag_failed and not jb_failed else "detail"
+                cr.add_reason(stats, "detail_partial", 1)
+                extra = []
+                if jb_too_many:
+                    extra.append(f"磁力行数超限 {jb_too_many} 个")
+                if jb_too_large:
+                    extra.append(f"响应字节超限 {jb_too_large} 个")
+                tail = "（" + "、".join(extra) + "）" if extra else ""
+                jb_zero_error = (
+                    f"JavBus API 已尝试 {jb_ok + jb_failed} 个作品，"
+                    f"详情失败 {jb_failed} 个、磁力失败 {jb_mag_failed} 个{tail}，"
+                    f"本次未得到可用磁力"
                 )
             if jb_failed or jb_mag_failed:
                 stats["partial_error"] = 1
@@ -643,12 +658,20 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             partial_error = "；".join(parts) + (
                 "；本次结果不完整，已保留成功抓取的版本，失败条目将在冷却后重试"
             )
+        if kind == "javbus" and jb_zero_failure:
+            partial_error = jb_zero_error
         if not partial_error and kind == "javbus" and (
                 int(stats.get("javbus_details_failed") or 0) > 0
                 or int(stats.get("javbus_magnets_failed") or 0) > 0):
+            extra = []
+            if int(stats.get("javbus_magnets_too_many") or 0):
+                extra.append(f"磁力行数超限 {int(stats.get('javbus_magnets_too_many') or 0)} 条")
+            if int(stats.get("javbus_response_too_large") or 0):
+                extra.append(f"响应字节超限 {int(stats.get('javbus_response_too_large') or 0)} 条")
+            tail = "；" + "、".join(extra) if extra else ""
             partial_error = ("JavBus API 部分请求失败（"
                              f"详情 {int(stats.get('javbus_details_failed') or 0)} 条、"
-                             f"磁力 {int(stats.get('javbus_magnets_failed') or 0)} 条），"
+                             f"磁力 {int(stats.get('javbus_magnets_failed') or 0)} 条{tail}），"
                              "已保留成功解析的版本；失败条目将在后续轮次重试")
         if not partial_error and int(stats.get("feed_partial") or 0):
             partial_error = ("订阅解析不完整（部分条目缺少身份/字段，或列表被截断），"
@@ -661,7 +684,8 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             stats["partial_error"] = 1
             repo.save_feed_state(url, error=partial_error, count=len(items))
             sources.mark_run(source.get("id"), count=len(items), error=partial_error, stats=stats)
-            sources.record_round(source.get("id"), False, stats, outcome="partial")
+            round_outcome = "failed" if kind == "javbus" and jb_zero_failure else "partial"
+            sources.record_round(source.get("id"), False, stats, outcome=round_outcome)
             logger.warning("feed %s partial failure: %s", name, partial_error)
             return {"source": name, "ok": False, "error": partial_error,
                     "items": len(items), "new": len(new_hashes), "skipped": skipped,

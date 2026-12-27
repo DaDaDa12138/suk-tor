@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { Torrent } from "../types";
-import { compactDateTime, dateOnly } from "../format";
+import { compactDateTimeSeconds, dateOnly } from "../format";
 import { TorrentCard } from "./TorrentCard";
 
 function torrent(over: Partial<Torrent> = {}): Torrent {
@@ -32,6 +32,187 @@ function renderCard(item: Torrent) {
 }
 
 describe("TorrentCard 时间与推荐", () => {
+  const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+  const shareDay = ts("2026-10-06T00:00:00+08:00");
+  const shareMinute = ts("2026-10-06T10:30:00+08:00");
+  const shareSecond = ts("2026-10-06T10:30:45+08:00");
+  const workRelease = ts("2026-10-01T00:00:00+08:00");
+
+  it("JavBus shareDate 标为分享而不是种子发布，保留日/分钟/秒与上海时区，作品发售独立", () => {
+    const props = { blur: false, busy: false, onOpen: () => {}, onDownload: () => {} };
+    const jb = torrent({
+      source_kind: "javbus",
+      source_view: true,
+      time_source: "javbus_share_date",
+      time_kind: "source_published",
+      time_precision: "day",
+      torrent_posted_at: null,
+      source_published_at: shareDay,
+      time_date: "2026-10-06",
+      time_tz: "Asia/Shanghai",
+      time_is_proxy: false,
+      site_release_at: workRelease,
+      work: { work_key: "ABC-001", work_id: "ABC-001", title: "测试作品", release_date: "2026-10-01", release_precision: "day", properties: [], tags: [] },
+    });
+    const view = render(<TorrentCard item={jb} {...props} />);
+    expect(screen.getByText("JavBus 分享")).toBeTruthy();
+    expect(screen.getByText("2026-10-06")).toBeTruthy();
+    expect(screen.getByText(`· 作品发售 ${dateOnly(workRelease)}`)).toBeTruthy();
+    expect(screen.queryByText("发布")).toBeNull();
+    expect(screen.queryByText("种子发布")).toBeNull();
+    const title = () => document.querySelector(".card-time-row")?.getAttribute("title") ?? "";
+    expect(title()).toContain("JavBus 分享：");
+    expect(title()).toContain("日期精度");
+    expect(title()).toContain("Asia/Shanghai");
+    expect(title()).toContain("javbus_share_date");
+    expect(title()).toContain("作品发售：");
+    expect(title()).not.toContain("种子发布：");
+
+    view.rerender(
+      <TorrentCard
+        item={{ ...jb, time_precision: "minute", source_published_at: shareMinute, time_date: undefined, time_tz: undefined }}
+        {...props}
+      />,
+    );
+    expect(screen.getByText("26-10-06 10:30")).toBeTruthy();
+    expect(title()).toContain("分钟精度");
+    expect(title()).not.toContain("10:30:00");
+
+    view.rerender(
+      <TorrentCard
+        item={{ ...jb, time_precision: "second", source_published_at: shareSecond, time_date: undefined, time_tz: undefined }}
+        {...props}
+      />,
+    );
+    expect(screen.getByText(compactDateTimeSeconds(shareSecond))).toBeTruthy();
+    expect(title()).toContain("秒级");
+    expect(screen.getByText("JavBus 分享")).toBeTruthy();
+  });
+
+  it("同一 hash 切换来源上下文和混合视图：JavBus 分享与 Nyaa 种子发布不互串", () => {
+    const infohash = "d".repeat(40);
+    const upload = ts("2026-10-07T12:34:56+08:00");
+    const jb = torrent({
+      infohash,
+      title: "同 hash JavBus",
+      source_kind: "javbus",
+      source_view: true,
+      time_source: "javbus_share_date",
+      time_kind: "source_published",
+      time_precision: "day",
+      torrent_posted_at: null,
+      source_published_at: shareDay,
+      time_date: "2026-10-06",
+      time_tz: "Asia/Shanghai",
+      time_is_proxy: false,
+    });
+    const nyaa = torrent({
+      infohash,
+      title: "同 hash Nyaa",
+      source_kind: "nyaa",
+      source_view: false,
+      time_source: "rss_pubdate",
+      time_kind: "source_published",
+      time_precision: "second",
+      torrent_posted_at: upload,
+      source_published_at: upload,
+      time_is_proxy: false,
+    });
+    const props = { blur: false, busy: false, onOpen: () => {}, onDownload: () => {} };
+    const view = render(<TorrentCard item={jb} {...props} />);
+    expect(screen.getByText("JavBus 分享")).toBeTruthy();
+    expect(screen.queryByText("种子发布")).toBeNull();
+    view.rerender(<TorrentCard item={nyaa} {...props} />);
+    expect(screen.getByText("发布")).toBeTruthy();
+    expect(screen.getByText(compactDateTimeSeconds(upload))).toBeTruthy();
+    expect(screen.queryByText("JavBus 分享")).toBeNull();
+    expect(document.querySelector(".card-time-row")?.getAttribute("title")).toContain("种子发布：");
+
+    view.unmount();
+    render(
+      <>
+        <TorrentCard item={{ ...jb, infohash: "e".repeat(40) }} {...props} />
+        <TorrentCard item={{ ...nyaa, infohash: "f".repeat(40) }} {...props} />
+      </>,
+    );
+    expect(screen.getAllByText("JavBus 分享")).toHaveLength(1);
+    expect(screen.getAllByText("发布")).toHaveLength(1);
+  });
+
+  it("JavBus 分享冲突或缺失时不猜测，不回退到作品发售或首次发现冒充分享时间", () => {
+    const props = { blur: false, busy: false, onOpen: () => {}, onDownload: () => {} };
+    const base = torrent({
+      source_kind: "javbus",
+      source_view: true,
+      time_source: "javbus_share_date",
+      time_kind: "source_published",
+      time_precision: "day",
+      torrent_posted_at: null,
+      source_published_at: shareDay,
+      time_date: "2026-10-06",
+      time_tz: "Asia/Shanghai",
+      site_release_at: workRelease,
+      first_seen: 1_800_000_000,
+    });
+    const view = render(<TorrentCard item={{ ...base, time_conflict: true }} {...props} />);
+    expect(screen.getByText("发现")).toBeTruthy();
+    expect(screen.getByText("时间冲突 · JavBus 分享未确认")).toBeTruthy();
+    expect(screen.queryByText("2026-10-06")).toBeNull();
+    expect(document.querySelector(".card-time-row")?.getAttribute("title")).toContain("JavBus 分享：时间证据冲突");
+    expect(document.querySelector(".card-time-row")?.getAttribute("title")).not.toContain("种子发布：");
+
+    view.rerender(<TorrentCard item={{ ...base, source_published_at: null, time_date: undefined }} {...props} />);
+    expect(screen.getByText("发现")).toBeTruthy();
+    expect(screen.getByText("JavBus 分享未确认")).toBeTruthy();
+    expect(screen.getByText(`· 作品发售 ${dateOnly(workRelease)}`)).toBeTruthy();
+    expect(screen.queryByText("2026-10-06")).toBeNull();
+  });
+
+  it("JavBus 来源视图的分组时间沿用分享语义；混合视图缺 group_time_source 时不冒称发布或分享", () => {
+    const props = { blur: false, busy: false, onOpen: () => {}, onDownload: () => {} };
+    const jb = torrent({
+      source_kind: "javbus",
+      source_view: true,
+      time_source: "javbus_share_date",
+      time_kind: "source_published",
+      time_precision: "day",
+      torrent_posted_at: null,
+      source_published_at: shareDay,
+      time_date: "2026-10-06",
+      time_tz: "Asia/Shanghai",
+      group_time_at: shareDay,
+      group_time_kind: "source_published",
+      group_time_precision: "day",
+      group_time_date: "2026-10-06",
+      group_time_tz: "Asia/Shanghai",
+      group_time_hash: "a".repeat(40),
+    });
+    const view = render(<TorrentCard item={jb} {...props} />);
+    expect(screen.getByText("JavBus 分享")).toBeTruthy();
+    expect(screen.queryByText("最新发布")).toBeNull();
+    expect(document.querySelector(".card-time-row")?.getAttribute("title")).toContain("JavBus 分享时间");
+
+    view.rerender(
+      <TorrentCard
+        item={{
+          ...jb,
+          source_view: false,
+          group_time_hash: "b".repeat(40),
+          group_time_at: shareSecond,
+          group_time_precision: "second",
+          group_time_date: undefined,
+          group_time_tz: undefined,
+        }}
+        {...props}
+      />,
+    );
+    expect(screen.getByText("最新时间")).toBeTruthy();
+    const title = document.querySelector(".card-time-row")?.getAttribute("title") ?? "";
+    expect(title).toContain("DTO 未提供 group_time_source");
+    expect(title).not.toContain("可信发布时间（种子发布）");
+    expect(screen.queryByText("最新发布")).toBeNull();
+  });
+
   it("已知种子发布（日期精度）显示日期，不伪造时刻，并与作品发售区分", () => {
     const ts = 1_799_000_000;
     renderCard(
@@ -127,7 +308,7 @@ describe("TorrentCard 时间与推荐", () => {
       }),
     );
     expect(screen.getByText("最近发现")).toBeTruthy();
-    expect(screen.getByText(compactDateTime(1_799_500_000))).toBeTruthy();
+    expect(screen.getByText(compactDateTimeSeconds(1_799_500_000))).toBeTruthy();
   });
 
   it("新发现分组、主动 first_seen 与 date 回退分别描述，证据不足不标 date 回退", () => {

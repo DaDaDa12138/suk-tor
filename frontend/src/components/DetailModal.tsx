@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, asset } from "../api";
-import { bytes, dateOnly, dateTime } from "../format";
+import { bytes, dateTime, issueTimeOf, workReleaseOf } from "../format";
 import { siteRankOf } from "../siteRank";
 import type { GalleryImage, Torrent, TorrentDetail } from "../types";
 import { sendOutcomeFromError, type SendOutcome } from "../downloadErrors";
@@ -20,6 +20,7 @@ export function DetailModal({
   onTagClick,
   onWorkPropClick,
   sourceView,
+  sourceId,
 }: {
   item: Torrent;
   blur: boolean;
@@ -37,6 +38,8 @@ export function DetailModal({
   onWorkPropClick?: (role: string, propertyId: string) => void;
   /** 列表已提交结果的来源视图口径；旧响应缺 source_view 时仍沿用同一上下文 */
   sourceView?: boolean;
+  /** 已成功提交的列表来源 ID；混合/全库不传，详情保持全局语义 */
+  sourceId?: number;
 }) {
   const toast = useToast();
   const [detail, setDetail] = useState<TorrentDetail | null>(null);
@@ -51,6 +54,7 @@ export function DetailModal({
   const [sent, setSent] = useState(false);
   const [outcome, setOutcome] = useState<SendOutcome | null>(null);
   const sendSeq = useRef(0);
+  const detailReq = useRef(0);
   const [sourceChoice, setSourceChoice] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
   // 评分：列表里可能还没抓到，这里允许现取一次，取到后本地立刻显示
@@ -84,20 +88,40 @@ export function DetailModal({
     sendSeq.current += 1;
     setOutcome(null);
     setSent(false);
-  }, [item.infohash]);
+  }, [item.infohash, sourceId]);
 
   const galleryKicked = useRef(false);
   const viewedCb = useRef(onViewed);
   viewedCb.current = onViewed;
 
-  const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
+  const detailItem: Torrent = detail
+    ? {
+        ...item,
+        ...detail,
+        // 详情接口当前不附 work/release 证据时，沿用同一已提交列表来源上下文里的作品资料；
+        // 时间/标题/首次发现等详情已返回的来源字段优先覆盖。
+        work: detail.work ?? item.work,
+        site_release_at: detail.site_release_at ?? item.site_release_at,
+        release_date: detail.release_date || item.release_date,
+      }
+    : item;
+  const work = detailItem.work ?? null;
+  const issueTime = issueTimeOf(detailItem);
+  const workRelease = workReleaseOf(detailItem);
+  const issueMeta = issueTime.timestamp
+    ? `${issueTime.precisionLabel}，${issueTime.precision === "day" ? (issueTime.tz || "时区未记录") : "Asia/Shanghai"}，来源 ${issueTime.source || "未记录"}${detailItem.time_raw ? `，原始 ${detailItem.time_raw}` : ""}`
+    : "";
+  const javbusShareTitle = `JavBus shareDate 分享时间，不是种子发布时间${issueMeta ? `（${issueMeta}）` : ""}`;
+  const torrentPublishedTitle = `可信种子原发布时间，不是作品发售、JavBus 分享或收录时间${issueMeta ? `（${issueMeta}）` : ""}`;
   const siteRank = siteRankOf(item, sourceView !== undefined ? sourceView : item.source_view === true);
-  const titleZh = detail?.title_zh ?? item.title_zh ?? null;
-  const titleSrc = detail?.title_original ?? detail?.title ?? item.title_original ?? item.title;
-  const titleStatus = detail?.translation_status ?? detail?.title_zh_status ?? item.translation_status ?? item.title_zh_status ?? "";
-  const detailItem = detail ?? item;
+  const titleZh = detailItem.title_zh ?? null;
+  const titleSrc = detailItem.title_original ?? detailItem.title;
+  const titleStatus = detailItem.translation_status ?? detailItem.title_zh_status ?? "";
   const sourceOpts = detailItem.source_options ?? [];
   const enabledSourceOpts = sourceOpts.filter((o) => o.enabled);
+  const sourceScoped = Boolean((sourceId && sourceId > 0) || detailItem.source_view === true);
+  const sourceFirstSeen = detailItem.source_first_seen_at ?? (sourceScoped ? detailItem.first_seen : undefined);
+  const globalFirstSeen = detailItem.global_first_seen_at ?? (!sourceScoped ? detailItem.first_seen : undefined);
   // 多个启用来源时必须由用户明确选择；只有唯一启用来源时才自动选中。
   const selectedSource =
     enabledSourceOpts.find((o) => o.source_id === sourceChoice) ??
@@ -142,28 +166,32 @@ export function DetailModal({
 
   useEffect(() => {
     let alive = true;
+    const requestId = ++detailReq.current;
+    const scopedSourceId = sourceId && sourceId > 0 ? sourceId : undefined;
     setDetail(null);
     setError("");
     setSourceChoice(null);
     setLoading(true);
-    api
-      .torrent(item.infohash)
+    const request = scopedSourceId
+      ? api.torrent(item.infohash, false, scopedSourceId)
+      : api.torrent(item.infohash);
+    request
       .then((data) => {
-        if (!alive) return;
+        if (!alive || requestId !== detailReq.current) return;
         setDetail(data);
         setImages(data.images ?? []);
         setGalleryStatus(data.gallery_status ?? "idle");
       })
       .catch((err: Error) => {
-        if (alive) setError(err.message);
+        if (alive && requestId === detailReq.current) setError(err.message);
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        if (alive && requestId === detailReq.current) setLoading(false);
       });
     return () => {
       alive = false;
     };
-  }, [item.infohash]);
+  }, [item.infohash, sourceId]);
 
   // 详情到齐后把图集入队；worker 抓完靠下面的轮询拿结果
   useEffect(() => {
@@ -177,18 +205,28 @@ export function DetailModal({
     if (images.length > 0) return;
     if (!["idle", "pending"].includes(galleryStatus)) return;
     if (galleryTries >= 24) return;
+    let alive = true;
+    const scopedSourceId = sourceId && sourceId > 0 ? sourceId : undefined;
     const timer = window.setTimeout(() => {
-      api
-        .torrent(item.infohash)
+      const request = scopedSourceId
+        ? api.torrent(item.infohash, false, scopedSourceId)
+        : api.torrent(item.infohash);
+      request
         .then((data) => {
+          if (!alive) return;
           setImages(data.images ?? []);
           setGalleryStatus(data.gallery_status ?? "idle");
           setGalleryTries((n) => n + 1);
         })
-        .catch(() => setGalleryTries((n) => n + 1));
+        .catch(() => {
+          if (alive) setGalleryTries((n) => n + 1);
+        });
     }, 2500);
-    return () => window.clearTimeout(timer);
-  }, [galleryStatus, galleryTries, images.length, item.infohash]);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [galleryStatus, galleryTries, images.length, item.infohash, sourceId]);
 
   const rebuild = useCallback(async () => {
     setGalleryTries(0);
@@ -375,7 +413,7 @@ export function DetailModal({
   return (
     <Modal
       title={titleZh || titleSrc}
-      subtitle={titleZh ? titleSrc : item.category_name ?? ""}
+      subtitle={titleZh ? titleSrc : detailItem.category_name ?? ""}
       onClose={onClose}
       wide
       fixed
@@ -418,7 +456,7 @@ export function DetailModal({
           ) : null}
 
           <div className="detail-links">
-            <a href={item.view_url} target="_blank" rel="noreferrer">
+            <a href={detailItem.view_url} target="_blank" rel="noreferrer">
               打开原页面 ↗
             </a>
             <button className="link-btn" disabled={translating} onClick={() => void translateTitle()}>
@@ -436,19 +474,19 @@ export function DetailModal({
           <dl className="stats">
             <div>
               <dt>大小</dt>
-              <dd>{bytes(item.size_bytes)}</dd>
+              <dd>{bytes(detailItem.size_bytes)}</dd>
             </div>
             <div>
               <dt>做种</dt>
-              <dd className="up">{item.seeders_known === false ? "未知" : item.seeders}</dd>
+              <dd className="up">{detailItem.seeders_known === false ? "未知" : detailItem.seeders}</dd>
             </div>
             <div>
               <dt>下载</dt>
-              <dd className="down">{item.seeders_known === false ? "未知" : item.leechers}</dd>
+              <dd className="down">{detailItem.seeders_known === false ? "未知" : detailItem.leechers}</dd>
             </div>
             <div>
               <dt>完成</dt>
-              <dd>{item.seeders_known === false ? "未知" : item.completed}</dd>
+              <dd>{detailItem.seeders_known === false ? "未知" : detailItem.completed}</dd>
             </div>
             <div>
               <dt>评分</dt>
@@ -473,33 +511,61 @@ export function DetailModal({
                 )}
               </dd>
             </div>
-            <div>
-              <dt>{item.site_release_at ? "发售" : trustedTime ? "种子发布" : "发布时间"}</dt>
-              <dd title={item.site_release_at ? "站点列表上写的发售日（只有日期）" : item.time_conflict ? "来源时间证据冲突，按未确认处理" : "可信的种子发布时间；未确认时不使用首次发现代理冒充"}>
-                {item.site_release_at
-                  ? dateOnly(item.site_release_at)
-                  : trustedTime
-                    ? (item.time_precision === "day"
-                        ? item.time_date || dateOnly(trustedTime)
-                        : dateTime(trustedTime))
-                    : "发布时间未确认"}
-              </dd>
-            </div>
-            {item.site_release_at && trustedTime ? (
+            {workRelease ? (
               <div>
-                <dt>种子发布</dt>
-                <dd title="这条种子实际上传的时间，跟站点写的发售日不是一回事">
-                  {item.time_precision === "day"
-                    ? item.time_date || dateOnly(trustedTime)
-                    : dateTime(trustedTime)}
+                <dt>作品发售</dt>
+                <dd title="作品发售日（日期精度）；不是种子发布时间、JavBus 分享时间或本库收录时间">
+                  {workRelease.date}
                 </dd>
               </div>
             ) : null}
-            {item.first_seen ? (
+            {issueTime.conflict ? (
               <div>
-                <dt>首次发现</dt>
-                <dd title="我们第一次见到这条种子的时间，不是种子发布时间；列表 date 排序在可信发布时间缺失或冲突时回退到它">
-                  {dateTime(item.first_seen)}
+                <dt>{issueTime.expectedKind === "javbus_share" ? "JavBus 分享" : "种子发布"}</dt>
+                <dd title="来源时间证据冲突，按未确认处理；不使用作品发售或首次发现代理冒充">
+                  时间证据冲突，未确认
+                </dd>
+              </div>
+            ) : issueTime.kind === "javbus_share" ? (
+              <div>
+                <dt>JavBus 分享</dt>
+                <dd title={javbusShareTitle}>
+                  {issueTime.timestamp ? issueTime.display : "未确认"}
+                </dd>
+              </div>
+            ) : issueTime.kind === "torrent_published" ? (
+              <div>
+                <dt>种子发布</dt>
+                <dd title={torrentPublishedTitle}>{issueTime.display}</dd>
+              </div>
+            ) : (
+              <div>
+                <dt>发布时间</dt>
+                <dd title="未记录可信种子发布时间；不使用作品发售或首次发现代理冒充">
+                  发布时间未确认
+                </dd>
+              </div>
+            )}
+            {sourceScoped ? (
+              <>
+                <div>
+                  <dt>本源首次发现</dt>
+                  <dd title="本源首次发现：本来源第一次见到该 hash 的时间；不是作品发售、JavBus 分享或种子发布时间">
+                    {sourceFirstSeen ? dateTime(sourceFirstSeen) : "未记录"}
+                  </dd>
+                </div>
+                <div>
+                  <dt>全库首次发现</dt>
+                  <dd title="全库首次发现：全库第一次收录该 hash 的时间，可能早于本源首次发现">
+                    {globalFirstSeen ? dateTime(globalFirstSeen) : "未记录"}
+                  </dd>
+                </div>
+              </>
+            ) : globalFirstSeen ? (
+              <div>
+                <dt>全库首次发现</dt>
+                <dd title="全库首次发现：全库第一次收录该 hash 的时间；不是作品发售、JavBus 分享或种子发布时间；列表 date 排序在有效来源时间缺失或冲突时回退到它">
+                  {dateTime(globalFirstSeen)}
                 </dd>
               </div>
             ) : null}
@@ -517,17 +583,17 @@ export function DetailModal({
             </div>
             <div>
               <dt>分类</dt>
-              <dd title={item.category_id ?? ""}>{item.category_name ?? "—"}</dd>
+              <dd title={detailItem.category_id ?? ""}>{detailItem.category_name ?? "—"}</dd>
             </div>
-            {item.maker ? (
+            {detailItem.maker ? (
               <div>
                 <dt>片商</dt>
-                <dd title="JavDB 详情页的「賣片商」">{item.maker}</dd>
+                <dd title="JavDB 详情页的「賣片商」">{detailItem.maker}</dd>
               </div>
             ) : null}
           </dl>
 
-          {item.work ? (
+          {work ? (
             <section className="detail-work" aria-label="作品资料">
               <h4>
                 作品资料
@@ -537,36 +603,36 @@ export function DetailModal({
                 <div>
                   <dt>作品</dt>
                   <dd>
-                    {item.work.work_id}
-                    <span className="muted small"> · {item.work.metadata_status || "元数据状态未知"}</span>
+                    {work.work_id}
+                    <span className="muted small"> · {work.metadata_status || "元数据状态未知"}</span>
                   </dd>
                 </div>
                 <div>
                   <dt>发售日</dt>
                   <dd>
-                    {item.work.release_date || "未记录"}
-                    {item.work.release_precision && item.work.release_precision !== "unknown"
-                      ? ` · ${item.work.release_precision === "day" ? "日期精度" : item.work.release_precision}`
+                    {work.release_date || "未记录"}
+                    {work.release_precision && work.release_precision !== "unknown"
+                      ? ` · ${work.release_precision === "day" ? "日期精度" : work.release_precision}`
                       : ""}
                   </dd>
                 </div>
                 <div>
                   <dt>时长</dt>
-                  <dd>{item.work.duration_min != null ? `${item.work.duration_min} 分钟` : "未记录"}</dd>
+                  <dd>{work.duration_min != null ? `${work.duration_min} 分钟` : "未记录"}</dd>
                 </div>
                 <div>
                   <dt>封面证据</dt>
                   <dd>
-                    {item.work.cover_width && item.work.cover_height
-                      ? `${item.work.cover_width}×${item.work.cover_height}`
+                    {work.cover_width && work.cover_height
+                      ? `${work.cover_width}×${work.cover_height}`
                       : "尺寸未知"}
-                    <span className="muted small"> · {item.work.cover_status === "reference_only" ? "仅保存不透明引用，不展示第三方图片" : item.work.cover_status || "状态未知"}</span>
+                    <span className="muted small"> · {work.cover_status === "reference_only" ? "仅保存不透明引用，不展示第三方图片" : work.cover_status || "状态未知"}</span>
                   </dd>
                 </div>
               </dl>
-              {item.work.properties.length ? (
+              {work.properties.length ? (
                 <div className="tag-list work-props">
-                  {item.work.properties.map((prop) => (
+                  {work.properties.map((prop) => (
                     <button
                       key={`${prop.role}:${prop.property_id || prop.name}`}
                       type="button"
@@ -585,22 +651,22 @@ export function DetailModal({
               ) : (
                 <p className="muted small">尚无已确认的稳定属性；不根据旧字符串猜测。</p>
               )}
-              {item.work.tags.length ? (
-                <p className="muted small">列表标签：{item.work.tags.join("、")}</p>
+              {work.tags.length ? (
+                <p className="muted small">列表标签：{work.tags.join("、")}</p>
               ) : null}
-              {item.work.similar?.length ? (
-                <p className="muted small">有限关联：{item.work.similar.join("、")}（只列同一来源已存在的作品，不自动抓取）</p>
+              {work.similar?.length ? (
+                <p className="muted small">有限关联：{work.similar.join("、")}（只列同一来源已存在的作品，不自动抓取）</p>
               ) : null}
             </section>
           ) : null}
 
-          {item.tags?.length ? (
+          {detailItem.tags?.length ? (
             <section className="detail-tags">
               <h4>
-                标签<span className="muted small"> · {item.tags.length} 个，点一下按它筛</span>
+                标签<span className="muted small"> · {detailItem.tags.length} 个，点一下按它筛</span>
               </h4>
               <div className="tag-list">
-                {item.tags.map((tag) => (
+                {detailItem.tags.map((tag) => (
                   <button
                     key={tag}
                     className="tag-chip"

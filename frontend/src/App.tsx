@@ -53,6 +53,8 @@ function Shell() {
   const [selected, setSelected] = useState<Torrent | null>(null);
   // 与种子库卡片同一已提交来源视图上下文；旧响应缺 source_view 时详情仍沿用列表口径。
   const [selectedSourceView, setSelectedSourceView] = useState<boolean | undefined>(undefined);
+  // 已成功提交的列表来源 ID（混合/全库为 undefined）；详情按该来源重新请求 DTO。
+  const [selectedSourceId, setSelectedSourceId] = useState<number | undefined>(undefined);
   // 详情弹窗里的「上一条/下一条」需要知道当前列表顺序
   const [navList, setNavList] = useState<Torrent[]>([]);
   // FeedPage 把「当前列表 / 续页能力」挂上来，详情翻到末尾时自动接下一页
@@ -558,9 +560,10 @@ function Shell() {
             onFeedApi={(api) => {
               feedApi.current = api;
             }}
-            onOpen={(item, list, sourceView) => {
+            onOpen={(item, list, sourceView, sourceId) => {
               setNavList(list && list.length > 1 ? list : [item]);
               setSelectedSourceView(sourceView);
+              setSelectedSourceId(sourceId);
               setSelected(item);
             }}
             onDownload={download}
@@ -645,7 +648,8 @@ function Shell() {
           blur={blur}
           busy={busy.has(selected.infohash)}
           sourceView={selectedSourceView}
-          onClose={() => setSelected(null)}
+          sourceId={selectedSourceId}
+          onClose={() => { setSelected(null); setSelectedSourceId(undefined); }}
           onDownload={download}
           onTagClick={(tag) => {
             setSelected(null);

@@ -1,18 +1,18 @@
-# JavBus 公开 API 字段契约矩阵（v2026-12-23aa）
+# JavBus 公开 API 字段契约矩阵（同步 javbus-api v2.1.6/main）
 
-本文件与 `backend/app/javbus_field_inventory.json` 同步；机器可读版本是契约测试的输入。字段处置以 policy 为准，不能把「已解析」当作「已持久化/已展示」。
+> 核对日期：2026-12-27。上游契约依据 `ovnrain/javbus-api` main / v2.1.6（`api/types.ts`、`api/router.ts`、`api/javbus-parser.ts`）；字段清单版本仍为 `2026-12-23aa`，本文件与 `backend/app/javbus_field_inventory.json` 的字段键保持对应，并按已交付后端实现补充 2026-12-27 的实际覆盖、调度预算与限制。机器清单与 `workmeta.CAPABILITIES` 的 `/api/movies/search` 已同步为 `on_demand`（仅发送兜底按需调用，不参与默认采集），见 §1、§8。
 
 ## 1. 五类公开路由
 
 | 路由 | 能力 | 状态 | 当前范围 |
 | --- | --- | --- | --- |
-| `GET /api/movies` | 作品列表 | `enabled` | 已授权正式源；分页/详情/磁力请求受既有预算约束 |
-| `GET /api/movies/search` | 作品搜索 | `fixture_only` | 仅契约/中性 fixture；本地搜索基于已授权 work 元数据，不默认请求上游搜索 |
-| `GET /api/movies/{id}` | 作品详情 | `enabled` | 已授权正式源；只落规范化非敏感字段，原 JSON/内部索引不落库 |
-| `GET /api/magnets/{movieId}` | 版本磁力 | `enabled` | 已授权正式源；沿用版本证据、大小/时间冲突与发送权限，不扩预算 |
+| `GET /api/movies` | 作品列表 | `enabled` | 已授权正式源；每轮 `max_pages` 1–3（默认 1）/ `max_details` 1–30（默认 12）；不传 `type`，上游默认 `normal`；响应 256 KiB/12 秒 |
+| `GET /api/movies/search` | 作品搜索 | `on_demand` | 仅发送兜底按需调用（用户明确发送且所选 JavBus 来源无合格候选时 search→detail→magnets）；不参与后台默认采集；本地作品工作台搜索仍读 `source_works`；响应 256 KiB/12 秒 |
+| `GET /api/movies/{id}` | 作品详情 | `enabled` | 已授权正式源；只落规范化非敏感字段，原 JSON/内部索引不落库；响应 256 KiB/12 秒 |
+| `GET /api/magnets/{movieId}` | 版本磁力 | `enabled` | 已授权正式源；显式 `sortBy=date&sortOrder=desc`；本地逐行验证→infohash 去重→按可证 `shareDate` 排序；响应最多 200 行/256 KiB；无预验证前 20 截断；磁力检查点续扫 |
 | `GET /api/stars/{id}` | 人物资料 | `excluded` | 未启用；人物画像/身体字段不采集、不存储、不展示 |
 
-状态含义：enabled=正式源在既有预算内使用；fixture_only=仅契约/本地 fixture，不默认请求上游；excluded=不采集、不保存、不展示。
+状态含义：enabled=正式源在既有预算内使用；on_demand=仅在明确发送兜底时按需调用，不参与默认采集；fixture_only=仅契约/本地 fixture（保留的兼容状态定义）；excluded=不采集、不保存、不展示。
 
 ## 2. 字段总表
 
@@ -20,8 +20,8 @@
 
 | 上游字段 | 类型 | 可空 | 语义层 | 当前解析 | 持久化 | API DTO | UI | policy | native coverage | 测试 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| query.page | string | False | query | bounded 1..max_pages | cursor offset/page | none | pagination | bounded | bounded | test_javbus_adapter_uses_bounded_paths_and_real_magnets |  |
-| query.type | normal\|uncensored | True | query | not passed (default normal) | none | none | none | not_supported | not_supported | contract |  |
+| query.page | string | False | query | bounded 1..max_pages (source 1–3, default 1) | cursor offset/page | none | pagination | bounded | bounded | test_javbus_adapter_uses_bounded_paths_and_real_magnets; test_javbus_magnet_response_over_bound_and_list_default_normal |  |
+| query.type | normal\|uncensored | True | query | not passed (upstream default normal) | none | none | none | not_supported | not_supported | test_javbus_magnet_response_over_bound_and_list_default_normal | SUK 不传 type，仍按上游默认 normal |
 | query.magnet | all\|exist | True | query | always magnet=all | none | none | none | bounded | bounded | contract |  |
 | query.filterType | star\|genre\|director\|studio\|label\|series | True | query | not used | none | none | none | not_supported | not_supported | contract |  |
 | query.filterValue | string | True | query | not used | none | none | none | not_supported | not_supported | contract |  |
@@ -40,13 +40,13 @@
 
 | 上游字段 | 类型 | 可空 | 语义层 | 当前解析 | 持久化 | API DTO | UI | policy | native coverage | 测试 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| query.keyword | string | False | query | local source_works.title/work_id LIKE | source_works | works.q | search box | fixture_only | fixture | test_javbus_field_inventory |  |
-| query.page | string | True | query | not used upstream | none | none | none | fixture_only | fixture | contract |  |
-| query.magnet | all\|exist | True | query | not used upstream | none | none | none | fixture_only | fixture | contract |  |
-| query.type | normal\|uncensored | True | query | not used upstream | none | none | none | fixture_only | fixture | contract |  |
-| keyword | string | False | query_echo | local query echo | none | works.q echo | none | fixture_only | fixture | contract |  |
-| movies[] | Movie[] | False | work_list | local source_works | source_works | works.items | source workbench | stored_locally | stored | test_javbus_field_inventory |  |
-| pagination | Pagination | False | pagination | local limit/offset/total | none | works.total/limit/offset | workbench pager | internal | request_only | test_javbus_field_inventory |  |
+| query.keyword | string | False | query | upstream exact-code keyword (send fallback); local workbench source_works.title/work_id LIKE | none (upstream) / source_works (local) | works.q (local) | fallback only / local search box | bounded | request_only | test_javbus_fallback; test_javbus_fetch_work_validates_all_magnets_and_keeps_sorted_unknown | 仅发送兜底按需调用；不默认请求上游 |
+| query.page | string | True | query | fixed page=1 (send fallback) | none | none | none | bounded | request_only | test_javbus_fallback |  |
+| query.magnet | all\|exist | True | query | fixed magnet=all (send fallback) | none | none | none | bounded | request_only | test_javbus_fallback |  |
+| query.type | normal\|uncensored | True | query | not passed (upstream default normal) | none | none | none | not_supported | not_supported | test_javbus_fallback | SUK 不传 type |
+| keyword | string | False | query_echo | upstream response echo not used; local works.q echo | none | works.q echo | none | internal | request_only | test_javbus_field_inventory |  |
+| movies[] | Movie[] | False | work_list | upstream _movie_list/_work_meta (fallback persists under selected source); local source_works | source_works/source_items (fallback) / source_works (local) | works.items / fallback rows | source workbench / send fallback | stored | stored | test_javbus_fallback | 仅兜底按需持久化到所选来源 |
+| pagination | Pagination | False | pagination | upstream _movie_list (fallback); local limit/offset/total | cursor/request only | works.total/limit/offset | workbench pager | internal | request_only | test_javbus_fallback |  |
 
 ### GET /api/movies/{id} · 作品详情
 
@@ -81,8 +81,8 @@
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | query.gid | string | False | query | passed from detail | none | none | none | internal | request_only | test_javbus_adapter_uses_bounded_paths_and_real_magnets |  |
 | query.uc | string | False | query | passed from detail | none | none | none | internal | request_only | test_javbus_adapter_uses_bounded_paths_and_real_magnets |  |
-| query.sortBy | date\|size | True | query | not used | none | none | none | not_supported | not_supported | contract |  |
-| query.sortOrder | asc\|desc | True | query | not used | none | none | none | not_supported | not_supported | contract |  |
+| query.sortBy | date\|size | True | query | _magnets_url explicit sortBy=date | none | none | none | bounded | request_only | test_javbus_requests_explicit_date_sort_and_uses_twenty_first_new_small | 上游 v2.1.6 默认 size-desc 且缺失值日期比较不完整；本地验证/排序为权威 |
+| query.sortOrder | asc\|desc | True | query | _magnets_url explicit sortOrder=desc | none | none | none | bounded | request_only | test_javbus_requests_explicit_date_sort_and_uses_twenty_first_new_small | 请求 date-desc；响应每行仍本地验证/去重/排序 |
 | id | string | False | version_identity | _work_item | source_items.magnet_id | version.magnet_id | version row id | stored | stored | workmeta |  |
 | link | string | False | version_evidence | _work_item | source_items.magnet | detail.magnet only | download action | stored | stored | test_javbus_adapter_uses_bounded_paths_and_real_magnets |  |
 | isHD | boolean | False | version_evidence | _work_item tri-state | source_items.is_hd (1/0/NULL) | version.is_hd | version row badge | stored | stored | workmeta |  |
@@ -135,11 +135,12 @@
 ## 4. 处置定义
 
 - `stored`：normalized field persisted in source_work_* / source_items
-- `stored_locally`：local work metadata only; upstream search route not enabled
+- `stored_locally`：local work metadata only; upstream search is on-demand fallback only, not default
 - `reference_only`：opaque reference retained; third-party asset not downloaded/displayed
 - `stored_local_only`：relation only when target work already exists in the same source
 - `internal`：used for bounded pagination/cursor or request only; never UI/API
 - `excluded`：not collected, not persisted, not displayed
+- `on_demand`：仅在明确发送兜底时按需调用，不参与默认采集
 - `fixture_only`：contract fixture only; real route not called by default
 - `not_supported`：upstream field exists but current adapter deliberately does not use it
 - `bounded`：request/loop field used within existing budget; not exposed as user data
@@ -151,13 +152,19 @@
 - false and unknown are distinct: is_hd/has_subtitle use 1/0/NULL.
 - Metadata-only works are valid source_works rows with zero source_work_versions and never become fake torrents.
 - Version/send authorization remains bound to exact source work/hash evidence; metadata browse never grants send scope.
+- `/api/movies` 不传 `type`，源仍默认 `normal`；列表 `max_pages` 1–3（默认 1）、`max_details` 1–30（默认 12）；所有请求 256 KiB/12 秒，不跟随跳转。
+- `/api/magnets/{movieId}` 响应最多 200 行；超过上限按结构未知失败，不静默截断；没有预验证前 20 截断（`MAX_MAGNETS_PER_WORK=20` 仅为旧游标指纹兼容）。
+- 上游 v2.1.6/main 无全站最新磁力端点；磁力仅按作品 `movieId` + `gid/uc` 获取，不能据此承诺全站最新或完整覆盖。
+- 磁力顺序：显式 `sortBy=date&sortOrder=desc` 只是请求；本地先逐行验证、按 infohash 去重（同 hash 优先可证最新 `shareDate`，平局/未知保留首行），再按可证 `shareDate` 新→旧、未知在后排序。
+- 磁力检查点保存 `anchor/last_hash/offset`，失败保留旧检查点；头部短扫/复查与历史续扫共用 `max_details` 配额，不增加请求或全量覆盖保证。
 
 ## 6. 复核来源
 
-- 上游 README：https://github.com/ovnrain/javbus-api
+- 上游 README：https://github.com/ovnrain/javbus-api（本轮核对 main / v2.1.6）
 - 上游 types/router/parser：见仓库 main 分支 `api/types.ts`、`api/router.ts`、`api/javbus-parser.ts`
 - 当前适配器：`backend/app/sites_javbus.py`、`backend/app/workmeta.py`
 - 机器可读清单：`backend/app/javbus_field_inventory.json`
+- 本轮核对日期：2026-12-27；上游 v2.1.6 默认磁力排序 size-desc，且缺失值日期比较不完整；`/api/magnets/{movieId}` 最多 200 行；无全站最新磁力端点。
 
 ## 7. v2026-12-23aa 观测状态与合并政策
 
@@ -191,3 +198,39 @@
 - 机器可读：`backend/app/javbus_field_inventory.json` 的 `field_statuses` / `authoritative_statuses` / `merge_policy`。
 - 共享 fixture：`contracts/javbus-fixtures/workmeta-cases.json`（`contract: "javbus_workmeta_v1"`，65 个字段合并用例、120 个元数据状态用例、5 个属性身份用例）。
 - Python 断言：`backend/tests/test_workmeta_contract.py`；Rust 断言：`rust/suk-core/tests/workmeta_contract.rs`（`suk-core::workmeta` 仅纯决策，不参与网络/写库/授权/发送）。
+
+## 8. 2026-12-27 上游 v2.1.6/main 与 SUK 实际数据覆盖
+
+### 8.1 上游契约与请求限制
+
+- 依据 `ovnrain/javbus-api` main / v2.1.6：`GET /api/movies` 支持 `type=normal|uncensored`，SUK 当前不传 `type`，因此仍按上游默认 `normal` 获取列表；`magnet=all` 固定传入。
+- 列表/详情/磁力请求沿用既有页范围与预算：`max_pages` 1–3（默认 1）、`max_details` 1–30（默认 12）；响应上限 256 KiB、超时 12 秒、不跟随跳转；每轮仍受 `limit`、同站冷却、全局抓取锁与 `feed.javbus_interval_sec`（默认 21600 秒，范围 1800–86400）约束。
+- `GET /api/magnets/{movieId}` 必须带作品 `movieId`、`gid`、`uc`；上游 v2.1.6 默认 `size-desc`，且缺失值日期比较不完整，因此 SUK 显式请求 `sortBy=date&sortOrder=desc`，但不信任上游排序作为唯一顺序/完整性保证。
+- 上游 `/api/magnets/{movieId}` 最多返回 200 行（`MAX_MAGNETS_RESPONSE=200` 结构保护）；超过 200 行按结构未知失败，不静默截断。`MAX_MAGNETS_PER_WORK=20` 仅保留在旧游标指纹兼容中，**不再作为前 20 条截断**。
+- 上游没有“全站最新磁力”端点：磁力只能按作品经 `gid/uc` 获取；`shareDate` 是单条磁力分享时间，不能据此声称全站最新或完整覆盖。
+- `GET /api/movies/search` 实际用于发送兜底按需查询（`fetch_work`: search → detail → magnets，仅用户明确发送且所选 JavBus 来源无合格候选时）；不参与后台默认采集；本地作品工作台搜索仍读 `source_works`。机器清单与 `workmeta.CAPABILITIES` route status 已同步为 `on_demand`。
+
+### 8.2 磁力验证、去重与排序
+
+- 对 `/api/magnets/{movieId}` 返回的每一行先验证：只接受对象行、真实 40 位 infohash、正体积与可用时间证据；非法行计入 `javbus_magnets_rejected`，重复 infohash 计入 `javbus_magnets_duplicate`。
+- 按 infohash 去重：同 hash 优先保留可证 `shareDate` 更新的一行；平局或双方未知时保留首次出现行，遍历顺序确定。
+- 去重后本地排序：可证 `shareDate` 新→旧，`shareDate` 未知的行排在已知之后并保持上游相对顺序；不因预验证 top-N 截断丢掉后续有效行。
+- `javbus_magnets` 统计原始响应行数；`javbus_items` 只计实际入库/返回条目；每个有效行在轮次 `limit`/`max_details` 预算内可继续遍历。
+
+### 8.3 磁力检查点与头部短扫/复查
+
+- 游标 `javbus.cursor.v2.<source_id>` 除 `page/offset/wraps/anchor/last_id` 外，还保存 `magnet`（`v/order/work_id/anchor/last_hash/offset`）、`head`、`recheck`、`recheck_magnet`、`lane`、`seen`；与 items/works 同事务提交，失败保留旧检查点并回滚本轮结果。
+- 磁力续扫按 `anchor`（下一个待处理 infohash）定位；锚点缺失记 `javbus_magnet_anchor_miss` 并退回 `last_hash+1`，仍缺则保留有界 `offset`；位置变化记 `javbus_magnet_realigned`；不兼容旧磁力状态记 `javbus_magnet_cursor_reset`。
+- 调度分 `history`、`head`、`recheck` 三条 lane，共用既有 `max_pages`/`max_details`/`limit` 预算：`max_details>=3` 时 head/recheck 各取 `max(1, max_details//5)`，history 取剩余；不足 3 时按轮换顺序分配；剩余预算按同一轮换顺序复用，不额外增加请求。
+- 头部短扫：从列表第 1 页在已保存位置之前发现新插入前缀，加入有界 `head.pending`（上限 500），按配额抓详情/磁力；不重写历史 `page/offset/anchor`，旧锚点仍会被到达；不承诺无限头部积压或全量覆盖。
+- 旧作品公平复查：回绕后（或既有已回绕游标）把本源已知 `source_works` 放入持久 `recheck` 队列（上限 5000，`seen` 上限 5000），按配额轮转处理列表外旧作品；低预算轮次仍轮换 head/history/recheck。复查是有界补采，不保证所有旧作品在固定轮次内覆盖。`recheck` 队列满时失败作品按退避让出槽位，允许队列外健康作品进入本轮，避免失败条目长期占满队列。
+- 磁力失败保留当前作品/旧检查点，下轮重试；提交/检查点失败保持 `persist_failed` 原子回滚。
+- 按需兜底共享总截止时间；超时/失败发生在磁力阶段时保留已解析作品元数据（metadata-only，不造版本、不入发送），取消信号继续向上传播。
+- 逐来源 SourceOption 证据按来源批量读取发售日/时间证据，不跨来源借用；前端按来源展示分享日期/发售日与时间精度。
+
+### 8.4 验证状态与边界
+
+- **后端验证**：旧候选快照后端全量 **1031 passed**（本地合成测试；含 `test_javbus_magnets.py`、`test_javbus_scheduling.py`、`test_javbus_cursor_atomic.py`、`test_feed_collection_phase2.py`、`test_sites_javbus.py` 等新增/更新用例）。最后 **52 项定向回归**与 1031 有重叠，**不可相加**（覆盖逐来源 SourceOption 证据、满队列失败让槽、按需截止保留元数据等最终收尾）。不并入历史冻结 1000/284/7/7/41。
+- **前端**：**307 passed**，`tsc`/`vite build` 通过（分享日期展示、时间精度证据、SourceOption 逐来源证据与健康面板新磁力统计展示）。
+- **生产探针边界**：已有只读探针记录本库最新 JavBus 分享日 12-24、已配置上游抽样 12-26；这仅记录为**抽样差距**，没有分页全量结论，不表示本补修已上线，也不构成全站最新或完整覆盖保证。
+- **数据/访问边界**：本轮只依据已交付后端、测试与脱敏记录整理文档；未访问生产、凭据、浏览器或真实上游。

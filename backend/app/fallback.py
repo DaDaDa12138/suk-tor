@@ -51,8 +51,18 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
     if not code:
         return _finish(info, started)
     info["fallback_attempted"] = True
+    # One total 20s deadline shared by search/detail/magnet.  The inner deadline
+    # expires just before the outer wait_for so a magnet-stage timeout can still
+    # return the already-parsed work metadata for metadata-only persistence.
+    margin = min(0.1, max(0.0, float(FALLBACK_BUDGET)) * 0.1)
+    inner_budget = max(0.001, float(FALLBACK_BUDGET) - margin)
     try:
-        res = await asyncio.wait_for(sites_javbus.fetch_work(src, code), timeout=FALLBACK_BUDGET)
+        with sites_javbus.on_demand_deadline(inner_budget):
+            res = await asyncio.wait_for(
+                sites_javbus.fetch_work(src, code), timeout=FALLBACK_BUDGET,
+            )
+    except asyncio.CancelledError:
+        raise
     except asyncio.TimeoutError:
         info.update(fallback_result="unavailable", fallback_reason="timeout")
         return _finish(info, started)
@@ -68,14 +78,18 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
     # failed lookup: keep the work metadata (metadata-only, never a version,
     # never a send candidate) and report the version-stage reason separately.
     metadata_only = False
+    metadata_reasons = ("detail_structure_unknown", "no_magnet",
+                        "response_too_many", "response_too_large", "timeout")
     if not res.get("ok"):
         if reason in ("no_work", "invalid_code", "identity_mismatch",
                       "authorization_revoked", "auth_fail"):
             info.update(fallback_result=reason, fallback_reason=reason)
             return _finish(info, started)
-        if work is not None and reason in ("detail_structure_unknown", "no_magnet"):
+        if work is not None:
+            # Detail metadata is valid even when the version stage failed or
+            # overflowed the bounded response; persist metadata-only.
             metadata_only = True
-        elif reason in ("detail_structure_unknown", "no_magnet"):
+        elif reason in metadata_reasons:
             info.update(fallback_result=reason, fallback_reason=reason)
             return _finish(info, started)
         else:
@@ -110,7 +124,7 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
         info.update(fallback_result="authorization_revoked", fallback_reason="authorization_revoked")
         return _finish(info, started)
     if metadata_only or not good:
-        stage_reason = reason if reason in ("detail_structure_unknown", "no_magnet") else "no_magnet"
+        stage_reason = reason if reason in metadata_reasons else "no_magnet"
         info.update(fallback_result=stage_reason, fallback_reason=stage_reason)
         info["fallback_metadata_only"] = 1
         return _finish(info, started)

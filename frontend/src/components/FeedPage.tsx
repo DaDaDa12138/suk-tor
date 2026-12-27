@@ -26,6 +26,39 @@ import {
 
 const AUTO_REFRESH_MS = 60_000;
 
+/** 与某次成功提交的列表结果绑定的查询快照；版本弹窗/详情来源都只认这份快照。 */
+type CommittedFeedSnapshot = {
+  state: FeedState;
+  effectiveSort: string;
+  scopeIsCat: boolean;
+  q: string;
+  discover: { category: string; days: number; anchor: number } | null;
+  days: number;
+  windowAnchor?: number;
+  hideBefore: number;
+  limit: number;
+  sourceId: number;
+};
+
+function versionsScopeFromSnapshot(snapshot: CommittedFeedSnapshot) {
+  const full = feedQueryFrom(
+    { ...snapshot.state, sort: snapshot.effectiveSort, q: snapshot.q },
+    {
+      page: 1,
+      limit: snapshot.limit,
+      hideBefore: snapshot.hideBefore,
+      windowAnchor: snapshot.windowAnchor,
+      scopeIsCat: snapshot.scopeIsCat,
+    },
+  );
+  const { page: _page, limit: _limit, cursor: _cursor, ...rest } = full;
+  return {
+    ...rest,
+    discover: snapshot.discover?.category,
+    days: snapshot.discover ? snapshot.discover.days : snapshot.state.days,
+  };
+}
+
 // 错误类型写给人看的短标签：超时 / 取消 / 网络 / 服务端 / 被拒绝 分开显示，
 // 不让用户以为「加载失败」都是同一回事。
 const FEED_ERROR_LABEL: Record<FeedErrorKind, string> = {
@@ -125,7 +158,7 @@ export function FeedPage({
 }: {
   blur: boolean;
   pageSize: number;
-  onOpen: (item: Torrent, list?: Torrent[], sourceView?: boolean) => void;
+  onOpen: (item: Torrent, list?: Torrent[], sourceView?: boolean, sourceId?: number) => void;
   /** 把「当前列表 / 还能不能再拉」交给上层，详情弹窗翻到末尾时能自动续页 */
   onFeedApi?: (api: { list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean }) => void;
   onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean | import("../downloadErrors").SendOutcome>;
@@ -294,6 +327,29 @@ export function FeedPage({
     }),
     [feedFilters, effectiveSort, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, windowAnchor],
   );
+  const currentQuerySnapshot = useMemo<CommittedFeedSnapshot>(
+    () => ({
+      state: feedFilters,
+      effectiveSort,
+      scopeIsCat: isJavdb,
+      q: debounced,
+      discover: discOpen ? { category: discCat, days: discDays, anchor: discAnchor } : null,
+      days: discOpen ? discDays : feedFilters.days,
+      windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
+      hideBefore: hideBeforeRef.current,
+      limit: pageSize,
+      sourceId,
+    }),
+    [feedFilters, effectiveSort, isJavdb, debounced, discOpen, discCat, discDays, discAnchor, windowAnchor, pageSize, sourceId],
+  );
+  const querySnapshotBySig = useRef<Map<string, CommittedFeedSnapshot>>(new Map());
+  useEffect(() => {
+    const map = querySnapshotBySig.current;
+    map.set(filterSig, currentQuerySnapshot);
+    if (map.size > 128) {
+      for (const key of [...map.keys()].slice(0, map.size - 64)) map.delete(key);
+    }
+  }, [filterSig, currentQuerySnapshot]);
   // 覆盖摘要：切筛选时保留上一次的数字并标「更新中」，不再先清空——原来每次筛选
   // 都 setSourceCov(null)，摘要条整块闪掉、布局跟着跳。只有换来源才清空（数字属于
   // 另一个来源），换筛选只做覆盖式更新。
@@ -379,6 +435,15 @@ export function FeedPage({
   // 屏幕上的列表属于上一次筛选（stale）且这次加载失败时，按 resultSig 找回
   // 最后一次成功的筛选快照，给用户一个「恢复上一有效筛选」的出口。
   const restoreFilters = stale && resultSig ? snapshotBySig.current.get(resultSig) : undefined;
+  // 版本弹窗与详情来源只跟随已成功提交的列表结果：A→B 请求在途或失败时，
+  // 旧 A 卡仍绑定 A 的来源与查询快照；只有 B 成功提交后才切到 B。
+  const committedSnapshot = resultSig
+    ? querySnapshotBySig.current.get(resultSig)
+    : currentQuerySnapshot;
+  const versionsContext = committedSnapshot ?? currentQuerySnapshot;
+  const versionsScope = useMemo(() => versionsScopeFromSnapshot(versionsContext), [versionsContext]);
+  const versionsSourceId = versionsContext.sourceId > 0 ? versionsContext.sourceId : undefined;
+  const versionsDiscover = versionsContext.discover ?? undefined;
 
   // 首次切到种子库时才真正发请求：如果直接从 ?tab=settings 打开，不必先拉一遍列表
   useEffect(() => {
@@ -841,7 +906,7 @@ export function FeedPage({
           </button>
           {discOpen ? (
             <>
-              <span className="discover-note">按本库收录时间统计，不是来源发布时间；当前来源筛选会一起生效。</span>
+              <span className="discover-note">按本库收录时间统计，不是来源发布时间或 JavBus 分享时间；当前来源筛选会一起生效。</span>
               <span className="seg" role="group" aria-label="新发现时间窗口">
                 {[1, 7].map((d) => (
                   <button key={d} type="button" className={discDays === d ? "on" : ""}
@@ -878,7 +943,7 @@ export function FeedPage({
             </div>
             <p className="muted discover-summary">
               {discoverInfo
-                ? `窗口内 ${discoverInfo.counts.window.hashes} 个新收录 hash（同 hash 多来源合并）· 当前筛选命中 ${discoverInfo.counts.filtered.hashes} 个 hash / ${discoverInfo.counts.filtered.groups ?? total} 组 · 统计本库入库或新增启用来源事件，不是发布时间`
+                ? `窗口内 ${discoverInfo.counts.window.hashes} 个新收录 hash（同 hash 多来源合并）· 当前筛选命中 ${discoverInfo.counts.filtered.hashes} 个 hash / ${discoverInfo.counts.filtered.groups ?? total} 组 · 统计本库入库或新增启用来源事件，不是种子发布时间或 JavBus 分享时间`
                 : "正在读取窗口计数…"}
             </p>
           </>
@@ -995,7 +1060,7 @@ export function FeedPage({
                       不在 1–10 GiB {sourceCov.size.out_of_range} / 合规 {sourceCov.size.in_range}。
                     </li>
                     <li>
-                      时间证据：可信 {sourceCov.time.trusted} / 未知 {sourceCov.time.unknown} /
+                      时间证据：有效来源时间（种子发布或 JavBus 分享）{sourceCov.time.trusted} / 未知 {sourceCov.time.unknown} /
                       冲突 {sourceCov.time.conflict}；活跃度：未知 {sourceCov.availability.unknown} /
                       已知 {sourceCov.availability.known}（来源关系数）。
                     </li>
@@ -1098,7 +1163,7 @@ export function FeedPage({
                   blur={blur}
                   busy={busy.has(item.infohash)}
                   flash={justAdded === item.infohash}
-                  onOpen={(picked) => onOpen(picked, items, resultSourceView)}
+                  onOpen={(picked) => onOpen(picked, items, resultSourceView, versionsSourceId)}
                   onDownload={onDownload}
                   onCode={setVersions}
                   onSmart={handleSmart}
@@ -1227,28 +1292,9 @@ export function FeedPage({
           onClose={() => setVersions(null)}
           onDownload={onDownload}
           busy={busy}
-          sourceId={sourceId || undefined}
-          discover={discOpen ? { category: discCat, days: discDays, anchor: discAnchor } : undefined}
-          scope={(() => {
-            // Canonical feed query: the modal must see the same ordinary time
-            // window, anchor, sort, hide_before, watch and discovery scope.
-            const full = feedQueryFrom(
-              { ...feedFilters, sort: effectiveSort, q: debounced },
-              {
-                page: 1,
-                limit: pageSize,
-                hideBefore: hideBeforeRef.current,
-                windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
-                scopeIsCat: isJavdb,
-              },
-            );
-            const { page: _p, limit: _l, cursor: _c, ...rest } = full;
-            return {
-              ...rest,
-              discover: discOpen ? discCat : undefined,
-              days: discOpen ? discDays : feedFilters.days,
-            };
-          })()}
+          sourceId={versionsSourceId}
+          discover={versionsDiscover}
+          scope={versionsScope}
           followed={Boolean(versions.code_key && followedCodes?.has(versions.code_key))}
           onToggleFollow={onToggleFollow}
         />

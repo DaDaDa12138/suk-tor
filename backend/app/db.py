@@ -502,6 +502,165 @@ def _sql_source_code_key(source_code_key: Any, version_title_raw: Any, title: An
     return raw.upper() if raw else ""
 
 
+def _work_release_at_value(release_at: Any, release_date: Any) -> int:
+    try:
+        value = int(release_at or 0)
+        if value > 0:
+            return value
+    except (TypeError, ValueError):
+        pass
+    parsed = _parse_javbus_share_raw(release_date)
+    if parsed and parsed[0] > 0:
+        return int(parsed[0])
+    return 0
+
+
+def _migrate_javbus_work_release_at(conn: sqlite3.Connection) -> dict[str, int]:
+    """Idempotently backfill source-scoped release dates from JavBus works.
+
+    Only explicit ``source_works -> source_work_versions -> source_items`` links
+    in the same source are considered, and the source-local item identity must
+    match the work key's normalized identity.  Existing positive
+    ``site_codes.release_at`` values are preserved.  Conflicting release dates
+    for one source + normalized code are skipped rather than guessed.  The
+    backfill writes only ``site_codes.release_at``; new rows are release-only
+    (no rank, no sample time) and existing rank/first_at columns are untouched.
+    """
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    required = {"source_works", "source_work_versions", "source_items",
+                "site_codes", "sources"}
+    if not required <= tables:
+        return {"inserted": 0, "updated": 0, "skipped": 0}
+    sc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(site_codes)")}
+    if "release_at" not in sc_cols:
+        return {"inserted": 0, "updated": 0, "skipped": 0}
+
+    rows = conn.execute(
+        """SELECT sw.source_id, sw.work_key, sw.release_at, sw.release_date,
+                  sw.observed_at, sw.updated_at,
+                  swv.infohash, si.source_id AS item_source_id,
+                  si.source_code_key, si.version_title_raw, si.title,
+                  si.first_at AS item_first_at
+             FROM source_works sw
+             JOIN sources s ON s.id = sw.source_id AND s.kind = 'javbus'
+             JOIN source_work_versions swv
+               ON swv.source_id = sw.source_id AND swv.work_key = sw.work_key
+             LEFT JOIN source_items si
+               ON si.source_id = sw.source_id AND si.infohash = swv.infohash
+            ORDER BY sw.source_id, sw.work_key, swv.infohash"""
+    ).fetchall()
+
+    works: dict[tuple[int, str], dict[str, Any]] = {}
+    for row in rows:
+        sid = int(row["source_id"])
+        work_key = str(row["work_key"] or "").strip()
+        if not work_key:
+            continue
+        release_at = _work_release_at_value(row["release_at"], row["release_date"])
+        if release_at <= 0:
+            continue
+        key = (sid, work_key)
+        work = works.get(key)
+        if work is None:
+            norm = _sql_code_key(work_key)
+            work = {
+                "norm": norm,
+                "release_at": release_at,
+                "valid": bool(norm),
+                "first_at": 0,
+                "observed_at": int(row["observed_at"] or 0),
+                "updated_at": int(row["updated_at"] or 0),
+            }
+            works[key] = work
+        if not work["valid"]:
+            continue
+        if row["item_source_id"] is None:
+            work["valid"] = False
+            continue
+        item_norm = _sql_source_code_key(
+            row["source_code_key"], row["version_title_raw"], row["title"]
+        )
+        if not item_norm or item_norm != work["norm"]:
+            work["valid"] = False
+            continue
+        first_at = int(row["item_first_at"] or 0)
+        if first_at > 0:
+            work["first_at"] = (
+                first_at if work["first_at"] <= 0 else min(work["first_at"], first_at)
+            )
+
+    candidates: dict[tuple[int, str], dict[str, Any]] = {}
+    for (sid, _work_key), work in works.items():
+        if not work["valid"]:
+            continue
+        ckey = (sid, work["norm"])
+        cand = candidates.get(ckey)
+        if cand is None:
+            cand = {
+                "release_at": set(),
+                "first_at": 0,
+                "observed_at": work["observed_at"],
+                "updated_at": work["updated_at"],
+            }
+            candidates[ckey] = cand
+        cand["release_at"].add(int(work["release_at"]))
+        if work["first_at"] > 0:
+            cand["first_at"] = (
+                work["first_at"] if cand["first_at"] <= 0
+                else min(cand["first_at"], work["first_at"])
+            )
+        cand["observed_at"] = max(cand["observed_at"], int(work["observed_at"] or 0))
+        cand["updated_at"] = max(cand["updated_at"], int(work["updated_at"] or 0))
+
+    existing: dict[int, list[tuple[str, int]]] = {}
+    for row in conn.execute("SELECT source_id, code_key, release_at FROM site_codes"):
+        sid = int(row["source_id"])
+        existing.setdefault(sid, []).append(
+            (str(row["code_key"] or ""), int(row["release_at"] or 0))
+        )
+
+    inserted = updated = skipped = 0
+    for (sid, norm), cand in sorted(candidates.items()):
+        dates = cand["release_at"]
+        if len(dates) != 1:
+            skipped += 1
+            continue
+        release_at = next(iter(dates))
+        rows_for = [
+            (code_key, rel)
+            for code_key, rel in existing.get(sid, [])
+            if _sql_code_key(code_key) == norm
+        ]
+        # An existing positive release date is authoritative and never replaced.
+        if any(rel > 0 for _code_key, rel in rows_for):
+            continue
+        if rows_for:
+            for code_key, _rel in rows_for:
+                cur = conn.execute(
+                    """UPDATE site_codes SET release_at=?
+                        WHERE source_id=? AND code_key=?
+                          AND COALESCE(release_at,0)<=0""",
+                    (release_at, sid, code_key),
+                )
+                updated += cur.rowcount
+        else:
+            first_at = (
+                cand["first_at"] or cand["observed_at"] or cand["updated_at"] or 0
+            )
+            conn.execute(
+                """INSERT INTO site_codes
+                   (code_key, source_id, site_rank, site_rank_at,
+                    site_rank_current, first_at, release_at)
+                   VALUES (?,?,NULL,NULL,0,?,?)""",
+                (norm, sid, int(first_at), int(release_at)),
+            )
+            inserted += 1
+    return {"inserted": inserted, "updated": updated, "skipped": skipped}
+
+
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(config.DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -1349,6 +1508,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
             ("migration.site_release_at", "1", int(time.time())),
         )
+
+    # JavBus 作品级 release_at 早已写入 source_works，但旧版本没有对应的单源
+    # site_codes.release_at 关系（生产旧库甚至没有 site_codes 行）。每次启动做
+    # 一次有界、幂等的同源回填；只使用显式 source_work_versions + source_items
+    # 身份匹配，不碰已有有效日期，也不写种子时间或榜位。旧版本继续写入的旧格式
+    # 行会在下一次启动被同样收敛。
+    _migrate_javbus_work_release_at(conn)
 
     # 源站「发帖时间」：nyaa 的 published_at 就是上传时刻；番号站列表只有
     # 番号发售日（published_at），没有发帖时间，只能用它第一次被本源看到的时刻。

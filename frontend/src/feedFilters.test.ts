@@ -63,7 +63,8 @@ describe("activeFilters", () => {
   it("显式 date 也生成可清除的排序 chip，清除后回到隐式默认", () => {
     const chips = activeFilters({ ...base, sort: "date", sortExplicit: true });
     expect(chips).toHaveLength(1);
-    expect(chips[0].label).toContain("可信发布时间");
+    expect(chips[0].label).toContain("有效来源时间");
+    expect(chips[0].label).toContain("JavBus 分享");
     expect(chips[0].label).toContain("首次发现");
     expect(chips[0].patch).toEqual({ sort: "date", sortExplicit: false });
   });

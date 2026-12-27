@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastHost } from "../ui";
-import type { CodeVersions, Torrent } from "../types";
+import { compactDateTime, compactDateTimeSeconds } from "../format";
+import type { CodeVersions, SourceOption, Torrent } from "../types";
 
 const codeVersions = vi.fn();
 const codeLive = vi.fn();
@@ -82,6 +83,44 @@ function version(infohash: string, over: Partial<Torrent> = {}): Torrent {
 
 function payload(items: Torrent[], over: Partial<CodeVersions> = {}): CodeVersions {
   return { code: "ABC-001", code_key: "ABC001", items, threshold: 2, probed: false, ...over } as CodeVersions;
+}
+
+function sourceOption(
+  source_id: number,
+  name: string,
+  kind: string,
+  over: Partial<SourceOption> = {},
+): SourceOption {
+  return {
+    source_id,
+    name,
+    kind,
+    enabled: true,
+    via: "relation",
+    evidence_source: "source",
+    evidence_rev: `rev-${source_id}`,
+    title: `测试版本 ${source_id}`,
+    work_title: "",
+    version_tags: "",
+    size_bytes: 6 * 1024 ** 3,
+    size_conflict: 0,
+    first_seen: 1_800_000_000,
+    time_kind: "source_published",
+    time_precision: "second",
+    torrent_posted_at: null,
+    source_published_at: null,
+    quality_label: "1080p",
+    quality_tier: 3,
+    quality_evidence: ["1080p"],
+    quality_confidence: "high",
+    eligible: true,
+    sendable: false,
+    availability: "unprobed",
+    checked_at: 0,
+    reasons: [],
+    reason_text: "",
+    ...over,
+  };
 }
 
 beforeEach(() => {
@@ -253,6 +292,244 @@ describe("VersionsModal", () => {
     render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
     await waitFor(() => expect(screen.getByText(/发布时间未确认 · 首次发现/)).toBeTruthy());
     expect(screen.getByText(/种子发布 .*（日期精度）/)).toBeTruthy();
+  });
+
+  it("同 hash 多来源选择不串上下文：JavBus 显示分享（分钟），Nyaa 显示种子发布（秒），作品发售单独", async () => {
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    const shareMinute = ts("2026-10-06T10:30:00+08:00");
+    const upload = ts("2026-10-07T12:34:56+08:00");
+    const release = ts("2026-10-01T00:00:00+08:00");
+    const row = version(HASH_A, {
+      source_id: 2,
+      source_kind: "nyaa",
+      time_source: "rss_pubdate",
+      time_kind: "source_published",
+      time_precision: "second",
+      torrent_posted_at: upload,
+      source_published_at: upload,
+      time_is_proxy: false,
+      time_conflict: false,
+      site_release_at: release,
+      work: {
+        work_key: "ABC-001", work_id: "ABC-001", title: "测试作品",
+        release_date: "2026-10-01", release_precision: "day", properties: [], tags: [],
+      },
+      source_options: [
+        sourceOption(2, "Nyaa 镜像", "nyaa", {
+          time_kind: "source_published", time_precision: "second",
+          torrent_posted_at: upload, source_published_at: upload,
+          site_release_at: release,
+        }),
+        sourceOption(1, "JavBus 正式源", "javbus", {
+          time_kind: "source_published", time_precision: "minute",
+          torrent_posted_at: null, source_published_at: shareMinute,
+          site_release_at: release,
+        }),
+      ],
+    });
+    codeVersions.mockResolvedValue(payload([row]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText(new RegExp(`种子发布 ${compactDateTimeSeconds(upload)}（秒级）`))).toBeTruthy());
+    expect(screen.getAllByText(/作品发售 2026-10-01/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/JavBus 分享 /)).toBeNull();
+
+    const select = screen.getByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    fireEvent.change(select, { target: { value: "1" } });
+    await waitFor(() => expect(screen.getByText(new RegExp(`JavBus 分享 ${compactDateTime(shareMinute)}（分钟精度）`))).toBeTruthy());
+    expect(screen.queryByText(/种子发布 /)).toBeNull();
+    expect(screen.queryByText(/10:30:00/)).toBeNull();
+    expect(screen.getByText(/JavBus 分享时间（不是种子发布时间）/)).toBeTruthy();
+    expect(screen.getAllByText(/作品发售 2026-10-01/).length).toBeGreaterThan(0);
+
+    fireEvent.change(select, { target: { value: "2" } });
+    await waitFor(() => expect(screen.getByText(new RegExp(`种子发布 ${compactDateTimeSeconds(upload)}（秒级）`))).toBeTruthy());
+    expect(screen.queryByText(/JavBus 分享 /)).toBeNull();
+    expect(screen.getByText(/可信种子发布时间/)).toBeTruthy();
+  });
+
+  it("同 hash 新契约选源整体替换证据：JavBus 真实冲突与 Nyaa 秒精度切换，不串行级/别源字段", async () => {
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    const upload = ts("2026-10-07T12:34:56+08:00");
+    const javbusRelease = ts("2026-09-30T00:00:00+08:00");
+    const rowRelease = ts("2025-01-01T00:00:00+08:00");
+    const row = version(HASH_A, {
+      source_id: 2,
+      source_kind: "nyaa",
+      time_source: "rss_pubdate",
+      time_kind: "source_published",
+      time_precision: "second",
+      torrent_posted_at: upload,
+      source_published_at: upload,
+      time_conflict: false,
+      time_is_proxy: false,
+      time_raw: "row-raw",
+      site_release_at: rowRelease,
+      first_seen: 1_800_000_000,
+      source_options: [
+        sourceOption(2, "Nyaa 镜像", "nyaa", {
+          time_source: "rss_pubdate", time_kind: "source_published", time_precision: "second",
+          torrent_posted_at: upload, source_published_at: upload,
+          time_conflict: false, time_date: null, time_tz: null, time_raw: "nyaa-raw",
+          time_is_proxy: false,
+          work: { release_date: "2026-10-01", release_precision: "day" },
+        }),
+        sourceOption(1, "JavBus 正式源", "javbus", {
+          time_source: "javbus_share_date", time_kind: "unknown", time_precision: "unknown",
+          torrent_posted_at: null, source_published_at: null,
+          time_conflict: true, time_date: null, time_tz: null, time_raw: "2026-10-06|2026-10-07",
+          time_is_proxy: true, site_release_at: javbusRelease,
+        }),
+      ],
+    });
+    codeVersions.mockResolvedValue(payload([row]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText(new RegExp(`种子发布 ${compactDateTimeSeconds(upload)}（秒级）`))).toBeTruthy());
+    expect(screen.getAllByText(/作品发售 2025-01-01/).length).toBeGreaterThan(0);
+
+    const select = screen.getByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    fireEvent.change(select, { target: { value: "1" } });
+    await waitFor(() => expect(screen.getByText(/时间证据冲突，JavBus 分享未确认/)).toBeTruthy());
+    expect(screen.queryByText(/种子发布 /)).toBeNull();
+    expect(screen.getByText(/原始时间证据：2026-10-06\|2026-10-07/)).toBeTruthy();
+    expect(screen.getByText(/来源 javbus_share_date/)).toBeTruthy();
+    expect(screen.getAllByText(/作品发售 2026-09-30/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/作品发售 2025-01-01/)).toBeNull();
+    expect(screen.queryByText(/作品发售 2026-10-01/)).toBeNull();
+
+    fireEvent.change(select, { target: { value: "2" } });
+    await waitFor(() => expect(screen.getByText(new RegExp(`种子发布 ${compactDateTimeSeconds(upload)}（秒级）`))).toBeTruthy());
+    expect(screen.queryByText(/时间证据冲突/)).toBeNull();
+    expect(screen.getByText(/原始时间证据：nyaa-raw/)).toBeTruthy();
+    expect(screen.getAllByText(/作品发售 2026-10-01/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/作品发售 2026-09-30/)).toBeNull();
+  });
+
+  it("旧接口多来源缺本源冲突/发售字段时保守降级，不拿全局冲突或行级发售填本源", async () => {
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    const upload = ts("2026-10-07T12:34:56+08:00");
+    const rowRelease = ts("2025-01-01T00:00:00+08:00");
+    const row = version(HASH_A, {
+      source_id: 2,
+      source_kind: "nyaa",
+      time_source: "rss_pubdate",
+      time_kind: "source_published",
+      time_precision: "second",
+      torrent_posted_at: upload,
+      source_published_at: upload,
+      time_conflict: true,
+      site_release_at: rowRelease,
+      first_seen: 1_800_000_000,
+      source_options: [
+        sourceOption(2, "Nyaa 镜像", "nyaa", {
+          time_kind: "source_published", time_precision: "second",
+          torrent_posted_at: upload, source_published_at: upload,
+        }),
+        sourceOption(1, "JavBus 正式源", "javbus", {
+          time_kind: "source_published", time_precision: "day",
+          torrent_posted_at: null, source_published_at: ts("2026-10-06T00:00:00+08:00"),
+        }),
+      ],
+    });
+    codeVersions.mockResolvedValue(payload([row]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    const select = await screen.findByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    fireEvent.change(select, { target: { value: "2" } });
+    await waitFor(() => expect(screen.getByText(new RegExp(`种子发布 ${compactDateTimeSeconds(upload)}（秒级）`))).toBeTruthy());
+    expect(screen.queryByText(/时间证据冲突/)).toBeNull();
+    expect(screen.queryByText(/作品发售 2025-01-01/)).toBeNull();
+    expect(screen.getByText(/作品发售日期未知/)).toBeTruthy();
+  });
+
+  it("JavBus 单来源版本保留日精度与 Asia/Shanghai，作品发售独立", async () => {
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    const shareDay = ts("2026-10-06T00:00:00+08:00");
+    const release = ts("2026-10-01T00:00:00+08:00");
+    const row = version(HASH_A, {
+      source_id: 1,
+      source_kind: "javbus",
+      time_source: "javbus_share_date",
+      time_kind: "source_published",
+      time_precision: "day",
+      torrent_posted_at: null,
+      source_published_at: shareDay,
+      time_date: "2026-10-06",
+      time_tz: "Asia/Shanghai",
+      time_conflict: false,
+      time_is_proxy: false,
+      site_release_at: release,
+      source_options: [
+        sourceOption(1, "JavBus 正式源", "javbus", {
+          time_kind: "source_published", time_precision: "day",
+          torrent_posted_at: null, source_published_at: shareDay,
+        }),
+      ],
+    });
+    codeVersions.mockResolvedValue(payload([row]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText(/JavBus 分享 2026-10-06（日期精度）/)).toBeTruthy());
+    expect(screen.queryByText(/种子发布 /)).toBeNull();
+    expect(screen.getAllByText(/作品发售 2026-10-01/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/JavBus 分享时间（不是种子发布时间）/)).toBeTruthy();
+    expect(screen.getByText(/来源地日期 2026-10-06（Asia\/Shanghai）/)).toBeTruthy();
+  });
+
+  it("JavBus 单来源版本真冲突不猜测，不显示为种子发布", async () => {
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    const shareDay = ts("2026-10-06T00:00:00+08:00");
+    const row = version(HASH_A, {
+      source_id: 1,
+      source_kind: "javbus",
+      time_source: "javbus_share_date",
+      time_kind: "source_published",
+      time_precision: "day",
+      torrent_posted_at: null,
+      source_published_at: shareDay,
+      time_date: "2026-10-06",
+      time_tz: "Asia/Shanghai",
+      time_conflict: true,
+      first_seen: 1_800_000_000,
+      source_options: [
+        sourceOption(1, "JavBus 正式源", "javbus", {
+          time_kind: "source_published", time_precision: "day",
+          torrent_posted_at: null, source_published_at: shareDay,
+        }),
+      ],
+    });
+    codeVersions.mockResolvedValue(payload([row]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText(/时间证据冲突，JavBus 分享未确认 · 首次发现/)).toBeTruthy());
+    expect(screen.queryByText(/种子发布 /)).toBeNull();
+    expect(screen.queryByText(/JavBus 分享 2026-10-06/)).toBeNull();
+  });
+
+  it("JavBus 单来源版本分享时间缺失时不猜测，作品发售与收录时间不冒充", async () => {
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    const release = ts("2026-10-01T00:00:00+08:00");
+    const row = version(HASH_A, {
+      source_id: 1,
+      source_kind: "javbus",
+      time_source: "javbus_share_date",
+      time_kind: "unknown",
+      time_precision: "unknown",
+      torrent_posted_at: null,
+      source_published_at: null,
+      time_conflict: false,
+      time_is_proxy: true,
+      first_seen: 1_800_000_000,
+      site_release_at: release,
+      source_options: [
+        sourceOption(1, "JavBus 正式源", "javbus", {
+          time_kind: "unknown", time_precision: "unknown",
+          torrent_posted_at: null, source_published_at: null,
+        }),
+      ],
+    });
+    codeVersions.mockResolvedValue(payload([row]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByText(/JavBus 分享未确认 · 首次发现/)).toBeTruthy());
+    expect(screen.queryByText(/种子发布 /)).toBeNull();
+    expect(screen.queryByText(/2026-10-06/)).toBeNull();
+    expect(screen.getAllByText(/作品发售 2026-10-01/).length).toBeGreaterThan(0);
   });
 
   it("从新发现打开时默认只看当前筛选命中，窗口/全部只放宽查看", async () => {

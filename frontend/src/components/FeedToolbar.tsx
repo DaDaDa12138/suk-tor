@@ -27,7 +27,7 @@ const SIZES = [
 ];
 
 const SORTS = SORT_OPTIONS;
-const SORT_HELP = "date：可信发布时间优先，缺失或冲突回退首次发现；source_order：仅当前 JavDB 来源的站点位次快照（位次采样时间不是发布/分享/收录时间）";
+const SORT_HELP = "date：有效来源时间优先（种子发布或 JavBus 分享），缺失或冲突回退首次发现；published 只按已确认的有效来源时间（种子发布或 JavBus 分享）；source_order：仅当前 JavDB 来源的站点位次快照（位次采样时间不是发布/分享/收录时间）";
 
 /** v2026-12-23t：筛选工作台的草稿。只改草稿不发请求，应用时一次原子 patch。 */
 type Draft = {
@@ -493,7 +493,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
                       <select
                         value={draft.days}
                         onChange={(event) => patchDraft({ days: Number(event.target.value) })}
-                        title="按有效时间筛选：date 口径为可信发布时间优先，缺失或冲突回退首次发现；published 只按可信发布时间；first_seen 只按首次发现"
+                        title="按有效时间筛选：date 口径为有效来源时间优先（种子发布或 JavBus 分享），缺失或冲突回退首次发现；published 只按已确认的有效来源时间（种子发布或 JavBus 分享）；first_seen 只按首次发现"
                       >
                         {DAYS.map((item) => (
                           <option key={item.value} value={item.value}>

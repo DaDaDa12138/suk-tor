@@ -57,8 +57,8 @@ CAPABILITIES = (
         "fields": ["id", "title", "date", "tags", "img", "pagination"],
     },
     {
-        "route": "GET /api/movies/search", "name": "作品搜索", "status": "fixture_only",
-        "scope": "本地搜索已授权元数据；真实上游搜索待管理员确认范围",
+        "route": "GET /api/movies/search", "name": "作品搜索", "status": "on_demand",
+        "scope": "仅发送兜底按需调用；不参与后台默认采集；本地作品搜索仍读 source_works",
         "fields": ["keyword", "movies", "pagination"],
     },
     {

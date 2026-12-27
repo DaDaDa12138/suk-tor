@@ -15,9 +15,13 @@ describe("effectiveFeedSort", () => {
     expect(effectiveFeedSort("source_order", true, false)).toBe("date");
   });
 
-  it("排序文案区分 date 回退、可信发布时间和站点位次", () => {
-    expect(sortLabel("date")).toContain("可信发布时间");
+  it("排序文案区分 date 回退、有效来源时间（种子发布或 JavBus 分享）和站点位次", () => {
+    expect(sortLabel("date")).toContain("有效来源时间");
+    expect(sortLabel("date")).toContain("种子发布");
+    expect(sortLabel("date")).toContain("JavBus 分享");
     expect(sortLabel("date")).toContain("回退首次发现");
+    expect(sortLabel("published")).toContain("有效来源时间");
+    expect(sortLabel("published")).toContain("JavBus 分享");
     expect(sortLabel("source_order")).toContain("站点位次");
     expect(sortLabel("source_order")).toContain("JavDB");
     expect(SORT_OPTIONS.some((item) => item.value === "source_order")).toBe(true);

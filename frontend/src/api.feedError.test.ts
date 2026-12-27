@@ -35,3 +35,18 @@ describe("api.feed cursor_invalid", () => {
     });
   });
 });
+
+describe("api.torrent source_id", () => {
+  it("已提交来源视图传 source_id；全局/混合不传", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(
+      JSON.stringify({ infohash: "a".repeat(40) }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.torrent("a".repeat(40), false, 11);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/api/torrents/");
+    expect(String(fetchMock.mock.calls[0][0])).toContain("source_id=11");
+    await api.torrent("a".repeat(40));
+    expect(String(fetchMock.mock.calls[1][0])).not.toContain("source_id");
+  });
+});

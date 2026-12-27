@@ -14,6 +14,9 @@ const sourceCoverage = vi.fn();
 const feedScope = vi.fn();
 const smartDownload = vi.fn();
 const smartOperations = vi.fn();
+const codeVersions = vi.fn();
+const codeLive = vi.fn();
+const waitDeferred = vi.fn();
 
 vi.mock("../api", () => ({
   ApiError: class ApiError extends Error {
@@ -36,6 +39,9 @@ vi.mock("../api", () => ({
     feedScope: (...args: unknown[]) => feedScope(...args),
     smartDownload: (...args: unknown[]) => smartDownload(...args),
     smartOperations: (...args: unknown[]) => smartOperations(...args),
+    codeVersions: (...args: unknown[]) => codeVersions(...args),
+    codeLive: (...args: unknown[]) => codeLive(...args),
+    waitDeferred: (...args: unknown[]) => waitDeferred(...args),
     retrySource: vi.fn(),
     externalApiCandidate: vi.fn().mockResolvedValue({
       configured: false, summary_line: "外部 API：未配置", production_enabled: false, credential_set: false,
@@ -81,6 +87,13 @@ describe("FeedPage", () => {
     sourceCoverage.mockReset().mockResolvedValue(null);
     smartDownload.mockReset();
     smartOperations.mockReset().mockResolvedValue({ ok: true, items: [], total: 0, limit: 40, offset: 0 });
+    codeVersions.mockReset().mockResolvedValue({
+      code: "SSIS-001", code_key: "SSIS-001", items: [], threshold: 2, probed: false,
+    });
+    codeLive.mockReset().mockResolvedValue({
+      code: "SSIS-001", code_key: "SSIS-001", items: [], checked_at: 1_800_000_000, cached: false,
+    });
+    waitDeferred.mockReset().mockResolvedValue({ ok: true });
     feed.mockReset().mockResolvedValue({
       items: [row],
       total: 1,
@@ -239,6 +252,92 @@ describe("FeedPage", () => {
       expect(stored.sort).toBe(sort);
       expect(stored.sortExplicit).toBe(true);
     });
+  });
+
+  it("版本弹窗与详情来源绑定已提交列表：A→B 延迟/失败仍用 A，B 成功后才用 B", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11");
+    const sourceA = { id: 11, name: "源 A", kind: "nyaa", enabled: true } as Source;
+    const sourceB = { id: 12, name: "源 B", kind: "nyaa", enabled: true } as Source;
+    bootstrapMeta.mockReset().mockResolvedValue({
+      sources: { items: [sourceA, sourceB], count: 2 },
+      presets: { items: [] },
+      categories: { categories: [], filters: [] },
+    });
+    const rowA = {
+      ...row,
+      infohash: "1".repeat(40),
+      title: "A 源卡片",
+      code: "AAA-001",
+      code_key: "AAA001",
+      source_kind: "nyaa",
+    };
+    const rowB = {
+      ...row,
+      infohash: "2".repeat(40),
+      title: "B 源卡片",
+      code: "BBB-001",
+      code_key: "BBB001",
+      source_kind: "nyaa",
+    };
+    let rejectB: (err: Error) => void = () => undefined;
+    feed.mockReset()
+      .mockResolvedValueOnce({ items: [rowA], total: 1, page: 1, pages: 1, next_cursor: "" })
+      .mockImplementationOnce(() => new Promise<FeedResponse>((_resolve, reject) => { rejectB = reject; }))
+      .mockResolvedValueOnce({ items: [rowB], total: 1, page: 1, pages: 1, next_cursor: "" });
+    const onOpen = vi.fn();
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={onOpen}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("A 源卡片")).toBeInTheDocument();
+    const srcBar = await screen.findByRole("group", { name: "订阅源" });
+    await user.click(within(srcBar).getByRole("button", { name: /源 B/ }));
+    await waitFor(() => expect(feed.mock.calls.length).toBe(2));
+    expect(screen.getByText("A 源卡片")).toBeInTheDocument();
+
+    // B 延迟期间，旧 A 卡的详情和版本弹窗仍请求已提交的 A。
+    await user.click(screen.getByRole("button", { name: "查看详情：A 源卡片" }));
+    expect(onOpen.mock.calls.at(-1)?.[3]).toBe(11);
+    await user.click(screen.getByRole("button", { name: "查看 AAA-001 的版本（1 个）" }));
+    await waitFor(() => expect(codeVersions).toHaveBeenCalledTimes(1));
+    expect(codeVersions.mock.calls[0][0]).toBe("AAA001");
+    expect(codeVersions.mock.calls[0][1]).toBe(11);
+    expect(codeVersions.mock.calls[0][3]).toMatchObject({ source_id: 11, sort: "date" });
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
+
+    // B 首屏失败后旧 A 仍是已提交结果，版本仍用 A 快照。
+    await act(async () => {
+      rejectB(new Error("B 首屏失败"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/B 首屏失败/)).toBeInTheDocument();
+    expect(screen.getByText("A 源卡片")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "查看 AAA-001 的版本（1 个）" }));
+    await waitFor(() => expect(codeVersions).toHaveBeenCalledTimes(2));
+    expect(codeVersions.mock.calls[1][1]).toBe(11);
+    expect(codeVersions.mock.calls[1][3]).toMatchObject({ source_id: 11 });
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
+
+    // B 成功提交后才切到 B 的来源与查询快照。
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("B 源卡片")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "查看详情：B 源卡片" }));
+    expect(onOpen.mock.calls.at(-1)?.[3]).toBe(12);
+    await user.click(screen.getByRole("button", { name: "查看 BBB-001 的版本（1 个）" }));
+    await waitFor(() => expect(codeVersions).toHaveBeenCalledTimes(3));
+    expect(codeVersions.mock.calls[2][0]).toBe("BBB001");
+    expect(codeVersions.mock.calls[2][1]).toBe(12);
+    expect(codeVersions.mock.calls[2][3]).toMatchObject({ source_id: 12, sort: "date" });
   });
 
   it("卡片站点位次使用已提交来源视图口径：切到全库未返回前旧卡仍保留，成功后隐藏", async () => {

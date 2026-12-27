@@ -264,7 +264,13 @@ def test_javbus_head_insertion_realigns_to_saved_anchor_and_wraps(monkeypatch):
 
     fx.pages[1] = ["X-000", "A-001", "B-002"]  # head insertion between rounds
     codes, cp, stats = fx.round(source)
-    assert codes == ["B-002"]  # no duplicate A-001
+    assert codes == ["X-000"]  # head short scan captures new prefix without waiting for wrap
+    assert stats["javbus_cursor_realigned"] == 1
+    # Head lane does not rewrite the history position; old B-002 is still next.
+    assert (cp["page"], cp["offset"], cp["anchor"], cp["last_id"]) == (1, 1, "B-002", "A-001")
+
+    codes, cp, stats = fx.round(source)
+    assert codes == ["B-002"]  # no duplicate A-001, old anchor still reached
     assert stats["javbus_cursor_realigned"] == 1
     assert (cp["page"], cp["offset"], cp["anchor"], cp["last_id"]) == (1, 3, "", "B-002")
 
@@ -275,9 +281,8 @@ def test_javbus_head_insertion_realigns_to_saved_anchor_and_wraps(monkeypatch):
     codes, cp, _ = fx.round(source)
     assert codes == [] and cp["wraps"] == 1 and cp["page"] == 1 and cp["offset"] == 0
     assert cp["anchor"] == "" and cp["last_id"] == ""
-
-    codes, _, _ = fx.round(source)
-    assert codes == ["X-000"]  # newly inserted head item is picked up after wrap
+    # Wrap seeds the fair persistent recheck queue with known works.
+    assert "X-000" in (cp.get("recheck") or [])
     # No request amplification: every round stayed within the configured page cap.
     assert all("/api/movies?" in url for url in fx.list_urls)
     assert len(fx.list_urls) <= 5 * 2
@@ -313,9 +318,15 @@ def test_javbus_reorder_realigns_anchor_but_does_not_promise_complete_capture(mo
     assert codes == ["A-001"]
     assert (cp["offset"], cp["anchor"]) == (1, "B-002")
 
-    # Reorder moves the saved anchor; C-003 moved before the anchor and is not
-    # promised to be captured in this pass (no full-coverage guarantee).
+    # Reorder moves C-003 before the saved anchor.  The head short scan captures
+    # that newly visible prefix, while the history anchor still reaches B-002
+    # and D-004 in later rounds (bounded, no complete-capture claim).
     fx.pages[1] = ["A-001", "C-003", "B-002", "D-004"]
+    codes, cp, stats = fx.round(source)
+    assert codes == ["C-003"]
+    assert stats["javbus_cursor_realigned"] == 1
+    assert (cp["offset"], cp["anchor"]) == (1, "B-002")
+
     codes, cp, stats = fx.round(source)
     assert codes == ["B-002"]
     assert stats["javbus_cursor_realigned"] == 1
@@ -390,14 +401,18 @@ def test_javbus_magnet_failure_retry_keeps_anchor_and_retries_same_work(monkeypa
     codes, cp, stats = fx.round(source, limit=10)
     assert codes == ["A-001"]
     assert stats["javbus_magnets_failed"] == 1
-    assert (cp["offset"], cp["anchor"], cp["last_id"]) == (1, "B-002", "A-001")
+    # Failure advances safe progress, keeps B-002 in per-work backoff/recheck.
+    assert cp["backoff"]["B-002"]["count"] == 1
+    assert "B-002" in cp["recheck"]
 
-    # Head insertion before retry: saved anchor still locates the failed work.
+    # Head insertion before retry: the short scan captures X-000; B-002 is
+    # retried after its backoff, not lost and not blocking every round.
     fx.pages[1] = ["X-000", "A-001", "B-002"]
     fx.fail_magnet.clear()
     codes, cp, stats = fx.round(source, limit=10)
-    assert codes == ["B-002"]
-    assert stats["javbus_cursor_realigned"] == 1
+    assert codes == ["X-000"]
+    codes, cp, stats = fx.round(source, limit=10)
+    assert "B-002" in codes
 
 
 def test_javbus_commit_cursor_round_trips_anchor_fields():

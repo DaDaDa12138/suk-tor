@@ -262,8 +262,59 @@ def test_javbus_fetch_resumes_from_cursor_offset(monkeypatch) -> None:
     assert seen == [
         "https://api.example.test/api/movies?page=1&magnet=all",
         "https://api.example.test/api/movies/SSIS-407",
-        "https://api.example.test/api/magnets/SSIS-407?gid=g&uc=u",
+        "https://api.example.test/api/magnets/SSIS-407?gid=g&uc=u&sortBy=date&sortOrder=desc",
     ]
     assert stats["javbus_cursor_hit"] == 1
     assert stats["_javbus_cursor"]["page"] == 1
     assert stats["_javbus_cursor"]["offset"] == 2
+
+
+def test_javbus_magnet_checkpoint_failure_rolls_back_and_keeps_old_cursor(monkeypatch) -> None:
+    cr.clear_gate("javbus")
+    sid = _source(name="jb-magnet-rollback")
+    h = "c5" * 20
+    source = {"id": sid, "name": "jb-magnet-rollback", "kind": "javbus",
+              "url": "https://example.test/javbus/jb-magnet-rollback", "params": {}}
+    cursor_key = sites_javbus._cursor_key(source, "https://api.example.test")
+    old = {
+        "fp": {"v": 2}, "page": 1, "offset": 0, "wraps": 0,
+        "anchor": "WORK-001", "last_id": "",
+        "magnet": {"v": sites_javbus.MAGNET_ORDER_VERSION,
+                   "order": sites_javbus.MAGNET_ORDER_NAME,
+                   "work_id": "WORK-001", "anchor": "old-anchor",
+                   "last_hash": "old-last", "offset": 1},
+        "updated_at": 1,
+    }
+    settings_store.set_many({cursor_key: old})
+
+    async def fake_fetch(kind, src, **kwargs):
+        stats = kwargs["stats_out"]
+        stats.update({"javbus_lists": 1, "javbus_movies": 1, "javbus_details_ok": 1,
+                      "javbus_magnets": 1, "javbus_items": 1,
+                      "javbus_cursor_save_failed": 0})
+        stats["_javbus_cursor"] = {
+            "key": cursor_key, "fp": {"v": 2},
+            "page": 1, "offset": 0, "wraps": 0,
+            "anchor": "WORK-001", "last_id": "",
+            "magnet": {"v": sites_javbus.MAGNET_ORDER_VERSION,
+                       "order": sites_javbus.MAGNET_ORDER_NAME,
+                       "work_id": "WORK-001", "anchor": "new-anchor",
+                       "last_hash": h, "offset": 2},
+            "updated_at": int(time.time()),
+        }
+        return [_item(h)]
+
+    monkeypatch.setattr(sites, "fetch", fake_fetch)
+    monkeypatch.setattr(sites_javbus, "commit_cursor", lambda checkpoint: False)
+
+    out = asyncio.run(feed.refresh_source(source))
+    assert out["ok"] is False
+    assert out["error"] == "写入 JavBus 检查点失败，本轮结果未提交"
+    assert out["stats"].get("javbus_cursor_save_failed") == 1
+    with db.session() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM torrents WHERE infohash=?", (h,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM source_items WHERE infohash=?", (h,)).fetchone()[0] == 0
+    stored = settings_store.get(cursor_key, None)
+    assert stored["magnet"]["anchor"] == "old-anchor"
+    assert stored["magnet"]["last_hash"] == "old-last"
+    assert stored["magnet"]["offset"] == 1

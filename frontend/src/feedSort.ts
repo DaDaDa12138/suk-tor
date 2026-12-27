@@ -6,8 +6,8 @@
  * 显式排序（URL 参数、快速视图、用户选择）一律保留，不被隐式默认覆盖。
  */
 export const SORT_OPTIONS = [
-  { value: "date", label: "最新发现（可信发布时间优先，缺失回退首次发现）" },
-  { value: "published", label: "可信发布时间（仅已确认）" },
+  { value: "date", label: "最新发现（有效来源时间优先：种子发布或 JavBus 分享；缺失回退首次发现）" },
+  { value: "published", label: "有效来源时间（种子发布或 JavBus 分享，仅已确认）" },
   { value: "first_seen", label: "首次发现（本库第一次见到）" },
   { value: "source_order", label: "站点位次（仅当前 JavDB 来源）" },
   { value: "added", label: "最近收录" },

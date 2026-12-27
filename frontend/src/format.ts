@@ -22,6 +22,16 @@ const clockFmt = new Intl.DateTimeFormat("zh-CN", {
   hour12: false,
 });
 
+const dateMinuteFmt = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: TZ,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
 export function bytes(value: number | undefined | null): string {
   if (!value || value <= 0) return "—";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -76,16 +86,180 @@ export function dateTime(timestamp: number | null | undefined): string {
   return dateTimeFmt.format(new Date(timestamp * 1000)).replace(/\//g, "-");
 }
 
+/** 分钟精度时间：2026-11-07 19:24（上海），不补秒 */
+export function dateMinute(timestamp: number | null | undefined): string {
+  if (!timestamp) return "—";
+  return dateMinuteFmt.format(new Date(timestamp * 1000)).replace(/\//g, "-");
+}
+
 /** 卡片用紧凑时间：26-12-02 14:31（上海，2 位年） */
 export function compactDateTime(timestamp: number): string {
   if (!timestamp) return "—";
   return `${dateOnly(timestamp).slice(2)} ${clock(timestamp).slice(6, 11)}`;
 }
 
+/** 秒精度卡片时间：26-12-02 14:31:07（上海，保留秒） */
+export function compactDateTimeSeconds(timestamp: number): string {
+  if (!timestamp) return "—";
+  return `${dateOnly(timestamp).slice(2)} ${clock(timestamp).slice(6)}`;
+}
+
 /** 短时间：11-07 19:24:07（上海） */
 export function clock(timestamp: number | null | undefined): string {
   if (!timestamp) return "从未";
   return clockFmt.format(new Date(timestamp * 1000)).replace(/\//g, "-");
+}
+
+export type TimeEvidenceFields = {
+  torrent_posted_at?: number | null;
+  source_published_at?: number | null;
+  time_kind?: string | null;
+  time_precision?: string | null;
+  time_source?: string | null;
+  time_conflict?: number | boolean | null;
+  time_date?: string | null;
+  time_tz?: string | null;
+  time_is_proxy?: boolean | null;
+  first_seen?: number | null;
+  site_release_at?: number | null;
+  release_date?: number | null;
+  source_kind?: string | null;
+  work?: { release_date?: string | null; release_precision?: string | null } | null;
+};
+
+export type IssueTimeKind = "torrent_published" | "javbus_share" | "unknown";
+export type IssueTimeExpectedKind = "torrent_published" | "javbus_share" | "unknown";
+
+export type IssueTimeEvidence = {
+  kind: IssueTimeKind;
+  expectedKind: IssueTimeExpectedKind;
+  timestamp: number;
+  precision: string;
+  precisionLabel: string;
+  date: string | null;
+  tz: string | null;
+  conflict: boolean;
+  source: string;
+  /** 按精度格式化的完整时间（日只给日期，分钟不补秒，秒保留秒；上海时区） */
+  display: string | null;
+  /** 卡片/版本列表用的紧凑时间（同样保留精度） */
+  compact: string | null;
+};
+
+export type WorkReleaseEvidence = {
+  date: string;
+  timestamp: number | null;
+  precision: string;
+  field: "site_release_at" | "release_date" | "work.release_date";
+};
+
+function positiveNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function precisionLabel(precision: string | null | undefined): string {
+  switch (String(precision || "").toLowerCase()) {
+    case "day":
+      return "日期精度";
+    case "hour":
+      return "小时精度";
+    case "minute":
+      return "分钟精度";
+    case "second":
+      return "秒级";
+    default:
+      return "精度未知";
+  }
+}
+
+/** 统一按 Asia/Shanghai 展示，但不伪造精度：日只出日期、分钟不补秒、秒保留秒。 */
+export function formatEvidenceTime(
+  timestamp: number | null | undefined,
+  precision: string | null | undefined,
+  date?: string | null,
+  compact = false,
+): string | null {
+  const ts = positiveNumber(timestamp);
+  if (!ts) return null;
+  const p = String(precision || "").toLowerCase();
+  const explicitDate = date && date.trim() ? date.trim() : "";
+  if (p === "day") return explicitDate || dateOnly(ts);
+  if (p === "minute") return compact ? compactDateTime(ts) : dateMinute(ts);
+  if (p === "second") return compact ? compactDateTimeSeconds(ts) : dateTime(ts);
+  if (p === "hour") {
+    const full = `${dateTime(ts).slice(0, 13)}:00`;
+    return compact ? `${dateOnly(ts).slice(2)} ${full.slice(11)}` : full;
+  }
+  // 旧响应精度缺失时不宣称日/分钟/秒；保留时间本身的上海时区展示。
+  return compact ? compactDateTime(ts) : dateTime(ts);
+}
+
+/**
+ * 解析一行 DTO 的来源时间语义。
+ *
+ * 关键区分：`time_source=javbus_share_date` 的 `source_published_at` 是 JavBus
+ * shareDate（分享/上架时间），不是种子发布时间；`torrent_posted_at` 才是显式
+ * 可信种子原发布时间。冲突或时间类型不是 source_published 时一律不信任。
+ * SourceOption DTO 缺少 time_source 时，仅当 kind=javbus 且只有 source_published_at
+ * 的正式字段组合才按 JavBus 分享处理，绝不把 JavBus 的日期猜成种子发布。
+ */
+export function issueTimeOf(source: TimeEvidenceFields): IssueTimeEvidence {
+  const rawSource = String(source.time_source || "").trim();
+  const sourceKind = String(source.source_kind || "").trim().toLowerCase();
+  const timeKind = String(source.time_kind || "").trim();
+  const precision = String(source.time_precision || "unknown").toLowerCase();
+  const date = source.time_date?.trim() || null;
+  const tz = source.time_tz?.trim() || null;
+  const conflict = Boolean(source.time_conflict);
+  const tPost = positiveNumber(source.torrent_posted_at);
+  const sPub = positiveNumber(source.source_published_at);
+  const explicitJavbus = rawSource.toLowerCase().startsWith("javbus");
+  const fallbackJavbus = !rawSource && sourceKind === "javbus";
+  const trustedKind = timeKind === "source_published" && source.time_is_proxy !== true;
+  const expectedKind: IssueTimeExpectedKind = explicitJavbus || (fallbackJavbus && trustedKind)
+    ? "javbus_share"
+    : trustedKind && tPost > 0
+      ? "torrent_published"
+      : "unknown";
+  const make = (kind: IssueTimeKind, timestamp: number): IssueTimeEvidence => ({
+    kind,
+    expectedKind,
+    timestamp,
+    precision,
+    precisionLabel: precisionLabel(precision),
+    date,
+    tz,
+    conflict,
+    source: rawSource,
+    display: formatEvidenceTime(timestamp, precision, date, false),
+    compact: formatEvidenceTime(timestamp, precision, date, true),
+  });
+  if (conflict) return make("unknown", 0);
+  // 新契约显式声明代理/不可信时，不再把时间当作有效来源时间；JavBus 仍保留“分享未确认”语义。
+  if (source.time_is_proxy === true) return make(explicitJavbus ? "javbus_share" : "unknown", 0);
+  if (explicitJavbus) return make("javbus_share", sPub);
+  if (!trustedKind) return make("unknown", 0);
+  if (fallbackJavbus) return make("javbus_share", sPub || tPost);
+  if (tPost > 0) return make("torrent_published", tPost);
+  return make("unknown", 0);
+}
+
+/** 作品发售日单独取值，绝不回退到种子发布、JavBus 分享或收录时间。 */
+export function workReleaseOf(source: TimeEvidenceFields): WorkReleaseEvidence | null {
+  const site = positiveNumber(source.site_release_at);
+  if (site) return { date: dateOnly(site), timestamp: site, precision: "day", field: "site_release_at" };
+  const release = positiveNumber(source.release_date);
+  if (release) return { date: dateOnly(release), timestamp: release, precision: "day", field: "release_date" };
+  const workDate = source.work?.release_date?.trim();
+  if (workDate) {
+    return {
+      date: workDate,
+      timestamp: null,
+      precision: String(source.work?.release_precision || "day"),
+      field: "work.release_date",
+    };
+  }
+  return null;
 }
 
 export function eta(seconds: number | undefined): string {

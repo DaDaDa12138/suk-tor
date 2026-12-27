@@ -482,8 +482,12 @@ export const api = {
       { method: "POST" },
     );
   },
-  torrent(infohash: string, refresh = false) {
-    return req<TorrentDetail>(`/api/torrents/${infohash}${refresh ? "?refresh=true" : ""}`);
+  torrent(infohash: string, refresh = false, sourceId?: number) {
+    const params = new URLSearchParams();
+    if (refresh) params.set("refresh", "true");
+    if (sourceId && sourceId > 0) params.set("source_id", String(sourceId));
+    const q = params.toString();
+    return req<TorrentDetail>(`/api/torrents/${infohash}${q ? `?${q}` : ""}`);
   },
   markViewed: (infohash: string) =>
     req<{ ok: boolean }>(`/api/torrents/${infohash}/viewed`, { method: "POST", body: "{}" }),

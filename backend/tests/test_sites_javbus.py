@@ -55,7 +55,7 @@ def test_javbus_adapter_uses_bounded_paths_and_real_magnets(monkeypatch) -> None
     assert seen == [
         "https://api.example.test/api/movies?page=1&magnet=all",
         "https://api.example.test/api/movies/SSIS-406",
-        "https://api.example.test/api/magnets/SSIS-406?gid=g1&uc=u1",
+        "https://api.example.test/api/magnets/SSIS-406?gid=g1&uc=u1&sortBy=date&sortOrder=desc",
     ]
     item = items[0]
     assert item["infohash"] == HASH

@@ -788,6 +788,147 @@ def source_relations(infohash: str) -> list[dict[str, Any]]:
     return list(out.values())
 
 
+def _source_time_fields(row: dict[str, Any], *, has_relation: bool) -> dict[str, Any]:
+    """Complete per-source time DTO; missing source evidence stays unknown/null."""
+    if not has_relation:
+        return {
+            "torrent_posted_at": None,
+            "source_published_at": None,
+            "time_kind": "unknown",
+            "time_precision": "unknown",
+            "time_source": "unknown",
+            "time_conflict": False,
+            "time_date": None,
+            "time_tz": None,
+            "time_raw": "",
+            "time_is_proxy": True,
+        }
+
+    def positive(value: Any) -> int | None:
+        try:
+            number = int(value or 0)
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    t_posted = positive(row.get("torrent_posted_at"))
+    s_published = positive(row.get("source_published_at"))
+    time_kind = str(row.get("time_kind") or "unknown")
+    time_precision = str(row.get("time_precision") or "unknown")
+    time_source = str(row.get("time_source") or "unknown")
+    try:
+        conflict = bool(int(row.get("time_conflict") or 0))
+    except (TypeError, ValueError):
+        conflict = bool(row.get("time_conflict"))
+    # Mirror the Torrent DTO: conflict/non-source_published never exposes a
+    # trusted publish timestamp; raw evidence and conflict stay inspectable.
+    if conflict or time_kind != "source_published":
+        t_posted = None
+        s_published = None
+        if conflict:
+            time_kind = "unknown"
+            time_precision = "unknown"
+    effective = t_posted or s_published
+    time_is_proxy = conflict or time_kind in ("first_seen", "unknown") or not effective
+    time_date = time_tz = None
+    if not time_is_proxy and time_precision == "day":
+        time_date = time_evidence.calendar_date(effective, time_source)
+        time_tz = time_evidence.source_timezone_name(time_source)
+    return {
+        "torrent_posted_at": t_posted,
+        "source_published_at": s_published,
+        "time_kind": time_kind,
+        "time_precision": time_precision,
+        "time_source": time_source,
+        "time_conflict": conflict,
+        "time_date": time_date,
+        "time_tz": time_tz,
+        "time_raw": str(row.get("time_raw") or ""),
+        "time_is_proxy": time_is_proxy,
+    }
+
+
+def _source_release_evidence(
+    source_id: int, hashes: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Batch source-scoped release/work evidence for SourceOption (no N+1)."""
+    missing = {"site_release_at": None, "release_date": None, "work": None}
+    out = {h: dict(missing) for h in hashes}
+    clean = [str(h or "").lower() for h in dict.fromkeys(hashes) if h]
+    if not clean:
+        return out
+    try:
+        with db.session() as conn:
+            for start in range(0, len(clean), 400):
+                chunk = clean[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"""SELECT si.infohash AS infohash, MAX(sc.release_at) AS release_at
+                          FROM source_items si
+                          LEFT JOIN site_codes sc
+                            ON sc.source_id = si.source_id
+                           AND suk_code_key(sc.code_key) =
+                               NULLIF(suk_source_code_key(si.source_code_key,
+                                                          si.version_title_raw,
+                                                          si.title), '')
+                         WHERE si.source_id=? AND si.infohash IN ({marks})
+                         GROUP BY si.infohash""",
+                    (int(source_id), *chunk),
+                ).fetchall():
+                    h = str(row["infohash"] or "").lower()
+                    try:
+                        rel = int(row["release_at"] or 0)
+                    except (TypeError, ValueError):
+                        rel = 0
+                    if h in out and rel > 0:
+                        out[h]["site_release_at"] = rel
+                for row in conn.execute(
+                    f"""SELECT swv.infohash AS infohash, sw.work_key AS work_key,
+                               sw.release_date AS release_date,
+                               sw.release_precision AS release_precision,
+                               sw.release_at AS release_at,
+                               NULLIF(suk_source_code_key(si.source_code_key,
+                                                          si.version_title_raw,
+                                                          si.title), '') AS item_identity,
+                               suk_code_key(sw.work_key) AS work_identity
+                          FROM source_work_versions swv
+                          JOIN source_works sw
+                            ON sw.source_id = swv.source_id
+                           AND sw.work_key = swv.work_key
+                          JOIN source_items si
+                            ON si.source_id = swv.source_id
+                           AND si.infohash = swv.infohash
+                         WHERE swv.source_id=? AND swv.infohash IN ({marks})
+                         ORDER BY swv.infohash ASC, sw.work_key ASC""",
+                    (int(source_id), *chunk),
+                ).fetchall():
+                    h = str(row["infohash"] or "").lower()
+                    if h not in out:
+                        continue
+                    ident = str(row["item_identity"] or "")
+                    work_ident = str(row["work_identity"] or "")
+                    if not ident or not work_ident or ident != work_ident:
+                        continue
+                    if out[h]["work"] is None:
+                        out[h]["work"] = {
+                            "release_date": str(row["release_date"]) if row["release_date"] else None,
+                            "release_precision": (str(row["release_precision"])
+                                                  if row["release_precision"] else None),
+                        }
+                    try:
+                        work_rel = int(row["release_at"] or 0)
+                    except (TypeError, ValueError):
+                        work_rel = 0
+                    if out[h]["release_date"] is None and work_rel > 0:
+                        out[h]["release_date"] = work_rel
+    except Exception:  # noqa: BLE001 - old/minimal DBs keep true missing values
+        return out
+    for value in out.values():
+        if value["release_date"] is None and value["site_release_at"] is not None:
+            value["release_date"] = value["site_release_at"]
+    return out
+
+
 def source_options(
     rows: list[dict[str, Any]],
     stats: dict[str, dict[str, int]] | None = None,
@@ -858,11 +999,32 @@ def source_options(
                 pending.setdefault(sid, []).append((h, rel, row))
     for sid, entries in pending.items():
         relation_entries = [row for _, rel, row in entries if rel.get("via") == "relation"]
+        relation_hashes = [
+            h for h, rel, row in entries
+            if rel.get("via") == "relation" and row.get("evidence_source") != "missing"
+        ]
         if relation_entries:
             repo.apply_source_evidence(relation_entries, sid)
+        release_map = _source_release_evidence(sid, relation_hashes) if relation_hashes else {}
         for h, rel, row in entries:
             if rel.get("via") == "relation" and row.get("evidence_source") == "missing":
                 continue
+            has_relation = rel.get("via") == "relation"
+            time_fields = _source_time_fields(row, has_relation=has_relation)
+            if has_relation:
+                release = release_map.get(h) or {
+                    "site_release_at": None, "release_date": None, "work": None,
+                }
+                raw_first = row.get("source_first_seen")
+                try:
+                    first_at = int(raw_first) if raw_first and int(raw_first) > 0 else None
+                except (TypeError, ValueError):
+                    first_at = None
+            else:
+                # Owner-only legacy row without source_items relation: do not
+                # borrow global/other-source time, release, or first_at.
+                release = {"site_release_at": None, "release_date": None, "work": None}
+                first_at = None
             evaluated = evaluate([row], stats or {}, now=now)[0]
             items = grouped.setdefault(h, [])
             items.append({
@@ -878,11 +1040,12 @@ def source_options(
                 "version_tags": row.get("version_tags") or "",
                 "size_bytes": int(row.get("size_bytes") or 0),
                 "size_conflict": int(row.get("size_conflict") or 0),
-                "first_seen": int(row.get("source_first_seen") or row.get("first_seen") or 0) or None,
-                "time_kind": row.get("time_kind") or "unknown",
-                "time_precision": row.get("time_precision") or "unknown",
-                "torrent_posted_at": row.get("torrent_posted_at"),
-                "source_published_at": row.get("source_published_at"),
+                "first_at": first_at,
+                "first_seen": first_at,
+                **time_fields,
+                "site_release_at": release.get("site_release_at"),
+                "release_date": release.get("release_date"),
+                "work": release.get("work"),
                 "quality_label": evaluated.get("quality_label"),
                 "quality_tier": evaluated.get("quality_tier"),
                 "quality_evidence": evaluated.get("quality_evidence"),

@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { asset } from "../api";
 import type { Torrent } from "../types";
-import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
+import { bytes, compactDateTime, dateTime, formatEvidenceTime, issueTimeOf, relative, workReleaseOf } from "../format";
 import { siteRankOf } from "../siteRank";
 import { codeLabel } from "./VersionsModal";
 import {
@@ -309,10 +309,12 @@ export function TorrentCard({
               : ""
       : "";
   const manualAgain = Boolean(item.downloaded) && !deferredPending;
-  const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
+  const issueTime = issueTimeOf(item);
+  const timeConflict = issueTime.conflict;
   // 首次发现只用当前视图的时间：来源视图用该来源的 first_at，绝不回退到全局值。
   const firstSeen = item.first_seen || 0;
-  const workRelease = item.site_release_at || item.release_date || 0;
+  const workRelease = workReleaseOf(item);
+  const workReleaseDate = workRelease?.date || "";
   const work = item.work || null;
   const workProps = work?.properties ?? [];
   const firstProp = (role: string) => workProps.find((p) => p.role === role)?.name || "";
@@ -328,34 +330,71 @@ export function TorrentCard({
   const groupPrecision = item.group_time_precision || "unknown";
   const discoverMode = Boolean(discover) || groupKind === "discovered";
   const siteRank = siteRankOf(item, siteView);
-  const shownTime = groupTime || trustedTime || firstSeen;
-  const shownKind = groupTime
-    ? discoverMode
+  // 分组时间来自同组某条版本；只有能确认它属于当前条目的同一来源上下文时才沿用条目语义。
+  // 全局混合视图里 group_time_hash 指向别的版本时，DTO 没有 group_time_source，不猜发布/分享。
+  const groupUsesItemContext =
+    item.source_view === true || !item.group_time_hash || item.group_time_hash === item.infohash;
+  const groupMatchedIssue =
+    groupKind === "source_published" && groupUsesItemContext ? issueTime : null;
+  const groupSemantic =
+    groupKind === "discovered"
       ? "discovered"
-      : groupKind === "source_published"
-        ? "source_published"
-        : "first_seen"
-    : trustedTime ? "source_published" : "first_seen";
-  const isProxy = shownKind !== "source_published";
-  const dayPrecision = groupTime
-    ? groupPrecision === "day"
-    : (item.time_precision || (trustedTime ? "second" : "unknown")) === "day";
-  // 日期精度：优先使用后端按来源时区算好的日历日期，客户端时区不同也不会偏移一天。
-  const dayText = groupTime
-    ? (groupPrecision === "day" ? item.group_time_date || dateOnly(groupTime) : compactDateTime(groupTime))
-    : trustedTime
-      ? ((item.time_precision === "day" ? item.time_date || dateOnly(trustedTime) : compactDateTime(trustedTime)))
-      : firstSeen ? compactDateTime(firstSeen) : "";
+      : groupKind === "first_seen"
+        ? "first_seen"
+        : groupKind === "source_published"
+          ? groupMatchedIssue?.kind === "javbus_share" && groupMatchedIssue.timestamp > 0
+            ? "javbus_share"
+            : groupMatchedIssue?.kind === "torrent_published" && groupMatchedIssue.timestamp > 0
+              ? "source_published"
+              : "source_published_unknown"
+          : "unknown";
+  const shownTime = groupTime || issueTime.timestamp || firstSeen;
+  const shownKind = groupTime
+    ? discoverMode ? "discovered" : groupSemantic
+    : issueTime.timestamp
+      ? issueTime.kind
+      : "first_seen";
+  const isProxy = shownKind !== "source_published" && shownKind !== "javbus_share";
+  // 日期/分钟/秒精度统一由共享格式化处理；日精度优先采用后端按时区算好的日历日期。
+  const shownText = groupTime
+    ? formatEvidenceTime(groupTime, groupPrecision, item.group_time_date, true) || compactDateTime(groupTime)
+    : issueTime.timestamp
+      ? issueTime.compact || ""
+      : firstSeen
+        ? formatEvidenceTime(firstSeen, "second", null, true) || ""
+        : "";
   const timeLabel = groupTime
-    ? (shownKind === "source_published" ? "最新发布" : shownKind === "discovered" ? "新发现" : "最近发现")
-    : shownKind === "source_published" ? "发布" : firstSeen ? "发现" : "未确认";
-  const timeConflict = Boolean(item.time_conflict);
-  const groupTimeText = groupTime ? (dayPrecision ? dayText : dateTime(groupTime)) : "";
+    ? discoverMode
+      ? "新发现"
+      : groupSemantic === "source_published"
+        ? "最新发布"
+        : groupSemantic === "javbus_share"
+          ? "JavBus 分享"
+          : groupSemantic === "first_seen"
+            ? "最近发现"
+            : groupSemantic === "discovered"
+              ? "新发现"
+              : groupKind === "source_published"
+                ? "最新时间"
+                : "最近发现"
+    : issueTime.timestamp
+      ? issueTime.kind === "javbus_share" ? "JavBus 分享" : "发布"
+      : firstSeen
+        ? "发现"
+        : issueTime.kind === "javbus_share"
+          ? "JavBus 分享"
+          : "未确认";
+  const groupTimeText =
+    groupTime ? formatEvidenceTime(groupTime, groupPrecision, item.group_time_date, false) || dateTime(groupTime) : "";
   const groupTimeKindText = groupTime
     ? discoverMode
       ? "新发现分组时间：本库收录/新增来源事件，不是种子发布时间"
       : groupKind === "source_published"
-        ? "可信发布时间（种子发布）"
+        ? groupSemantic === "javbus_share"
+          ? "JavBus 分享时间（不是种子发布时间）"
+          : groupSemantic === "source_published"
+            ? "可信发布时间（种子发布）"
+            : "来源时间口径 source_published（DTO 未提供 group_time_source，无法确认是种子发布还是 JavBus 分享）"
         : groupKind === "first_seen" && sort === "first_seen"
           ? "首次发现：主动选择 first_seen 排序"
           : groupKind === "first_seen" && sort === "date"
@@ -364,20 +403,34 @@ export function TorrentCard({
               ? "首次发现（未确认排序口径）"
               : "分组时间口径未知（不推断为回退）"
     : "";
-  // 分组时间（first_seen / 新发现）与当前版本自己的发布时间分开：只有版本时间
-  // 真实缺失或冲突时才提示「发布时间未确认」，不能因为分组用了发现时间就误报。
-  const showPublishNote = timeConflict || (!trustedTime && isProxy);
+  // 分组时间（first_seen / 新发现）与当前版本自己的来源时间分开：只有版本时间
+  // 真实缺失或冲突时才提示未确认，不能因为分组用了发现时间就误报。
+  const showPublishNote = timeConflict || !issueTime.timestamp;
+  const publishNote = timeConflict
+    ? issueTime.expectedKind === "javbus_share"
+      ? "时间冲突 · JavBus 分享未确认"
+      : "时间冲突 · 发布时间未确认"
+    : issueTime.kind === "javbus_share" || issueTime.expectedKind === "javbus_share"
+      ? "JavBus 分享未确认"
+      : "发布时间未确认";
+  const issueMeta = issueTime.timestamp
+    ? `${issueTime.precisionLabel}，${issueTime.precision === "day" ? (issueTime.tz || "时区未记录") : "Asia/Shanghai"}，来源 ${issueTime.source || "未记录"}`
+    : "";
   const timeTitle = [
     groupTime
-      ? `分组排序时间：${groupTimeText}（${groupTimeKindText}${item.group_time_hash ? "，" + item.group_time_hash.slice(0, 8) : ""}${groupTime && shownKind === "source_published" && dayPrecision ? "，" + (item.group_time_tz || "源站时区") : ""}）`
+      ? `分组排序时间：${groupTimeText}（${groupTimeKindText}${item.group_time_hash ? "，" + item.group_time_hash.slice(0, 8) : ""}${groupPrecision === "day" ? "，" + (item.group_time_tz || "时区未记录") : ""}）`
       : "",
     timeConflict
-      ? "种子发布时间：证据冲突，已按未确认处理（不参与发布时间排序与筛选）"
-      : trustedTime
-        ? "种子发布：" + dateTime(trustedTime) + "（" + (item.time_precision === "day" ? "日期精度，" + (item.time_date || dateOnly(trustedTime)) + " " + (item.time_tz || "源站时区") : "秒级") + "，" + (item.time_source || "源站") + "）"
-        : "种子发布时间未确认",
+      ? issueTime.expectedKind === "javbus_share"
+        ? "JavBus 分享：时间证据冲突，已按未确认处理（不参与时间排序与筛选）"
+        : "种子发布时间：证据冲突，已按未确认处理（不参与发布时间排序与筛选）"
+      : issueTime.timestamp
+        ? `${issueTime.kind === "javbus_share" ? "JavBus 分享" : "种子发布"}：${issueTime.display}（${issueMeta}）`
+        : issueTime.kind === "javbus_share"
+          ? "JavBus 分享时间未确认"
+          : "种子发布时间未确认",
     firstSeen ? "首次发现：" + dateTime(firstSeen) : "",
-    workRelease ? "作品发售：" + dateOnly(workRelease) : "",
+    workRelease ? "作品发售：" + workRelease.date : "",
   ].filter(Boolean).join(" · ");
   const displayTitle = lang === "src"
     ? originalTitle || titleSource.title || item.title
@@ -675,22 +728,22 @@ export function TorrentCard({
             <span className={"card-time-kind" + (isProxy ? " proxy" : "")}>
               {timeLabel}
             </span>
-            <span className="card-pub">{dayText}</span>
-            {showPublishNote ? <span className="card-time-note">{timeConflict ? "时间冲突 · 发布时间未确认" : "发布时间未确认"}</span> : null}
+            <span className="card-pub">{shownText}</span>
+            {showPublishNote ? <span className="card-time-note">{publishNote}</span> : null}
             {workRelease ? (
-              <span className="card-meta-release">· 作品发售 {dateOnly(workRelease)}</span>
+              <span className="card-meta-release">· 作品发售 {workReleaseDate}</span>
             ) : null}
           </div>
         ) : workRelease ? (
           <div className="card-meta card-time-row" title={timeTitle}>
-            <span className="card-time-kind proxy">未确认</span>
-            <span className="card-time-note">发布时间未确认</span>
-            <span className="card-meta-release">· 作品发售 {dateOnly(workRelease)}</span>
+            <span className="card-time-kind proxy">{issueTime.kind === "javbus_share" ? "JavBus 分享" : "未确认"}</span>
+            <span className="card-time-note">{publishNote}</span>
+            <span className="card-meta-release">· 作品发售 {workReleaseDate}</span>
           </div>
         ) : (
           <div className="card-meta card-time-row" title={timeTitle}>
-            <span className="card-time-kind proxy">未确认</span>
-            <span className="card-time-note">发布时间未确认</span>
+            <span className="card-time-kind proxy">{issueTime.kind === "javbus_share" ? "JavBus 分享" : "未确认"}</span>
+            <span className="card-time-note">{publishNote}</span>
           </div>
         )}
 
@@ -768,7 +821,9 @@ export function TorrentCard({
               ? `站点位次 第 ${siteRank.rankNumber} 位 · ${siteRank.label} · 位次采样时间 ${relative(siteRank.rankAt)}`
               : shownTime
                 ? timeLabel + " " + relative(shownTime)
-                : "发布时间未确认"}
+                : issueTime.kind === "javbus_share"
+                  ? "JavBus 分享未确认"
+                  : "发布时间未确认"}
           </span>
           <div className="card-btns">
             {item.code_key ? (

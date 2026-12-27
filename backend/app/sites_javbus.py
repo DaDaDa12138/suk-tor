@@ -15,10 +15,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -29,7 +32,19 @@ from . import external_api, feedparse, safefetch, settings_store, workmeta
 
 MAX_PAGES = 3
 MAX_DETAILS = 30
+# Upstream /api/magnets may return at most 200 rows; this is a response
+# structure guard, not a per-work truncation.  Every valid row in the response
+# is validated, deduplicated and traversable under the round budget.
+MAX_MAGNETS_RESPONSE = 200
+# Kept for the existing cursor fingerprint generation.  It no longer slices
+# the magnet list; old v2 cursors remain readable with magnet defaults.
 MAX_MAGNETS_PER_WORK = 20
+MAGNET_ORDER_VERSION = 1
+MAGNET_ORDER_NAME = "share_date_desc_unknown_last"
+HEAD_PENDING_LIMIT = 500
+RECHECK_LIMIT = 5000
+SEEN_LIMIT = 5000
+LANES = ("history", "head", "recheck")
 MAX_BYTES = 256 * 1024
 TIMEOUT = 12.0
 MAX_PLAUSIBLE_SIZE = 1024 ** 4  # 1 TiB，超出视为不可信体积
@@ -48,10 +63,15 @@ _SIZE_UNITS = {
 _STAT_KEYS = (
     "javbus_lists", "javbus_pages_read", "javbus_movies", "javbus_movies_rejected",
     "javbus_details_attempted", "javbus_details_ok", "javbus_details_failed",
-    "javbus_magnets", "javbus_magnets_rejected", "javbus_magnets_failed", "javbus_items",
+    "javbus_magnets", "javbus_magnets_rejected", "javbus_magnets_duplicate",
+    "javbus_magnets_failed", "javbus_magnets_too_many",
+    "javbus_response_too_large", "javbus_timeouts", "javbus_items",
     "javbus_cursor_hit", "javbus_cursor_reset", "javbus_cursor_wrapped",
     "javbus_cursor_realigned", "javbus_cursor_anchor_miss",
     "javbus_cursor_save_failed",
+    "javbus_magnet_realigned", "javbus_magnet_anchor_miss",
+    "javbus_magnet_cursor_reset",
+    "javbus_work_backoff", "javbus_backoff_skips", "javbus_recheck_rotations",
     "javbus_size_text_ok", "javbus_size_text_invalid", "javbus_size_missing",
     "javbus_size_number_invalid", "javbus_size_consistent", "javbus_size_mismatch",
     "javbus_size_text_only", "javbus_size_number_only", "javbus_size_unknown",
@@ -66,6 +86,34 @@ _STAT_KEYS = (
 def _bump(stats: dict[str, Any] | None, key: str, n: int = 1) -> None:
     if stats is not None:
         stats[key] = int(stats.get(key) or 0) + n
+
+
+_ON_DEMAND_DEADLINE: ContextVar[float | None] = ContextVar(
+    "javbus_on_demand_deadline", default=None
+)
+
+
+@contextmanager
+def on_demand_deadline(seconds: float):
+    """Bound one on-demand lookup across search/detail/magnet stages."""
+    token = _ON_DEMAND_DEADLINE.set(time.monotonic() + max(0.0, float(seconds)))
+    try:
+        yield
+    finally:
+        _ON_DEMAND_DEADLINE.reset(token)
+
+
+def _record_fetch_failure(stats: dict[str, Any] | None, exc: BaseException) -> None:
+    if not isinstance(exc, cr.CollectorStop) or getattr(exc, "_stats_recorded", False):
+        return
+    if exc.reason == "timeout":
+        _bump(stats, "javbus_timeouts")
+    elif exc.reason == "response_too_large":
+        _bump(stats, "javbus_response_too_large")
+    try:
+        exc._stats_recorded = True  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _origin(source: dict[str, Any]) -> str:
@@ -85,7 +133,8 @@ def _int_param(params: dict[str, Any], key: str, default: int, low: int, high: i
     return max(low, min(high, value))
 
 
-async def _get_json(url: str, *, token: str, max_bytes: int = MAX_BYTES, stage: str = "list") -> Any:
+async def _get_json(url: str, *, token: str, max_bytes: int = MAX_BYTES,
+                    stage: str = "list", stats: dict[str, Any] | None = None) -> Any:
     if not token:
         raise cr.CollectorStop("auth_fail", stage="auth", message="尚未设置正式源访问令牌")
     try:
@@ -107,11 +156,16 @@ async def _get_json(url: str, *, token: str, max_bytes: int = MAX_BYTES, stage: 
         if exc.code in ("redirect_invalid", "redirect_limit"):
             raise cr.CollectorStop("auth_fail", stage="auth", message="JavBus API 重定向不符合授权路径") from exc
         if exc.code == "timeout":
-            raise cr.CollectorStop("timeout", stage=stage, message="JavBus API 请求超时") from exc
+            err = cr.CollectorStop("timeout", stage=stage, message="JavBus API 请求超时")
+            _record_fetch_failure(stats, err)
+            raise err from exc
         if exc.code in ("network_error", "dns_error"):
             raise cr.CollectorStop("network_error", stage=stage, message="无法连接 JavBus API 源站") from exc
         if exc.code == "too_large":
-            raise cr.CollectorStop("parse_error", stage="parse", message="JavBus API 响应超过大小上限") from exc
+            err = cr.CollectorStop("response_too_large", stage=stage,
+                                   message="JavBus API 响应超过大小上限")
+            _record_fetch_failure(stats, err)
+            raise err from exc
         if exc.code in ("blocked_address", "blocked_port", "invalid_url", "invalid_scheme",
                         "credentials_in_url", "invalid_port"):
             raise cr.CollectorStop("address_rejected", stage="config", message="JavBus API 地址被安全策略拒绝") from exc
@@ -124,6 +178,62 @@ async def _get_json(url: str, *, token: str, max_bytes: int = MAX_BYTES, stage: 
         return json.loads(body.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise cr.CollectorStop("parse_error", stage="parse", message="JavBus API 响应不是有效 JSON") from exc
+
+
+def _magnets_url(origin: str, mid: str, gid: str, uc: str) -> str:
+    """Explicit date-desc request; local validation still orders/filters rows.
+
+    Upstream v2.1.6 defaults to size-desc and its date comparator is incomplete
+    for missing values, so we ask for date order but never trust it as the only
+    ordering or completeness guarantee.
+    """
+    return (
+        f"{origin}/api/magnets/{quote(mid, safe='')}?gid={quote(gid, safe='')}"
+        f"&uc={quote(uc, safe='')}&sortBy=date&sortOrder=desc"
+    )
+
+
+def _ordered_magnets(
+    movie: dict[str, Any], detail: dict[str, Any], raw_magnets: list[Any],
+    stats: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Validate every row, deduplicate by infohash, then order for traversal.
+
+    Ordering is deliberately local: provable shareDate newest first, unknown
+    shareDate kept after known values in upstream order.  No row is dropped by
+    a pre-validation top-N slice.
+    """
+    by_hash: dict[str, tuple[dict[str, Any], int]] = {}
+    order: list[str] = []
+    for index, raw in enumerate(raw_magnets):
+        if not isinstance(raw, dict):
+            _bump(stats, "javbus_magnets_rejected")
+            continue
+        item = _work_item(movie, detail, raw, stats)
+        if item is None:
+            _bump(stats, "javbus_magnets_rejected")
+            continue
+        h = item["infohash"]
+        previous = by_hash.get(h)
+        if previous is None:
+            by_hash[h] = (item, index)
+            order.append(h)
+            continue
+        _bump(stats, "javbus_magnets_duplicate")
+        old, old_index = previous
+        old_ts = int(old.get("source_published_at") or 0)
+        new_ts = int(item.get("source_published_at") or 0)
+        # Prefer the newest provable shareDate for the same hash; keep the
+        # first row on ties/unknowns so traversal is deterministic.
+        if (new_ts > 0 and old_ts == 0) or (new_ts > old_ts > 0):
+            by_hash[h] = (item, old_index)
+    unique = [by_hash[h] for h in order]
+    unique.sort(key=lambda pair: (
+        0 if int(pair[0].get("source_published_at") or 0) > 0 else 1,
+        -int(pair[0].get("source_published_at") or 0),
+        pair[1],
+    ))
+    return [item for item, _index in unique]
 
 
 def _text(value: Any, limit: int) -> str:
@@ -653,9 +763,57 @@ def _cursor_fp(source: dict[str, Any], origin: str, max_pages: int, max_details:
     }
 
 
-def _load_cursor_state(
+def _magnet_state_compatible(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        version = int(raw.get("v") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version != MAGNET_ORDER_VERSION or str(raw.get("order") or "") != MAGNET_ORDER_NAME:
+        return {}
+    work_id = str(raw.get("work_id") or "")
+    anchor = str(raw.get("anchor") or "")
+    last_hash = str(raw.get("last_hash") or "")
+    try:
+        offset = max(0, int(raw.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    if not work_id:
+        return {}
+    done_raw = raw.get("done") if isinstance(raw.get("done"), list) else []
+    done = [str(x) for x in done_raw if isinstance(x, str) and x][:400]
+    return {"v": MAGNET_ORDER_VERSION, "order": MAGNET_ORDER_NAME,
+            "work_id": work_id, "anchor": anchor,
+            "last_hash": last_hash, "offset": offset,
+            "done": done, "last_prefix": bool(raw.get("last_prefix"))}
+
+
+def _backoff_compatible(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for wid, entry in raw.items():
+        if not isinstance(wid, str) or not wid or not isinstance(entry, dict):
+            continue
+        try:
+            count = max(1, int(entry.get("count") or 1))
+            until = max(0, int(entry.get("until") or 0))
+        except (TypeError, ValueError):
+            continue
+        item: dict[str, Any] = {"count": count, "until": until}
+        magnet = _magnet_state_compatible(entry.get("magnet"))
+        if magnet:
+            item["magnet"] = magnet
+        out[wid[:64]] = item
+        if len(out) >= 5000:
+            break
+    return out
+
+
+def _load_cursor_full(
     key: str, fp: dict[str, Any], stats: dict[str, Any] | None
-) -> tuple[int, int, int, str, str]:
+) -> dict[str, Any]:
     raw = settings_store.get(key, None)
     if isinstance(raw, dict) and raw.get("fp") == fp:
         try:
@@ -672,25 +830,95 @@ def _load_cursor_state(
         last_id = raw.get("last_id")
         anchor = anchor if isinstance(anchor, str) else ""
         last_id = last_id if isinstance(last_id, str) else ""
+        raw_magnet = raw.get("magnet")
+        magnet = _magnet_state_compatible(raw_magnet)
+        if raw_magnet and not magnet:
+            _bump(stats, "javbus_magnet_cursor_reset")
+        head = raw.get("head") if isinstance(raw.get("head"), dict) else {}
+        recheck = raw.get("recheck") if isinstance(raw.get("recheck"), list) else []
+        raw_recheck_magnet = raw.get("recheck_magnet")
+        recheck_magnet = _magnet_state_compatible(raw_recheck_magnet)
+        if raw_recheck_magnet and not recheck_magnet:
+            _bump(stats, "javbus_magnet_cursor_reset")
+        try:
+            lane = max(0, int(raw.get("lane") or 0))
+        except (TypeError, ValueError):
+            lane = 0
+        try:
+            current_round = max(0, int(raw.get("round") or 0))
+        except (TypeError, ValueError):
+            current_round = 0
+        backoff = _backoff_compatible(raw.get("backoff"))
+        recheck_db_cursor = raw.get("recheck_db_cursor")
+        recheck_db_cursor = recheck_db_cursor if isinstance(recheck_db_cursor, str) else ""
+        seen = raw.get("seen") if isinstance(raw.get("seen"), list) else []
         _bump(stats, "javbus_cursor_hit")
-        return page, offset, max(0, wraps), anchor, last_id
+        return {
+            "page": page, "offset": offset, "wraps": max(0, wraps),
+            "anchor": anchor, "last_id": last_id, "magnet": magnet,
+            "head": dict(head), "recheck": [str(x) for x in recheck if isinstance(x, str) and x],
+            "recheck_magnet": recheck_magnet, "lane": lane,
+            "round": current_round, "backoff": backoff,
+            "recheck_db_cursor": recheck_db_cursor,
+            "seen": [str(x) for x in seen if isinstance(x, str) and x],
+        }
     if raw is not None:
         _bump(stats, "javbus_cursor_reset")
-    return 1, 0, 0, "", ""
+    return {
+        "page": 1, "offset": 0, "wraps": 0, "anchor": "", "last_id": "",
+        "magnet": {}, "head": {}, "recheck": [], "recheck_magnet": {},
+        "lane": 0, "round": 0, "backoff": {}, "recheck_db_cursor": "",
+        "seen": [],
+    }
+
+
+def _load_cursor_state(
+    key: str, fp: dict[str, Any], stats: dict[str, Any] | None
+) -> tuple[int, int, int, str, str]:
+    state = _load_cursor_full(key, fp, stats)
+    return state["page"], state["offset"], state["wraps"], state["anchor"], state["last_id"]
 
 
 def _load_cursor(key: str, fp: dict[str, Any], stats: dict[str, Any] | None) -> tuple[int, int, int]:
-    page, offset, wraps, _anchor, _last_id = _load_cursor_state(key, fp, stats)
-    return page, offset, wraps
+    state = _load_cursor_full(key, fp, stats)
+    return state["page"], state["offset"], state["wraps"]
 
 
 def _checkpoint(
     key: str, fp: dict[str, Any], page: int, offset: int, wraps: int,
     *, anchor: str = "", last_id: str = "",
+    magnet: dict[str, Any] | None = None,
+    head: dict[str, Any] | None = None,
+    recheck: list[str] | None = None,
+    recheck_magnet: dict[str, Any] | None = None,
+    lane: int = 0,
+    seen: list[str] | None = None,
+    round: int = 0,
+    backoff: dict[str, Any] | None = None,
+    recheck_db_cursor: str = "",
 ) -> dict[str, Any]:
-    return {"key": key, "fp": fp, "page": int(page), "offset": int(offset),
-            "wraps": int(wraps), "anchor": str(anchor or ""),
-            "last_id": str(last_id or ""), "updated_at": int(time.time())}
+    out = {"key": key, "fp": fp, "page": int(page), "offset": int(offset),
+           "wraps": int(wraps), "anchor": str(anchor or ""),
+           "last_id": str(last_id or ""), "updated_at": int(time.time())}
+    if magnet:
+        out["magnet"] = magnet
+    if head:
+        out["head"] = head
+    if recheck:
+        out["recheck"] = list(recheck)
+    if recheck_magnet:
+        out["recheck_magnet"] = recheck_magnet
+    if lane:
+        out["lane"] = int(lane)
+    if seen:
+        out["seen"] = list(seen)
+    if round:
+        out["round"] = int(round)
+    if backoff:
+        out["backoff"] = backoff
+    if recheck_db_cursor:
+        out["recheck_db_cursor"] = str(recheck_db_cursor)
+    return out
 
 
 def commit_cursor(checkpoint: dict[str, Any] | None) -> bool:
@@ -698,9 +926,12 @@ def commit_cursor(checkpoint: dict[str, Any] | None) -> bool:
     if not isinstance(checkpoint, dict) or not checkpoint.get("key"):
         return False
     key = str(checkpoint.get("key"))
-    value = {k: checkpoint.get(k) for k in (
-        "fp", "page", "offset", "wraps", "anchor", "last_id", "updated_at",
-    )}
+    keys = ["fp", "page", "offset", "wraps", "anchor", "last_id", "updated_at"]
+    for optional in ("magnet", "head", "recheck", "recheck_magnet", "lane", "seen",
+                     "round", "backoff", "recheck_db_cursor"):
+        if optional in checkpoint:
+            keys.append(optional)
+    value = {k: checkpoint.get(k) for k in keys}
     try:
         settings_store.set_many({key: value})
         return True
@@ -757,8 +988,344 @@ def _resolve_resume_offset(
     return offset
 
 
+def _find_magnet_index(items: list[dict[str, Any]], infohash: str) -> int | None:
+    if not infohash:
+        return None
+    for idx, item in enumerate(items):
+        if str(item.get("infohash") or "") == infohash:
+            return idx
+    return None
+
+
+def _resolve_magnet_offset(
+    items: list[dict[str, Any]], state: dict[str, Any],
+    stats: dict[str, Any] | None,
+) -> int:
+    """Resume inside one work's ordered magnet list using stable infohashes.
+
+    New head insertions move the saved next anchor; we resume at that anchor so
+    old remaining magnets are never skipped.  If the anchor disappeared, fall
+    back to last_hash + 1, then to the bounded positional offset.
+    """
+    if not items or not state:
+        return 0
+    try:
+        offset = max(0, min(len(items), int(state.get("offset") or 0)))
+    except (TypeError, ValueError):
+        offset = 0
+    anchor = str(state.get("anchor") or "")
+    last_hash = str(state.get("last_hash") or "")
+    if anchor:
+        idx = _find_magnet_index(items, anchor)
+        if idx is not None:
+            if idx != offset:
+                _bump(stats, "javbus_magnet_realigned")
+            return idx
+        _bump(stats, "javbus_magnet_anchor_miss")
+        if last_hash:
+            last_idx = _find_magnet_index(items, last_hash)
+            if last_idx is not None:
+                new_offset = min(len(items), last_idx + 1)
+                if new_offset != offset:
+                    _bump(stats, "javbus_magnet_realigned")
+                return new_offset
+    elif last_hash:
+        last_idx = _find_magnet_index(items, last_hash)
+        if last_idx is not None:
+            new_offset = min(len(items), last_idx + 1)
+            if new_offset != offset:
+                _bump(stats, "javbus_magnet_realigned")
+            return new_offset
+        _bump(stats, "javbus_magnet_anchor_miss")
+    return offset
+
+
 def _code_norm(value: Any) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", str(value or "")).upper()
+
+
+def _new_magnet_state(work_id: str) -> dict[str, Any]:
+    return {"v": MAGNET_ORDER_VERSION, "order": MAGNET_ORDER_NAME,
+            "work_id": str(work_id), "anchor": "", "last_hash": "", "offset": 0,
+            "done": [], "last_prefix": False}
+
+
+def _known_source_work_ids(source: dict[str, Any]) -> list[str]:
+    """Existing source-scoped works seed the persistent fair recheck queue."""
+    sid = source.get("id")
+    if sid in (None, ""):
+        return []
+    try:
+        from . import db
+
+        with db.session() as conn:
+            rows = conn.execute(
+                "SELECT work_id FROM source_works WHERE source_id=? "
+                "ORDER BY COALESCE(attempt_at, observed_at, 0) ASC, work_id ASC",
+                (int(sid),),
+            ).fetchall()
+        return [str(r["work_id"]) for r in rows if str(r["work_id"] or "")]
+    except Exception:  # noqa: BLE001 - adapter remains usable without DB setup
+        return []
+
+
+def _next_source_work_id(
+    source: dict[str, Any], cursor: str, exclude: set[str],
+) -> tuple[str, str]:
+    """Bounded keyset rotation over source_works for a full recheck queue."""
+    sid = source.get("id")
+    if sid in (None, ""):
+        return "", cursor
+    try:
+        from . import db
+
+        cur = str(cursor or "")
+        wrapped = False
+        with db.session() as conn:
+            while True:
+                rows = conn.execute(
+                    "SELECT work_id FROM source_works WHERE source_id=? AND work_id > ? "
+                    "ORDER BY work_id ASC LIMIT 1000",
+                    (int(sid), cur),
+                ).fetchall()
+                if not rows:
+                    if wrapped:
+                        return "", cur
+                    wrapped = True
+                    cur = ""
+                    continue
+                for row in rows:
+                    wid = str(row["work_id"] or "")
+                    if not wid:
+                        continue
+                    cur = wid
+                    if wid not in exclude:
+                        return wid, cur
+                if len(rows) < 1000:
+                    if wrapped:
+                        return "", cur
+                    wrapped = True
+                    cur = ""
+    except Exception:  # noqa: BLE001 - old DB / test setup without source_works
+        return "", cursor
+    return "", cursor
+
+
+def _persisted_source_hashes(source_id: Any, hashes: list[str]) -> set[str]:
+    """Read source-scoped persisted hashes for a bounded magnet response."""
+    if source_id in (None, ""):
+        return set()
+    clean = list(dict.fromkeys(str(h or "").lower() for h in hashes if h))
+    if not clean:
+        return set()
+    try:
+        from . import db
+
+        found: set[str] = set()
+        with db.session() as conn:
+            for start in range(0, len(clean), 200):
+                chunk = clean[start:start + 200]
+                marks = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT infohash FROM source_items WHERE source_id=? "
+                    f"AND infohash IN ({marks})",
+                    (int(source_id), *chunk),
+                ).fetchall()
+                found.update(str(r["infohash"]).lower() for r in rows)
+        return found
+    except Exception:  # noqa: BLE001 - adapter remains usable without DB setup
+        return set()
+
+
+async def _process_work(
+    origin: str,
+    token: str,
+    movie: dict[str, Any],
+    *,
+    active_magnet: dict[str, Any],
+    stats: dict[str, Any] | None,
+    limit: int,
+    items: list[dict[str, Any]],
+    seen_hashes: set[str],
+    works: list[dict[str, Any]],
+    work_by_key: dict[str, dict[str, Any]],
+    detail_only: bool = False,
+    source_id: int | None = None,
+) -> dict[str, Any]:
+    """Detail + ordered magnets for one work; never advances caller cursors."""
+    mid = str(movie["id"])
+    _bump(stats, "javbus_details_attempted")
+    try:
+        detail = await _get_json(
+            f"{origin}/api/movies/{quote(mid, safe='')}", token=token,
+            stage="detail", stats=stats,
+        )
+        if not isinstance(detail, dict) or str(detail.get("id") or "") != mid:
+            raise cr.CollectorStop("identity_mismatch", stage="detail",
+                                    message="JavBus API 详情身份与列表不一致")
+        effective = movie
+        if detail_only or not _text(movie.get("title"), 1000):
+            # Head/recheck lanes fetch by ID without a list row.  Never mark
+            # list_tags empty from missing list data; missing is non-authoritative.
+            effective = {
+                **movie,
+                "title": _text(detail.get("title"), 1000),
+                "date": _text(detail.get("date"), 32),
+                "tags": [],
+                "tags_known": False,
+                "img": _text(detail.get("img"), 500),
+            }
+        work = _work_meta(effective, detail)
+        _bump(stats, "javbus_details_ok")
+        if work["work_key"]:
+            existing = work_by_key.get(work["work_key"])
+            if existing is not None:
+                work = existing
+            else:
+                work_by_key[work["work_key"]] = work
+                works.append(work)
+        gid = _text(detail.get("gid"), 120)
+        uc = _text(detail.get("uc"), 120)
+        if not gid or not uc:
+            _bump(stats, "javbus_versions_blocked")
+            return {"status": "blocked", "work": work}
+    except cr.CollectorStop as exc:
+        _record_fetch_failure(stats, exc)
+        _bump(stats, "javbus_details_failed")
+        if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":
+            raise
+        return {"status": "detail_failed", "reason": exc.reason}
+
+    try:
+        magnets = await _get_json(
+            _magnets_url(origin, mid, gid, uc), token=token,
+            stage="magnet", stats=stats,
+        )
+        if not isinstance(magnets, list):
+            raise cr.CollectorStop("detail_structure_unknown", stage="magnet",
+                                    message="JavBus API 磁力响应不是数组")
+        if len(magnets) > MAX_MAGNETS_RESPONSE:
+            _bump(stats, "javbus_magnets_too_many")
+            raise cr.CollectorStop("response_too_many", stage="magnet",
+                                    message="JavBus API 磁力条目超过上限")
+        _bump(stats, "javbus_magnets", len(magnets))
+        ordered = _ordered_magnets(effective, detail, magnets, stats)
+        state = _magnet_state_compatible(active_magnet) if active_magnet else {}
+        start = _resolve_magnet_offset(ordered, state, stats) if state else 0
+        if start > len(ordered):
+            start = len(ordered)
+        done = set(state.get("done") or [])
+        persisted = _persisted_source_hashes(
+            source_id, [str(it.get("infohash") or "") for it in ordered]
+        )
+        prefix_known = persisted | seen_hashes | done
+        prefix_indices = [
+            idx for idx in range(0, start)
+            if ordered[idx]["infohash"] not in prefix_known
+        ]
+        old_indices = [
+            idx for idx in range(start, len(ordered))
+            if ordered[idx]["infohash"] not in done
+        ]
+        last_prefix = bool(state.get("last_prefix"))
+        phases = (
+            (("old", old_indices), ("prefix", prefix_indices))
+            if last_prefix
+            else (("prefix", prefix_indices), ("old", old_indices))
+        )
+        next_old_idx = start
+        last_old_hash = str(state.get("last_hash") or "")
+        last_phase = "old"
+        processed_any = False
+        stopped = False
+        for phase_name, indices in phases:
+            for idx in indices:
+                if len(items) >= limit:
+                    stopped = True
+                    break
+                item = ordered[idx]
+                h = item["infohash"]
+                if h in done:
+                    if phase_name == "old":
+                        next_old_idx = max(next_old_idx, idx + 1)
+                    continue
+                if phase_name == "prefix" and (h in persisted or h in seen_hashes):
+                    done.add(h)
+                    continue
+                if h in seen_hashes:
+                    done.add(h)
+                    if phase_name == "old":
+                        next_old_idx = max(next_old_idx, idx + 1)
+                        last_old_hash = h
+                    continue
+                seen_hashes.add(h)
+                done.add(h)
+                if h not in work["hashes"]:
+                    work["hashes"].append(h)
+                items.append(item)
+                _bump(stats, "javbus_items")
+                _bump(stats, "javbus_seeders_unknown")
+                processed_any = True
+                last_phase = phase_name
+                if phase_name == "old":
+                    next_old_idx = max(next_old_idx, idx + 1)
+                    last_old_hash = h
+                if len(items) >= limit:
+                    stopped = True
+                    break
+            if stopped:
+                break
+        while (next_old_idx < len(ordered)
+               and ordered[next_old_idx]["infohash"] in done):
+            next_old_idx += 1
+        remaining_old = [
+            idx for idx in range(next_old_idx, len(ordered))
+            if ordered[idx]["infohash"] not in done
+        ]
+        remaining_prefix = [
+            idx for idx in range(0, start)
+            if ordered[idx]["infohash"] not in done
+            and ordered[idx]["infohash"] not in persisted
+            and ordered[idx]["infohash"] not in seen_hashes
+        ]
+        if not remaining_old and not remaining_prefix:
+            return {"status": "ok", "work": work}
+        next_old_idx = remaining_old[0] if remaining_old else len(ordered)
+        if remaining_old:
+            anchor = str(ordered[next_old_idx].get("infohash") or "")
+            offset = next_old_idx
+        else:
+            anchor = ""
+            offset = len(ordered)
+        done_list = [
+            ordered[idx]["infohash"] for idx in range(len(ordered))
+            if ordered[idx]["infohash"] in done
+        ]
+        return {
+            "status": "mid_magnet",
+            "magnet": {
+                "v": MAGNET_ORDER_VERSION,
+                "order": MAGNET_ORDER_NAME,
+                "work_id": mid,
+                "anchor": anchor,
+                "last_hash": last_old_hash,
+                "offset": offset,
+                "done": done_list,
+                "last_prefix": (last_phase == "prefix") if processed_any else last_prefix,
+            },
+            "work": work,
+        }
+    except cr.CollectorStop as exc:
+        _record_fetch_failure(stats, exc)
+        if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":
+            raise
+        _bump(stats, "javbus_magnets_failed")
+        return {
+            "status": "magnet_failed",
+            "reason": exc.reason,
+            "magnet": _magnet_state_compatible(active_magnet) if active_magnet else {},
+            "work": work,
+        }
 
 
 async def fetch_work(source: dict[str, Any], code_key: str, *,
@@ -782,18 +1349,31 @@ async def fetch_work(source: dict[str, Any], code_key: str, *,
     if not want or not _ID_RE.match(want):
         return {"ok": False, "reason": "invalid_code", "items": [], "work": None}
     stats: dict[str, Any] = stats_out if stats_out is not None else {}
+
+    async def _stage_json(url: str, stage: str):
+        deadline = _ON_DEMAND_DEADLINE.get()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            return await asyncio.wait_for(
+                _get_json(url, token=token, stage=stage, stats=stats),
+                timeout=remaining,
+            )
+        return await _get_json(url, token=token, stage=stage, stats=stats)
+
     try:
-        data = await _get_json(
+        data = await _stage_json(
             f"{origin}/api/movies/search?page=1&magnet=all&keyword={quote(want, safe='')}",
-            token=token, stage="search",
+            "search",
         )
         movies, _pager = _movie_list(data, 1, stats)
         match = next((m for m in movies if _code_norm(m["id"]) == _code_norm(want)), None)
         if match is None:
             return {"ok": False, "reason": "no_work", "items": [], "work": None}
         mid = str(match["id"])
-        detail = await _get_json(
-            f"{origin}/api/movies/{quote(mid, safe='')}", token=token, stage="detail",
+        detail = await _stage_json(
+            f"{origin}/api/movies/{quote(mid, safe='')}", "detail",
         )
         if not isinstance(detail, dict) or str(detail.get("id") or "") != mid:
             return {"ok": False, "reason": "identity_mismatch", "items": [], "work": None}
@@ -806,29 +1386,41 @@ async def fetch_work(source: dict[str, Any], code_key: str, *,
         uc = _text(detail.get("uc"), 120)
         if not gid or not uc:
             return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": work}
-        magnets = await _get_json(
-            f"{origin}/api/magnets/{quote(mid, safe='')}?gid={quote(gid, safe='')}&uc={quote(uc, safe='')}",
-            token=token, stage="magnet",
-        )
-        if not isinstance(magnets, list) or len(magnets) > 200:
-            return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": work}
-        items: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for magnet in magnets[:MAX_MAGNETS_PER_WORK]:
-            if not isinstance(magnet, dict):
-                continue
-            item = _work_item(match, detail, magnet, stats)
-            if item is None or item["infohash"] in seen:
-                continue
-            seen.add(item["infohash"])
-            if item["infohash"] not in work["hashes"]:
-                work["hashes"].append(item["infohash"])
-            items.append(item)
-        if not items:
-            return {"ok": False, "reason": "no_magnet", "items": [], "work": work}
-        return {"ok": True, "reason": "", "items": items, "work": work}
+    except asyncio.TimeoutError:
+        _bump(stats, "javbus_timeouts")
+        return {"ok": False, "reason": "timeout", "items": [], "work": None}
     except cr.CollectorStop as exc:
-        return {"ok": False, "reason": str(exc.reason or "unavailable"), "items": [], "work": None}
+        _record_fetch_failure(stats, exc)
+        return {"ok": False, "reason": str(exc.reason or "unavailable"),
+                "items": [], "work": None}
+    try:
+        magnets = await _stage_json(
+            _magnets_url(origin, mid, gid, uc), "magnet",
+        )
+    except asyncio.TimeoutError:
+        _bump(stats, "javbus_timeouts")
+        return {"ok": False, "reason": "timeout", "items": [], "work": work}
+    except cr.CollectorStop as exc:
+        # Detail/work metadata was already parsed; preserve it for metadata-only
+        # fallback persistence even when the magnet stage overflows/times out.
+        _record_fetch_failure(stats, exc)
+        return {"ok": False, "reason": str(exc.reason or "unavailable"),
+                "items": [], "work": work}
+    if not isinstance(magnets, list):
+        return {"ok": False, "reason": "detail_structure_unknown", "items": [], "work": work}
+    if len(magnets) > MAX_MAGNETS_RESPONSE:
+        if stats_out is not None:
+            _bump(stats, "javbus_magnets_too_many")
+        return {"ok": False, "reason": "response_too_many", "items": [], "work": work}
+    if stats_out is not None:
+        _bump(stats, "javbus_magnets", len(magnets))
+    items = _ordered_magnets(match, detail, magnets, stats)
+    for item in items:
+        if item["infohash"] not in work["hashes"]:
+            work["hashes"].append(item["infohash"])
+    if not items:
+        return {"ok": False, "reason": "no_magnet", "items": [], "work": work}
+    return {"ok": True, "reason": "", "items": items, "work": work}
 
 
 async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -851,11 +1443,150 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
             stats_out.setdefault(key, 0)
     key = _cursor_key(source, origin)
     fp = _cursor_fp(source, origin, max_pages, max_details, limit)
-    page, offset, wraps, resume_anchor, resume_last_id = _load_cursor_state(key, fp, stats_out)
+    state = _load_cursor_full(key, fp, stats_out)
+    page, offset, wraps = state["page"], state["offset"], state["wraps"]
+    resume_anchor, resume_last_id = state["anchor"], state["last_id"]
+    resume_magnet = state.get("magnet") or {}
+    current_round = int(state.get("round") or 0)
+    backoff = {str(k): dict(v) for k, v in (state.get("backoff") or {}).items()
+               if isinstance(v, dict)}
+    recheck_db_cursor = str(state.get("recheck_db_cursor") or "")
     if page > max_pages:
         page, offset = 1, 0
         resume_anchor, resume_last_id = "", ""
+        resume_magnet = {}
         _bump(stats_out, "javbus_cursor_reset")
+    initial_page, initial_offset = page, offset
+    initial_anchor, initial_last_id = resume_anchor, resume_last_id
+
+    head_raw = state.get("head") if isinstance(state.get("head"), dict) else {}
+    head_pending = [str(x) for x in (head_raw.get("pending") or [])
+                    if isinstance(x, str) and x]
+    head_meta_raw = head_raw.get("meta") if isinstance(head_raw.get("meta"), dict) else {}
+    head_meta: dict[str, dict[str, Any]] = {}
+    for wid, meta in head_meta_raw.items():
+        if not isinstance(wid, str) or not wid or not isinstance(meta, dict):
+            continue
+        tags = meta.get("tags") if isinstance(meta.get("tags"), list) else []
+        head_meta[wid] = {
+            "title": _text(meta.get("title"), 1000),
+            "date": _text(meta.get("date"), 32),
+            "tags": [str(t) for t in tags if isinstance(t, str) and t][:20],
+            "tags_known": bool(meta.get("tags_known", True)),
+            "tags_truncated": bool(meta.get("tags_truncated")),
+        }
+    head_active_raw = head_raw.get("active")
+    head_active = (_magnet_state_compatible(head_active_raw)
+                   if isinstance(head_active_raw, dict) else {})
+    recheck = list(state.get("recheck") or [])
+    recheck_magnet = state.get("recheck_magnet") or {}
+    seen = list(state.get("seen") or [])
+    seen_set = set(seen)
+    lane = int(state.get("lane") or 0)
+    head_pending_set = set(head_pending)
+    recheck_set = set(recheck)
+
+    def _head_list_meta(movie: dict[str, Any]) -> dict[str, Any]:
+        tags = movie.get("tags") if isinstance(movie.get("tags"), list) else []
+        return {
+            "title": _text(movie.get("title"), 1000),
+            "date": _text(movie.get("date"), 32),
+            "tags": [str(t) for t in tags if isinstance(t, str) and t][:20],
+            "tags_known": bool(movie.get("tags_known", True)),
+            "tags_truncated": bool(movie.get("tags_truncated")),
+        }
+
+    def _head_movie(wid: str) -> tuple[dict[str, Any], bool]:
+        meta = head_meta.get(wid)
+        if meta is not None:
+            return ({
+                "id": wid,
+                "title": str(meta.get("title") or ""),
+                "date": str(meta.get("date") or ""),
+                "tags": list(meta.get("tags") or []),
+                "tags_known": bool(meta.get("tags_known", True)),
+                "tags_truncated": bool(meta.get("tags_truncated")),
+            }, False)
+        return ({"id": wid, "title": "", "date": "", "tags": [],
+                 "tags_known": False}, True)
+
+    def enqueue_db_known_for_recheck() -> None:
+        for wid in _known_source_work_ids(source):
+            if wid and wid not in recheck_set and len(recheck) < RECHECK_LIMIT:
+                recheck.append(wid)
+                recheck_set.add(wid)
+
+    def enqueue_recheck(wid: str) -> None:
+        if not wid or wid in recheck_set or len(recheck) >= RECHECK_LIMIT:
+            return
+        recheck.append(wid)
+        recheck_set.add(wid)
+
+    def enqueue_all_seen_for_recheck() -> None:
+        for wid in list(seen):
+            if wid in seen_codes:
+                continue
+            enqueue_recheck(wid)
+
+    def admit_db_work(exclude: set[str] | None = None) -> str:
+        nonlocal recheck_db_cursor
+        if len(recheck) >= RECHECK_LIMIT:
+            return ""
+        excl = set(recheck_set)
+        excl |= {wid for wid in backoff if not backoff_due(wid)}
+        if exclude:
+            excl |= set(exclude)
+        wid, new_cursor = _next_source_work_id(source, recheck_db_cursor, excl)
+        if new_cursor:
+            recheck_db_cursor = new_cursor
+        if wid:
+            recheck.append(wid)
+            recheck_set.add(wid)
+            _bump(stats_out, "javbus_recheck_rotations")
+            return wid
+        return ""
+
+    def release_recheck_slot(wid: str) -> None:
+        was_full = len(recheck) >= RECHECK_LIMIT
+        if recheck and recheck[0] == wid:
+            recheck.pop(0)
+        elif wid in recheck:
+            recheck.remove(wid)
+        recheck_set.discard(wid)
+        if was_full and admit_db_work(exclude={wid}):
+            return
+        recheck.append(wid)
+        recheck_set.add(wid)
+
+    def backoff_due(wid: str) -> bool:
+        entry = backoff.get(wid)
+        if not entry:
+            return True
+        return current_round >= int(entry.get("until") or 0)
+
+    def backoff_magnet(wid: str) -> dict[str, Any]:
+        entry = backoff.get(wid) or {}
+        return _magnet_state_compatible(entry.get("magnet")) if entry.get("magnet") else {}
+
+    def mark_backoff(wid: str, magnet_state: dict[str, Any] | None = None) -> None:
+        old = backoff.get(wid) or {}
+        try:
+            count = int(old.get("count") or 0) + 1
+        except (TypeError, ValueError):
+            count = 1
+        delay = min(1 << count, 8)
+        entry: dict[str, Any] = {"count": count, "until": current_round + delay}
+        state = _magnet_state_compatible(magnet_state) if magnet_state else {}
+        if state:
+            entry["magnet"] = state
+        backoff[wid] = entry
+        _bump(stats_out, "javbus_work_backoff")
+
+    def clear_backoff(wid: str) -> None:
+        backoff.pop(wid, None)
+
+    if wraps > 0:
+        enqueue_db_known_for_recheck()
 
     items: list[dict[str, Any]] = []
     works: list[dict[str, Any]] = []
@@ -865,146 +1596,408 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
     details = 0
     pages_read = 0
     next_page, next_offset, next_wraps = page, offset, wraps
-    stop_round = False
+    next_magnet = resume_magnet
     last_page = 0
     last_movies: list[dict[str, Any]] | None = None
     wrapped = False
+    history_aligned = False
+    page_cache: dict[int, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
 
-    while (page <= max_pages and pages_read < max_pages and details < max_details
-           and len(items) < limit and not stop_round):
+    def remember_seen(wid: str) -> None:
+        if not wid or wid in seen_set:
+            return
+        seen_set.add(wid)
+        seen.append(wid)
+        while len(seen) > SEEN_LIMIT:
+            old = seen.pop(0)
+            seen_set.discard(old)
+
+    async def get_list(page_no: int):
+        nonlocal pages_read
+        cached = page_cache.get(page_no)
+        if cached is not None:
+            return cached
+        if pages_read >= max_pages:
+            return None
         _bump(stats_out, "javbus_lists")
         _bump(stats_out, "javbus_pages_read")
         pages_read += 1
-        data = await _get_json(f"{origin}/api/movies?page={page}&magnet=all", token=token, stage="list")
-        movies, pager = _movie_list(data, page, stats_out)
-        _bump(stats_out, "javbus_movies", len(movies))
-        last_page = page
-        last_movies = movies
-        if pages_read == 1:
-            start = _resolve_resume_offset(
-                movies, offset, resume_anchor, resume_last_id, stats_out,
+        try:
+            data = await _get_json(
+                f"{origin}/api/movies?page={page_no}&magnet=all", token=token,
+                stage="list", stats=stats_out,
             )
-        else:
-            start = 0
-        if start > len(movies):
-            start = len(movies)
-        idx = start
-        next_offset = start
-        while idx < len(movies) and details < max_details and len(items) < limit and not stop_round:
-            movie = movies[idx]
-            mid = movie["id"]
-            if mid in seen_codes:
-                idx += 1
-                next_offset = idx
-                continue
-            seen_codes.add(mid)
-            details += 1
-            _bump(stats_out, "javbus_details_attempted")
-            try:
-                detail = await _get_json(
-                    f"{origin}/api/movies/{quote(mid, safe='')}", token=token, stage="detail",
+        except cr.CollectorStop as exc:
+            _record_fetch_failure(stats_out, exc)
+            raise
+        movies, pager = _movie_list(data, page_no, stats_out)
+        _bump(stats_out, "javbus_movies", len(movies))
+        page_cache[page_no] = (movies, pager)
+        return movies, pager
+
+    async def run_history(budget: int) -> None:
+        nonlocal page, offset, wraps, resume_anchor, resume_last_id, resume_magnet
+        nonlocal next_page, next_offset, next_wraps, next_magnet
+        nonlocal last_page, last_movies, wrapped, details, history_aligned
+        if (budget <= 0 or wrapped or details >= max_details or len(items) >= limit):
+            return
+        history_used = 0
+        while (page <= max_pages and (page in page_cache or pages_read < max_pages)
+               and details < max_details and len(items) < limit
+               and history_used < budget and not wrapped):
+            fetched = await get_list(page)
+            if fetched is None:
+                break
+            movies, pager = fetched
+            last_page = page
+            last_movies = movies
+            if not history_aligned:
+                start = _resolve_resume_offset(
+                    movies, offset, resume_anchor, resume_last_id, stats_out,
                 )
-                if not isinstance(detail, dict) or str(detail.get("id") or "") != mid:
-                    raise cr.CollectorStop("identity_mismatch", stage="detail",
-                                            message="JavBus API 详情身份与列表不一致")
-                # Work metadata is valid even when the detail has no magnet
-                # index (upstream gid/uc are nullable).  Persist the work
-                # first; the version stage is settled separately below.
-                work = _work_meta(movie, detail)
-                _bump(stats_out, "javbus_details_ok")
-                if work["work_key"]:
-                    existing = work_by_key.get(work["work_key"])
-                    if existing is not None:
-                        work = existing
-                    else:
-                        work_by_key[work["work_key"]] = work
-                        works.append(work)
-                gid = _text(detail.get("gid"), 120)
-                uc = _text(detail.get("uc"), 120)
-                if not gid or not uc:
-                    # Valid work metadata, but this detail cannot be turned
-                    # into versions: count it separately and move on.  Never
-                    # guess an index, never fabricate a version.
-                    _bump(stats_out, "javbus_versions_blocked")
+                history_aligned = True
+            else:
+                start = next_offset if next_page == page else 0
+            if start > len(movies):
+                start = len(movies)
+            idx = start
+            next_page = page
+            next_offset = idx
+            stop_history = False
+            while (idx < len(movies) and details < max_details
+                   and len(items) < limit and history_used < budget):
+                movie = movies[idx]
+                mid = movie["id"]
+                if mid in seen_codes:
                     idx += 1
                     next_offset = idx
                     continue
-            except cr.CollectorStop as exc:
-                _bump(stats_out, "javbus_details_failed")
-                if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":
-                    raise
-                idx += 1
-                next_offset = idx
-                continue
-            try:
-                magnets = await _get_json(
-                    f"{origin}/api/magnets/{quote(mid, safe='')}?gid={quote(gid, safe='')}&uc={quote(uc, safe='')}",
-                    token=token, stage="magnet",
+                if not backoff_due(mid):
+                    _bump(stats_out, "javbus_backoff_skips")
+                    idx += 1
+                    next_offset = idx
+                    continue
+                active = (resume_magnet
+                          if str(resume_magnet.get("work_id") or "") == mid
+                          else backoff_magnet(mid))
+                if mid in seen_set and not active:
+                    idx += 1
+                    next_offset = idx
+                    continue
+                seen_codes.add(mid)
+                details += 1
+                history_used += 1
+                result = await _process_work(
+                    origin, token, movie, active_magnet=active, stats=stats_out,
+                    limit=limit, items=items, seen_hashes=seen_hashes,
+                    works=works, work_by_key=work_by_key, detail_only=False,
+                    source_id=source.get("id"),
                 )
-                if not isinstance(magnets, list):
-                    raise cr.CollectorStop("detail_structure_unknown", stage="magnet",
-                                            message="JavBus API 磁力响应不是数组")
-                if len(magnets) > 200:
-                    raise cr.CollectorStop("detail_structure_unknown", stage="magnet",
-                                            message="JavBus API 磁力条目超过上限")
-                _bump(stats_out, "javbus_magnets", len(magnets))
-                limit_hit = False
-                for magnet in magnets[:MAX_MAGNETS_PER_WORK]:
-                    if len(items) >= limit:
-                        limit_hit = True
-                        break
-                    if not isinstance(magnet, dict):
-                        _bump(stats_out, "javbus_magnets_rejected")
-                        continue
-                    item = _work_item(movie, detail, magnet, stats_out)
-                    if item is None:
-                        _bump(stats_out, "javbus_magnets_rejected")
-                        continue
-                    if item["infohash"] in seen_hashes:
-                        continue
-                    seen_hashes.add(item["infohash"])
-                    if item["infohash"] not in work["hashes"]:
-                        work["hashes"].append(item["infohash"])
-                    items.append(item)
-                    _bump(stats_out, "javbus_items")
-                    _bump(stats_out, "javbus_seeders_unknown")
-                if limit_hit:
-                    # Limit reached in the middle of this work's magnets: keep the
-                    # cursor on this work so the next round can finish it.
-                    stop_round = True
+                status = result["status"]
+                if status in ("ok", "blocked"):
+                    remember_seen(mid)
+                    clear_backoff(mid)
+                    resume_magnet = {}
+                    next_magnet = {}
+                    idx += 1
+                    next_offset = idx
+                elif status == "mid_magnet":
+                    next_magnet = result["magnet"]
+                    resume_magnet = next_magnet
+                    remember_seen(mid)
+                    clear_backoff(mid)
+                    stop_history = True
                     break
-                idx += 1
-                next_offset = idx
-            except cr.CollectorStop as exc:
-                if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":
-                    raise
-                _bump(stats_out, "javbus_magnets_failed")
-                # Do not advance past a failed magnet request; the next round
-                # retries this work instead of silently skipping it.
-                stop_round = True
+                else:  # detail_failed / magnet_failed
+                    mark_backoff(mid, result.get("magnet") or active)
+                    resume_magnet = {}
+                    next_magnet = {}
+                    enqueue_recheck(mid)
+                    idx += 1
+                    next_offset = idx
+            if stop_history:
                 break
-        if stop_round:
-            break
+            if details >= max_details or len(items) >= limit or history_used >= budget:
+                break
+            if not pager.get("hasNextPage") or page >= max_pages:
+                next_page, next_offset, next_wraps = 1, 0, wraps + 1
+                wrapped = True
+                resume_magnet = {}
+                next_magnet = {}
+                _bump(stats_out, "javbus_cursor_wrapped")
+                break
+            page += 1
+            next_page, next_offset = page, 0
+
+    async def run_head(budget: int) -> None:
+        nonlocal head_active, details
+        if budget <= 0 or details >= max_details or len(items) >= limit:
+            return
+        # Discover newly inserted head rows from page 1 (cached if history read it).
+        fetched = page_cache.get(1)
+        if fetched is None and pages_read < max_pages:
+            fetched = await get_list(1)
+        if fetched is not None:
+            movies = fetched[0]
+            active_history_id = str(resume_magnet.get("work_id") or "")
+            active_head_id = str(head_active.get("work_id") or "")
+            boundary = len(movies)
+            if initial_page == 1:
+                if initial_anchor or initial_last_id:
+                    idx = _find_movie_index(movies, initial_anchor) if initial_anchor else None
+                    if idx is None and initial_last_id:
+                        last_idx = _find_movie_index(movies, initial_last_id)
+                        if last_idx is not None:
+                            idx = last_idx + 1
+                    if idx is None:
+                        # Missing anchor is left to the history lane so its
+                        # anchor_miss/positional fallback stays observable.
+                        boundary = 0
+                    else:
+                        boundary = idx
+                else:
+                    boundary = max(0, min(len(movies), initial_offset))
+            added_head = False
+            for movie in movies[:boundary]:
+                wid = str(movie.get("id") or "")
+                if not wid or wid in seen_set or wid in seen_codes:
+                    continue
+                if wid in backoff:
+                    continue
+                if wid in (active_history_id, active_head_id):
+                    continue
+                if wid in head_pending_set:
+                    continue
+                if len(head_pending) >= HEAD_PENDING_LIMIT:
+                    break
+                head_pending.append(wid)
+                head_pending_set.add(wid)
+                head_meta[wid] = _head_list_meta(movie)
+                added_head = True
+            if added_head:
+                _bump(stats_out, "javbus_cursor_realigned")
+        head_used = 0
+        attempts = 0
+        max_attempts = len(head_pending) + int(budget) + 4
+        while (head_used < budget and details < max_details
+               and len(items) < limit and attempts < max_attempts):
+            attempts += 1
+            if head_active:
+                wid = str(head_active.get("work_id") or "")
+                if not wid:
+                    head_active = {}
+                    continue
+                if wid in seen_codes:
+                    break
+                if not backoff_due(wid):
+                    _bump(stats_out, "javbus_backoff_skips")
+                    head_active = {}
+                    if wid not in head_pending_set:
+                        head_pending.append(wid)
+                        head_pending_set.add(wid)
+                    continue
+                active_state = head_active or backoff_magnet(wid)
+                seen_codes.add(wid)
+                details += 1
+                head_used += 1
+                movie, detail_only = _head_movie(wid)
+                result = await _process_work(
+                    origin, token, movie, active_magnet=active_state, stats=stats_out,
+                    limit=limit, items=items, seen_hashes=seen_hashes,
+                    works=works, work_by_key=work_by_key, detail_only=detail_only,
+                    source_id=source.get("id"),
+                )
+                status = result["status"]
+                if status in ("ok", "blocked"):
+                    remember_seen(wid)
+                    clear_backoff(wid)
+                    head_active = {}
+                    head_meta.pop(wid, None)
+                    continue
+                if status == "mid_magnet":
+                    head_active = result["magnet"]
+                    remember_seen(wid)
+                    clear_backoff(wid)
+                    break
+                mark_backoff(wid, result.get("magnet") or active_state)
+                head_active = {}
+                if wid not in head_pending_set:
+                    head_pending.append(wid)
+                    head_pending_set.add(wid)
+                continue
+            if not head_pending:
+                break
+            wid = head_pending.pop(0)
+            head_pending_set.discard(wid)
+            if wid in seen_codes:
+                continue
+            if wid in seen_set and wid not in backoff:
+                continue
+            if not backoff_due(wid):
+                _bump(stats_out, "javbus_backoff_skips")
+                head_pending.append(wid)
+                head_pending_set.add(wid)
+                continue
+            seen_codes.add(wid)
+            details += 1
+            head_used += 1
+            active_state = backoff_magnet(wid)
+            movie, detail_only = _head_movie(wid)
+            result = await _process_work(
+                origin, token, movie, active_magnet=active_state, stats=stats_out,
+                limit=limit, items=items, seen_hashes=seen_hashes,
+                works=works, work_by_key=work_by_key, detail_only=detail_only,
+                source_id=source.get("id"),
+            )
+            status = result["status"]
+            if status in ("ok", "blocked"):
+                remember_seen(wid)
+                clear_backoff(wid)
+                head_meta.pop(wid, None)
+                continue
+            if status == "mid_magnet":
+                head_active = result["magnet"]
+                remember_seen(wid)
+                clear_backoff(wid)
+                break
+            mark_backoff(wid, result.get("magnet") or active_state)
+            if wid not in head_pending_set:
+                head_pending.append(wid)
+                head_pending_set.add(wid)
+            continue
+
+    async def run_recheck(budget: int) -> None:
+        nonlocal recheck_magnet, details
+        if (budget <= 0 or not recheck or details >= max_details
+                or len(items) >= limit):
+            return
+        used = 0
+        attempts = 0
+        max_attempts = len(recheck) + int(budget) + 2
+        while (used < budget and details < max_details and len(items) < limit
+               and recheck and attempts < max_attempts):
+            attempts += 1
+            wid = recheck[0]
+            active_history_id = str(resume_magnet.get("work_id") or "")
+            active_head_id = str(head_active.get("work_id") or "")
+            if wid in seen_codes or wid in (active_history_id, active_head_id):
+                if len(recheck) > 1:
+                    recheck.append(recheck.pop(0))
+                    continue
+                break
+            if not backoff_due(wid):
+                _bump(stats_out, "javbus_backoff_skips")
+                if len(recheck) > 1:
+                    recheck.append(recheck.pop(0))
+                    continue
+                break
+            active = (recheck_magnet
+                      if str(recheck_magnet.get("work_id") or "") == wid
+                      else backoff_magnet(wid))
+            if not active and recheck_magnet:
+                recheck_magnet = {}
+            seen_codes.add(wid)
+            details += 1
+            used += 1
+            movie = {"id": wid, "title": "", "date": "", "tags": [],
+                     "tags_known": False}
+            result = await _process_work(
+                origin, token, movie, active_magnet=active, stats=stats_out,
+                limit=limit, items=items, seen_hashes=seen_hashes,
+                works=works, work_by_key=work_by_key, detail_only=True,
+                source_id=source.get("id"),
+            )
+            status = result["status"]
+            if status in ("ok", "blocked"):
+                remember_seen(wid)
+                clear_backoff(wid)
+                recheck_magnet = {}
+                release_recheck_slot(wid)
+                continue
+            if status == "mid_magnet":
+                recheck_magnet = result["magnet"]
+                remember_seen(wid)
+                clear_backoff(wid)
+                break
+            mark_backoff(wid, result.get("magnet") or active)
+            recheck_magnet = {}
+            # Release the failed slot (when full, admit an outside healthy work
+            # not currently in backoff); if no replacement exists, retain wid.
+            release_recheck_slot(wid)
+            continue
+
+    lane_order = list(LANES[lane % 3:] + LANES[:lane % 3])
+    if max_details >= 3:
+        head_q = max(1, max_details // 5)
+        recheck_q = max(1, max_details // 5)
+        history_q = max(1, max_details - head_q - recheck_q)
+        quotas = {"history": history_q, "head": head_q, "recheck": recheck_q}
+    else:
+        quotas = {name: 0 for name in LANES}
+        for i in range(max_details):
+            quotas[lane_order[i % 3]] += 1
+
+    async def run_lane(name: str, budget: int) -> None:
+        if name == "history":
+            await run_history(budget)
+        elif name == "head":
+            await run_head(budget)
+        else:
+            await run_recheck(budget)
+
+    for name in lane_order:
         if details >= max_details or len(items) >= limit:
             break
-        if not pager.get("hasNextPage") or page >= max_pages:
-            next_page, next_offset, next_wraps = 1, 0, wraps + 1
-            wrapped = True
-            _bump(stats_out, "javbus_cursor_wrapped")
+        q = int(quotas.get(name) or 0)
+        if q > 0:
+            await run_lane(name, q)
+    # Use leftover detail budget on the same rotated order (e.g. head had no
+    # new rows); every lane already had its own fair base slot first.
+    for name in lane_order:
+        if details >= max_details or len(items) >= limit:
             break
-        page += 1
-        next_page, next_offset = page, 0
+        rem = max_details - details
+        if rem <= 0:
+            break
+        await run_lane(name, rem)
+    if wrapped:
+        enqueue_all_seen_for_recheck()
+        enqueue_db_known_for_recheck()
 
     anchor = ""
     last_id = ""
-    if not wrapped and last_movies is not None and next_page == last_page:
+    if wrapped:
+        anchor, last_id = "", ""
+    elif last_movies is not None and next_page == last_page:
         if 0 <= next_offset < len(last_movies):
             anchor = str(last_movies[next_offset].get("id") or "")
         if 0 < next_offset <= len(last_movies):
             last_id = str(last_movies[next_offset - 1].get("id") or "")
+    else:
+        anchor, last_id = resume_anchor, resume_last_id
     stats_out = stats_out if stats_out is not None else {}
+    next_head = {}
+    if head_pending or head_active:
+        keep_ids = set(head_pending)
+        active_head_id = str(head_active.get("work_id") or "")
+        if active_head_id:
+            keep_ids.add(active_head_id)
+        meta_out = {wid: head_meta[wid] for wid in keep_ids if wid in head_meta}
+        next_head = {"pending": list(head_pending),
+                     "active": head_active if head_active else None}
+        if meta_out:
+            next_head["meta"] = meta_out
     stats_out["_javbus_cursor"] = _checkpoint(
         key, fp, next_page, next_offset, next_wraps, anchor=anchor, last_id=last_id,
+        magnet=next_magnet or None,
+        head=next_head or None,
+        recheck=list(recheck) if recheck else None,
+        recheck_magnet=recheck_magnet or None,
+        lane=(lane + 1) % 3,
+        seen=list(seen) if seen else None,
+        round=current_round + 1,
+        backoff=backoff or None,
+        recheck_db_cursor=recheck_db_cursor,
     )
     stats_out["_javbus_works"] = works
     return items

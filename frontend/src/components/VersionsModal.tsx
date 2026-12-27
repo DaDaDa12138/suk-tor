@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { CodeLive, CodeVersions, LiveVersion, SourceOption, Torrent } from "../types";
-import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
+import { bytes, compactDateTime, dateTime, formatEvidenceTime, issueTimeOf, precisionLabel, relative, workReleaseOf } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 import { useSmart, smartLimited, smartMaxLabel, smartResultLine, smartSuccess } from "../smart";
 
@@ -68,22 +68,52 @@ function availabilityText(row: VersionRow, threshold: number): string {
   }
 }
 
-function timeOf(row: VersionRow): { label: string; note: string; trusted: boolean } {
-  const trusted = row.torrent_posted_at || row.source_published_at;
-  const conflict = Boolean(row.time_conflict);
-  if (trusted && !conflict) {
-    const day = row.time_precision === "day";
-    const label = day ? row.time_date || dateOnly(trusted) : compactDateTime(trusted);
-    const precision = day ? "日期精度" : "秒级";
-    return { label, note: `种子发布 ${label}（${precision}）`, trusted: true };
-  }
+function timeOf(row: VersionRow) {
+  const issue = issueTimeOf(row);
   const first = row.first_seen;
+  const firstLabel = first ? formatEvidenceTime(first, "second", null, true) || compactDateTime(first) : "";
+  if (issue.kind === "javbus_share") {
+    if (issue.timestamp && issue.compact) {
+      return {
+        label: issue.compact,
+        note: `JavBus 分享 ${issue.compact}（${issue.precisionLabel}）`,
+        trusted: true,
+        issue,
+        firstLabel,
+      };
+    }
+    return {
+      label: firstLabel || "未确认",
+      note: `JavBus 分享未确认${firstLabel ? " · 首次发现 " + firstLabel : ""}`,
+      trusted: false,
+      issue,
+      firstLabel,
+    };
+  }
+  if (issue.kind === "torrent_published") {
+    return {
+      label: issue.compact || firstLabel || "未确认",
+      note: `种子发布 ${issue.compact}（${issue.precisionLabel}）`,
+      trusted: true,
+      issue,
+      firstLabel,
+    };
+  }
+  if (issue.conflict) {
+    return {
+      label: firstLabel || "未确认",
+      note: `时间证据冲突，${issue.expectedKind === "javbus_share" ? "JavBus 分享未确认" : "发布时间未确认"}${firstLabel ? " · 首次发现 " + firstLabel : ""}`,
+      trusted: false,
+      issue,
+      firstLabel,
+    };
+  }
   return {
-    label: first ? compactDateTime(first) : "未确认",
-    note: conflict
-      ? `时间证据冲突，发布时间未确认${first ? " · 首次发现 " + compactDateTime(first) : ""}`
-      : first ? `发布时间未确认 · 首次发现 ${compactDateTime(first)}` : "发布时间未确认",
+    label: firstLabel || "未确认",
+    note: firstLabel ? `发布时间未确认 · 首次发现 ${firstLabel}` : "发布时间未确认",
     trusted: false,
+    issue,
+    firstLabel,
   };
 }
 
@@ -117,11 +147,44 @@ function buildRow(
     row.version_tags = selectedOption.version_tags || "";
     row.size_bytes = selectedOption.size_bytes;
     row.size_conflict = Boolean(selectedOption.size_conflict);
-    row.time_kind = selectedOption.time_kind;
-    row.time_precision = selectedOption.time_precision;
-    row.torrent_posted_at = selectedOption.torrent_posted_at;
-    row.source_published_at = selectedOption.source_published_at;
+    const sameSourceContext = options.length === 1;
+    const has = (key: keyof SourceOption) => Object.prototype.hasOwnProperty.call(selectedOption, key);
+    row.time_kind = selectedOption.time_kind ?? null;
+    row.time_precision = selectedOption.time_precision ?? null;
+    row.torrent_posted_at = selectedOption.torrent_posted_at ?? null;
+    row.source_published_at = selectedOption.source_published_at ?? null;
     row.first_seen = selectedOption.first_seen ?? undefined;
+    // 新契约按来源整体替换时间证据；旧接口缺字段时只有“唯一来源上下文”才保守
+    // 沿用行级证据，多来源/混合上下文一律清空，绝不用全局或别源冲突填本源。
+    if (has("time_source")) row.time_source = selectedOption.time_source ?? null;
+    else if (!sameSourceContext) row.time_source = undefined;
+    if (has("time_conflict")) row.time_conflict = Boolean(selectedOption.time_conflict);
+    else if (!sameSourceContext) row.time_conflict = false;
+    if (has("time_date")) row.time_date = selectedOption.time_date ?? null;
+    else if (!sameSourceContext) row.time_date = undefined;
+    if (has("time_tz")) row.time_tz = selectedOption.time_tz ?? null;
+    else if (!sameSourceContext) row.time_tz = undefined;
+    if (has("time_raw")) row.time_raw = selectedOption.time_raw ?? null;
+    else if (!sameSourceContext) row.time_raw = undefined;
+    if (has("time_is_proxy")) row.time_is_proxy = selectedOption.time_is_proxy ?? undefined;
+    else if (!sameSourceContext) row.time_is_proxy = undefined;
+    const hasReleaseEvidence = has("site_release_at") || has("release_date") || has("work");
+    if (hasReleaseEvidence) {
+      row.site_release_at = selectedOption.site_release_at ?? null;
+      row.release_date = selectedOption.release_date ?? null;
+      const optWork = selectedOption.work;
+      row.work = optWork
+        ? ({
+            ...(item.work ?? {}),
+            release_date: optWork.release_date ?? null,
+            release_precision: optWork.release_precision ?? null,
+          } as Torrent["work"])
+        : null;
+    } else if (!sameSourceContext) {
+      row.site_release_at = null;
+      row.release_date = null;
+      row.work = null;
+    }
     row.quality_label = selectedOption.quality_label;
     row.quality_tier = selectedOption.quality_tier;
     row.quality_evidence = selectedOption.quality_evidence;
@@ -424,7 +487,7 @@ export function VersionsModal({
   const row = (item: VersionRow, excludedRow = false) => {
     const isCurrent = item.infohash === current;
     const time = timeOf(item);
-    const release = item.site_release_at || item.release_date;
+    const release = workReleaseOf(item);
     const opts = item.availableOptions ?? [];
     const enabledCount = opts.filter((o) => o.enabled).length;
     const evidence = item.quality_evidence?.length ? item.quality_evidence.join("、") : "无";
@@ -479,7 +542,7 @@ export function VersionsModal({
           ) : null}
           <div className="version-meta muted small">
             {bytes(item.size_bytes)} · {item.source_kind || "来源未知"} · {time.note}
-            {release ? ` · 作品发售 ${dateOnly(release)}` : ""}
+            {release ? ` · 作品发售 ${release.date}` : ""}
             {item.source_code_key ? ` · 来源原始番号 ${item.source_code_key}` : " · 来源原始番号未记录"}
             {item.projection_changed ? " · 全局展示番号已被其他来源改写" : ""}
             {item.magnet_id ? ` · 磁力记录 ${item.magnet_id}` : ""}
@@ -508,14 +571,18 @@ export function VersionsModal({
               </div>
               <div>
                 时间依据：
-                {item.time_conflict
+                {time.issue.conflict
                   ? "时间证据冲突，按未确认处理（不影响发送）"
-                  : time.trusted
-                    ? item.time_precision === "day"
-                      ? "源站日期（日精度，不伪造时刻）"
-                      : "源站绝对时间（含时区）"
-                    : "首次发现代理（不是种子发布时间）"}
-                {item.time_precision ? ` · 精度 ${item.time_precision === "day" ? "日期" : item.time_precision === "unknown" ? "未知" : "秒级"}` : ""}
+                  : time.issue.kind === "javbus_share"
+                    ? time.issue.timestamp
+                      ? "JavBus 分享时间（不是种子发布时间）"
+                      : "JavBus 分享时间未确认"
+                    : time.issue.kind === "torrent_published"
+                      ? time.issue.precision === "day"
+                        ? "可信种子发布时间（日期精度，不伪造时刻）"
+                        : "可信种子发布时间（源站绝对时间，含时区）"
+                      : "首次发现代理（不是种子发布时间）"}
+                {time.issue.precision !== "unknown" ? ` · 精度 ${precisionLabel(time.issue.precision)}` : ""}
                 {item.time_source ? ` · 来源 ${item.time_source}` : ""}
               </div>
               <div>
@@ -524,8 +591,8 @@ export function VersionsModal({
               </div>
               <div>
                 首次发现：{item.first_seen ? dateTime(item.first_seen) : "无记录"}
-                {(item.site_release_at || item.release_date)
-                  ? ` · 作品发售 ${dateOnly(item.site_release_at || item.release_date || 0)}`
+                {release
+                  ? ` · 作品发售 ${release.date}`
                   : " · 作品发售日期未知"}
               </div>
               <div>

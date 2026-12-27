@@ -514,6 +514,22 @@ export type SourceOption = {
   time_precision?: string | null;
   torrent_posted_at?: number | null;
   source_published_at?: number | null;
+  /**
+   * 新后端契约：按来源的完整时间证据（旧接口缺省）。
+   * 旧接口缺少这些字段时前端保守降级：不借用行级/全局/别源冲突来填本源。
+   */
+  time_source?: string | null;
+  time_date?: string | null;
+  time_tz?: string | null;
+  time_raw?: string | null;
+  time_is_proxy?: boolean | null;
+  /**
+   * 新后端契约：按来源的发售证据（与 Torrent DTO 同名，旧接口缺省）。
+   * 选源时整体替换；旧接口在多来源下保守清空，避免把别源发售日套到当前来源。
+   */
+  site_release_at?: number | null;
+  release_date?: number | null;
+  work?: { release_date?: string | null; release_precision?: string | null } | null;
   quality_label?: string | null;
   quality_tier?: number;
   quality_evidence?: string[];

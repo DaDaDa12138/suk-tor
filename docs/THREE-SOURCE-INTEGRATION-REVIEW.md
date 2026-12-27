@@ -17,7 +17,7 @@
 | 源 | 时间证据与排序口径 | 分页 / 增量 | 单源与混合视图 | 历史位次与游标 | 诊断与主要限制 |
 | --- | --- | --- | --- | --- | --- |
 | JavDB HTML | 列表日期=发售日（Asia/Shanghai 日精度，写 `site_codes.release_at`）；详情行内绝对时间才进入发布时间证据（支持 `day`/`minute`/`second`，无时区的钟点时间不采信）。单源默认 `source_order`，显式 `added` 保留旧兼容。 | 有界列表页 + 详情预算 + `detail_pending/detail_state` 增量复检；磁力锚点 200/提交 40；同轮重复详情去重。空首屏是合法 0 条快照（清旧 current、保留历史位次、升采样版本并失效游标）；骨架占位/未知结构失败并保留原快照。 | 源视图只读本源 `source_items` 时间/发售日/位次；混合视图用全局合并后的发布时间或 `first_seen`，不借用站点 rank。 | 每次完整列表采样更新 `site_rank_current` 并在同事务递增 `sources.rank_sample_version`：当前样本排前、历史留榜排后；`source_order` 与 JavDB 单源 `added` 游标都绑定 `rank_sample_version`，新采样（含空样本/同秒换位）后旧游标 400 `cursor_invalid`。 | 榜位 API 暴露 `site_rank/site_rank_at/site_rank_current/site_rank_state`；仅 rank+有效采样时间证据可 current，仅发售日/无证据为 none；冻结浏览器验收已覆盖 current/historical 与旧响应「采样状态未记录」；真实站点/生产未验证。 |
-| JavBus API 正式源 | `shareDate` 是来源分享时间（Asia/Shanghai，`day`/`minute`/`second`），只进 `source_published_at`，不是种子级 `torrent_posted_at`；作品 `date` 是独立发售日（Asia/Shanghai）。单源默认 `date`，`added` 用本源 `first_at`。 | 有界 3 页 / 30 详情 / 20 磁力；`javbus.cursor.v2.<source_id>` 保存 page/offset/wraps/anchor/last_id；与 items/works 同事务提交。 | 写读统一规范番号（`suk_code_key`），旧横线键与规范键匹配不重复；旧库同源证据回填不借全局番号；源视图只读本源关系时间/发售日。 | 同页稳定作品 ID 续扫对齐：命中 `anchor` 用其位置，缺锚点再用 `last_id`，两者都缺保持旧 offset 有界续扫；回绕清空锚点。不保证头部新条目马上出现或无漏采。 | `javbus_cursor_realigned` / `javbus_cursor_anchor_miss` 后端入库/白名单/轮次/健康接口已通过合成测试；冻结浏览器验收已覆盖重对齐/缺锚点与 0/未知；真实 API/生产未验证。 |
+| JavBus API 正式源 | `shareDate` 是来源分享时间（Asia/Shanghai，`day`/`minute`/`second`），只进 `source_published_at`，不是种子级 `torrent_posted_at`；作品 `date` 是独立发售日（Asia/Shanghai）。单源默认 `date`，`added` 用本源 `first_at`。 | 列表 `max_pages` 1–3（默认 1）/ `max_details` 1–30（默认 12），不传 `type` 默认 `normal`；`/api/magnets` 显式 date-desc、响应最多 200 行/256 KiB，先逐行验证/去重再本地排序、取消前 20 截断；`javbus.cursor.v2.<source_id>` 保存 page/offset/wraps/anchor/last_id、磁力检查点、head/recheck/lane/seen，与 items/works 同事务提交；按需搜索仅发送兜底。 | 写读统一规范番号（`suk_code_key`），旧横线键与规范键匹配不重复；旧库同源证据回填不借全局番号；源视图只读本源关系时间/发售日。 | 作品列表/磁力续扫用稳定 ID/infohash 对齐；头部短扫与旧作品公平复查共用既有 `max_details` 配额；有界补采，不保证完整覆盖。 | `javbus_cursor_realigned/anchor_miss` 与 `javbus_magnet_realigned/anchor_miss/cursor_reset` 等进入白名单/轮次/健康接口并由合成测试覆盖；上游无全站最新磁力端点；前端分享日期/时间精度与逐来源证据已接入（307 passed + 构建）；真实 API/生产未验证。 |
 | Sukebei RSS / 历史补采 | RSS `pubDate` 是绝对 UTC 时间；显式 UTC 午夜仍是 `second` 精度，纯日期才 `day`。源视图用本源 `source_published`，混合视图用全局可信时间或 `first_seen`。 | RSS 按 `feed.nyaa_pages` 抓 1–3 页，每页 75 条，短页停止，按小写 infohash 去重；历史补采按 `feed.max_items` 翻列表页，最多 12 页/轮，无持久化游标。 | 单源 `added` 用 `source_items.first_at`；混合 `added` 用 `torrents.first_seen`；源视图不读全局 rank/其他源时间。 | `days` 窗口用冻结锚点的闭区间；游标 v4 绑定筛选/排序/锚点；同 `first_seen` 用 infohash 稳定排序；游标失效重载/普通刷新/查询往返失败语义见 §6.3。 | `feed_cross_page_overlap` 与泛丢弃口径已通过后端合成测试；冻结浏览器验收已覆盖泛丢弃/跨页重叠（5/3/2/1）与 0/未知；真实 RSS/生产未验证。 |
 
 ## 2. 三源共用的读取契约
@@ -116,9 +116,10 @@
 
 ### 4.1 边界与增量
 
-- 正式源只访问固定列表/详情/磁力路径，使用 `j-auth-token` 请求头，不跟随跳转；响应上限 256 KiB、超时 12 秒；每轮最多 3 页、30 条详情、20 条磁力（来源参数可下调，受硬上限约束）；默认刷新间隔 `feed.javbus_interval_sec=21600`，范围 1800–86400。
+- 正式源只访问固定列表/详情/磁力路径（`GET /api/movies`、`GET /api/movies/{id}`、`GET /api/magnets/{id}?gid=&uc=&sortBy=date&sortOrder=desc`）；`GET /api/movies/search` 仅在发送兜底按需调用（`fetch_work`: search→detail→magnets），不参与后台默认采集。使用 `j-auth-token` 请求头，不跟随跳转；响应上限 256 KiB、超时 12 秒；列表 `max_pages` 1–3（默认 1）、`max_details` 1–30（默认 12），不传 `type`，上游默认 `normal`；磁力响应最多 200 行；默认刷新间隔 `feed.javbus_interval_sec=21600`，范围 1800–86400。
+- 上游契约（javbus-api v2.1.6/main）：`/api/magnets/{movieId}` 必须带 `movieId`+`gid/uc`，上游默认 `size-desc` 且缺失值日期比较不完整；SUK 显式请求 `sortBy=date&sortOrder=desc`，但对响应逐行验证、按 infohash 去重（优先可证最新 `shareDate`）后本地按可证 `shareDate` 新→旧、未知在后排序；取消预验证前 20 截断（`MAX_MAGNETS_PER_WORK=20` 仅旧游标指纹兼容）；上游无全站最新磁力端点，不能承诺全站最新或完整覆盖。
 - 授权撤销或未确认的正式源在适配器入口 fail closed；令牌缺失/401/403/跳转按鉴权失败停止。版本阶段缺少 `gid/uc` 时只记 `javbus_versions_blocked` 并保留作品资料，不造版本。
-- 详情失败（非阻塞原因）会记录并前进；磁力失败停在当前作品，下一轮重试同一作品；达到条数上限时停在该作品磁力列表内偏移，不丢进度。
+- 详情失败（非阻塞原因）会记录并前进；磁力失败停在当前作品磁力检查点，下一轮重试同一作品；达到条数上限时停在当前作品磁力检查点（`anchor/last_hash/offset`），不丢进度。
 
 ### 4.2 时间与排序
 
@@ -133,23 +134,24 @@
 
 ### 4.3 分页、锚点续扫与保证边界
 
-- 游标键 `javbus.cursor.v2.<source_id>`（无 id 时按 origin 摘要），指纹包含来源 id、origin、启用状态、external_api、凭据修订、授权状态、契约、参数摘要、`max_pages`、`max_details`、`limit`、`max_magnets`。指纹不匹配或 `page > max_pages` 时重置到第 1 页/偏移 0，并记 `javbus_cursor_reset`。
-- 游标保存 `page`、`offset`、`wraps`、`anchor`（本页下一个待处理作品 id）、`last_id`（本页最后一个已处理作品 id）。游标只在 `upsert_items` 与 `upsert_javbus_works` 同一 SQLite 事务提交成功后写入；提交失败回滚本轮 items 并报 `persist_failed`。
-- 每轮只对「本轮第一页」应用同页对齐（`_resolve_resume_offset`）：
+- 游标键 `javbus.cursor.v2.<source_id>`（无 id 时按 origin 摘要），指纹包含来源 id、origin、启用状态、external_api、凭据修订、授权状态、契约、参数摘要、`max_pages`、`max_details`、`limit`、`max_magnets`（兼容旧指纹）。指纹不匹配或 `page > max_pages` 时重置到第 1 页/偏移 0，并记 `javbus_cursor_reset`。
+- 游标保存 `page`、`offset`、`wraps`、`anchor`（本页下一个待处理作品 id）、`last_id`（本页最后一个已处理作品 id）、磁力检查点 `magnet`（`work_id/anchor/last_hash/offset`）、`head`、`recheck`/`recheck_magnet`、`lane`、`seen`。游标只在 `upsert_items` 与 `upsert_javbus_works` 同一 SQLite 事务提交成功后写入；提交失败回滚本轮 items 并报 `persist_failed`，磁力失败保留旧检查点。
+- 作品列表续扫只对「本轮第一页」应用同页对齐（`_resolve_resume_offset`）：
   1. `anchor` 在当前页找到 → 使用其当前位置；位置与保存 offset 不同记 `javbus_cursor_realigned`。
   2. `anchor` 缺失 → 记 `javbus_cursor_anchor_miss`；若 `last_id` 找到 → 从 `last_id + 1` 继续，位置不同记 `realigned`。
   3. 两者都缺 → 保持保存的旧 offset，不额外请求、不重置为 0、不声称完整覆盖。
   4. 回绕（无下一页或达到 `max_pages`）→ `page=1, offset=0, wraps+1`，清空 `anchor/last_id`，记 `javbus_cursor_wrapped`。
+- 磁力续扫在单个作品的有序磁力列表内用稳定 infohash：`anchor` 命中其位置，缺失记 `javbus_magnet_anchor_miss` 并退回 `last_hash+1`，仍缺保持有界 `offset`；位置变化记 `javbus_magnet_realigned`；不兼容旧磁力状态记 `javbus_magnet_cursor_reset`。头部插入不跳过旧条目，旧条目按检查点继续。
+- 调度分 `history`/`head`/`recheck` 三条 lane，共用既有 `max_pages`/`max_details`/`limit` 预算：`max_details>=3` 时 head/recheck 各 `max(1, max_details//5)`，history 取剩余；不足 3 时按轮换顺序分配，剩余预算同序复用，不额外请求。头部短扫发现页首新增前缀（`head.pending` 上限 500）按配额处理，不重写历史位置；回绕后或既有已回绕游标把本源已知作品加入持久 `recheck` 队列（上限 5000，`seen` 上限 5000）轮转复查。
 - **保证边界**：
-  - 头部新插入的条目不会在当前回绕前立刻出现；合成测试中要等到回绕后的下一轮才被扫描。
-  - 列表重排可能把未处理条目移到已保存锚点之前，本轮不会承诺补抓；删除/插入导致锚点和 `last_id` 都消失时只做有界位置续扫，可能漏采或重扫。
-  - 不保证头部新条目马上出现，也不保证无漏采；诊断计数只说明发生了对齐/缺锚点，不证明完整性。
+  - 头部短扫按配额捕获新插入前缀，旧锚点仍会到达；但头部积压、重排/删除和列表外旧作品复查均为有界补采，不保证立即全量或无漏采。
+  - 上游未知排序与并发变化下，锚点/`last_hash` 都缺时只做有界位置续扫；诊断计数只说明发生了对齐/缺锚点，不证明完整性。
 
 ### 4.4 诊断与验证状态
 
-- 既有统计：`javbus_cursor_hit/reset/wrapped/save_failed`、列表/详情/磁力/体积/时间/日期/元数据计数。
-- `javbus_cursor_realigned`、`javbus_cursor_anchor_miss` 已进入适配器 `_STAT_KEYS`、`sources._STAT_KEYS`、`source_rounds` 持久化、`source_health` 的 `coverage.external.cursor_realigned/cursor_anchor_miss` 与健康接口，并由 `test_feed_collection_phase2.py` 的合成用例验证入库/轮次/健康接口。
-- **前端健康面板（当前契约；冻结浏览器验收已覆盖）**：覆盖区显示 `游标重对齐` ← `coverage.external.cursor_realigned`、`游标缺锚点` ← `coverage.external.cursor_anchor_miss`；轮次技术统计显示 `JavBus 游标重对齐` ← `javbus_cursor_realigned`、`JavBus 游标缺锚点` ← `javbus_cursor_anchor_miss`。旧轮次缺值显示「未知」，真实 0 显示 `0`（`counterNum`/技术统计缺值不使用 0 兜底）；面板附字段对照说明。前端测试见 `SourceHealthPanel.test.tsx`；冻结浏览器验收 `browser-evidence.json` 实测 JavBus 重对齐 1、缺锚点 0、保存失败「未知」。**后端与冻结本地联合验收已覆盖；真实 JavBus API 与生产未验证。** 实际 JSON 键与缺值语义见第 6.2 节。
+- 既有统计：`javbus_cursor_hit/reset/wrapped/save_failed`、列表/详情/磁力/体积/时间/日期/元数据计数；新增 `javbus_magnets_duplicate`、`javbus_magnet_realigned`、`javbus_magnet_anchor_miss`、`javbus_magnet_cursor_reset`。
+- `javbus_cursor_realigned`、`javbus_cursor_anchor_miss` 已进入适配器 `_STAT_KEYS`、`sources._STAT_KEYS`、`source_rounds` 持久化、`source_health` 的 `coverage.external.cursor_realigned/cursor_anchor_miss` 与健康接口，并由 `test_feed_collection_phase2.py` 的合成用例验证入库/轮次/健康接口；新磁力统计进入同一白名单/轮次/健康接口 `coverage.external.magnets_duplicate/magnet_realigned/magnet_anchor_miss/magnet_cursor_reset`，由 `test_javbus_magnets.py` 与 `test_javbus_cursor_atomic.py` 覆盖。
+- **前端健康面板（当前契约；冻结浏览器验收已覆盖）**：覆盖区显示 `游标重对齐` ← `coverage.external.cursor_realigned`、`游标缺锚点` ← `coverage.external.cursor_anchor_miss`；轮次技术统计显示 `JavBus 游标重对齐` ← `javbus_cursor_realigned`、`JavBus 游标缺锚点` ← `javbus_cursor_anchor_miss`。旧轮次缺值显示「未知」，真实 0 显示 `0`（`counterNum`/技术统计缺值不使用 0 兜底）；面板附字段对照说明。前端测试见 `SourceHealthPanel.test.tsx`；冻结浏览器验收 `browser-evidence.json` 实测 JavBus 重对齐 1、缺锚点 0、保存失败「未知」。**后端与冻结本地联合验收已覆盖；真实 JavBus API 与生产未验证。** 新磁力统计字段、分享日期/时间精度与逐来源 SourceOption 证据展示已接入（前端 307 passed + 构建）。实际 JSON 键与缺值语义见第 6.2 节。
 
 ### 4.5 番号规范化、旧横线键兼容与同源证据回填
 
@@ -204,10 +206,10 @@
 | JavDB `source_order` / 单源 `added` 翻页报 400 `cursor_invalid` | 是否刚完成新一轮列表采样；`sources.rank_sample_version` 是否递增 | 新一轮完整采样（含同秒换位）改变 `rank_sample_version`，旧游标按设计失效；从第一页重载即可，不要复用旧游标。 |
 | JavDB 列表页看起来为空/登录页/布局变化 | `list_layout`、`list_empty`、`list_page_state` 判定；是否后页失败 | 明确空页是合法结束；未知结构才记 `list_layout` 并失败，保留上一份完整榜位与版本，不写部分快照。 |
 | JavDB 历史条目排到当前样本前 / 榜单看起来不全 | `site_rank_current`、`site_rank_state`、`site_rank_at`、来源配置页数 | 历史留榜应排后；旧库迁移后旧榜位默认 historical；榜单只是配置页数的采样，不是全站完整榜。 |
-| JavBus 头部新条目没有马上出现 | 游标 `page/offset/wraps/anchor/last_id`；轮次 `javbus_cursor_realigned/anchor_miss` | 未回绕前继续按保存位置续扫；新头部条目可能在回绕后才出现，不保证立刻出现。 |
-| JavBus 重排后漏条或重扫 | 是否 `anchor_miss`；列表是否删除/重排 | 同页锚点/`last_id` 都缺时保持旧 offset 是有界降级，不保证完整覆盖；如需强制重扫应在维护窗口按游标重置流程处理。 |
+| JavBus 头部新条目没有马上出现 | 游标 `head`/`head.pending`、`javbus_cursor_realigned/anchor_miss` | 头部短扫按配额处理页首新增前缀，旧锚点仍会到达；头部积压/重排/复查有界，不保证全部立即出现或完整覆盖。 |
+| JavBus 重排后漏条或重扫 | 是否 `anchor_miss`；列表是否删除/重排 | 同页锚点/`last_id` 都缺时保持旧 offset 是有界降级，不保证完整覆盖；头部短扫/旧作品复查按预算补采；如需强制重扫应在维护窗口按游标重置流程处理。 |
 | JavBus 每轮从第一页开始 | `javbus_cursor_reset`、`javbus_cursor_hit`、来源配置/凭据/授权是否变化 | 游标指纹包含配置/凭据/授权/上限；任一变化或 `page > max_pages` 会按设计重置重扫。 |
-| JavBus 磁力失败后下一轮跳条 | `javbus_magnets_failed`、游标 `offset/anchor` | 磁力失败应停在当前作品下轮重试；若详情失败才会前进。 |
+| JavBus 磁力失败后下一轮跳条 | `javbus_magnets_failed`、游标 `magnet.anchor/last_hash/offset`、`javbus_magnet_realigned/anchor_miss` | 磁力失败保留旧检查点并在当前作品下轮重试；头部插入按 `anchor` 续扫不跳旧条目；若详情失败才会前进。 |
 | Sukebei 同一条在页间重复 | `feed_cross_page_overlap` 与 `feed_items_dropped` | 跨页重叠按 hash 去重后不重复入库；`cross_page_overlap` 是跨页重复数，`items_dropped` 含同页重复。 |
 | Sukebei 每轮补采从第 1 页开始 / 库存不涨 | `feed.max_items`、`source_item_count`、补采日志页数/停止原因 | 补采无持久游标；目标已满足会 skipped，页面失败/空页/不足 20 条会停止。 |
 | 时间差 8 小时或日期差一天 | `time_kind`、`time_precision`、`time_source`、`time_raw`、`time_date/time_tz`、`time_conflict`、`time_is_proxy` | 先分来源时区：JavDB/JavBus 日精度按 Asia/Shanghai，RSS 按 UTC；再分事件：JavBus `shareDate` 不是种子级发布时间；冲突/未知不应显示为可信时间。 |
@@ -262,7 +264,7 @@ SUK_DATA_DIR=/tmp/opencode/suk-review-test SUK_WORKERS=0 .venv/bin/python -m pyt
 
 | 字段 / 事项 | 本地验证（工作区源码 + 合成测试/前端桩） | 仍待核实（不能假定已实现/已上线） |
 | --- | --- | --- |
-| 后端全量/相关合成测试 | 历史冻结联合验收：后端全量 **1000 passed**；迁移矩阵 **7/7**；后端 fixture 109 项、双排序游标 19 项检查通过。本次补修后端定向回归 **176 passed**（本地；不并入历史 1000） | 历史 1000 passed 不含本次补修；生产部署/真实上游未验证 |
+| 后端全量/相关合成测试 | 历史冻结联合验收：后端全量 **1000 passed**；迁移矩阵 **7/7**；后端 fixture 109 项、双排序游标 19 项检查通过。本次补修后端定向回归 **176 passed**（本地；不并入历史 1000）；JavBus v2.1.6/main 补修旧候选快照后端全量 **1031 passed**（本地合成测试）；最后 **52 项定向回归**与 1031 有重叠，不可相加（逐来源 SourceOption 证据、满队列失败让槽、按需截止保留元数据等） | 历史 1000 passed 不含本次补修；1031 项为旧候选快照；52 项与 1031 有重叠，不可相加；生产部署/真实上游未验证 |
 | `javbus_cursor_realigned`、`javbus_cursor_anchor_miss` | 后端适配器、白名单、`source_rounds`、`source_health.coverage.external`、健康接口有合成测试；冻结浏览器验收实测覆盖区重对齐 1/缺锚点 0、轮次标签与 0/未知 | 真实 JavBus API 未连接；生产未验证 |
 | `feed_cross_page_overlap` 与泛丢弃口径 | 后端入库/白名单/`coverage.parser` 映射/同页跨页短页测试通过；冻结浏览器验收实测 Sukebei 原始条目 5 / 去重保留 3 / 泛丢弃量 2 / 跨页重叠 1，旧值未知与真实 0 区分 | 真实 Sukebei RSS 未访问；生产未验证 |
 | `feed_items_dropped` | 口径由测试锁定为 `entries_seen - kept`（同页+跨页重复）；前端显示标签已标明含同页与跨页重复 | 旧轮次/旧统计可能沿用历史口径，需结合轮次版本看 |
@@ -273,9 +275,10 @@ SUK_DATA_DIR=/tmp/opencode/suk-review-test SUK_WORKERS=0 .venv/bin/python -m pyt
 | 本次补修（冻结之后） | 前端最终 **285 passed**、`tsc`/`vite build` 通过；后端修复 JavDB 无效列表盒、单源来源身份隔离与单源分页查询重复扫描，本次后端定向回归 **176 passed**（本地；不并入历史 1000） | 后端补修 176 passed 不并入历史 1000；不新增本地浏览器/环境演练；CI 结果以实际运行记录为准；真实上游/生产未验证 |
 | 单源分页/UDF 索引迁移 | 移除 `idx_sc_source_norm` / `idx_si_source_code_norm` 两个持久化 UDF 表达式索引；保留普通 `source_id` 索引、批次范围过滤与计数裁剪；旧式不注册新 `suk_*` UDF 的 SQLite 连接已在本地合成迁移副本实际写入/更新 `source_items`/`site_codes` | 该实测非上一版正式镜像、非生产；不记录旧索引加速数字 |
 | 发布工具停机安全/本地回归 | 54 项本地工具回归通过（`test_release_remote.py` + `test_rollback_gate.py`）；停止确认、显式 digest 回滚、`--no-deps ... suk` 命令已记录；只读挂载核对显示仅 `suk` 挂载数据目录，`suk-oneshot` 无数据挂载 | 本地准备阶段未执行停服/发布；生产未使用；最终部署事实待填 |
-| JavBus 真实源状态 | 仅工作区源码、合成测试与冻结本地合成数据记录 | 未连接真实 API，无法确认线上实例、授权、游标与限流状态 |
+| JavBus 真实源状态 | 生产只读探针记录本库最新 JavBus 分享日 12-24、已配置上游抽样 12-26；仅记录为抽样差距，没有分页全量结论 | 不表示 JavBus v2.1.6/main 补修已上线，也不构成全站最新保证；未访问生产/凭据/浏览器/真实上游 |
 | JavDB / Sukebei 线上结构 | 仅有先前公开页面/RSS 结构核对记录 | 本轮未发外部请求，无法确认当前页面 DOM、RSS 字段、分页与排序 |
-| JavBus 续扫完整性 | 合成可移动列表覆盖头插/删除/重排/回绕/失败重试 | 上游未知排序与并发变化下不保证无漏采；头部新条目可能回绕后才出现 |
+| JavBus 续扫完整性 | 合成可移动列表覆盖头插/删除/重排/回绕/失败重试、磁力检查点与头部短扫/复查配额 | 头部短扫/旧作品复查为有界补采，不保证完整覆盖；上游未知排序与并发变化下不保证无漏采 |
+| JavBus v2.1.6/main 补修 | 旧候选快照后端全量 **1031 passed**（本地合成测试；显式 date-desc、先验证去重、取消前 20、磁力检查点、头部短扫/复查与既有预算、按需搜索、满队列失败让槽、按需截止保留元数据）；最后 **52 项定向回归**与 1031 有重叠不可相加；前端 **307 passed** + `tsc`/`vite build` 通过（分享日期/时间精度/逐来源 SourceOption 证据/新磁力统计展示）；字段矩阵与相关文档已同步 | 生产探针 12-24/12-26 仅抽样差距，不表示已上线或全站最新保证 |
 | 迁移行为 | 源码与合成测试覆盖冲突保留、raw 不变、重复启动幂等；迁移矩阵 7/7 | 生产旧库数据量/实际修复计数未读取，不可引用历史样本作为当前结果 |
 
 ## 8. 冻结联合验收结果与仍待填项
@@ -295,6 +298,7 @@ SUK_DATA_DIR=/tmp/opencode/suk-review-test SUK_WORKERS=0 .venv/bin/python -m pyt
 2. **发布材料**：`docs/RELEASE-NOTES-v2026-12-27a.md` 已整理，README 当前版本指向已更新为 `v2026-12-27a`；最终发布快照、镜像 digest、发布日期、previous 与部署事实由实际发布/部署流程记录，不预填。
 3. **真实上游/生产**：未连接真实 JavBus API，JavDB/Sukebei 当前线上状态未复核，生产部署未执行；本地/冻结验收不能替代真实站点验证。
 4. **README 已更新当前版本指向 `v2026-12-27a`**；`docs/DEPLOY-REMOTE.md` 已同步不可变 digest、实际 compose 命令、备份口径与停机安全固定摘要。
+5. **JavBus v2.1.6/main 补修**：旧候选快照后端全量 **1031 passed**（本地合成测试）；最后 **52 项定向回归**与 1031 有重叠不可相加（逐来源 SourceOption 证据、满队列失败让槽、按需截止保留元数据等）；前端 **307 passed**，`tsc`/`vite build` 通过；生产只读探针本库 12-24 / 上游抽样 12-26 仅记录为**抽样差距**，没有分页全量结论，不表示本补修已上线或构成全站最新保证；本轮未访问生产、凭据、浏览器或真实上游。
 
 ## 9. 文档同步说明
 
@@ -303,3 +307,5 @@ SUK_DATA_DIR=/tmp/opencode/suk-review-test SUK_WORKERS=0 .venv/bin/python -m pyt
 - `docs/DESIGN.md`：校正时区/时间、`sort=added`/站点位次、游标与前端重试/刷新语义、空榜/骨架与位次证据、JavBus 规范番号/回填，标注历史设计记录性质与冻结验收边界。
 - `docs/DEPLOY-REMOTE.md`：修正不可变 digest 发布/升级/回滚流程、备份内容、实际 compose 命令、停机确认与显式 digest 固定摘要、54 项本地工具回归与生产未使用。
 - `docs/RELEASE-NOTES-v2026-12-27a.md` 与 `README.md`：整理候选 `v2026-12-27a` 发布说明并更新 README 当前版本/发布命令/文档链接；发布正文区分历史冻结 1000/284/41 与本次前端 285/构建及后端补修 176 passed（不并入历史 1000），不预填未知 digest/CI/部署事实。
+- `docs/JAVBUS-FIELD-MATRIX.md`：按 javbus-api v2.1.6/main 同步 route 状态（search 为 `on_demand`）、`sortBy/sortOrder`、默认 `normal`、页范围、200 行/256 KiB、无全站最新磁力端点、先验证去重/取消前 20/磁力检查点/头部短扫与复查、1031 passed（旧候选；52 项定向有重叠不可相加）、前端 307 passed + 构建与生产抽样边界。
+- `docs/EXTERNAL-API-CANDIDATE.md` 与 `docs/ARCHITECTURE.md`（§38）：同步 JavBus v2.1.6/main 实际覆盖、按需搜索状态、磁力/调度预算、1031 passed（旧候选；52 项定向有重叠不可相加）、前端 307 passed + 构建与生产抽样差距边界。
