@@ -51,6 +51,8 @@ function Shell() {
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [selected, setSelected] = useState<Torrent | null>(null);
+  // 与种子库卡片同一已提交来源视图上下文；旧响应缺 source_view 时详情仍沿用列表口径。
+  const [selectedSourceView, setSelectedSourceView] = useState<boolean | undefined>(undefined);
   // 详情弹窗里的「上一条/下一条」需要知道当前列表顺序
   const [navList, setNavList] = useState<Torrent[]>([]);
   // FeedPage 把「当前列表 / 续页能力」挂上来，详情翻到末尾时自动接下一页
@@ -102,7 +104,7 @@ function Shell() {
     [followedCodes, refreshWatch, toast],
   );
   useEffect(() => {
-    if (auth && !auth.authenticated) {
+    if (!auth || (auth.required && (!auth.authenticated || auth.setup_required))) {
       setFollowedCodes(new Set());
       setWatchUnread(0);
       return;
@@ -475,38 +477,40 @@ function Shell() {
           </div>
         </button>
 
-        <nav className="tabs">
-          <button className={tab === "feed" ? "active" : ""} onClick={() => go("feed")}>
+        <nav className="tabs" aria-label="主导航">
+          <button className={tab === "feed" ? "active" : ""} aria-current={tab === "feed" ? "page" : undefined} onClick={() => go("feed")}>
             种子库
             <span className="count">{total || health?.db.total || 0}</span>
           </button>
-          <button className={tab === "watch" ? "active" : ""} onClick={() => go("watch")}>
+          <button className={tab === "watch" ? "active" : ""} aria-current={tab === "watch" ? "page" : undefined} onClick={() => go("watch")}>
             我的关注
             {watchUnread > 0 ? <span className="count count-unread" aria-label={`${watchUnread} 个未读更新`}>{watchUnread}</span> : null}
           </button>
-          <button className={tab === "downloads" ? "active" : ""} onClick={goDownloads}>
+          <button className={tab === "downloads" ? "active" : ""} aria-current={tab === "downloads" ? "page" : undefined} onClick={goDownloads}>
             下载任务
           </button>
-          <button className={tab === "rules" ? "active" : ""} onClick={() => go("rules")}>
+          <button className={tab === "rules" ? "active" : ""} aria-current={tab === "rules" ? "page" : undefined} onClick={() => go("rules")}>
             订阅规则
           </button>
-          <button className={tab === "settings" ? "active" : ""} onClick={() => go("settings")}>
+          <button className={tab === "settings" ? "active" : ""} aria-current={tab === "settings" ? "page" : undefined} onClick={() => go("settings")}>
             设置
           </button>
         </nav>
 
         <div className="topbar-right">
-          <span className={`status-dot ${feedError || stale ? "bad" : feedOk ? "ok" : ""}`} />
-          <span className="muted small">
-            {feedError
-              ? "订阅异常"
-              : devMode
-                ? "开发模式 · 不抓取"
-                : stale
-                  ? `同步已停 ${Math.round((ageSec ?? 0) / 60)} 分钟`
-                  : feedOk
-                    ? `同步于 ${clock(feedOk)}`
-                    : "等待同步"}
+          <span className={`sync-pill${feedError || stale ? " is-bad" : feedOk ? " is-ok" : ""}`}>
+            <span className={`status-dot ${feedError || stale ? "bad" : feedOk ? "ok" : ""}`} />
+            <span className="muted small">
+              {feedError
+                ? "订阅异常"
+                : devMode
+                  ? "开发模式 · 不抓取"
+                  : stale
+                    ? `同步已停 ${Math.round((ageSec ?? 0) / 60)} 分钟`
+                    : feedOk
+                      ? `同步于 ${clock(feedOk)}`
+                      : "等待同步"}
+            </span>
           </span>
           <Menu title="更多操作">
             <button type="button" className="menu-item" onClick={() => setBlur((value) => !value)}>
@@ -554,8 +558,9 @@ function Shell() {
             onFeedApi={(api) => {
               feedApi.current = api;
             }}
-            onOpen={(item, list) => {
+            onOpen={(item, list, sourceView) => {
               setNavList(list && list.length > 1 ? list : [item]);
+              setSelectedSourceView(sourceView);
               setSelected(item);
             }}
             onDownload={download}
@@ -609,25 +614,25 @@ function Shell() {
       </main>
 
       {/* 手机上顶部标签栏换成底部固定导航，拇指够得着 */}
-      <nav className="bottom-nav">
-        <button className={tab === "feed" ? "active" : ""} onClick={() => go("feed")}>
+      <nav className="bottom-nav" aria-label="主导航">
+        <button className={tab === "feed" ? "active" : ""} aria-current={tab === "feed" ? "page" : undefined} onClick={() => go("feed")}>
           <span className="bn-icon">▦</span>
           种子库
         </button>
-        <button className={tab === "watch" ? "active" : ""} onClick={() => go("watch")}>
+        <button className={tab === "watch" ? "active" : ""} aria-current={tab === "watch" ? "page" : undefined} onClick={() => go("watch")}>
           <span className="bn-icon">♥</span>
           关注
           {watchUnread > 0 ? <span className="count count-unread">{watchUnread}</span> : null}
         </button>
-        <button className={tab === "downloads" ? "active" : ""} onClick={goDownloads}>
+        <button className={tab === "downloads" ? "active" : ""} aria-current={tab === "downloads" ? "page" : undefined} onClick={goDownloads}>
           <span className="bn-icon">↓</span>
           下载
         </button>
-        <button className={tab === "rules" ? "active" : ""} onClick={() => go("rules")}>
+        <button className={tab === "rules" ? "active" : ""} aria-current={tab === "rules" ? "page" : undefined} onClick={() => go("rules")}>
           <span className="bn-icon">⚡</span>
           规则
         </button>
-        <button className={tab === "settings" ? "active" : ""} onClick={() => go("settings")}>
+        <button className={tab === "settings" ? "active" : ""} aria-current={tab === "settings" ? "page" : undefined} onClick={() => go("settings")}>
           <span className="bn-icon">⚙</span>
           设置
         </button>
@@ -639,6 +644,7 @@ function Shell() {
           item={selected}
           blur={blur}
           busy={busy.has(selected.infohash)}
+          sourceView={selectedSourceView}
           onClose={() => setSelected(null)}
           onDownload={download}
           onTagClick={(tag) => {

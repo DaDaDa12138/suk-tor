@@ -1,3 +1,5 @@
+import { SORT_VALUES } from "./feedSort";
+
 /**
  * 首页筛选条件 ⇄ URL / localStorage 双向同步。
  *
@@ -11,6 +13,8 @@
 export type FeedState = {
   q: string;
   sort: string;
+  /** 排序是否由用户/URL/快速视图显式指定；false 时按来源解析隐式默认。 */
+  sortExplicit: boolean;
   seeders: number;
   size: number;
   cover: boolean;
@@ -95,6 +99,7 @@ export function takeFeedNotice(): string {
 export const FEED_DEFAULTS: FeedState = {
   q: "",
   sort: "date",
+  sortExplicit: false,
   seeders: 0,
   size: 0,
   cover: false,
@@ -123,18 +128,13 @@ export const FEED_DEFAULTS: FeedState = {
 };
 
 const STORAGE_KEY = ["suk", "feed", "filters", "v3"].join(".");
-const SORTS = new Set([
-  "date",
-  "published",
-  "first_seen",
-  "source_order",
-  "added",
-  "rating",
-  "seeders",
-  "leechers",
-  "size",
-]);
 const SIZES = new Set([0, 1024 ** 3, 3 * 1024 ** 3, 5 * 1024 ** 3, 10 * 1024 ** 3]);
+// 出现在 URL 里就说明这是一个编码了具体视图的深链接/分享链接。
+const FEED_URL_KEYS = [
+  "q", "sort", "seeders", "size", "cover", "src", "cat", "flt", "days", "tag",
+  "history", "dls", "showdl", "hide", "density", "hideviewed", "cols", "lang",
+  "allver", "year", "minr", "pref", "watch", "wp", "wpm",
+];
 
 function num(value: string | null, fallback: number): number {
   if (value === null || value === "") return fallback;
@@ -142,7 +142,7 @@ function num(value: string | null, fallback: number): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-export function readFeedState(): FeedState {
+export function readFeedState(opts: { history?: boolean } = {}): FeedState {
   let stored: Partial<FeedState> = {};
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -152,11 +152,36 @@ export function readFeedState(): FeedState {
   }
 
   const params = new URLSearchParams(window.location.search);
-  const sort = params.get("sort") ?? stored.sort ?? FEED_DEFAULTS.sort;
-  const histRaw = String(params.get("history") ?? stored.history ?? "");
-  const dlsRaw = String(params.get("dls") ?? (stored as { dl?: string }).dl ?? "");
+  const urlOnly = opts.history === true;
+  // 深链接按 URL 决定完整视图，历史还原也以整条 URL 为准；
+  // 普通入口（没有 feed 视图参数，如直接打开 / 或 ?tab=settings）才允许延续本地偏好。
+  const hasFeedUrl = FEED_URL_KEYS.some((key) => params.has(key));
+  const urlAuthoritative = urlOnly || hasFeedUrl;
+  const base: Partial<FeedState> = urlAuthoritative ? {} : stored;
+
+  const urlSort = params.get("sort");
+  const storedSort = typeof base.sort === "string" ? base.sort : "";
+  let sort = FEED_DEFAULTS.sort;
+  let sortExplicit = false;
+  if (urlSort !== null) {
+    // URL 里出现 sort（包括 sort=date）都算显式指定；非法值回落为隐式默认。
+    if (SORT_VALUES.has(urlSort)) {
+      sort = urlSort;
+      sortExplicit = true;
+    }
+  } else if (!urlAuthoritative && SORT_VALUES.has(storedSort)) {
+    sort = storedSort;
+    if (typeof base.sortExplicit === "boolean") {
+      sortExplicit = base.sortExplicit;
+    } else {
+      // 旧版 localStorage 总会写入默认 date；只有非默认值可确认是用户显式选的。
+      sortExplicit = storedSort !== FEED_DEFAULTS.sort;
+    }
+  }
+  const histRaw = String(params.get("history") ?? base.history ?? "");
+  const dlsRaw = String(params.get("dls") ?? (base as { dl?: string }).dl ?? "");
   // v3 老用户存过 showdl=0：等价语义迁移为「未有该番号历史」，不再靠后端隐藏。
-  const legacyHidden = (params.has("showdl") ? params.get("showdl") === "0" : stored.showDl === false);
+  const legacyHidden = (params.has("showdl") ? params.get("showdl") === "0" : base.showDl === false);
   let migratedHistory: HistoryFilter = LEGACY_HISTORY[histRaw] ?? "";
   const legacyDls: HistoryFilter = LEGACY_DLS[dlsRaw] ?? "";
   if (legacyDls) {
@@ -169,38 +194,43 @@ export function readFeedState(): FeedState {
     }
   }
   if (!migratedHistory && legacyHidden) migratedHistory = "no_history";
-  const seeders = num(params.get("seeders"), stored.seeders ?? 0);
-  const size = num(params.get("size"), stored.size ?? 0);
+  const seeders = num(params.get("seeders"), base.seeders ?? 0);
+  const size = num(params.get("size"), base.size ?? 0);
+  const srcBase = base.src ?? 0;
+  const src = urlAuthoritative
+    ? Math.floor(num(params.get("src"), 0))
+    : Math.floor(num(params.get("src"), srcBase));
 
   return {
-    q: params.get("q") ?? stored.q ?? FEED_DEFAULTS.q,
-    sort: SORTS.has(sort) ? sort : FEED_DEFAULTS.sort,
+    q: params.get("q") ?? base.q ?? FEED_DEFAULTS.q,
+    sort,
+    sortExplicit,
     seeders: Math.max(0, Math.floor(seeders)),
     size: SIZES.has(size) ? size : FEED_DEFAULTS.size,
-    cover: params.has("cover") ? params.get("cover") === "1" : stored.cover ?? FEED_DEFAULTS.cover,
-    src: Math.floor(num(params.get("src"), stored.src ?? 0)),
-    cat: params.get("cat") ?? stored.cat ?? FEED_DEFAULTS.cat,
-    tag: params.get("tag") ?? stored.tag ?? FEED_DEFAULTS.tag,
-    flt: params.get("flt") ?? stored.flt ?? FEED_DEFAULTS.flt,
-    days: Math.floor(num(params.get("days"), stored.days ?? 0)),
+    cover: params.has("cover") ? params.get("cover") === "1" : base.cover ?? FEED_DEFAULTS.cover,
+    src,
+    cat: params.get("cat") ?? base.cat ?? FEED_DEFAULTS.cat,
+    tag: params.get("tag") ?? base.tag ?? FEED_DEFAULTS.tag,
+    flt: params.get("flt") ?? base.flt ?? FEED_DEFAULTS.flt,
+    days: Math.floor(num(params.get("days"), base.days ?? 0)),
     showDl: true,
     history: migratedHistory,
-    density: params.get("density") === "compact" || (!params.has("density") && stored.density === "compact") ? "compact" : "comfortable",
-    allVer: params.has("allver") ? params.get("allver") === "1" : stored.allVer ?? FEED_DEFAULTS.allVer,
-    minYear: params.has("year") ? Number(params.get("year")) || 0 : Number(stored.minYear) || 0,
-    minRating: params.has("minr") ? Number(params.get("minr")) || 0 : Number(stored.minRating) || 0,
-    viewed: params.has("hideviewed") ? params.get("hideviewed") === "1" : stored.viewed ?? FEED_DEFAULTS.viewed,
-    cols: [1, 2, 3, 4, 5, 6].includes(Number(params.get("cols") ?? stored.cols))
-      ? Number(params.get("cols") ?? stored.cols)
+    density: params.get("density") === "compact" || (!params.has("density") && base.density === "compact") ? "compact" : "comfortable",
+    allVer: params.has("allver") ? params.get("allver") === "1" : base.allVer ?? FEED_DEFAULTS.allVer,
+    minYear: params.has("year") ? Number(params.get("year")) || 0 : Number(base.minYear) || 0,
+    minRating: params.has("minr") ? Number(params.get("minr")) || 0 : Number(base.minRating) || 0,
+    viewed: params.has("hideviewed") ? params.get("hideviewed") === "1" : base.viewed ?? FEED_DEFAULTS.viewed,
+    cols: [1, 2, 3, 4, 5, 6].includes(Number(params.get("cols") ?? base.cols))
+      ? Number(params.get("cols") ?? base.cols)
       : 0,
-    lang: params.get("lang") === "src" || stored.lang === "src" ? "src" : "zh",
+    lang: params.get("lang") === "src" || base.lang === "src" ? "src" : "zh",
     pref: params.has("pref")
       ? (params.get("pref") === "all" ? "all" : params.get("pref") === "excluded" ? "excluded" : "preferred")
-      : (stored.pref === "all" ? "all" : stored.pref === "excluded" ? "excluded" : "preferred"),
-    watch: params.has("watch") ? params.get("watch") === "1" : stored.watch ?? FEED_DEFAULTS.watch,
-    workProps: (params.get("wp") ?? (Array.isArray(stored.workProps) ? stored.workProps.join(",") : ""))
+      : (base.pref === "all" ? "all" : base.pref === "excluded" ? "excluded" : "preferred"),
+    watch: params.has("watch") ? params.get("watch") === "1" : base.watch ?? FEED_DEFAULTS.watch,
+    workProps: (params.get("wp") ?? (Array.isArray(base.workProps) ? base.workProps.join(",") : ""))
       .split(",").map((v) => v.trim()).filter((v) => /^(director|producer|publisher|series|genre|star):[^,]+$/.test(v)),
-    workPropMode: (params.get("wpm") ?? stored.workPropMode) === "any" ? "any" : "all",
+    workPropMode: (params.get("wpm") ?? base.workPropMode) === "any" ? "any" : "all",
   };
 }
 
@@ -215,7 +245,8 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
   // 清掉旧参数再按需写回，避免 URL 里残留默认值
   for (const key of ["q", "sort", "seeders", "size", "cover", "p", "src", "cat", "flt", "days", "tag", "hide", "showdl", "history", "dls", "density", "hideviewed", "cols", "lang", "allver", "year", "minr", "pref", "watch", "wp", "wpm"]) params.delete(key);
   if (state.q.trim()) params.set("q", state.q.trim());
-  if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
+  // 隐式默认不写 sort；显式选择的 date 也要写，刷新/返回后才不会被隐式默认覆盖。
+  if (state.sortExplicit) params.set("sort", state.sort);
   if (state.seeders > 0) params.set("seeders", String(state.seeders));
   if (state.size > 0) params.set("size", String(state.size));
   if (state.cover) params.set("cover", "1");
@@ -249,7 +280,7 @@ export function writeFeedState(state: FeedState, mode: "replace" | "push" = "rep
 export function feedShareUrl(state: FeedState): string {
   const params = new URLSearchParams();
   if (state.q.trim()) params.set("q", state.q.trim());
-  if (state.sort !== FEED_DEFAULTS.sort) params.set("sort", state.sort);
+  if (state.sortExplicit) params.set("sort", state.sort);
   if (state.seeders > 0) params.set("seeders", String(state.seeders));
   if (state.size > 0) params.set("size", String(state.size));
   if (state.cover) params.set("cover", "1");

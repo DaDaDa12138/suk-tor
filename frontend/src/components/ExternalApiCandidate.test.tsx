@@ -15,6 +15,7 @@ const setFormalEnabled = vi.fn();
 const revokeFormal = vi.fn();
 
 vi.mock("../api", () => ({
+  appPath: (search = "") => { const u = new URL(String(search || "").startsWith("?") ? String(search) : `?${search}`, document.baseURI); return `${u.pathname}${u.search}${u.hash}`; },
   api: {
     externalApiCandidate: (...args: unknown[]) => getCandidate(...args),
     saveExternalApiCandidate: (...args: unknown[]) => saveCandidate(...args),

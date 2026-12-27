@@ -1,7 +1,7 @@
 // 数据与维护工作台：只读聚合数据目录用量、备份、完整性、翻译覆盖与候补状态。
 // 所有数值来自后端有界缓存；不展示主机路径、文件名、密钥或 URL。
 import { useEffect, useRef, useState } from "react";
-import { api } from "../../api";
+import { api, appPath } from "../../api";
 import { bytes, dateTime } from "../../format";
 import type { MaintenanceOverview } from "../../types";
 
@@ -215,7 +215,7 @@ export function DataMaintenancePanel({ onOpenTranslation }: { onOpenTranslation?
                     <div><dt>已发送 / 已过期 / 已取消</dt><dd>{deferred.sent} / {deferred.expired} / {deferred.cancelled}</dd></div>
                     <div><dt>后台轮询</dt><dd>{deferred.worker_alive ? "运行中" : "未运行"}</dd></div>
                   </dl>
-                  <a className="ghost-btn" href="/?tab=downloads">打开下载任务（Suk 待发送）</a>
+                  <a className="ghost-btn" href={appPath("?tab=downloads")}>打开下载任务（Suk 待发送）</a>
                 </>
               ) : (
                 <p className="muted small">候补统计当前不可读。</p>

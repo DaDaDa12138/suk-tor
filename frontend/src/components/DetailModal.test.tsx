@@ -114,6 +114,125 @@ describe("DetailModal 来源选择", () => {
     expect(await screen.findByText(/已发送到 qBittorrent/)).toBeInTheDocument();
   });
 
+  it("详情把站点位次状态和位次采样时间单独展示，非来源视图不显示伪榜位", async () => {
+    const item = {
+      ...baseItem(options),
+      source_view: true,
+      site_rank: 0,
+      site_rank_at: 1_800_000_000,
+      site_rank_current: true,
+      site_rank_state: "current" as const,
+    };
+    torrent.mockResolvedValue({ ...item, images: [], gallery_status: "done" });
+    const view = render(
+      <ToastHost>
+        <DetailModal item={item} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("站点位次")).toBeInTheDocument();
+    expect(screen.getByText(/第 1 位 · 当前采样 · 位次采样时间/)).toBeInTheDocument();
+    expect(screen.getByTitle(/当前采样/)).toBeInTheDocument();
+    expect(screen.queryByText(/更新 \d{4}-/)).toBeNull();
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal
+          item={{ ...item, site_rank_current: false, site_rank_state: "historical" }}
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={async () => true}
+        />
+      </ToastHost>,
+    );
+    expect(screen.getByText(/第 1 位 · 历史位次 · 位次采样时间/)).toBeInTheDocument();
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal
+          item={{ ...item, site_rank_current: undefined, site_rank_state: undefined }}
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={async () => true}
+        />
+      </ToastHost>,
+    );
+    expect(screen.getByText(/第 1 位 · 采样状态未记录 · 位次采样时间/)).toBeInTheDocument();
+    expect(screen.queryByText(/当前采样/)).toBeNull();
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal
+          item={{ ...item, source_view: false }}
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={async () => true}
+        />
+      </ToastHost>,
+    );
+    expect(screen.queryByText("站点位次")).toBeNull();
+  });
+
+  it("详情沿用列表来源上下文：旧响应缺 source_view 仍显示，全局上下文不显示伪榜位", async () => {
+    const legacyItem = {
+      ...baseItem(options),
+      site_rank: 1,
+      site_rank_at: 1_800_000_000,
+      site_rank_current: true,
+      site_rank_state: "current" as const,
+    };
+    torrent.mockResolvedValue({ ...legacyItem, images: [], gallery_status: "done" });
+    const view = render(
+      <ToastHost>
+        <DetailModal
+          item={legacyItem}
+          sourceView
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={async () => true}
+        />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("站点位次")).toBeInTheDocument();
+    expect(screen.getByText(/第 2 位 · 当前采样/)).toBeInTheDocument();
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal
+          item={{ ...legacyItem, source_view: true }}
+          sourceView={false}
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={async () => true}
+        />
+      </ToastHost>,
+    );
+    expect(screen.queryByText("站点位次")).toBeNull();
+  });
+
+  it("详情位次数值缺失时不猜第 1 位", async () => {
+    const item = {
+      ...baseItem(options),
+      source_view: true,
+      site_rank_at: 1_800_000_000,
+      site_rank_current: true,
+      site_rank_state: "current" as const,
+    };
+    torrent.mockResolvedValue({ ...item, images: [], gallery_status: "done" });
+    render(
+      <ToastHost>
+        <DetailModal item={item} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await screen.findByText("测试标题");
+    expect(screen.queryByText("站点位次")).toBeNull();
+    expect(screen.queryByText(/第 1 位/)).toBeNull();
+  });
+
   it("只有禁用来源时不可发送并说明原因", async () => {
     const disabled = [option(3, "已禁用来源", false, 6 * GIB, "rev-c")];
     torrent.mockImplementation(async () => ({

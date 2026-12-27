@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../api";
+import { api, appPath } from "../api";
 import { dateTime } from "../format";
 import type {
   ExternalApiCandidate,
@@ -608,7 +608,7 @@ export function ExternalApiCandidateBar({ refreshKey = 0 }: { refreshKey?: numbe
   }, [refreshKey, load]);
 
   const openSettings = () => {
-    window.location.assign("/?tab=settings&group=sources");
+    window.location.assign(appPath("?tab=settings&group=sources"));
   };
 
   return (

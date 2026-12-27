@@ -5,7 +5,7 @@ import time
 from typing import Any
 
 from app import collect_reasons as cr
-from app import db, feed, repo, sites, sites_javbus, settings_store
+from app import db, feed, repo, sites, sites_javbus, settings_store, source_health
 
 
 def _source(kind: str = "javbus", name: str = "jb") -> int:
@@ -34,13 +34,15 @@ def test_javbus_cursor_is_atomic_with_items(monkeypatch) -> None:
     h = "c1" * 20
     source = {"id": sid, "name": "jb", "kind": "javbus",
               "url": "https://example.test/javbus/jb", "params": {}}
+    cursor_key = sites_javbus._cursor_key(source, "https://api.example.test")
 
     async def fake_fetch(kind, src, **kwargs):
         stats = kwargs["stats_out"]
         stats.update({"javbus_lists": 1, "javbus_movies": 1, "javbus_details_ok": 1,
-                      "javbus_magnets": 1, "javbus_items": 1})
+                      "javbus_magnets": 1, "javbus_items": 1,
+                      "javbus_cursor_save_failed": 0})
         stats["_javbus_cursor"] = {
-            "key": sites_javbus._cursor_key(source, "https://api.example.test"), "fp": {"v": 2},
+            "key": cursor_key, "fp": {"v": 2},
             "page": 2, "offset": 0, "wraps": 0, "updated_at": int(time.time()),
         }
         return [_item(h)]
@@ -50,10 +52,160 @@ def test_javbus_cursor_is_atomic_with_items(monkeypatch) -> None:
 
     out = asyncio.run(feed.refresh_source(source))
     assert out["ok"] is False
+    assert out["error"] == "写入 JavBus 检查点失败，本轮结果未提交"
     assert out["stats"].get("stop_reason") == "persist_failed"
+    assert out["stats"].get("stop_stage") == "persist"
+    assert out["stats"].get("javbus_cursor_save_failed") == 1
     with db.session() as conn:
         assert conn.execute("SELECT COUNT(*) FROM torrents WHERE infohash=?", (h,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM source_items WHERE infohash=?", (h,)).fetchone()[0] == 0
+    assert settings_store.get(cursor_key, None) is None
+    latest = source_health.rounds_for_source(sid, limit=1)["items"][0]
+    assert latest["ok"] is False
+    assert latest["stats"].get("stop_reason") == "persist_failed"
+    assert latest["stats"].get("javbus_cursor_save_failed") == 1
+
+
+def test_javbus_checkpoint_write_exception_rolls_back_and_counts_once(monkeypatch) -> None:
+    cr.clear_gate("javbus")
+    sid = _source(name="jb-raise")
+    h = "c2" * 20
+    source = {"id": sid, "name": "jb-raise", "kind": "javbus",
+              "url": "https://example.test/javbus/jb-raise", "params": {}}
+    cursor_key = sites_javbus._cursor_key(source, "https://api.example.test")
+
+    async def fake_fetch(kind, src, **kwargs):
+        stats = kwargs["stats_out"]
+        stats.update({"javbus_lists": 1, "javbus_movies": 1, "javbus_details_ok": 1,
+                      "javbus_magnets": 1, "javbus_items": 1,
+                      "javbus_cursor_save_failed": 0})
+        stats["_javbus_cursor"] = {
+            "key": cursor_key, "fp": {"v": 2},
+            "page": 2, "offset": 0, "wraps": 0, "updated_at": int(time.time()),
+        }
+        return [_item(h)]
+
+    def raise_after_write(checkpoint):
+        # Joins the active db.atomic() transaction; rollback must remove this too.
+        settings_store.set_many({cursor_key: {
+            "fp": {"v": 2}, "page": 9, "offset": 9, "wraps": 0,
+        }})
+        raise RuntimeError("synthetic checkpoint write error")
+
+    monkeypatch.setattr(sites, "fetch", fake_fetch)
+    monkeypatch.setattr(sites_javbus, "commit_cursor", raise_after_write)
+
+    out = asyncio.run(feed.refresh_source(source))
+    assert out["ok"] is False
+    assert out["error"] == "写入数据库失败，本轮结果未提交"
+    assert out["stats"].get("stop_reason") == "persist_failed"
+    assert out["stats"].get("stop_stage") == "persist"
+    assert out["stats"].get("javbus_cursor_save_failed") == 1
+    with db.session() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM torrents WHERE infohash=?", (h,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM source_items WHERE infohash=?", (h,)).fetchone()[0] == 0
+    assert settings_store.get(cursor_key, None) is None
+    latest = source_health.rounds_for_source(sid, limit=1)["items"][0]
+    assert latest["ok"] is False
+    assert latest["stats"].get("stop_reason") == "persist_failed"
+    assert latest["stats"].get("javbus_cursor_save_failed") == 1
+
+
+def test_javbus_checkpoint_success_does_not_increment_save_failed(monkeypatch) -> None:
+    cr.clear_gate("javbus")
+    sid = _source(name="jb-ok")
+    h = "c3" * 20
+    source = {"id": sid, "name": "jb-ok", "kind": "javbus",
+              "url": "https://example.test/javbus/jb-ok", "params": {}}
+    cursor_key = sites_javbus._cursor_key(source, "https://api.example.test")
+
+    async def fake_fetch(kind, src, **kwargs):
+        stats = kwargs["stats_out"]
+        stats.update({"javbus_lists": 1, "javbus_movies": 1, "javbus_details_ok": 1,
+                      "javbus_magnets": 1, "javbus_items": 1,
+                      "javbus_cursor_save_failed": 0})
+        stats["_javbus_cursor"] = {
+            "key": cursor_key, "fp": {"v": 2},
+            "page": 2, "offset": 0, "wraps": 0, "updated_at": int(time.time()),
+        }
+        return [_item(h)]
+
+    monkeypatch.setattr(sites, "fetch", fake_fetch)
+
+    out = asyncio.run(feed.refresh_source(source))
+    assert out["ok"] is True
+    assert out["stats"].get("javbus_cursor_save_failed") == 0
+    with db.session() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM torrents WHERE infohash=?", (h,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM source_items WHERE infohash=?", (h,)).fetchone()[0] == 1
+    assert settings_store.get(cursor_key, None) is not None
+    stored = settings_store.get(cursor_key, None)
+    assert stored["page"] == 2
+    latest = source_health.rounds_for_source(sid, limit=1)["items"][0]
+    assert latest["ok"] is True
+    assert latest["stats"].get("javbus_cursor_save_failed") == 0
+
+
+def test_javbus_unrelated_failures_do_not_increment_save_failed(monkeypatch) -> None:
+    cr.clear_gate("javbus")
+    sid = _source(name="jb-upsert-fail")
+    h = "c4" * 20
+    source = {"id": sid, "name": "jb-upsert-fail", "kind": "javbus",
+              "url": "https://example.test/javbus/jb-upsert-fail", "params": {}}
+    cursor_key = sites_javbus._cursor_key(source, "https://api.example.test")
+    commit_calls: list[dict[str, Any]] = []
+
+    async def fake_fetch(kind, src, **kwargs):
+        stats = kwargs["stats_out"]
+        stats.update({"javbus_lists": 1, "javbus_movies": 1, "javbus_details_ok": 1,
+                      "javbus_magnets": 1, "javbus_items": 1,
+                      "javbus_cursor_save_failed": 0})
+        stats["_javbus_cursor"] = {
+            "key": cursor_key, "fp": {"v": 2},
+            "page": 2, "offset": 0, "wraps": 0, "updated_at": int(time.time()),
+        }
+        return [_item(h)]
+
+    def fail_upsert(*args, **kwargs):
+        raise RuntimeError("synthetic upsert failure")
+
+    monkeypatch.setattr(sites, "fetch", fake_fetch)
+    monkeypatch.setattr(repo, "upsert_items", fail_upsert)
+    monkeypatch.setattr(
+        sites_javbus, "commit_cursor",
+        lambda checkpoint: commit_calls.append(checkpoint) or True,
+    )
+
+    out = asyncio.run(feed.refresh_source(source))
+    assert out["ok"] is False
+    assert out["stats"].get("stop_reason") == "persist_failed"
+    assert out["stats"].get("javbus_cursor_save_failed") == 0
+    assert commit_calls == []
+    with db.session() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM torrents WHERE infohash=?", (h,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM source_items WHERE infohash=?", (h,)).fetchone()[0] == 0
+    assert settings_store.get(cursor_key, None) is None
+    latest = source_health.rounds_for_source(sid, limit=1)["items"][0]
+    assert latest["ok"] is False
+    assert latest["stats"].get("javbus_cursor_save_failed") == 0
+
+    # A fetch failure is also not a checkpoint save failure.
+    sid2 = _source(name="jb-fetch-fail")
+    source2 = {"id": sid2, "name": "jb-fetch-fail", "kind": "javbus",
+               "url": "https://example.test/javbus/jb-fetch-fail", "params": {}}
+
+    async def fail_fetch(kind, src, **kwargs):
+        kwargs["stats_out"]["javbus_cursor_save_failed"] = 0
+        raise RuntimeError("synthetic fetch failure")
+
+    monkeypatch.setattr(sites, "fetch", fail_fetch)
+    out2 = asyncio.run(feed.refresh_source(source2))
+    assert out2["ok"] is False
+    assert out2["stats"].get("stop_reason") == "unknown_result"
+    assert out2["stats"].get("javbus_cursor_save_failed") == 0
+    latest2 = source_health.rounds_for_source(sid2, limit=1)["items"][0]
+    assert latest2["ok"] is False
+    assert latest2["stats"].get("javbus_cursor_save_failed") == 0
 
 
 def test_javbus_cursor_fingerprint_invalidates_on_revision(monkeypatch) -> None:

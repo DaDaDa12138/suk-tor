@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "../api";
+import { api, appPath } from "../api";
 import { dateTime } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 import { ExternalApiCandidateBar } from "./ExternalApiCandidate";
@@ -31,6 +31,11 @@ function remaining(seconds: number | null | undefined): string {
 
 function num(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : "未记录";
+}
+
+/** 新诊断字段：旧轮次缺值显示“未知”，真实 0 仍显示 0。 */
+function counterNum(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : "未知";
 }
 
 function funnelNum(value: unknown): string {
@@ -176,6 +181,9 @@ const TECHNICAL_STATS: Array<[string, string]> = [
   ["ingest_new_hashes", "入库：新 hash"], ["ingest_new_relations", "入库：已有 hash 新来源关系"],
   ["ingest_existing_relations", "入库：已有来源关系"], ["ingest_updated", "入库：更新"],
   ["ingest_unchanged", "入库：重复/无变化"],
+  ["feed_entries_seen", "RSS 原始条目"], ["feed_items_kept", "RSS 去重保留"],
+  ["feed_items_dropped", "RSS 泛丢弃量（同页+跨页重复）"],
+  ["feed_cross_page_overlap", "RSS 跨页重叠（泛丢弃量子集）"],
   ["javbus_lists", "JavBus 列表"], ["javbus_pages_read", "JavBus 已读页"], ["javbus_movies", "JavBus 作品"],
   ["javbus_movies_rejected", "JavBus 作品被拒"], ["javbus_details_attempted", "JavBus 详情尝试"],
   ["javbus_details_ok", "JavBus 详情成功"], ["javbus_details_failed", "JavBus 详情失败"],
@@ -184,6 +192,7 @@ const TECHNICAL_STATS: Array<[string, string]> = [
   ["javbus_magnets_failed", "JavBus 磁力失败"], ["javbus_items", "JavBus 入库条目"],
   ["javbus_cursor_hit", "JavBus 续跑命中"], ["javbus_cursor_reset", "JavBus 游标重置"],
   ["javbus_cursor_wrapped", "JavBus 回绕"], ["javbus_cursor_save_failed", "JavBus 游标保存失败"],
+  ["javbus_cursor_realigned", "JavBus 游标重对齐"], ["javbus_cursor_anchor_miss", "JavBus 游标缺锚点"],
   ["javbus_size_text_ok", "JavBus 文本体积可解析"], ["javbus_size_text_invalid", "JavBus 文本体积非法"],
   ["javbus_size_missing", "JavBus 体积缺失"], ["javbus_size_number_invalid", "JavBus numberSize 非法"],
   ["javbus_size_consistent", "JavBus 体积一致"], ["javbus_size_mismatch", "JavBus 体积冲突"],
@@ -198,6 +207,32 @@ const TECHNICAL_STATS: Array<[string, string]> = [
   ["javbus_meta_missing", "JavBus 元数据缺失"], ["javbus_meta_legacy", "JavBus 旧字符串元数据"],
   ["javbus_seeders_unknown", "JavBus 活跃度未知"],
 ];
+
+/**
+ * 按后端实际产出条件筛选技术统计键，而不是把所有 feed_* 都绑到同一种采集类型：
+ * - kind=nyaa 的分页 RSS 路径产出 entries_seen/items_kept/items_dropped 与
+ *   cross_page_overlap；其中 cross_page_overlap 是分页专属。
+ * - kind=rss 的通用 RSS 解析路径产出 entries_seen/items_kept/items_dropped
+ *   以及 feedparse 的 seeders/time 证据键，但不产出 cross_page_overlap。
+ * - 其他来源不产出 feed_*；javbus_* 只由 JavBus 适配器产出。
+ */
+function technicalStatApplicable(key: string, kind: string): boolean {
+  if (key.startsWith("javbus_")) return kind === "javbus";
+  if (key === "feed_cross_page_overlap") return kind === "nyaa";
+  if (key === "feed_entries_seen" || key === "feed_items_kept" || key === "feed_items_dropped") {
+    return kind === "nyaa" || kind === "rss";
+  }
+  if (key.startsWith("feed_")) return kind === "rss";
+  return true;
+}
+
+function technicalStatLabel(key: string, fallback: string, kind: string): string {
+  if (kind === "rss") {
+    if (key === "feed_items_kept") return "RSS 保留条目";
+    if (key === "feed_items_dropped") return "RSS 丢弃量（含重复或无法识别身份）";
+  }
+  return fallback;
+}
 
 function identitySummary(round: SourceRound | null | undefined) {
   const s = round?.stats;
@@ -397,6 +432,16 @@ export function SourceHealthPanel({
   }, [data, items, filtered]);
 
   const selected = data?.items.find((x) => x.id === selectedId) ?? null;
+  const parserCoverage = selected?.coverage?.parser;
+  const sourceKind = selected?.kind ?? "";
+  // kind=nyaa 只表示后端的分页 RSS 采集类型，不能据此推断主机是 Sukebei；
+  // kind=rss 是通用 RSS，两者都产出 parser 统计，但只有分页路径有跨页重叠。
+  const isPaginatedFeed = sourceKind === "nyaa";
+  const isGenericRss = sourceKind === "rss";
+  const showParserPanel = isPaginatedFeed || isGenericRss;
+  const visibleTechnicalStats = TECHNICAL_STATS
+    .filter(([key]) => technicalStatApplicable(key, sourceKind))
+    .map(([key, label]) => [key, technicalStatLabel(key, label, sourceKind)] as [string, string]);
   const coverageKey = JSON.stringify(coverageFilters ?? {});
   useEffect(() => {
     if (!selected) { setCoverage(null); setCoverageError(null); return; }
@@ -710,7 +755,7 @@ export function SourceHealthPanel({
                     <div className="src-health-actions">
                       {onViewSource ? <button className="ghost-btn" onClick={() => onViewSource(selected.id)}>查看该来源</button> : null}
                       {onViewDiscover ? <button className="ghost-btn" onClick={() => onViewDiscover(selected.id)}>查看新增</button> : null}
-                      <button className="ghost-btn" onClick={() => window.location.assign(`/?tab=settings&group=sources&source=${selected.id}`)}>编辑来源</button>
+                      <button className="ghost-btn" onClick={() => window.location.assign(appPath(`?tab=settings&group=sources&source=${selected.id}`))}>编辑来源</button>
                       <button
                         className="ghost-btn primary-outline"
                         onClick={() => void retry(selected)}
@@ -1046,12 +1091,12 @@ export function SourceHealthPanel({
                           <span>+ 失败 <b>{num(summary.failed)}</b></span>
                           <span className="muted">（已确认 = 成功 + 无磁力/空）</span>
                         </div>
-                        {activeRound.stats && Object.keys(activeRound.stats).length > 0 ? (
+                        {activeRound ? (
                           <details className="src-health-stats-detail">
-                            <summary>技术统计（原始计数，缺失显示“—”而不是 0）</summary>
+                            <summary>技术统计（原始计数，缺失显示“未知”而不是 0）</summary>
                             <div className="src-health-stats-grid">
-                              {TECHNICAL_STATS.map(([key, label]) => (
-                                <span key={key}>{label} <b>{statNum(activeRound.stats, key) ?? "—"}</b></span>
+                              {visibleTechnicalStats.map(([key, label]) => (
+                                <span key={key}>{label} <b>{statNum(activeRound.stats, key) ?? "未知"}</b></span>
                               ))}
                             </div>
                           </details>
@@ -1085,7 +1130,48 @@ export function SourceHealthPanel({
                         <span>磁力 <b>{num(selected.coverage.external.magnets)}</b></span>
                         <span>拒绝磁力 <b>{num(selected.coverage.external.magnets_rejected)}</b></span>
                         <span>可入库条目 <b>{num(selected.coverage.external.items)}</b></span>
+                        <span title="external.cursor_realigned / 轮次 javbus_cursor_realigned：保存的预期锚点或上一条 ID 定位到的位置与保存偏移不同">
+                          游标重对齐 <b>{counterNum(selected.coverage.external.cursor_realigned)}</b>
+                        </span>
+                        <span title="external.cursor_anchor_miss / 轮次 javbus_cursor_anchor_miss：保存的预期锚点未在当前页找到；上一条 ID 若仍在当前页，会用它下一位重对齐（并可能同时计入游标重对齐），两者都找不到时保留原偏移">
+                          游标缺锚点 <b>{counterNum(selected.coverage.external.cursor_anchor_miss)}</b>
+                        </span>
                       </div>
+                      <p className="muted small">
+                        按后端契约 external.applicable 仅 JavBus 显示；字段 external.cursor_realigned / external.cursor_anchor_miss 来自健康接口 coverage.external（最近实际轮次）。游标缺锚点表示预期锚点未找到，不一定会阻断：上一条 ID 仍在当前页时仍会用它重对齐，两者都找不到才保留原偏移。下方所选轮次技术统计可对照 javbus_cursor_realigned / javbus_cursor_anchor_miss，旧轮次缺值显示“未知”，实际 0 显示 0。
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {selected && showParserPanel ? (
+                    <div className="src-detail-backlog">
+                      <h4>{isPaginatedFeed ? "最近一轮分页 RSS 解析" : "最近一轮通用 RSS 解析"}</h4>
+                      <div className="src-health-coverage-item">
+                        <span>原始条目 <b>{counterNum(parserCoverage?.entries_seen)}</b></span>
+                        {isPaginatedFeed ? (
+                          <>
+                            <span>去重保留 <b>{counterNum(parserCoverage?.items_kept)}</b></span>
+                            <span title="parser.items_dropped / 轮次 feed_items_dropped：entries_seen - kept，含同页与跨页重复">
+                              泛丢弃量（含同页与跨页重复） <b>{counterNum(parserCoverage?.items_dropped)}</b>
+                            </span>
+                            <span title="parser.cross_page_overlap / 轮次 feed_cross_page_overlap：仅落在前序页已见集合里的重复条目">
+                              跨页重叠（泛丢弃量子集） <b>{counterNum(parserCoverage?.cross_page_overlap)}</b>
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span>保留条目 <b>{counterNum(parserCoverage?.items_kept)}</b></span>
+                            <span title="parser.items_dropped / 轮次 feed_items_dropped：entries_seen - kept，可能包含重复或缺少可验证身份字段的条目">
+                              丢弃量（含重复或无法识别身份的条目） <b>{counterNum(parserCoverage?.items_dropped)}</b>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <p className="muted small">
+                        {isPaginatedFeed
+                          ? "仅后端 kind=nyaa 的分页 RSS 采集显示；字段 parser.cross_page_overlap / parser.items_dropped（轮次 feed_cross_page_overlap / feed_items_dropped）：跨页重叠只统计落在前序页已见集合里的重复，泛丢弃量含同页与跨页重复，二者不可混用；旧轮次缺值显示“未知”，实际 0 显示 0。"
+                          : "仅后端 kind=rss 的通用 RSS 采集显示；字段 parser.entries_seen / parser.items_kept / parser.items_dropped（轮次 feed_entries_seen / feed_items_kept / feed_items_dropped）：丢弃量包含重复及无法识别身份的条目；通用 RSS 不分页，不显示分页专属指标；旧轮次缺值显示“未知”，实际 0 显示 0。"}
+                      </p>
                     </div>
                   ) : null}
 

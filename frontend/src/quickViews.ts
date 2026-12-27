@@ -1,4 +1,5 @@
 import { FEED_DEFAULTS, type FeedState } from "./urlState";
+import { SORT_VALUES, sortLabel } from "./feedSort";
 
 /**
  * Saved quick browsing views. Only query semantics that the server can
@@ -7,7 +8,7 @@ import { FEED_DEFAULTS, type FeedState } from "./urlState";
  */
 export type QuickFilters = Pick<
   FeedState,
-  | "q" | "sort" | "seeders" | "size" | "cover" | "src" | "cat" | "flt"
+  | "q" | "sort" | "sortExplicit" | "seeders" | "size" | "cover" | "src" | "cat" | "flt"
   | "days" | "tag" | "showDl" | "history" | "viewed" | "allVer" | "minYear"
   | "minRating" | "pref" | "watch"
 >;
@@ -29,7 +30,6 @@ export const QUICK_VIEW_LIMIT = 20;
 export const QUICK_VIEW_PIN_LIMIT = 3;
 export const QUICK_VIEW_NAME_LIMIT = 24;
 
-const SORTS = new Set(["date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size"]);
 const HISTORIES = new Set(["", "in_qb", "current", "other", "no_history", "unknown", "not_current"]);
 const LEGACY_HISTORY: Record<string, string> = { same_code_new: "other" };
 const PREFS = new Set(["preferred", "all", "excluded"]);
@@ -50,7 +50,12 @@ function str(value: unknown, max: number): string {
 export function sanitizeQuickFilters(input: unknown): QuickFilters {
   const raw = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
   const q = str(raw.q, 120);
-  const sort = SORTS.has(String(raw.sort)) ? String(raw.sort) : FEED_DEFAULTS.sort;
+  const rawSort = typeof raw.sort === "string" ? raw.sort : "";
+  const validSort = SORT_VALUES.has(rawSort);
+  const sort = validSort ? rawSort : FEED_DEFAULTS.sort;
+  // 新保存的视图明确带 sortExplicit；旧视图只有 sort 字段时按显式预设保留，
+  // 不让新的 JavDB 隐式默认覆盖已有预设。只有缺 sort / 非法 sort 才是隐式。
+  const sortExplicit = typeof raw.sortExplicit === "boolean" ? raw.sortExplicit : validSort;
   const size = Number(raw.size);
   const histRaw = LEGACY_HISTORY[String(raw.history)] ?? String(raw.history);
   const history = HISTORIES.has(histRaw) ? histRaw : "";
@@ -58,6 +63,7 @@ export function sanitizeQuickFilters(input: unknown): QuickFilters {
   const out: QuickFilters = {
     q,
     sort,
+    sortExplicit,
     seeders: clampInt(raw.seeders, 0, 100000, 0),
     size: SIZES.has(size) ? size : 0,
     cover: raw.cover === true,
@@ -189,7 +195,7 @@ export function describeQuickView(view: QuickView, names: { source?: string; cat
   if (f.src > 0) out.push("来源：" + (names.source ?? ("#" + f.src)));
   if (f.cat) out.push("分类：" + (names.category ?? f.cat));
   if (f.q) out.push("搜索：" + f.q);
-  if (f.sort !== "date") out.push("排序：" + f.sort);
+  if (f.sortExplicit || f.sort !== "date") out.push("排序：" + sortLabel(f.sort));
   if (f.days > 0) out.push("最近 " + f.days + " 天");
   if (f.seeders > 0) out.push("≥ " + f.seeders + " 做种");
   if (f.size > 0) out.push("≥ " + Math.round(f.size / 1024 ** 3) + " GiB");

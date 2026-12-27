@@ -1,6 +1,6 @@
 // 订阅源管理：我的来源优先，单条展开编辑，独立添加向导与只读预检。
 import { useEffect, useRef, useState } from "react";
-import { api } from "../../api";
+import { api, appPath } from "../../api";
 import { dateTime, relative } from "../../format";
 import type {
   CategoryList,
@@ -530,7 +530,7 @@ export function SourcesPanel({
                   </span>
                 </button>
                 <div className="source-actions">
-                  <button className="ghost-btn" onClick={() => window.location.assign(`/?source_health=${source.id}`)} title="查看这个来源的当前结果、失败证据与最近轮次">
+                  <button className="ghost-btn" onClick={() => window.location.assign(appPath(`?source_health=${source.id}`))} title="查看这个来源的当前结果、失败证据与最近轮次">
                     查看诊断
                   </button>
                   {isFormal ? (

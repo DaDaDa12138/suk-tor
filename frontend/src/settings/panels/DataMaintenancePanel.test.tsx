@@ -6,6 +6,7 @@ import type { MaintenanceOverview } from "../../types";
 const maintenanceOverview = vi.fn();
 
 vi.mock("../../api", () => ({
+  appPath: (search = "") => { const u = new URL(String(search || "").startsWith("?") ? String(search) : `?${search}`, document.baseURI); return `${u.pathname}${u.search}${u.hash}`; },
   api: {
     maintenanceOverview: (...args: unknown[]) => maintenanceOverview(...args),
   },

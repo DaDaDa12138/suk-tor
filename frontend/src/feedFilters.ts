@@ -1,4 +1,5 @@
 import { HISTORY_LABELS, type FeedState } from "./urlState";
+import { sortLabel } from "./feedSort";
 
 /**
  * 当前生效的筛选条件 → 可读的 chip 列表。
@@ -14,16 +15,6 @@ export type ActiveFilter = {
   patch: Partial<FeedState>;
 };
 
-const SORT_LABELS: Record<string, string> = {
-  date: "最新发现",
-  published: "可信发布时间",
-  added: "最近收录",
-  rating: "评分最高",
-  seeders: "做种最多",
-  leechers: "下载最多",
-  size: "体积最大",
-};
-
 function gb(value: number): string {
   return `${Math.round(value / 1024 ** 3)} GiB`;
 }
@@ -31,14 +22,17 @@ function gb(value: number): string {
 export function activeFilters(
   state: FeedState,
   names: { source?: string; category?: string } = {},
+  effectiveSort: string = state.sort,
 ): ActiveFilter[] {
   const out: ActiveFilter[] = [];
 
-  if (state.sort !== "date") {
+  if (state.sortExplicit || state.sort !== "date") {
     out.push({
       key: "sort",
-      label: `排序：${SORT_LABELS[state.sort] ?? state.sort}`,
-      patch: { sort: "date" },
+      // 显式 source_order 离开 JavDB 时实际生效是 date；标签与下拉/API 保持一致，
+      // 底层的显式偏好仍保留，回到 JavDB 来源会自动恢复。
+      label: `排序：${sortLabel(effectiveSort)}`,
+      patch: { sort: "date", sortExplicit: false },
     });
   }
   if (state.seeders > 0) {

@@ -15,6 +15,7 @@ const sourceWorks = vi.fn();
 const sourceWork = vi.fn();
 
 vi.mock("../api", () => ({
+  appPath: (search = "") => { const u = new URL(String(search || "").startsWith("?") ? String(search) : `?${search}`, document.baseURI); return `${u.pathname}${u.search}${u.hash}`; },
   api: {
     sourceHealth: (...args: unknown[]) => sourceHealth(...args),
     retrySource: (...args: unknown[]) => retrySource(...args),
@@ -551,6 +552,237 @@ describe("SourceHealthPanel workbench", () => {
     expect(alert).toHaveTextContent("下方保留上次成功获取的数据");
     expect(screen.getAllByText("JavDB 有码").length).toBeGreaterThanOrEqual(1);
     expect(document.querySelector(".src-health-meta")?.textContent).toContain(`状态获取于 ${dateTime(NOW)}`);
+  });
+
+  it("JavBus 健康覆盖展示游标重对齐/缺锚点并与轮次技术统计对照", async () => {
+    const user = userEvent.setup();
+    const coverage = (external: Record<string, unknown>) => ({
+      applicable: true, scanned: 3, attempted: 6, persisted: 4, deferred: null, coverage_pct: null,
+      pending_oldest_at: null, out_of_range: null, unknown_size: null, unknown_time: null,
+      versions_new: null, versions_updated: null,
+      external: {
+        applicable: true, lists: 3, movies: 20, details_ok: 5, details_failed: 1,
+        magnets: 4, magnets_rejected: 0, items: 4, ...external,
+      },
+    });
+    sourceHealth.mockResolvedValue(snapshot([
+      item({
+        id: 21, name: "JavBus 合成源", kind: "javbus", kind_label: "JavBus",
+        status: "ok_empty", status_label: "正常但无新结果",
+        coverage: coverage({ cursor_realigned: 2, cursor_anchor_miss: 1 }) as SourceHealthItem["coverage"],
+      }),
+      item({
+        id: 22, name: "JavBus 旧覆盖源", kind: "javbus", kind_label: "JavBus",
+        status: "ok_empty", status_label: "正常但无新结果",
+        coverage: coverage({ cursor_anchor_miss: 0 }) as SourceHealthItem["coverage"],
+      }),
+    ]));
+    sourceRounds.mockImplementation((sourceId: number) => Promise.resolve({
+      source_id: sourceId, total: 2, limit: 10, offset: 0,
+      items: [
+        { id: 31, at: NOW - 10, ok: true, stats: { javbus_cursor_realigned: 2, javbus_cursor_anchor_miss: 1 } },
+        { id: 30, at: NOW - 100, ok: true, stats: { javbus_cursor_realigned: 0 } },
+      ],
+    }));
+    renderPanel();
+    const detail = await screen.findByRole("region", { name: "JavBus 合成源 采集状态" });
+    await waitFor(() => expect(detail.textContent).toContain("游标重对齐 2"));
+    expect(detail.textContent).toContain("游标缺锚点 1");
+    const anchorMiss = within(detail).getByTitle(/external\.cursor_anchor_miss/);
+    expect(anchorMiss.textContent).toContain("游标缺锚点 1");
+    expect(anchorMiss.getAttribute("title")).toContain("上一条 ID");
+    expect(anchorMiss.getAttribute("title")).toContain("重对齐");
+    expect(detail.textContent).toContain("上一条 ID 仍在当前页时仍会用它重对齐");
+    expect(detail.textContent).toContain("JavBus 游标重对齐 2");
+    expect(detail.textContent).toContain("JavBus 游标缺锚点 1");
+    expect(detail.textContent).toContain("external.cursor_realigned");
+    expect(detail.textContent).not.toContain("RSS 跨页重叠");
+    await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
+    await waitFor(() => expect(detail.textContent).toContain("JavBus 游标重对齐 0"));
+    expect(detail.textContent).toContain("JavBus 游标缺锚点 未知");
+
+    const nav = screen.getByRole("navigation", { name: "采集源列表" });
+    await user.click(within(nav).getByRole("button", { name: /JavBus 旧覆盖源/ }));
+    const legacy = await screen.findByRole("region", { name: "JavBus 旧覆盖源 采集状态" });
+    await waitFor(() => expect(legacy.textContent).toContain("游标重对齐 未知"));
+    expect(legacy.textContent).toContain("游标缺锚点 0");
+    expect(legacy.textContent).not.toContain("游标重对齐 0");
+  });
+
+  it("kind=nyaa 分页 RSS parser 使用中性名称，区分泛丢弃量与跨页重叠，旧轮次缺值未知且实际 0 仍为 0", async () => {
+    const user = userEvent.setup();
+    const coverage = (parser?: Record<string, unknown>) => ({
+      applicable: true, scanned: 3, attempted: 6, persisted: 4, deferred: null, coverage_pct: null,
+      pending_oldest_at: null, out_of_range: null, unknown_size: null, unknown_time: null,
+      versions_new: null, versions_updated: null,
+      parser,
+    });
+    sourceHealth.mockResolvedValue(snapshot([
+      item({
+        id: 23, name: "分页 RSS 合成源", kind: "nyaa", kind_label: "Nyaa",
+        status: "ok_empty", status_label: "正常但无新结果",
+        coverage: coverage({
+          entries_seen: 150, items_kept: 133, items_dropped: 17, cross_page_overlap: 5,
+        }) as SourceHealthItem["coverage"],
+      }),
+      item({
+        id: 24, name: "分页 RSS 旧覆盖源", kind: "nyaa", kind_label: "Nyaa",
+        status: "ok_empty", status_label: "正常但无新结果",
+        coverage: coverage({ entries_seen: 150, items_kept: 150, items_dropped: 0 }) as SourceHealthItem["coverage"],
+      }),
+    ]));
+    sourceRounds.mockImplementation((sourceId: number) => Promise.resolve({
+      source_id: sourceId, total: 2, limit: 10, offset: 0,
+      items: [
+        {
+          id: 41, at: NOW - 10, ok: true,
+          stats: { feed_entries_seen: 150, feed_items_kept: 133, feed_items_dropped: 17, feed_cross_page_overlap: 5 },
+        },
+        { id: 40, at: NOW - 100, ok: true, stats: { feed_items_dropped: 0 } },
+      ],
+    }));
+    renderPanel();
+    const detail = await screen.findByRole("region", { name: "分页 RSS 合成源 采集状态" });
+    expect(await screen.findByText("最近一轮分页 RSS 解析")).toBeInTheDocument();
+    expect(detail.textContent).not.toContain("Sukebei");
+    await waitFor(() => expect(detail.textContent).toContain("跨页重叠（泛丢弃量子集） 5"));
+    expect(detail.textContent).toContain("泛丢弃量（含同页与跨页重复） 17");
+    expect(detail.textContent).toContain("原始条目 150");
+    expect(detail.textContent).toContain("去重保留 133");
+    expect(detail.textContent).toContain("RSS 原始条目 150");
+    expect(detail.textContent).toContain("RSS 去重保留 133");
+    expect(detail.textContent).toContain("RSS 跨页重叠（泛丢弃量子集） 5");
+    expect(detail.textContent).toContain("RSS 泛丢弃量（同页+跨页重复） 17");
+    expect(detail.textContent).toContain("parser.cross_page_overlap");
+    expect(detail.textContent).not.toContain("JavBus 游标重对齐");
+    await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
+    await waitFor(() => expect(detail.textContent).toContain("RSS 跨页重叠（泛丢弃量子集） 未知"));
+    expect(detail.textContent).toContain("RSS 泛丢弃量（同页+跨页重复） 0");
+    expect(detail.textContent).not.toContain("RSS 跨页重叠（泛丢弃量子集） 0");
+
+    const nav = screen.getByRole("navigation", { name: "采集源列表" });
+    await user.click(within(nav).getByRole("button", { name: /分页 RSS 旧覆盖源/ }));
+    const legacy = await screen.findByRole("region", { name: "分页 RSS 旧覆盖源 采集状态" });
+    await waitFor(() => expect(legacy.textContent).toContain("跨页重叠（泛丢弃量子集） 未知"));
+    expect(legacy.textContent).toContain("泛丢弃量（含同页与跨页重复） 0");
+    expect(legacy.textContent).not.toContain("跨页重叠（泛丢弃量子集） 0");
+    expect(legacy.textContent).not.toContain("Sukebei");
+  });
+
+  it("通用 RSS 显示原始/保留/丢弃量且不含分页专属跨页重叠，旧轮次未知与实际 0 分明", async () => {
+    const user = userEvent.setup();
+    const coverage = (parser?: Record<string, unknown>) => ({
+      applicable: true, scanned: 3, attempted: 6, persisted: 4, deferred: null, coverage_pct: null,
+      pending_oldest_at: null, out_of_range: null, unknown_size: null, unknown_time: null,
+      versions_new: null, versions_updated: null,
+      parser,
+    });
+    sourceHealth.mockResolvedValue(snapshot([
+      item({
+        id: 25, name: "Sukebei 镜像（通用 RSS）", kind: "rss", kind_label: "通用 RSS",
+        status: "ok_empty", status_label: "正常但无新结果",
+        coverage: coverage({
+          entries_seen: 120, items_kept: 101, items_dropped: 19, cross_page_overlap: 7,
+        }) as SourceHealthItem["coverage"],
+      }),
+      item({
+        id: 26, name: "通用 RSS 旧覆盖源", kind: "rss", kind_label: "通用 RSS",
+        status: "ok_empty", status_label: "正常但无新结果",
+        coverage: coverage(undefined) as SourceHealthItem["coverage"],
+      }),
+    ]));
+    sourceRounds.mockImplementation((sourceId: number) => Promise.resolve({
+      source_id: sourceId, total: sourceId === 25 ? 2 : 1, limit: 10, offset: 0,
+      items: sourceId === 25
+        ? [
+          {
+            id: 51, at: NOW - 10, ok: true,
+            stats: {
+              feed_entries_seen: 120, feed_items_kept: 101, feed_items_dropped: 19,
+              feed_cross_page_overlap: 7,
+              javbus_cursor_realigned: 2, javbus_cursor_anchor_miss: 1,
+            },
+          },
+          { id: 50, at: NOW - 100, ok: true, stats: { feed_items_dropped: 0 } },
+        ]
+        : [{ id: 61, at: NOW - 10, ok: true, stats: {} }],
+    }));
+    renderPanel();
+    const detail = await screen.findByRole("region", { name: "Sukebei 镜像（通用 RSS） 采集状态" });
+    expect(await screen.findByText("最近一轮通用 RSS 解析")).toBeInTheDocument();
+    expect(detail.textContent).not.toContain("最近一轮 Sukebei RSS 解析");
+    expect(detail.textContent).not.toContain("最近一轮分页 RSS 解析");
+    await waitFor(() => expect(detail.textContent).toContain("丢弃量（含重复或无法识别身份的条目） 19"));
+    expect(detail.textContent).toContain("原始条目 120");
+    expect(detail.textContent).toContain("保留条目 101");
+    expect(detail.textContent).toContain("无法识别身份的条目");
+    expect(detail.textContent).toContain("不显示分页专属指标");
+    expect(detail.textContent).not.toContain("跨页重叠");
+    expect(detail.textContent).not.toContain("JavBus 游标重对齐");
+    expect(detail.textContent).not.toContain("JavBus 游标缺锚点");
+    expect(detail.textContent).toContain("RSS 原始条目 120");
+    expect(detail.textContent).toContain("RSS 保留条目 101");
+    expect(detail.textContent).toContain("RSS 丢弃量（含重复或无法识别身份） 19");
+    expect(detail.textContent).not.toContain("RSS 跨页重叠");
+    await user.click(within(detail).getByRole("button", { name: /更早一轮/ }));
+    await waitFor(() => expect(detail.textContent).toContain("RSS 丢弃量（含重复或无法识别身份） 0"));
+    expect(detail.textContent).toContain("RSS 原始条目 未知");
+    expect(detail.textContent).toContain("RSS 保留条目 未知");
+    expect(detail.textContent).not.toContain("RSS 跨页重叠");
+    expect(detail.textContent).not.toContain("JavBus 游标重对齐");
+
+    const nav = screen.getByRole("navigation", { name: "采集源列表" });
+    await user.click(within(nav).getByRole("button", { name: /通用 RSS 旧覆盖源/ }));
+    const legacy = await screen.findByRole("region", { name: "通用 RSS 旧覆盖源 采集状态" });
+    await waitFor(() => expect(legacy.textContent).toContain("原始条目 未知"));
+    expect(legacy.textContent).toContain("保留条目 未知");
+    expect(legacy.textContent).toContain("丢弃量（含重复或无法识别身份的条目） 未知");
+    expect(legacy.textContent).not.toContain("跨页重叠");
+    expect(legacy.textContent).not.toContain("JavBus 游标重对齐");
+  });
+
+  it("非 RSS 来源不显示解析面板，轮次也不列 feed_* 与 JavBus 专属指标", async () => {
+    sourceHealth.mockResolvedValue(snapshot([
+      item({
+        id: 27, name: "JavDB 无 RSS 源", kind: "javdb", kind_label: "JavDB 番号站",
+        status: "ok_empty", status_label: "正常但无新结果",
+        coverage: {
+          applicable: true, scanned: 1, attempted: 1, persisted: 1, deferred: null,
+          coverage_pct: null, pending_oldest_at: null, out_of_range: null,
+          unknown_size: null, unknown_time: null, versions_new: null, versions_updated: null,
+          parser: { entries_seen: 10, items_kept: 9, items_dropped: 1, cross_page_overlap: 1 },
+        } as SourceHealthItem["coverage"],
+      }),
+    ]));
+    sourceRounds.mockResolvedValue({
+      source_id: 27, total: 1, limit: 10, offset: 0,
+      items: [{
+        id: 71, at: NOW - 10, ok: true,
+        stats: {
+          feed_entries_seen: 120, feed_items_kept: 101, feed_items_dropped: 19,
+          feed_cross_page_overlap: 7,
+          javbus_cursor_realigned: 2, javbus_cursor_anchor_miss: 1,
+        },
+      }],
+    });
+    renderPanel();
+    const detail = await screen.findByRole("region", { name: "JavDB 无 RSS 源 采集状态" });
+    await waitFor(() => expect(detail.textContent).toContain("来源关系 0"));
+    expect(detail.textContent).not.toContain("最近一轮分页 RSS 解析");
+    expect(detail.textContent).not.toContain("最近一轮通用 RSS 解析");
+    expect(detail.textContent).not.toContain("原始条目");
+    expect(detail.textContent).not.toContain("跨页重叠");
+    expect(detail.textContent).not.toContain("RSS 原始条目");
+    expect(detail.textContent).not.toContain("RSS 保留条目");
+    expect(detail.textContent).not.toContain("RSS 丢弃量");
+    expect(detail.textContent).not.toContain("JavBus 游标重对齐");
+    expect(detail.textContent).not.toContain("JavBus 游标缺锚点");
+    const stats = detail.querySelector(".src-health-stats-detail");
+    if (stats instanceof HTMLDetailsElement) stats.open = true;
+    expect(detail.textContent).toContain("技术统计");
+    expect(detail.textContent).not.toContain("JavBus 游标重对齐 2");
+    expect(detail.textContent).not.toContain("JavBus 游标缺锚点 1");
+    expect(detail.textContent).not.toContain("RSS 跨页重叠（泛丢弃量子集） 7");
   });
 
   it("自动刷新只在页面可见时发起，且不重复并发", async () => {

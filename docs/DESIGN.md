@@ -7,6 +7,8 @@
 - 前端：React 19 + Vite 7 + TypeScript，暗色卡片墙
 - qBittorrent：服务端代理调用 Web API v2（浏览器不直连，绕开 CORS 与 CSRF）
 
+> **文档性质与当前口径（2026-12-27）**：本文是早期设计记录与问题复盘（2026-11～12 中旬），保留当时的实测与取舍；当前实现与线上核对限制以 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [THREE-SOURCE-INTEGRATION-REVIEW.md](THREE-SOURCE-INTEGRATION-REVIEW.md) 为准。文中涉及时区/时间字段、`sort=added`/站点位次、游标分页、来源列表的段落已就地补充当前口径；未连接真实 JavBus API，JavDB/Sukebei 也未在本轮重新访问，不能把历史实测当作当前线上状态。
+
 ---
 
 ## 1. 功能
@@ -441,11 +443,11 @@ curl -s localhost:8787/api/metrics | grep -E "suk_(torrents|feed|cover|downloads
    - 回溯来的老条目**不会**触发自动下载规则（规则只看"本轮 RSS 新增"），但会排队抓封面。
    - 目标值调小不会删数据；要缩减库存用「数据维护」的保留天数清理。
    - 任务在 qBittorrent 里被删掉后，「只下视频」那一步会撞 404；现在会直接标记为已处理，不会每次重启都重试同一个死哈希。
-8. **时区固定为上海（UTC+8）**，不跟宿主机/浏览器漂移：
+8. **时区固定为上海（UTC+8），但来源时区影响时间证据的语义与窗口**，不跟宿主机/浏览器漂移：
    - 后端 `config.py` 里 `TZ = timezone(timedelta(hours=8))`、`os.environ["TZ"]="Asia/Shanghai"` + `tzset()`，日志时间戳与所有本地格式化都用它；`config.now_local()` 是唯一入口，`/api/health` 的 `server_time_local` 会带 `+08:00`。
    - 前端 `format.ts` 里 `TZ = "Asia/Shanghai"`，`dateTime()` / `clock()` 全部走 `Intl.DateTimeFormat(..., { timeZone: TZ })`，所以浏览器在纽约也不会显示成纽约时间；卡片 `title` 与详情弹窗都是「2026-11-07 17:38:49（上海时间）」。
-   - 库里**只存 epoch 秒**（UTC 语义），时区只影响渲染，不影响排序与去重。
-   - ⚠️ 解析坑：sukebei 的 `pubDate` 写作 `Sat, 07 Nov 2026 09:38:49 -0000`，RFC 2822 里 `-0000` 表示"时区未知"，`parsedate_to_datetime()` 返回 **naive** datetime，直接 `.timestamp()` 会按宿主机时区解释 → 上海机器上整批时间早 8 小时（"刚发的种子显示 9 小时前"）。现已显式 `dt.replace(tzinfo=timezone.utc)`，并有测试兜底。
+   - 库里时间戳仍存 epoch 秒；但**时区不再只影响渲染**：`time_evidence.py` 统一来源时区，JavDB/JavBus 的日精度按 `Asia/Shanghai` 日历日比较，RSS/Sukebei 按 `UTC`；`min_year` 年份边界、`time_date/time_tz`、`group_time_date/group_time_tz` 都使用同一映射。发布时间证据另有 `torrent_posted_at` / `source_published_at` / `time_kind` / `time_precision` / `time_source` / `time_conflict` / `time_raw`；`published_at` 只是旧兼容列，不能单独作为统一发布时间。没有可信绝对时间时写 NULL，不拿 `now` 或首次发现冒充；`first_seen` / `source_items.first_at` 只表示首次发现。
+   - ⚠️ 解析坑：sukebei 的 `pubDate` 写作 `Sat, 07 Nov 2026 09:38:49 -0000`，RFC 2822 里 `-0000` 表示"时区未知"，`parsedate_to_datetime()` 返回 **naive** datetime，直接 `.timestamp()` 会按宿主机时区解释 → 上海机器上整批时间早 8 小时（"刚发的种子显示 9 小时前"）。现已显式 `dt.replace(tzinfo=timezone.utc)`；显式 UTC 午夜保留 `second` 精度，纯日期才是 `day` 精度，并有测试兜底。
 9. **通知不引第三方 SDK**：只做 Webhook / Telegram / Bark 三个最通用的出口，签名与模板都不做，谁都能接（n8n、自建 bot、手机推送）。
    - Webhook body：`{"title": "...", "body": "...", "kind": "new|done|test", "ts": 1794054260}`，HTTP 2xx 即算成功。
    - Telegram 填 `bot_token|chat_id`（token 本身带冒号，所以分隔符用竖线）；Bark 填 `https://api.day.app/<key>`。
@@ -584,6 +586,8 @@ curl -s localhost:8787/api/metrics | grep -E "suk_(torrents|feed|cover|downloads
 实测（Playwright，滚到第 4 屏 48 张卡、`scrollY=8613` 时点下载）：点击前后 `scrollY` 都是 **8613**、卡片数 48 不变、`/api/feed` 请求数 3→3（一次都没多发）、目标卡立即出现「✓ 已添加」、0 console 错误。
 
 ### 7.23 多站点源：哪些能接、怎么接、为什么只接这些
+
+> 当前口径（2026-12-27）：本节是 2026-11 的源接入取舍记录；后续已新增 JavBus API 正式源（外部 API 候选、显式授权、独立调度/游标/健康工作台），见 `ARCHITECTURE.md` 第 16–25、37 节与 `EXTERNAL-API-CANDIDATE.md`。JavBus 真实 API 本轮未连接，线上状态未核实。
 
 Sukebei 是 JAV / 同人里最全的公开索引，但它只有一类站点。补充源的原则是：**必须有公开、无需登录的列表接口，且条目能拿到 infohash**——拿不到哈希就没法生成磁力，接进来也没用。
 
@@ -1542,6 +1546,8 @@ nyaa 的 4 条仍在 nyaa 源里，互不串味。
 
 ### 7.55 滚动时同一条又冒出来：OFFSET 翻页 + 下载立刻消失
 
+> 当前口径（2026-12-27）：游标已升级为 v4，格式 `["v4", sha1(排序/筛选/模式签名), k1,k2,rowid,anchor]`；签名包含 `time_v=4`、排序/来源/折叠模式、时间与下载/历史筛选、`work_prop`/`work_prop_mode`、关注修订、qB 快照等。`days` 锚点冻结在游标内；`source_order` 与单个 JavDB 来源显式 `added` 另绑定持久 `sources.rank_sample_version`（每次完整采样同事务递增，同秒换位也失效）；签名不匹配或旧游标返回 400 `cursor_invalid`，前端从第一页重载。前端对 `cursor_invalid` 会丢弃旧游标自动重载首屏：成功换新游标、失败保留旧列表并阻断旧续页直到同查询首屏成功、同一查询连续失效停止自动重试；普通同查询刷新失败保留原有效游标；A→B→A 查询往返阻断与晚到旧响应丢弃按当前前端测试记录。历史冻结联合浏览器验收已覆盖同秒换位版本 2→3、真实 400 `cursor_invalid`、同查询首屏恢复与提示（真实本地 API + 合成数据；联合脚本禁用自动触底，改用「加载更多」按钮）。冻结之后前端诊断补修最终 **285 passed** + 构建通过；后端补修（JavDB 无效列表盒、单源来源身份隔离、单源分页查询重复扫描）本次定向回归 **176 passed**（本地；不并入历史冻结 1000/284/41；移除两个持久化 UDF 表达式索引，保留普通 `source_id` 索引与批次范围/计数裁剪；旧式不注册新 UDF 的 SQLite 连接已在本地合成迁移副本写入 `source_items`/`site_codes`，非上一版正式镜像、非生产）；历史冻结 284/41 不含本次补修。下面的 SQL 与排序键是早期实现示意，现行实现见 `repo_list.list_torrents`。
+
 **症状**：种子库往下滚，刚看过的卡片又出现一遍；点过下载的那几张（带绿色「已添加」）
 过一会儿又在下面重复一遍。同时，刚点完下载，卡片立刻从列表里消失，页面高度骤降、滚动位置乱跳。
 
@@ -1595,18 +1601,21 @@ nyaa 的 4 条仍在 nyaa 源里，互不串味。
 - **加种成功但列表没有**：`savepath` 在 qBittorrent 机器上不存在时会被拒绝；先用「测试连接」看剩余空间是否正常返回。
 - **封面一直是占位图**：看 `/api/health` 的 `pending_cover`；若一直不减，检查该图站是否 403/需要 Referer（程序已带 UA 与来源页 Referer）。
 - **RSS 403**：站点在 Cloudflare 后面，偶发风控。程序单源轮询、10 分钟一次，一般不会触发；被拦时 `feed_state.last_error` 会记录原因。
-- **时间显示不对（比如刚发布却显示 9 小时前）**：先看 `GET /api/health` 的 `timezone` 是否为 `Asia/Shanghai`、`server_time_local` 是否带 `+08:00`；再看数据库里这条的 `published_at`。老库里踩过 `-0000` 被当成本地时间的坑，跑一次 `.venv/bin/python scripts/fix_published_tz.py`（幂等，带 `--dry-run`）即可把历史数据平移回来；新抓的数据已经是正确的。
+- **时间显示不对（比如刚发布却显示 9 小时前）**：先看 `GET /api/health` 的 `timezone` 是否为 `Asia/Shanghai`、`server_time_local` 是否带 `+08:00`；再看接口/DTO 的 `time_kind`、`time_precision`、`time_source`、`time_raw`、`time_conflict`、`time_date/time_tz` 与 `time_is_proxy`，不要只看旧 `published_at`。来源时区：JavDB/JavBus 的日精度按 `Asia/Shanghai`，RSS/Sukebei 按 `UTC`；JavBus `shareDate` 只是 `source_published_at`，不是种子级 `torrent_posted_at`。老库若 `published_at` 仍被 `-0000` 旧逻辑写偏，才用 `.venv/bin/python scripts/fix_published_tz.py`（幂等，带 `--dry-run`）修旧列；它不替代新的时间证据字段，新抓数据也不应再靠它修。
 - **页面一直是旧数据**：三层都要看。① 后端 `GET /api/health` → `worker.feed.alive` 必须是 `true`、`tick_age` 小于 120 秒；② `feed.last_ok` 与当前时间差超过 2.5×间隔时，页面顶部会出现黄色横幅并给出「立即同步」；③ 前端每 60 秒静默重拉列表，切回标签页/窗口获得焦点时也会立刻拉一次。后台循环本身由 `_supervise()` 守护，异常退出会 5 秒后自动重启并写 `data/logs/suk.log`。
 
 ### 7.59 卡片上的时间是哪个时间：nyaa 的上传时刻 vs JavDB 的发售日
 
+> 当前口径（2026-12-27）：以下表格保留早期问题背景；现行实现已拆分为 `published_at`（旧兼容）、`torrent_posted_at`、`source_published_at`、`release_date/site_release_at`、`first_seen` 与时间证据列。JavDB 详情行内带时区/日期的绝对时间可作为 `source_published`（支持 `day/minute/second`），JavBus `shareDate` 是来源分享时间（Asia/Shanghai，仅 `source_published_at`）；冲突或未知不显示为可信发布时间，详见 `ARCHITECTURE.md` 与 `THREE-SOURCE-INTEGRATION-REVIEW.md`。
+
 「这张卡的时间对不对」得先分清楚它在显示哪一个时间，来源不同，语义完全不同：
 
-| 来源 | 站点给什么 | 落到 `published_at` | 卡片上显示 |
+| 来源 | 站点给什么 | 现行落库口径 | 卡片/详情显示 |
 | --- | --- | --- | --- |
-| nyaa | RFC822 上传时刻（`Fri, 20 Nov 2026 13:30:30 -0000`） | **真实上传秒** | `4 天前`，tooltip 是上传时刻 |
-| JavDB 列表 | 只有日期（`2026-11-19`） | 当地 0 点 | 站点视图里显示 `更新 …`（= 最近一次抓到它的时间） |
-| JavDB 详情 | 没有时间 | — | 只补磁力/体积，不改时间 |
+| nyaa / Sukebei | RFC822 上传时刻（`Fri, 20 Nov 2026 13:30:30 -0000`） | 可信 `source_published`：`torrent_posted_at/source_published_at` 写上传秒；`-0000` 按 UTC | `4 天前`，tooltip 给发布时间/精度/来源 |
+| JavDB 列表 | 只有日期（`2026-11-19`） | 发售日写 `site_codes.release_at`（Asia/Shanghai 日精度），不是发布时间 | 站点视图显示位次采样时间 `更新 …` 与发售日 |
+| JavDB 详情 | 行内可能带绝对时间；无时区的钟点时间不采信 | 带偏移/`Z` 或纯日期才进入 `source_published`（day/minute/second）；否则保留条目但时间未知/回退首次发现代理 | 按 `time_kind/time_precision/time_source/time_is_proxy` 展示，不把发售日当发布时间 |
+| JavBus API | `shareDate` + 独立作品 `date` | `shareDate` 写 `source_published_at`（Asia/Shanghai，day/minute/second），不写 `torrent_posted_at`；`date` 写来源作用域发售日 | 分享时间与发售日分开；全局视图显式种子发布时间优先 |
 
 先验证「nyaa 的时间到底对不对」，用 `email.utils` 那套解析（**别用
 `parsedate_to_datetime(...).timestamp()`**——`-0000` 会返回 naive datetime，
@@ -1943,6 +1952,12 @@ CREATE TABLE source_items (
   勾「显示已下载」就回来——顺序本身没错。
 
 ![JavDB 站点最新顺序](docs/screenshots/javdb-newest-order.png)
+
+> **当前口径（2026-12-27）**：7.48/7.49/7.51 是历史演进记录，现行实现已调整：
+> - 单个 JavDB 来源未显式排序时前端默认 `source_order`；`source_order` 只在当前 JavDB 来源视图有效，最新完整样本行（`site_rank_current=1`）优先按位次，历史留榜行排后，其他视图回退 `date`。`source_order` 与单个 JavDB 来源显式 `added` 的游标签名绑定持久 `sources.rank_sample_version`（每次完整采样同事务递增，同秒换位也失效），新完整采样后旧游标返回 400 `cursor_invalid`。
+> - `sort=added` 不再用站点 rank：非 JavDB 单源用本源 `source_items.first_at`，混合/全局用 `torrents.first_seen`（同值按 infohash 稳定）；单个 JavDB 源显式 `added` 保留旧 `sort_added`/`site_rank` 兼容分支。
+> - 列表页明确空页是合法结束，未知/骨架占位才失败；首屏空页提交 0 条快照并升 `rank_sample_version`、清旧 current 但保留历史 rank/rank_at，骨架/未知结构保留原快照与版本。同轮多页重复番号保留首次位次；off-list 补抓不刷新历史 `site_rank_at`，也不排到当前样本之前。新库与旧库迁移 `site_rank_current` 默认均为 0；启动不变量只把缺少真实 rank/有效采样时间的 current 行清 0，上一迭代可信行保留；API 仅在 rank 非空且 `site_rank_at>0` 时承认位次证据，仅发售日/无证据返回 `site_rank_current=false`、`site_rank_state="none"`；来源视图暴露 `site_rank_current`（bool）与 `site_rank_state`（`current`/`historical`/`none`）。
+> - 前端按当前契约只在来源视图按 `site_rank_state` 显示「当前采样/历史位次」；旧响应缺状态字段但有 rank 时显示「采样状态未记录」，不推断为当前；混合视图不显示位次；卡片使用已提交 `resultSourceView`，切来源未返回前旧卡保持旧视图口径。历史冻结联合验收已覆盖：后端 1000 passed、前端 284 passed + 构建、迁移 7/7、浏览器 41 项（真实本地 API + 合成数据；自动触底脚本禁用，改用「加载更多」按钮）。冻结之后前端诊断补修最终 **285 passed** + 构建通过；后端补修（JavDB 无效列表盒、单源来源身份隔离、单源分页查询重复扫描）本次定向回归 **176 passed**（本地；不并入历史冻结 1000/284/41；移除两个持久化 UDF 表达式索引，保留普通 `source_id` 索引与批次范围/计数裁剪；旧式不注册新 UDF 的 SQLite 连接已在本地合成迁移副本写入 `source_items`/`site_codes`，非上一版正式镜像、非生产），历史冻结 1000/284/41 不含本次补修。JavBus 写读规范番号、旧横线键兼容、同源证据回填不借全局番号见 `ARCHITECTURE.md` 第 37 节与 `THREE-SOURCE-INTEGRATION-REVIEW.md`。
 
 ### 7.52 翻几页又回到上一页：同一个番号的多个版本各占一张卡
 

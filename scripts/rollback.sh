@@ -18,6 +18,7 @@ GATE_B64='IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiLlm57mu5rlronlhajpl7jvvJrlnKjmioogU3
 [[ "$MIN_SAFE_TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]+$ ]] || { echo "非法 MIN_SAFE_TAG：$MIN_SAFE_TAG" >&2; exit 2; }
 if [[ -n "$TAG" ]]; then
   [[ "$TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[a-z]+$ ]] || { echo "非法回滚 tag：$TAG" >&2; exit 2; }
+  [[ -n "$EXPECTED_DIGEST" ]] || { echo "显式回滚 tag 必须提供固定 EXPECTED_DIGEST（sha256:...）" >&2; exit 2; }
 fi
 if [[ -n "$EXPECTED_DIGEST" && ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   echo "非法 EXPECTED_DIGEST：$EXPECTED_DIGEST" >&2; exit 2

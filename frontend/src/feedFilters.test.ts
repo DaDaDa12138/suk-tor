@@ -59,6 +59,23 @@ describe("activeFilters", () => {
   it("只看未评分用 -1 表达，不显示成「评分 ≥ -1」", () => {
     expect(activeFilters({ ...base, minRating: -1 })[0].label).toBe("只看未评分");
   });
+
+  it("显式 date 也生成可清除的排序 chip，清除后回到隐式默认", () => {
+    const chips = activeFilters({ ...base, sort: "date", sortExplicit: true });
+    expect(chips).toHaveLength(1);
+    expect(chips[0].label).toContain("可信发布时间");
+    expect(chips[0].label).toContain("首次发现");
+    expect(chips[0].patch).toEqual({ sort: "date", sortExplicit: false });
+  });
+
+  it("站点位次与首次发现排序使用可读文案；source_order 不适用时标签显示实际 date", () => {
+    expect(activeFilters({ ...base, sort: "source_order", sortExplicit: true })[0].label).toContain("站点位次");
+    expect(activeFilters({ ...base, sort: "first_seen", sortExplicit: true })[0].label).toContain("首次发现");
+    const dateChip = activeFilters({ ...base, sort: "source_order", sortExplicit: true }, {}, "date")[0];
+    expect(dateChip.label).toContain("最新发现");
+    expect(dateChip.label).not.toContain("站点位次");
+    expect(dateChip.patch).toEqual({ sort: "date", sortExplicit: false });
+  });
 });
 describe("下载记录 chip (v2026-12-23t)", () => {
   it("统一的历史语义各生成一个可一键还原的 chip", () => {

@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS sources (
     kind             TEXT NOT NULL DEFAULT 'nyaa',
     params           TEXT NOT NULL DEFAULT '{}',
     created_at       INTEGER,
+    -- Monotonic version incremented inside the same transaction as every
+    -- completed JavDB list rank sample; used to invalidate rank-based cursors.
+    rank_sample_version INTEGER NOT NULL DEFAULT 0,
     last_run         INTEGER,
     last_count       INTEGER,
     last_error       TEXT,
@@ -302,6 +305,9 @@ CREATE TABLE IF NOT EXISTS site_codes (
     source_id     INTEGER NOT NULL,
     site_rank     INTEGER,
     site_rank_at  INTEGER,
+    -- 1 = code was present in this source's latest completed list sample;
+    -- 0 = historical rank retained from an older completed sample.
+    site_rank_current INTEGER NOT NULL DEFAULT 0,
     first_at      INTEGER,
     -- 这个源眼里的分类（JavDB：有碼 / 無碼）。同一个番号可能先被 nyaa 收录，
     -- 那时 torrents.category_id 是 nyaa 的 2_2「Real Life - Videos」，详情里就串味了。
@@ -314,6 +320,8 @@ CREATE TABLE IF NOT EXISTS site_codes (
     PRIMARY KEY (code_key, source_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sc_source ON site_codes(source_id, site_rank_at DESC, site_rank);
+-- Normalized lookup index: source-scoped rank/release/year queries search only
+-- the current source's canonical key instead of scanning historical site rows.
 
 -- 种子 ↔ 订阅源：一个种子可以同时被「最新」「榜单」「标签页」抓到，归属是多对多。
 -- torrents.source_id 只记「第一个见到它的源」，首页按源筛选要走这张表。

@@ -16,6 +16,7 @@ export type FeedFiltersApi = {
   setQuery: (value: string) => void;
   debounced: string;
   sort: string;
+  sortExplicit: boolean;
   setSort: (value: string) => void;
   minSeeders: number;
   setMinSeeders: (value: number) => void;
@@ -69,7 +70,12 @@ export function useFeedFilters(
 ): FeedFiltersApi {
   const [query, setQuery] = useState(initial.q);
   const [debounced, setDebounced] = useState(initial.q.trim());
-  const [sort, setSort] = useState(initial.sort);
+  const [sort, setSortValue] = useState(initial.sort);
+  const [sortExplicit, setSortExplicit] = useState(Boolean(initial.sortExplicit));
+  const setSort = useCallback((value: string) => {
+    setSortValue(value);
+    setSortExplicit(true);
+  }, []);
   const [minSeeders, setMinSeeders] = useState(initial.seeders);
   const [coverOnly, setCoverOnly] = useState(initial.cover);
   const [showDownloaded, setShowDownloaded] = useState(initial.showDl);
@@ -116,6 +122,7 @@ export function useFeedFilters(
     () => ({
       q: query,
       sort,
+      sortExplicit,
       seeders: minSeeders,
       size: minSize,
       cover: coverOnly,
@@ -139,7 +146,7 @@ export function useFeedFilters(
       workPropMode,
     }),
     [
-      query, sort, minSeeders, minSize, coverOnly, sourceId, cat, catFilter,
+      query, sort, sortExplicit, minSeeders, minSize, coverOnly, sourceId, cat, catFilter,
       days, tag, showDownloaded, history, density, hideViewed, cols, lang, allVersions, minYear,
       minRating, pref, watch, workProps, workPropMode,
     ],
@@ -154,10 +161,13 @@ export function useFeedFilters(
   // 浏览器前进/后退时把筛选同步回来
   useEffect(() => {
     const onPop = () => {
-      const next: FeedInputs = feedStateToInputs(readFeedState());
+      // 前进/后退回到某个历史条目的 URL：按该 URL 恢复来源、排序等完整视图，
+      // 缺 src 就是全库，缺 sort 就是隐式默认，不继承当前 localStorage 的缓存单源/显式排序。
+      const next: FeedInputs = feedStateToInputs(readFeedState({ history: true }));
       setQuery(next.query);
       setDebounced(next.query.trim());
-      setSort(next.sort);
+      setSortValue(next.sort);
+      setSortExplicit(Boolean(next.sortExplicit));
       setMinSeeders(next.minSeeders);
       setMinSize(next.minSize);
       setCoverOnly(next.coverOnly);
@@ -190,7 +200,9 @@ export function useFeedFilters(
       setDebounced(patch.q.trim());
     }
     if (patch.flt !== undefined) setCatFilter(patch.flt || "0");
-    if (patch.sort !== undefined) setSort(patch.sort);
+    if (patch.sort !== undefined) setSortValue(patch.sort);
+    if (patch.sortExplicit !== undefined) setSortExplicit(patch.sortExplicit);
+    else if (patch.sort !== undefined) setSortExplicit(true);
     if (patch.seeders !== undefined) setMinSeeders(patch.seeders);
     if (patch.size !== undefined) setMinSize(patch.size);
     if (patch.days !== undefined) setDays(patch.days);
@@ -215,7 +227,7 @@ export function useFeedFilters(
 
   return {
     query, setQuery, debounced,
-    sort, setSort,
+    sort, sortExplicit, setSort,
     minSeeders, setMinSeeders,
     coverOnly, setCoverOnly,
     showDownloaded, setShowDownloaded,

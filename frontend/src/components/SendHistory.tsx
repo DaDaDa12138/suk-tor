@@ -22,6 +22,9 @@ const STATUS_TEXT: Record<string, string> = {
   target_changed: "qB 目标配置已变化，未提交",
   evidence_changed: "候选证据已变化，未提交",
   busy: "相同请求处理中",
+  confirmation_required: "超过 10 GiB，待二次确认",
+  oversize_available: "超限版本可用，待确认",
+  confirmation_invalid: "确认已失效，请重新选择",
 };
 
 const STATUS_TONE: Record<string, string> = {
@@ -34,11 +37,15 @@ const STATUS_TONE: Record<string, string> = {
   unresolved_conflict: "warn",
   failed: "err",
   target_changed: "warn",
+  confirmation_required: "warn",
+  oversize_available: "warn",
+  confirmation_invalid: "warn",
 };
 
 const UNSENT = new Set([
   "not_sent", "no_eligible", "no_live", "unknown", "duplicate_review", "failed",
   "scope_changed", "target_changed", "evidence_changed", "busy", "unresolved_conflict",
+  "confirmation_required", "oversize_available", "confirmation_invalid",
 ]);
 
 const FILTERS: [string, string][] = [

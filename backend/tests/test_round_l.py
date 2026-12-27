@@ -125,7 +125,7 @@ def test_days_anchor_is_stable_across_pages():
     repo.upsert_items([_item("g1" * 20, "DAY-001", 5 * GIB)], source_id=sid)
     with db.session() as conn:
         conn.execute("UPDATE source_items SET first_at=? WHERE infohash=?", (now - 2 * 86400, "g1" * 20))
-    anchor = now - 86400  # 窗口起点固定；用同一 anchor 翻页不能因墙钟移动而丢行
+    anchor = now + 60  # 窗口上界固定；用同一 anchor 翻页不能因墙钟移动而丢行
     rows, total = repo_list.list_torrents(limit=10, days=3, window_anchor=anchor, all_versions=True)
     assert total == 1
     assert repo_list.cursor_anchor(rows[0]["_cursor"]) == anchor

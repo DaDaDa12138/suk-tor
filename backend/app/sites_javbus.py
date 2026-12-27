@@ -50,6 +50,7 @@ _STAT_KEYS = (
     "javbus_details_attempted", "javbus_details_ok", "javbus_details_failed",
     "javbus_magnets", "javbus_magnets_rejected", "javbus_magnets_failed", "javbus_items",
     "javbus_cursor_hit", "javbus_cursor_reset", "javbus_cursor_wrapped",
+    "javbus_cursor_realigned", "javbus_cursor_anchor_miss",
     "javbus_cursor_save_failed",
     "javbus_size_text_ok", "javbus_size_text_invalid", "javbus_size_missing",
     "javbus_size_number_invalid", "javbus_size_consistent", "javbus_size_mismatch",
@@ -652,7 +653,9 @@ def _cursor_fp(source: dict[str, Any], origin: str, max_pages: int, max_details:
     }
 
 
-def _load_cursor(key: str, fp: dict[str, Any], stats: dict[str, Any] | None) -> tuple[int, int, int]:
+def _load_cursor_state(
+    key: str, fp: dict[str, Any], stats: dict[str, Any] | None
+) -> tuple[int, int, int, str, str]:
     raw = settings_store.get(key, None)
     if isinstance(raw, dict) and raw.get("fp") == fp:
         try:
@@ -665,16 +668,29 @@ def _load_cursor(key: str, fp: dict[str, Any], stats: dict[str, Any] | None) -> 
             page = 1
         if offset < 0:
             offset = 0
+        anchor = raw.get("anchor")
+        last_id = raw.get("last_id")
+        anchor = anchor if isinstance(anchor, str) else ""
+        last_id = last_id if isinstance(last_id, str) else ""
         _bump(stats, "javbus_cursor_hit")
-        return page, offset, max(0, wraps)
+        return page, offset, max(0, wraps), anchor, last_id
     if raw is not None:
         _bump(stats, "javbus_cursor_reset")
-    return 1, 0, 0
+    return 1, 0, 0, "", ""
 
 
-def _checkpoint(key: str, fp: dict[str, Any], page: int, offset: int, wraps: int) -> dict[str, Any]:
+def _load_cursor(key: str, fp: dict[str, Any], stats: dict[str, Any] | None) -> tuple[int, int, int]:
+    page, offset, wraps, _anchor, _last_id = _load_cursor_state(key, fp, stats)
+    return page, offset, wraps
+
+
+def _checkpoint(
+    key: str, fp: dict[str, Any], page: int, offset: int, wraps: int,
+    *, anchor: str = "", last_id: str = "",
+) -> dict[str, Any]:
     return {"key": key, "fp": fp, "page": int(page), "offset": int(offset),
-            "wraps": int(wraps), "updated_at": int(time.time())}
+            "wraps": int(wraps), "anchor": str(anchor or ""),
+            "last_id": str(last_id or ""), "updated_at": int(time.time())}
 
 
 def commit_cursor(checkpoint: dict[str, Any] | None) -> bool:
@@ -682,12 +698,63 @@ def commit_cursor(checkpoint: dict[str, Any] | None) -> bool:
     if not isinstance(checkpoint, dict) or not checkpoint.get("key"):
         return False
     key = str(checkpoint.get("key"))
-    value = {k: checkpoint.get(k) for k in ("fp", "page", "offset", "wraps", "updated_at")}
+    value = {k: checkpoint.get(k) for k in (
+        "fp", "page", "offset", "wraps", "anchor", "last_id", "updated_at",
+    )}
     try:
         settings_store.set_many({key: value})
         return True
     except Exception:  # noqa: BLE001 - a cursor failure must not fail the feed
         return False
+
+
+def _find_movie_index(movies: list[dict[str, Any]], movie_id: str) -> int | None:
+    if not movie_id:
+        return None
+    for idx, movie in enumerate(movies):
+        if str(movie.get("id") or "") == movie_id:
+            return idx
+    return None
+
+
+def _resolve_resume_offset(
+    movies: list[dict[str, Any]], offset: int, anchor: str, last_id: str,
+    stats: dict[str, Any] | None,
+) -> int:
+    """Align a saved page position using stable work IDs observed on this page.
+
+    Only IDs actually found on the current page are treated as reliable
+    evidence of a positional shift.  When neither the next expected anchor nor
+    the last processed ID is present, keep the old positional offset: no
+    extra request, no reset to zero, no guarantee about unknown upstream
+    ordering or complete capture.
+    """
+    if offset < 0 or not movies:
+        return offset
+    if anchor:
+        idx = _find_movie_index(movies, anchor)
+        if idx is not None:
+            if idx != offset:
+                _bump(stats, "javbus_cursor_realigned")
+            return idx
+        _bump(stats, "javbus_cursor_anchor_miss")
+        if last_id:
+            last_idx = _find_movie_index(movies, last_id)
+            if last_idx is not None:
+                new_offset = last_idx + 1
+                if new_offset != offset:
+                    _bump(stats, "javbus_cursor_realigned")
+                return new_offset
+        return offset
+    if last_id:
+        last_idx = _find_movie_index(movies, last_id)
+        if last_idx is not None:
+            new_offset = last_idx + 1
+            if new_offset != offset:
+                _bump(stats, "javbus_cursor_realigned")
+            return new_offset
+        _bump(stats, "javbus_cursor_anchor_miss")
+    return offset
 
 
 def _code_norm(value: Any) -> str:
@@ -784,9 +851,10 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
             stats_out.setdefault(key, 0)
     key = _cursor_key(source, origin)
     fp = _cursor_fp(source, origin, max_pages, max_details, limit)
-    page, offset, wraps = _load_cursor(key, fp, stats_out)
+    page, offset, wraps, resume_anchor, resume_last_id = _load_cursor_state(key, fp, stats_out)
     if page > max_pages:
         page, offset = 1, 0
+        resume_anchor, resume_last_id = "", ""
         _bump(stats_out, "javbus_cursor_reset")
 
     items: list[dict[str, Any]] = []
@@ -798,6 +866,9 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
     pages_read = 0
     next_page, next_offset, next_wraps = page, offset, wraps
     stop_round = False
+    last_page = 0
+    last_movies: list[dict[str, Any]] | None = None
+    wrapped = False
 
     while (page <= max_pages and pages_read < max_pages and details < max_details
            and len(items) < limit and not stop_round):
@@ -807,10 +878,18 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
         data = await _get_json(f"{origin}/api/movies?page={page}&magnet=all", token=token, stage="list")
         movies, pager = _movie_list(data, page, stats_out)
         _bump(stats_out, "javbus_movies", len(movies))
-        start = offset if pages_read == 1 else 0
+        last_page = page
+        last_movies = movies
+        if pages_read == 1:
+            start = _resolve_resume_offset(
+                movies, offset, resume_anchor, resume_last_id, stats_out,
+            )
+        else:
+            start = 0
         if start > len(movies):
             start = len(movies)
         idx = start
+        next_offset = start
         while idx < len(movies) and details < max_details and len(items) < limit and not stop_round:
             movie = movies[idx]
             mid = movie["id"]
@@ -910,12 +989,22 @@ async def fetch(source: dict[str, Any], limit: int = 100, *, stats_out: dict[str
             break
         if not pager.get("hasNextPage") or page >= max_pages:
             next_page, next_offset, next_wraps = 1, 0, wraps + 1
+            wrapped = True
             _bump(stats_out, "javbus_cursor_wrapped")
             break
         page += 1
         next_page, next_offset = page, 0
 
+    anchor = ""
+    last_id = ""
+    if not wrapped and last_movies is not None and next_page == last_page:
+        if 0 <= next_offset < len(last_movies):
+            anchor = str(last_movies[next_offset].get("id") or "")
+        if 0 < next_offset <= len(last_movies):
+            last_id = str(last_movies[next_offset - 1].get("id") or "")
     stats_out = stats_out if stats_out is not None else {}
-    stats_out["_javbus_cursor"] = _checkpoint(key, fp, next_page, next_offset, next_wraps)
+    stats_out["_javbus_cursor"] = _checkpoint(
+        key, fp, next_page, next_offset, next_wraps, anchor=anchor, last_id=last_id,
+    )
     stats_out["_javbus_works"] = works
     return items

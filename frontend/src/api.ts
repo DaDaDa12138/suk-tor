@@ -98,6 +98,18 @@ export function asset(path: string): string {
   return new URL(path.replace(/^\//, ""), document.baseURI).toString();
 }
 
+/**
+ * 应用内导航地址：保留子路径部署前缀（<base href="/suk/">）。
+ * 例：根路径返回 "/?tab=downloads"，子路径返回 "/suk/?tab=downloads"。
+ * 供 window.location.assign 与 <a href> 使用，别再硬编码根绝对路径。
+ */
+export function appPath(search = ""): string {
+  const raw = String(search || "");
+  const query = raw.startsWith("?") || raw.startsWith("#") ? raw : raw ? `?${raw}` : "";
+  const resolved = new URL(query, document.baseURI);
+  return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+}
+
 function url(path: string): string {
   return new URL(path.replace(/^\//, ""), document.baseURI).toString();
 }

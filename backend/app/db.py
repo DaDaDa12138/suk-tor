@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import time
+from functools import lru_cache
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from contextlib import contextmanager
@@ -56,19 +57,40 @@ def _parse_javbus_share_raw(raw: Any) -> tuple[int, str] | None:
 
 
 def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
-    """One-time repair of JavBus source_items evidence written before 2026-12-23h.
+    """Conservative one-time audit/repair for JavBus source_items evidence.
 
-    Two bounded legacy artifacts are repaired, only for JavBus relations:
-    - posted_at was set to the refresh time because torrent_posted_at=0 was
-      treated as a real timestamp; the stored time_raw (shareDate) is the actual
-      source evidence. A single raw value (no recorded conflict) is re-applied.
-    - size_conflict rows whose stored bytes equal the binary parse of their own
-      size_raw were created by the decimal->binary migration / text-vs-numberSize
-      difference within the parser's 0.5% consistency tolerance. Genuine
-      text/numberSize mismatches store 0 bytes and are left untouched.
-
-    The marker makes this a one-shot repair; later rounds detect real changes.
+    Older databases may lack the evidence columns entirely when this helper is
+    invoked directly; add them first and read only columns that now exist.
+    The migration never overwrites ``first_at``/``first_seen``, never edits raw
+    evidence (``time_raw``/``size_raw``), never clears a recorded conflict, and
+    never guesses missing size conflicts.  Only a clean (time_conflict=0) row
+    with a single unambiguous shareDate raw value may restore its derived
+    posted_at/time precision metadata.  The marker makes repeated startups
+    idempotent.
     """
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "source_items" not in tables:
+        return
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(source_items)")}
+    for name, ddl in (
+        ("posted_at", "INTEGER"),
+        ("time_kind", "TEXT"),
+        ("time_precision", "TEXT"),
+        ("time_source", "TEXT"),
+        ("time_conflict", "INTEGER NOT NULL DEFAULT 0"),
+        ("time_raw", "TEXT"),
+        ("size_bytes", "INTEGER"),
+        ("size_raw", "TEXT"),
+        ("size_conflict", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE source_items ADD COLUMN {name} {ddl}")
+    if "settings" not in tables:
+        return
+
     existing = conn.execute(
         "SELECT value FROM settings WHERE key='migration.javbus_evidence_v1'"
     ).fetchone()
@@ -76,10 +98,13 @@ def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
         marker = str(existing["value"] or "")
         match = re.fullmatch(r"time=(\d+),size=(\d+)", marker)
         if match and (int(match.group(1)) or int(match.group(2))):
-            already = conn.execute(
-                "SELECT 1 FROM audit_events WHERE action='javbus.evidence.repair' AND result=? LIMIT 1",
-                (marker,),
-            ).fetchone()
+            already = (
+                conn.execute(
+                    "SELECT 1 FROM audit_events WHERE action='javbus.evidence.repair' AND result=? LIMIT 1",
+                    (marker,),
+                ).fetchone()
+                if "audit_events" in tables else True
+            )
             if not already:
                 conn.execute(
                     "INSERT INTO audit_events(at, actor, action, target, result, detail) VALUES(?,?,?,?,?,?)",
@@ -97,80 +122,76 @@ def _migrate_javbus_evidence_v1(conn: sqlite3.Connection) -> None:
                      }, ensure_ascii=False)),
                 )
         return
+
+    if "sources" not in tables:
+        return
     rows = conn.execute(
         """SELECT si.source_id, si.infohash, si.posted_at, si.time_conflict,
-                  si.time_raw, si.size_bytes, si.size_raw, si.size_conflict
+                  si.time_raw, si.time_kind, si.time_precision, si.time_source,
+                  si.size_bytes, si.size_raw, si.size_conflict
              FROM source_items si JOIN sources s ON s.id=si.source_id
             WHERE s.kind='javbus'"""
     ).fetchall()
     repaired_time = 0
-    repaired_size = 0
     samples: list[dict[str, Any]] = []
     for row in rows:
         raw_time = row["time_raw"] or ""
+        # Preserve any recorded conflict and any already-combined raw evidence;
+        # never infer which observation is correct in bulk.
+        if int(row["time_conflict"] or 0) != 0 or "|" in raw_time:
+            continue
         parsed = _parse_javbus_share_raw(raw_time)
-        time_changed = False
-        if parsed:
-            same = (
-                int(row["posted_at"] or 0) == parsed[0]
-                and not int(row["time_conflict"] or 0)
-                and str(row["time_kind"] or "") == "source_published"
-                and str(row["time_precision"] or "") == parsed[1]
-                and str(row["time_source"] or "") == "javbus_share_date"
-            )
-            if not same:
-                conn.execute(
-                    """UPDATE source_items SET posted_at=?, time_kind='source_published',
-                           time_precision=?, time_source='javbus_share_date', time_conflict=0
-                       WHERE source_id=? AND infohash=?""",
-                    (parsed[0], parsed[1], row["source_id"], row["infohash"]),
-                )
-                repaired_time += 1
-                time_changed = True
-        size_changed = False
-        if int(row["size_conflict"] or 0) == 1:
-            match = _SIZE_RAW_RE.match(str(row["size_raw"] or "").strip())
-            if match:
-                value = float(match.group(1))
-                unit = match.group(2).lower()
-                binary = int(round(value * _SIZE_BINARY[unit]))
-                if binary > 0 and int(row["size_bytes"] or 0) == binary:
-                    conn.execute(
-                        """UPDATE source_items SET size_conflict=0
-                           WHERE source_id=? AND infohash=? AND size_conflict=1""",
-                        (row["source_id"], row["infohash"]),
-                    )
-                    repaired_size += 1
-                    size_changed = True
-        if (time_changed or size_changed) and len(samples) < 40:
+        if not parsed:
+            continue
+        same = (
+            int(row["posted_at"] or 0) == parsed[0]
+            and str(row["time_kind"] or "") == "source_published"
+            and str(row["time_precision"] or "") == parsed[1]
+            and str(row["time_source"] or "") == "javbus_share_date"
+        )
+        if same:
+            continue
+        cur = conn.execute(
+            """UPDATE source_items SET posted_at=?, time_kind='source_published',
+                   time_precision=?, time_source='javbus_share_date'
+               WHERE source_id=? AND infohash=? AND COALESCE(time_conflict,0)=0
+                 AND COALESCE(time_raw,'')=?""",
+            (parsed[0], parsed[1], row["source_id"], row["infohash"], raw_time),
+        )
+        if not cur.rowcount:
+            continue
+        repaired_time += 1
+        if len(samples) < 40:
             samples.append({
                 "source_id": int(row["source_id"]),
                 "infohash": str(row["infohash"]),
                 "time_before": int(row["posted_at"] or 0),
-                "time_after": int(parsed[0]) if time_changed and parsed else int(row["posted_at"] or 0),
+                "time_after": parsed[0],
                 "time_raw": raw_time,
                 "time_conflict_before": int(row["time_conflict"] or 0),
                 "size_before": int(row["size_bytes"] or 0),
                 "size_raw": str(row["size_raw"] or ""),
                 "size_conflict_before": int(row["size_conflict"] or 0),
-                "reason": ("single_parseable_share_raw" if time_changed else "decimal_to_binary_size"),
+                "reason": "single_parseable_share_raw_clean_row",
             })
-    marker = f"time={repaired_time},size={repaired_size}"
+    marker = f"time={repaired_time},size=0"
     conn.execute(
         "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
         ("migration.javbus_evidence_v1", marker, int(time.time())),
     )
-    if repaired_time or repaired_size:
+    if repaired_time and "audit_events" in tables:
         conn.execute(
             "INSERT INTO audit_events(at, actor, action, target, result, detail) VALUES(?,?,?,?,?,?)",
             (int(time.time()), "system", "javbus.evidence.repair", "source_items",
              marker, json.dumps({
-                 "reason": "legacy_refresh_time_and_decimal_size_artifacts",
+                 "reason": "legacy_refresh_time_clean_rows_only",
                  "scope": "sources.kind='javbus'",
                  "repaired_time": repaired_time,
-                 "repaired_size": repaired_size,
+                 "repaired_size": 0,
                  "samples": samples,
                  "raw_values_preserved": True,
+                 "conflicts_preserved": True,
+                 "note": "conflicted or combined raw evidence is never cleared or guessed",
              }, ensure_ascii=False)),
         )
 
@@ -399,10 +420,96 @@ def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
     return repaired
 
 
+
+@lru_cache(maxsize=65536)
+def _sql_code_key(value: Any) -> str:
+    """Repository-equivalent code normalization for SQL joins over legacy display keys."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    from .numbering import normalize_query, parse_code
+
+    parsed = parse_code(text)
+    if parsed:
+        return parsed[1]
+    return normalize_query(text) or ""
+
+
+@lru_cache(maxsize=65536)
+def _sql_parse_code_key(value: Any) -> str:
+    """Strict title/version code extraction (no whole-string fuzzy fallback)."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    from .numbering import parse_code
+
+    parsed = parse_code(text)
+    return parsed[1] if parsed else ""
+
+
+def source_identity_sql(si_alias: str = "si", t_alias: str = "t") -> str:
+    """SQL source-local normalized identity only (never global torrents.code_key).
+
+    Own title/version evidence wins; an existing per-source source_code_key is
+    the only fallback.  Unproven relations stay NULL/unknown.
+    """
+    return (
+        f"NULLIF(suk_source_code_key({si_alias}.source_code_key,"
+        f" {si_alias}.version_title_raw, {si_alias}.title), '')"
+    )
+
+
+def source_display_sql(si_alias: str = "si", t_alias: str = "t") -> str:
+    """SQL source-local display identity only (no global key inference)."""
+    return (
+        f"NULLIF(suk_source_code_display({si_alias}.source_code_key,"
+        f" {si_alias}.version_title_raw, {si_alias}.title), '')"
+    )
+
+
+@lru_cache(maxsize=65536)
+def _sql_source_code_display(source_code_key: Any, version_title_raw: Any, title: Any) -> str:
+    """Source-local display identity for grouping: preserve existing raw forms
+    when corroborated by own title/version, otherwise use own display form."""
+    from .numbering import parse_code
+
+    existing = str(source_code_key or "").strip()
+    own = parse_code(str(version_title_raw or "").strip()) or parse_code(str(title or "").strip())
+    if own:
+        if existing and _sql_code_key(existing) == own[1]:
+            return existing
+        return own[0]
+    return existing
+
+
+@lru_cache(maxsize=65536)
+def _sql_source_code_key(source_code_key: Any, version_title_raw: Any, title: Any) -> str:
+    """Source-local normalized identity without borrowing the global code key.
+
+    A parseable own title/version is stronger evidence than a pre-existing
+    source_code_key (which an older backfill may have copied from the mutable
+    global torrents.code_key).  If the source has no parseable title evidence,
+    preserve the existing per-source key fallback (legacy hyphen keys and the
+    real JavBus adapter case where the upstream title has no code).
+    """
+    own = _sql_parse_code_key(version_title_raw) or _sql_parse_code_key(title)
+    if own:
+        return own
+    key = _sql_code_key(source_code_key)
+    if key:
+        return key
+    raw = str(source_code_key or "").strip()
+    return raw.upper() if raw else ""
+
+
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(config.DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.create_function("suk_title_hash", 1, _sql_title_hash, deterministic=True)
+    conn.create_function("suk_code_key", 1, _sql_code_key, deterministic=True)
+    conn.create_function("suk_parse_code_key", 1, _sql_parse_code_key, deterministic=True)
+    conn.create_function("suk_source_code_key", 3, _sql_source_code_key, deterministic=True)
+    conn.create_function("suk_source_code_display", 3, _sql_source_code_display, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
@@ -602,6 +709,9 @@ def _setup_fts(conn: sqlite3.Connection) -> None:
 def _migrate(conn: sqlite3.Connection) -> None:
     """轻量迁移：老库缺列就地补，并把番号回填出来。"""
     from .numbering import parse_code, payload_key as make_payload_key
+    conn.create_function("suk_code_key", 1, _sql_code_key, deterministic=True)
+    conn.create_function("suk_parse_code_key", 1, _sql_parse_code_key, deterministic=True)
+    conn.create_function("suk_source_code_key", 3, _sql_source_code_key, deterministic=True)
 
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(torrents)")}
     if "code" not in cols:
@@ -666,6 +776,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_cover_hash ON torrents(cover_hash)")
     if "peers_at" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN peers_at INTEGER")
+    if "source_id" not in cols:
+        conn.execute("ALTER TABLE torrents ADD COLUMN source_id INTEGER")
     if "seeders_known" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN seeders_known INTEGER NOT NULL DEFAULT 1")
         # 有界兼容修复：只把从未实测（peers_at IS NULL）且来自 JavDB/JavBus 的
@@ -682,8 +794,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
                                   AND s.kind IN ('javdb','javbus'))
                   )"""
         )
-    if "source_id" not in cols:
-        conn.execute("ALTER TABLE torrents ADD COLUMN source_id INTEGER")
     if "gallery_json" not in cols:
         conn.execute("ALTER TABLE torrents ADD COLUMN gallery_json TEXT")
     if "gallery_status" not in cols:
@@ -750,20 +860,40 @@ def _migrate(conn: sqlite3.Connection) -> None:
     ):
         if name not in si_cols:
             conn.execute(ddl)
-    # Backfill the source-local code key once. The global torrents.code_key can
-    # later be changed by another source; this column keeps what this source saw.
+    # Persistent expression indexes depend on Python UDFs that older images
+    # do not register; any write from an older connection would fail.  Drop
+    # them from migrated copies and rely only on ordinary indexes.
+    conn.execute("DROP INDEX IF EXISTS idx_si_source_code_norm")
+    conn.execute("DROP INDEX IF EXISTS idx_sc_source_norm")
+    # Backfill/repair the source-local code key.  Only this source's own stored
+    # title/version text is admissible evidence: torrents.code_key and
+    # torrents.title are global and may have been overwritten by another source
+    # sharing the same infohash, so they must never supply this identity.
+    # - empty key + own evidence -> store own displayed form (e.g. START-679)
+    # - non-empty key conflicting with own evidence -> suspicious (older global
+    #   fallback); repair from own evidence
+    # - non-empty key without own evidence -> leave verbatim (legacy hyphen keys
+    #   and real adapter keys whose upstream title lacks a code)
     from .numbering import parse_code
     for row in conn.execute(
-        """SELECT si.source_id, si.infohash, si.version_title_raw, si.title,
-                  t.code_key AS global_code_key
-             FROM source_items si LEFT JOIN torrents t ON t.infohash=si.infohash
-            WHERE COALESCE(si.source_code_key,'')=''"""
+        """SELECT si.source_id, si.infohash, si.source_code_key,
+                  si.version_title_raw, si.title
+             FROM source_items si
+            WHERE COALESCE(si.source_code_key,'')=''
+               OR (
+                 COALESCE(NULLIF(suk_parse_code_key(si.version_title_raw), ''),
+                          NULLIF(suk_parse_code_key(si.title), '')) IS NOT NULL
+                 AND suk_code_key(si.source_code_key) <>
+                     COALESCE(NULLIF(suk_parse_code_key(si.version_title_raw), ''),
+                              NULLIF(suk_parse_code_key(si.title), ''))
+               )"""
     ).fetchall():
+        existing = str(row["source_code_key"] or "").strip()
         parsed = parse_code(row["version_title_raw"] or "") or parse_code(row["title"] or "")
-        # Keep the source's own displayed form (e.g. START-679), not the
-        # normalized search key, so legacy source groups match new rows.
-        key = parsed[0] if parsed else (row["global_code_key"] or "")
-        if key:
+        key = parsed[0] if parsed else ""
+        if not key:
+            continue
+        if not existing or _sql_code_key(existing) != parsed[1]:
             conn.execute(
                 "UPDATE source_items SET source_code_key=? WHERE source_id=? AND infohash=?",
                 (key, row["source_id"], row["infohash"]),
@@ -805,6 +935,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE site_codes ADD COLUMN category_id TEXT")
     if "category_name" not in sc_cols:
         conn.execute("ALTER TABLE site_codes ADD COLUMN category_name TEXT")
+    rank_current_preexisting = "site_rank_current" in sc_cols
+    if not rank_current_preexisting:
+        # Old databases have no sample generation marker.  Be conservative:
+        # existing ranks are historical until a new completed sample writes them.
+        conn.execute("ALTER TABLE site_codes ADD COLUMN site_rank_current INTEGER NOT NULL DEFAULT 0")
     pn_cols = {r["name"] for r in conn.execute("PRAGMA table_info(proxy_node)")}
     for name, ddl in (
         ("delay_ms", "ALTER TABLE proxy_node ADD COLUMN delay_ms INTEGER NOT NULL DEFAULT 0"),
@@ -865,6 +1000,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_zh ON torrents(title_zh_status)")
 
     scols = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
+    if "rank_sample_version" not in scols:
+        conn.execute("ALTER TABLE sources ADD COLUMN rank_sample_version INTEGER NOT NULL DEFAULT 0")
+    # Enforce the evidence invariant on every startup: a row is current only
+    # when it carries a real rank and its sample timestamp.  This keeps trusted
+    # rows from the previous iteration (rank+at) while clearing release-only /
+    # no-evidence DEFAULT 1 rows, regardless of whether the version column
+    # already existed.  Historical rows (current=0) are left untouched.
+    conn.execute(
+        "UPDATE site_codes SET site_rank_current=0 "
+        "WHERE COALESCE(site_rank_current,0)<>0 "
+        "AND (site_rank IS NULL OR site_rank_at IS NULL OR site_rank_at <= 0)"
+    )
     if "category" not in scols:
         conn.execute("ALTER TABLE sources ADD COLUMN category TEXT")
     if "filter" not in scols:
@@ -1186,10 +1333,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
     ).fetchone():
         conn.execute(
             """UPDATE site_codes SET release_at = (
-                   SELECT t.published_at FROM torrents t
-                    WHERE t.code_key = site_codes.code_key
-                      AND t.source_id IN (SELECT id FROM sources WHERE kind = 'javdb')
-                    ORDER BY t.published_at DESC LIMIT 1)
+                   SELECT MAX(t.published_at) FROM torrents t
+                     JOIN sources s ON s.id = t.source_id
+                     JOIN source_items si ON si.infohash = t.infohash
+                                         AND si.source_id = site_codes.source_id
+                    WHERE t.source_id = site_codes.source_id
+                      AND t.published_at > 0
+                      AND s.kind IN ('javdb', 'javbus')
+                      AND NULLIF(suk_source_code_key(
+                            si.source_code_key, si.version_title_raw, si.title
+                          ), '') = suk_code_key(site_codes.code_key))
                 WHERE release_at IS NULL"""
         )
         conn.execute(

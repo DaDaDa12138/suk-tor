@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-from . import db, evidence, identity, workmeta
+from . import db, evidence, identity, time_evidence, workmeta
 from .numbering import normalize_query, parse_code, payload_key as make_payload_key
 # 这几条查询搬到了 repo_payload.py，这里再导出一次：`repo.versions(...)` 之类的
 # 调用点（api/feed.py、covers.py、translate_worker.py、测试）一行都不用改。
@@ -106,9 +106,139 @@ def _sort_added(item: dict[str, Any], now: int) -> int:
     改成真实列是为了能建索引（表达式排序 1.9 秒，索引后 0.0 秒）。
     """
     rank_at = item.get("site_rank_at")
-    if not rank_at and item.get("site_rank") is not None:
-        rank_at = now
     return int(rank_at or now or item.get("published_at") or 0)
+
+
+_TIME_RAW_LIMIT = 500
+
+
+def _combine_time_raw(*values: Any) -> str:
+    """Deterministic de-duplicated raw evidence list (never grows on rescans)."""
+    parts: list[str] = []
+    for value in values:
+        for piece in str(value or "").split("|"):
+            piece = piece.strip()
+            if piece and piece not in parts:
+                parts.append(piece)
+    return " | ".join(sorted(parts))[:_TIME_RAW_LIMIT]
+
+
+def _result_time_raw(old_raw: str, new_raw: str, conflict: int) -> str:
+    """Preserve original raw text whenever a real conflict is still active."""
+    old_raw = str(old_raw or "")[:_TIME_RAW_LIMIT]
+    new_raw = str(new_raw or "")[:_TIME_RAW_LIMIT]
+    if conflict and old_raw and new_raw and old_raw != new_raw:
+        return _combine_time_raw(old_raw, new_raw)
+    if conflict and old_raw and not new_raw:
+        return old_raw
+    if conflict and new_raw and not old_raw:
+        return new_raw
+    if not conflict:
+        return new_raw or old_raw
+    return _combine_time_raw(old_raw, new_raw)
+
+
+def _time_obs(t_post: Any, s_pub: Any, kind: Any, prec: Any, src: Any, raw: Any) -> dict[str, Any]:
+    def _pos(value: Any) -> int | None:
+        try:
+            number = int(value or 0)
+        except (TypeError, ValueError):
+            number = 0
+        return number if number > 0 else None
+
+    tp = _pos(t_post)
+    sp = _pos(s_pub)
+    ts = int(tp or sp or 0)
+    k = str(kind or "unknown")
+    trusted = k == "source_published" and ts > 0
+    return {
+        "t_post": tp,
+        "s_pub": sp,
+        "ts": ts,
+        "kind": k,
+        "prec": str(prec or "unknown"),
+        "src": str(src or "unknown"),
+        "raw": str(raw or "")[:_TIME_RAW_LIMIT],
+        "trusted": trusted,
+        "explicit": trusted and tp is not None,
+        "share": trusted and tp is None,
+    }
+
+
+def _pack_time(obs: dict[str, Any], conflict: int, raw: str) -> tuple[Any, Any, str, str, str, int, str]:
+    return (
+        obs["t_post"], obs["s_pub"], obs["kind"], obs["prec"], obs["src"],
+        1 if conflict else 0, str(raw or "")[:_TIME_RAW_LIMIT],
+    )
+
+
+def _merge_global_time(
+    exists: dict[str, Any], t_post: Any, s_pub: Any, kind: Any, prec: Any,
+    src: Any, raw: Any, item_conflict: int,
+) -> tuple[Any, Any, str, str, str, int, str, bool]:
+    """Merge one source observation into the global torrents time evidence.
+
+    The result is independent of collection order for the cases we can identify:
+    an explicit torrent-posted timestamp (Sukebei upload / JavDB detail time)
+    always wins over a single-source share-time fallback (JavBus shareDate),
+    because those are different events, not contradictory evidence.  Share-only
+    evidence remains a labelled fallback when no explicit torrent time exists.
+    """
+    old = _time_obs(
+        exists.get("torrent_posted_at"), exists.get("source_published_at"),
+        exists.get("time_kind"), exists.get("time_precision"),
+        exists.get("time_source"), exists.get("time_raw"),
+    )
+    new = _time_obs(t_post, s_pub, kind, prec, src, raw)
+    old_conflict = int(exists.get("time_conflict") or 0)
+    new_conflict = 1 if item_conflict else 0
+
+    if new["trusted"]:
+        if not old["trusted"]:
+            conflict = 1 if (old_conflict or new_conflict) else 0
+            out_raw = _result_time_raw(old["raw"], new["raw"], conflict)
+            return (*_pack_time(new, conflict, out_raw), True)
+        if old["explicit"] != new["explicit"]:
+            if new["explicit"]:
+                # Explicit torrent posted replaces a share-only fallback; any
+                # conflict among share fallbacks belongs to another event.
+                return (*_pack_time(new, new_conflict, new["raw"]), True)
+            # A later share-only observation never overwrites explicit torrent
+            # posted evidence and never manufactures a cross-event conflict.
+            return (*_pack_time(old, old_conflict, old["raw"]), False)
+        # Same event class (both explicit torrent posted, or both share-only).
+        if time_compatible(old["ts"], old["prec"], old["src"],
+                           new["ts"], new["prec"], new["src"]):
+            conflict = 1 if (old_conflict or new_conflict) else 0
+            old_rank, new_rank = _prec_rank(old["prec"]), _prec_rank(new["prec"])
+            out_raw = _result_time_raw(old["raw"], new["raw"], conflict)
+            if new_rank > old_rank:
+                return (*_pack_time(new, conflict, out_raw), True)
+            if old_rank > new_rank:
+                return (*_pack_time(old, conflict, out_raw), False)
+            # Equal precision: deterministic canonical winner.
+            old_key = (old["ts"], old["src"], old["raw"])
+            new_key = (new["ts"], new["src"], new["raw"])
+            if new_key < old_key:
+                return (*_pack_time(new, conflict, out_raw), True)
+            return (*_pack_time(old, conflict, out_raw), False)
+        # Incompatible same-event observations: mark conflict, keep a
+        # deterministic winner and both raw values (sorted for order independence).
+        combined = _combine_time_raw(old["raw"], new["raw"])
+        old_key = (old["ts"], old["src"], old["raw"])
+        new_key = (new["ts"], new["src"], new["raw"])
+        if new_key < old_key:
+            return (*_pack_time(new, 1, combined), True)
+        return (*_pack_time(old, 1, combined), combined != old["raw"])
+
+    old_kind_raw = str(exists.get("time_kind") or "")
+    if new["kind"] != "unknown" and not old_kind_raw:
+        conflict = 1 if (old_conflict or new_conflict) else 0
+        out_raw = _result_time_raw(old["raw"], new["raw"], conflict)
+        return (*_pack_time(new, conflict, out_raw), True)
+    conflict = 1 if (old_conflict or new_conflict) else 0
+    combined = _result_time_raw(old["raw"], new["raw"], conflict) if conflict else old["raw"]
+    return (*_pack_time(old, conflict, combined), combined != old["raw"])
 
 
 def _posted_at(item: dict[str, Any], now: int, kind: str) -> int:
@@ -157,7 +287,8 @@ def upsert_items(
                           torrent_posted_at, source_published_at, version_tags,
                           size_bytes, magnet, seeders, leechers, completed, seeders_known, work_title,
                           code_key, version_title_raw, quality_evidence,
-                          quality_conflict, time_conflict, time_raw, size_raw
+                          quality_conflict, time_conflict, time_raw, size_raw,
+                          site_rank_at, first_seen, published_at, sort_added
                      FROM torrents WHERE infohash=?""",
                 (item["infohash"],),
             ).fetchone()
@@ -174,9 +305,10 @@ def upsert_items(
                     t_post = None
                 if s_pub is not None and int(s_pub) <= 0:
                     s_pub = None
-                t_kind = item.get("time_kind") or ("source_published" if t_post is not None else "unknown")
-                t_prec = item.get("time_precision") or ("second" if t_post is not None else "unknown")
-                t_src = item.get("time_source") or ("source" if t_post is not None else "unknown")
+                effective_ts = t_post if t_post is not None else s_pub
+                t_kind = item.get("time_kind") or ("source_published" if effective_ts is not None else "unknown")
+                t_prec = item.get("time_precision") or ("second" if effective_ts is not None else "unknown")
+                t_src = item.get("time_source") or ("source" if effective_ts is not None else "unknown")
             else:
                 t_post = t_post if t_post is not None else None
                 s_pub = s_pub if s_pub is not None else None
@@ -208,7 +340,7 @@ def upsert_items(
             quality_conflict = 1 if (item.get("quality_conflict") or q_ev.get("conflict")) else 0
             item_conflict = 1 if item.get("time_conflict") else 0
             size_raw = str(item.get("size_raw") or "")[:120]
-            time_raw = str(item.get("time_raw") or "")[:120]
+            time_raw = str(item.get("time_raw") or "")[:_TIME_RAW_LIMIT]
             incoming_known = item.get("seeders_known")
             if incoming_known is None:
                 # JavDB/JavBus never reported peer counts; a missing flag on those
@@ -245,7 +377,8 @@ def upsert_items(
                         now, now, source_id, item.get("desc_text"),
                         _tag_blob(item.get("tags")), item.get("maker"), _samples_blob(item.get("samples")),
                         thash, "pending",
-                        item.get("site_rank"), item.get("site_rank_at") or (now if item.get("site_rank") is not None else None),
+                        (item.get("site_rank") if item.get("site_rank_at") is not None else None),
+                        item.get("site_rank_at"),
                         make_payload_key(code_key, item["infohash"], item.get("size_bytes", 0)),
                         code_key or f"h:{item['infohash']}",
                         _sort_added(item, now),
@@ -256,42 +389,24 @@ def upsert_items(
                     ),
                 )
             else:
-                # Higher-trust explicit time may replace a first_seen proxy; never
-                # overwrite a verified source_published value with a proxy.
-                old_kind = exists["time_kind"] or ""
-                old_conflict = int(exists["time_conflict"] or 0)
-                new_conflict = 1 if item_conflict else 0
-                adopt_time = False
-                old_trusted = old_kind == "source_published" and int(exists["torrent_posted_at"] or exists["source_published_at"] or 0) > 0
-                old_ts = int(exists["torrent_posted_at"] or exists["source_published_at"] or 0)
-                new_trusted = t_kind == "source_published" and int(t_post or 0) > 0
-                if new_trusted:
-                    if old_trusted:
-                        if time_compatible(old_ts, str(exists["time_precision"] or "unknown"),
-                                           str(exists["time_source"] or "unknown"),
-                                           int(t_post or 0), t_prec, t_src):
-                            if _prec_rank(t_prec) > _prec_rank(exists["time_precision"]):
-                                # Same trusted evidence refined (day -> second), never downgraded.
-                                adopt_time = True
-                        else:
-                            new_conflict = 1
-                    else:
-                        adopt_time = True
-                elif not old_kind and t_kind:
-                    adopt_time = True
-                final_conflict = 1 if (old_conflict or new_conflict) else 0
-                new_kind = t_kind if adopt_time else old_kind
-                new_prec = t_prec if adopt_time else (exists["time_precision"] or "unknown")
-                new_src = t_src if adopt_time else (exists["time_source"] or "unknown")
-                new_t_post = t_post if (adopt_time or exists["torrent_posted_at"] is None) else exists["torrent_posted_at"]
-                new_s_pub = s_pub if (adopt_time or exists["source_published_at"] is None) else exists["source_published_at"]
-                if new_t_post is None and exists["torrent_posted_at"] is not None:
-                    new_t_post = exists["torrent_posted_at"]
-                if new_s_pub is None and exists["source_published_at"] is not None:
-                    new_s_pub = exists["source_published_at"]
-                new_time_raw = time_raw if adopt_time else str(exists.get("time_raw") or "")
-                if new_conflict and time_raw and new_time_raw and time_raw != new_time_raw:
-                    new_time_raw = (new_time_raw + " | " + time_raw)[:120]
+                # Deterministic global time merge: explicit torrent posted wins
+                # over single-source share fallback; order independent.
+                (
+                    new_t_post, new_s_pub, new_kind, new_prec, new_src,
+                    final_conflict, new_time_raw, adopt_time,
+                ) = _merge_global_time(
+                    exists, t_post, s_pub, t_kind, t_prec, t_src, time_raw, item_conflict,
+                )
+                incoming_rank_at = item.get("site_rank_at")
+                if incoming_rank_at is not None:
+                    sort_added_value = int(incoming_rank_at)
+                elif exists.get("site_rank_at") is not None:
+                    sort_added_value = int(exists["site_rank_at"])
+                else:
+                    sort_added_value = int(
+                        exists.get("first_seen") or exists.get("published_at")
+                        or exists.get("sort_added") or 0
+                    )
 
                 same_title = (exists["title"] or "") == (item["title"] or "")
                 # JavDB detail pages have no per-torrent peer counts; their 0 is
@@ -351,7 +466,7 @@ def upsert_items(
                            source_scope=COALESCE(?, source_scope),
                            payload_key=COALESCE(?, payload_key),
                            primary_key=COALESCE(?, primary_key),
-                           sort_added=COALESCE(?, sort_added)
+                           sort_added=?
                        WHERE infohash=?""",
                     (
                         *peer_args,
@@ -367,7 +482,8 @@ def upsert_items(
                         new_t_post, new_s_pub, new_kind, new_prec, new_src,
                         source_id, item.get("category_id"),
                         source_id, item.get("category_name"),
-                        item.get("site_rank"), item.get("site_rank"), item.get("site_rank_at") or now,
+                        (item.get("site_rank") if item.get("site_rank_at") is not None else None),
+                        item.get("site_rank_at"), item.get("site_rank_at"),
                         source_id, thash,
                         (item.get("category_id") or "")
                         if (item.get("category_id") or "") in ("ranking", "censored", "uncensored",
@@ -375,7 +491,7 @@ def upsert_items(
                         else None,
                         make_payload_key(code_key, item["infohash"], in_size),
                         code_key or f"h:{item['infohash']}",
-                        _sort_added(item, now),
+                        sort_added_value,
                         item["infohash"],
                     ),
                 )
@@ -555,25 +671,26 @@ def upsert_items(
                 rows,
             )
     if source_id:
-        ranked = []
+        release_only = []
         for item in items:
             key = item.get("code_key") or (parse_code(item.get("title") or "") or (None, None))[1]
-            if key and item.get("site_rank") is not None:
-                ranked.append((
-                    key, item["site_rank"], item.get("site_rank_at") or now,
-                    item.get("site_release_at"),
-                ))
-        if ranked:
+            if not key or not item.get("site_release_at"):
+                continue
+            parsed_key = parse_code(str(key)) or parse_code(str(item.get("title") or ""))
+            unified_key = parsed_key[1] if parsed_key else (normalize_query(str(key)) or str(key).strip())
+            # Only list sampling (touch_site_ranks) may write rank/sample time.
+            # Normal/detail upserts may fill the source-scoped release date only,
+            # never as a current rank row.
+            release_only.append((unified_key, item.get("site_release_at"), now))
+        if release_only:
             with db.session() as conn:
                 conn.executemany(
-                    """INSERT INTO site_codes (code_key, source_id, site_rank, site_rank_at,
+                    """INSERT INTO site_codes (code_key, source_id, site_rank_current,
                                                 first_at, release_at)
-                       VALUES (?,?,?,?,?,?)
+                       VALUES (?,?,0,?,?)
                        ON CONFLICT(code_key, source_id) DO UPDATE SET
-                           site_rank=excluded.site_rank,
-                           site_rank_at=excluded.site_rank_at,
                            release_at=COALESCE(excluded.release_at, site_codes.release_at)""",
-                    [(key, source_id, rank, at, at, rel) for key, rank, at, rel in ranked],
+                    [(key, source_id, at, rel) for key, rel, at in release_only],
                 )
     if stats_out is not None:
         stats_out["versions_updated"] = updated_count
@@ -857,6 +974,7 @@ def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
     # pairs 允许 (番号, 位次) 或 (番号, 位次, 发售日)：站点列表上那天的日期就是发售日，
     # 同一个番号先在 nyaa 入库时那行只有「上传时刻」，站点视图要靠这一列才跟站点对得上。
     rows: list[tuple[int, int, str, int | None]] = []
+    seen_keys: set[str] = set()
     for pair in pairs:
         code, rank = pair[0], pair[1]
         release = pair[2] if len(pair) > 2 else None
@@ -865,13 +983,14 @@ def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
             continue
         parsed = parse_code(text)
         key = parsed[1] if parsed else normalize_query(text)
-        if not key:
+        if not key or key in seen_keys:
             continue
         try:
             rows.append((int(rank), now, key, int(release) if release else None))
         except (TypeError, ValueError):
             continue
-    if not rows:
+        seen_keys.add(key)
+    if not rows and not source_id:
         return 0
     with db.session() as conn:
         # 位次只写 site_codes（按源隔离）。以前顺手 UPDATE torrents 会让 nyaa 那边
@@ -892,21 +1011,37 @@ def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
                 category_id = category_id or scope
                 category_name = JD_SCOPE_LABEL.get(scope)
         if source_id:
-            # 站点视图：不管这个番号当初是从哪个源入库的，它出现在 JavDB 首页就算数
-            conn.executemany(
-                """INSERT INTO site_codes (code_key, source_id, site_rank, site_rank_at, first_at,
-                                          category_id, category_name, release_at)
-                   VALUES (?,?,?,?,?,?,?,?)
-                   ON CONFLICT(code_key, source_id) DO UPDATE SET
-                       site_rank=excluded.site_rank,
-                       site_rank_at=excluded.site_rank_at,
-                       category_id=COALESCE(excluded.category_id, site_codes.category_id),
-                       category_name=COALESCE(excluded.category_name, site_codes.category_name),
-                       release_at=COALESCE(excluded.release_at, site_codes.release_at)""",
-                [
-                    (key, source_id, rank, now, now, category_id or None, category_name or None, release)
-                    for rank, _at, key, release in rows
-                ],
+            # A completed list sample becomes the new current snapshot for this
+            # source; codes absent from it retain historical rank/rank_at but are
+            # no longer current. Same-round duplicates were first-wins above.
+            conn.execute(
+                "UPDATE site_codes SET site_rank_current=0 WHERE source_id=?",
+                (int(source_id),),
+            )
+            if rows:
+                conn.executemany(
+                    """INSERT INTO site_codes (code_key, source_id, site_rank, site_rank_at,
+                                              site_rank_current, first_at,
+                                              category_id, category_name, release_at)
+                       VALUES (?,?,?,?,1,?,?,?,?)
+                       ON CONFLICT(code_key, source_id) DO UPDATE SET
+                           site_rank=excluded.site_rank,
+                           site_rank_at=excluded.site_rank_at,
+                           site_rank_current=1,
+                           category_id=COALESCE(excluded.category_id, site_codes.category_id),
+                           category_name=COALESCE(excluded.category_name, site_codes.category_name),
+                           release_at=COALESCE(excluded.release_at, site_codes.release_at)""",
+                    [
+                        (key, source_id, rank, now, now, category_id or None, category_name or None, release)
+                        for rank, _at, key, release in rows
+                    ],
+                )
+            # Same transaction: every completed sample advances a persistent
+            # version even when the wall-clock timestamp is unchanged (same-second swap).
+            conn.execute(
+                "UPDATE sources SET rank_sample_version = COALESCE(rank_sample_version, 0) + 1 "
+                "WHERE id=?",
+                (int(source_id),),
             )
     return len(rows)
 
@@ -994,16 +1129,15 @@ def category_counts() -> dict[str, int]:
 
 
 def _prec_rank(value: Any) -> int:
-    return {"second": 3, "minute": 2, "hour": 2, "day": 1}.get(str(value or ""), 0)
+    return {"second": 4, "minute": 3, "hour": 2, "day": 1}.get(str(value or ""), 0)
 
 
 def _time_zone(source: Any):
-    # JavDB publishes in Asia/Shanghai; feed parsers emit absolute UTC instants.
-    return ZoneInfo("Asia/Shanghai") if str(source or "").startswith("javdb") else ZoneInfo("UTC")
+    return time_evidence.source_timezone(source)
 
 
 def _calendar_date(ts: int, source: Any) -> str:
-    return datetime.fromtimestamp(int(ts), tz=_time_zone(source)).date().isoformat()
+    return time_evidence.calendar_date(ts, source)
 
 
 def time_compatible(ts_a: Any, prec_a: Any, src_a: Any, ts_b: Any, prec_b: Any, src_b: Any) -> bool:
@@ -1028,7 +1162,14 @@ def time_compatible(ts_a: Any, prec_a: Any, src_a: Any, ts_b: Any, prec_b: Any, 
         return _calendar_date(b, src_a) == _calendar_date(a, src_a)
     if pb == "day":
         return _calendar_date(a, src_b) == _calendar_date(b, src_b)
-    return a == b
+    coarsest = pa if _prec_rank(pa) <= _prec_rank(pb) else pb
+    if coarsest == "second":
+        return a == b
+    if coarsest == "minute":
+        return a // 60 == b // 60
+    if coarsest == "hour":
+        return a // 3600 == b // 3600
+    return False
 
 
 def reconcile_time(old: dict[str, Any] | None, posted: int, kind: str, prec: str, src: str,
@@ -1039,7 +1180,7 @@ def reconcile_time(old: dict[str, Any] | None, posted: int, kind: str, prec: str
     only a compatible refinement of precision (day -> exact) is adopted.
     """
     posted = int(posted or 0)
-    raw = str(raw or "")[:120]
+    raw = str(raw or "")[:_TIME_RAW_LIMIT]
     new_trusted = kind == "source_published" and posted > 0
     if not old:
         return posted, kind, prec, src, (1 if conflict else 0), raw
@@ -1047,7 +1188,7 @@ def reconcile_time(old: dict[str, Any] | None, posted: int, kind: str, prec: str
     old_kind = str(old.get("time_kind") or "")
     old_prec = str(old.get("time_precision") or "unknown")
     old_src = str(old.get("time_source") or "unknown")
-    old_raw = str(old.get("time_raw") or "")[:120]
+    old_raw = str(old.get("time_raw") or "")[:_TIME_RAW_LIMIT]
     old_conflict = int(old.get("time_conflict") or 0)
     old_trusted = old_kind == "source_published" and old_ts > 0
     new_conflict = 1 if conflict else 0
@@ -1069,9 +1210,11 @@ def reconcile_time(old: dict[str, Any] | None, posted: int, kind: str, prec: str
         adopt = True
     final_conflict = 1 if (old_conflict or new_conflict) else 0
     if adopt:
-        return posted, kind, prec, src, final_conflict, (raw or old_raw)
-    if final_conflict and raw and old_raw and raw != old_raw:
-        raw = (old_raw + " | " + raw)[:120]
+        return posted, kind, prec, src, final_conflict, _result_time_raw(
+            old_raw, raw, final_conflict
+        )
+    if final_conflict and raw and old_raw:
+        raw = _combine_time_raw(old_raw, raw)
     elif not raw:
         raw = old_raw
     if not old_kind:
@@ -1202,11 +1345,14 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["time_precision"] = "unknown"
             row["time_source"] = item.get("time_source") or "unknown"
         elif item.get("time_kind") == "source_published" and int(item.get("posted_at") or 0) > 0:
-            row["torrent_posted_at"] = int(item["posted_at"])
+            src_name = item.get("time_source") or "unknown"
             row["source_published_at"] = int(item["posted_at"])
+            row["torrent_posted_at"] = (
+                None if str(src_name).startswith("javbus") else int(item["posted_at"])
+            )
             row["time_kind"] = "source_published"
             row["time_precision"] = item.get("time_precision") or "unknown"
-            row["time_source"] = item.get("time_source") or "unknown"
+            row["time_source"] = src_name
         else:
             row["torrent_posted_at"] = None
             row["source_published_at"] = None
@@ -1216,6 +1362,21 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
         row["source_first_seen"] = int(item["first_at"]) if item.get("first_at") else None
         row["evidence_rev"] = evidence_rev(row, int(source_id))
     return rows
+
+
+def _normalize_code_key_list(keys: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for raw in keys:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        parsed = parse_code(text)
+        norm = parsed[1] if parsed else normalize_query(text)
+        if not norm:
+            norm = text.upper()
+        if norm and norm not in out:
+            out.append(norm)
+    return out
 
 
 def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -1242,30 +1403,73 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
             params: list[Any] = [rel_start, rel_start, rel_anchor, rel_anchor]
             select_extra = ""
             joins = ""
+            where_sql = f" WHERE t.code_key IN ({marks})"
             if source_id:
+                batch_keys = _normalize_code_key_list(chunk)
+                marks_batch = ",".join("?" for _ in batch_keys)
                 select_extra += """, (
                            SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
                            WHERE si.infohash=t.infohash AND si.source_id=? LIMIT 1
                        ) AS source_kind"""
                 params.append(int(source_id))
-                joins += " LEFT JOIN site_codes sc ON sc.code_key=t.code_key AND sc.source_id=?"
+                joins += (
+                    " JOIN source_items si_rel ON si_rel.infohash=t.infohash"
+                    " AND si_rel.source_id=?"
+                )
                 params.append(int(source_id))
-                select_extra += ", sc.category_id AS site_category_id, sc.category_name AS site_category_name, sc.release_at AS site_release_at"
+                site_code_expr = db.source_identity_sql("si_rel", "t")
+                joins += (
+                    " LEFT JOIN ("
+                    " SELECT * FROM ("
+                    "  SELECT sc.*, suk_code_key(sc.code_key) AS _norm_key,"
+                    "         MAX(sc.release_at) OVER ("
+                    "           PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+                    "         ) AS _max_release,"
+                    "         ROW_NUMBER() OVER ("
+                    "           PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+                    "           ORDER BY"
+                    "             CASE WHEN COALESCE(sc.site_rank_current,0)=1"
+                    "                       AND sc.site_rank IS NOT NULL"
+                    "                       AND sc.site_rank_at IS NOT NULL"
+                    "                       AND sc.site_rank_at > 0 THEN 0 ELSE 1 END,"
+                    "             CASE WHEN sc.site_rank IS NOT NULL THEN 0 ELSE 1 END,"
+                    "             CASE WHEN sc.code_key = suk_code_key(sc.code_key) THEN 0 ELSE 1 END,"
+                    "             COALESCE(sc.site_rank_at,0) DESC,"
+                    "             sc.code_key ASC"
+                    "         ) AS _rn"
+                    "  FROM site_codes sc"
+                    "  WHERE sc.source_id = ?"
+                    "    AND suk_code_key(sc.code_key) IN (" + marks_batch + ")"
+                    " ) WHERE _rn = 1 GROUP BY _norm_key"
+                    ") sc ON sc._norm_key = " + site_code_expr
+                )
+                params.append(int(source_id))
+                params.extend(batch_keys)
+                select_extra += (
+                    ", sc.category_id AS site_category_id, sc.category_name AS site_category_name,"
+                    " sc._max_release AS site_release_at, " + site_code_expr + " AS _source_code_norm"
+                )
+                release_expr = "sc._max_release"
+                wrel_join = ""
+                where_sql = f" WHERE {site_code_expr} IN ({marks_batch})"
+                params.extend(batch_keys)
             else:
                 select_extra += """, (
                            SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
                            WHERE si.infohash=t.infohash LIMIT 1
                        ) AS source_kind"""
-            src_filter = ""
-            if source_id:
-                src_filter = " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)"
-            params.extend(chunk)
-            if source_id:
-                params.append(int(source_id))
+                release_expr = "wrel.release_at"
+                wrel_join = (
+                    " LEFT JOIN (SELECT suk_code_key(code_key) AS code_key,"
+                    " MAX(release_at) AS release_at FROM site_codes"
+                    " WHERE release_at > 0 GROUP BY suk_code_key(code_key)) wrel"
+                    " ON wrel.code_key=NULLIF(suk_code_key(t.code_key), '')"
+                )
+                params.extend(chunk)
             rows = conn.execute(
                 f"""SELECT t.*, t.title AS _global_title, t.title_zh AS _global_title_zh,
                        cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status,
-                       wrel.release_at AS work_release_at,
+                       {release_expr} AS work_release_at,
                        EXISTS(SELECT 1 FROM source_items scx WHERE scx.infohash=t.infohash
                                  AND scx.size_conflict=1) AS size_conflict,
                        (EXISTS(SELECT 1 FROM source_items sx JOIN sources s ON s.id=sx.source_id
@@ -1287,10 +1491,9 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
                        {select_extra}
                     FROM torrents t
                     LEFT JOIN code_ratings cr ON cr.code_key=t.code_key
-                    LEFT JOIN (SELECT code_key, MAX(release_at) AS release_at FROM site_codes
-                                WHERE release_at > 0 GROUP BY code_key) wrel ON wrel.code_key=t.code_key
+                    {wrel_join}
                     {joins}
-                    WHERE t.code_key IN ({marks}){src_filter}
+                    {where_sql}
                     ORDER BY t.code_key, t.size_bytes DESC""",
                 tuple(params),
             ).fetchall()
@@ -1298,10 +1501,23 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
     apply_source_evidence(collected, source_id)
     apply_effective_titles(collected, source_id)
     out: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
-    for row in collected:
-        for requested, item in resolved.items():
-            if row["code_key"] in (item.get("keys") or []):
-                out.setdefault(requested, []).append(row)
+    if source_id:
+        requested_norm = {
+            requested: set(_normalize_code_key_list(item.get("keys") or [requested]))
+            for requested, item in resolved.items()
+        }
+        for row in collected:
+            row_norm = str(row.pop("_source_code_norm", "") or "")
+            if not row_norm:
+                row_norm = _normalize_code_key_list([row.get("source_code_key") or row.get("code_key") or ""])[0]
+            for requested, norms in requested_norm.items():
+                if row_norm in norms:
+                    out.setdefault(requested, []).append(row)
+    else:
+        for row in collected:
+            for requested, item in resolved.items():
+                if row["code_key"] in (item.get("keys") or []):
+                    out.setdefault(requested, []).append(row)
     return out
 
 def versions(code_key: str, source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None, alias_keys: list[str] | None = None) -> list[dict[str, Any]]:
@@ -1311,15 +1527,54 @@ def versions(code_key: str, source_id: int | None = None, *, rel_start: int | No
     read-only identity resolver.  Callers that have not verified an alias keep
     the old exact-key behavior.
     """
-    src_sql = " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)" if source_id else ""
     query_keys = [str(k) for k in dict.fromkeys(alias_keys or [code_key]) if k]
     marks = ",".join("?" for _ in query_keys)
-    params: tuple[Any, ...] = (rel_start, rel_start, rel_anchor, rel_anchor, *query_keys)
     if source_id:
-        params = (*params, int(source_id))
-    with db.session() as conn:
-        rows = conn.execute(
-            f"""SELECT t.*, (
+        batch_keys = _normalize_code_key_list(query_keys)
+        marks_batch = ",".join("?" for _ in batch_keys)
+        site_code_expr = db.source_identity_sql("si_rel", "t")
+        rel_join = (
+            " JOIN source_items si_rel ON si_rel.infohash=t.infohash AND si_rel.source_id=?"
+            " LEFT JOIN ("
+            "  SELECT * FROM ("
+            "   SELECT sc.*, suk_code_key(sc.code_key) AS _norm_key,"
+            "          MAX(sc.release_at) OVER ("
+            "            PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+            "          ) AS _max_release,"
+            "          ROW_NUMBER() OVER ("
+            "            PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+            "            ORDER BY"
+            "              CASE WHEN COALESCE(sc.site_rank_current,0)=1"
+            "                        AND sc.site_rank IS NOT NULL"
+            "                        AND sc.site_rank_at IS NOT NULL"
+            "                        AND sc.site_rank_at > 0 THEN 0 ELSE 1 END,"
+            "              CASE WHEN sc.site_rank IS NOT NULL THEN 0 ELSE 1 END,"
+            "              CASE WHEN sc.code_key = suk_code_key(sc.code_key) THEN 0 ELSE 1 END,"
+            "              COALESCE(sc.site_rank_at,0) DESC,"
+            "              sc.code_key ASC"
+            "          ) AS _rn"
+            "   FROM site_codes sc"
+            "   WHERE sc.source_id = ?"
+            "     AND suk_code_key(sc.code_key) IN (" + marks_batch + ")"
+            "  ) WHERE _rn = 1 GROUP BY _norm_key"
+            " ) sc ON sc._norm_key = " + site_code_expr
+        )
+        release_cols = ", sc._max_release AS site_release_at, sc._max_release AS work_release_at"
+        where_sql = f" WHERE {site_code_expr} IN ({marks_batch})"
+        params: tuple[Any, ...] = (
+            rel_start, rel_start, rel_anchor, rel_anchor,
+            int(source_id), int(source_id), *batch_keys, *batch_keys,
+        )
+    else:
+        rel_join = ""
+        release_cols = (
+            ", (SELECT MAX(sc.release_at) FROM site_codes sc"
+            " WHERE suk_code_key(sc.code_key)=NULLIF(suk_code_key(t.code_key), '')"
+            " AND sc.release_at > 0) AS work_release_at"
+        )
+        where_sql = f" WHERE t.code_key IN ({marks})"
+        params = (rel_start, rel_start, rel_anchor, rel_anchor, *query_keys)
+    query_select = f"""SELECT t.*, (
                        SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
                        WHERE si.infohash=t.infohash AND s.kind='javdb' LIMIT 1
                    ) AS source_kind,
@@ -1346,7 +1601,10 @@ def versions(code_key: str, source_id: int | None = None, *, rel_start: int | No
                          WHERE p.code_key IS NOT NULL AND p.code_key=t.code_key) AS _code_first_seen,
                        EXISTS(SELECT 1 FROM downloaded_codes dc
                                WHERE dc.code_key=t.code_key) AS _code_downloaded
-                FROM torrents t WHERE t.code_key IN ({marks}){src_sql} ORDER BY t.size_bytes DESC""",
+                       {release_cols}"""
+    with db.session() as conn:
+        rows = conn.execute(
+            f"{query_select} FROM torrents t{rel_join}{where_sql} ORDER BY t.size_bytes DESC",
             params,
         ).fetchall()
     items = apply_source_evidence([dict(row) for row in rows], source_id)
@@ -2365,26 +2623,55 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
     # 否则 chip 上写 754、点进去却有 805 条（差的正是别的源先收到的同番号条目）。
     # 注意这时不能用 `JOIN sources ON s.id = t.source_id`——那会把别人的条目按 nyaa 过滤掉。
     if source_id and kind == "javdb":
-        from_sql = "torrents t LEFT JOIN site_codes sc ON sc.code_key = t.code_key AND sc.source_id = ?"
-        # 口径必须和列表一致：只算「本源真的抓到过」的种子。早先这里还有个
-        # `OR sc.code_key IS NOT NULL`，把「只在站点列表里见过、没入库」的番号也算了进去，
-        # 分面显示 64、列表只有 46，对不上。
+        source_keys_sql = (
+            "SELECT DISTINCT " + db.source_identity_sql("si3", "t3")
+            + " FROM source_items si3 WHERE si3.source_id = ?"
+        )
+        source_expr = db.source_identity_sql("si", "t")
+        from_sql = (
+            "torrents t JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?"
+            " LEFT JOIN ("
+            " SELECT * FROM ("
+            "  SELECT sc.*, suk_code_key(sc.code_key) AS _norm_key,"
+            "         ROW_NUMBER() OVER ("
+            "           PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+            "           ORDER BY"
+            "             CASE WHEN COALESCE(sc.site_rank_current,0)=1"
+            "                       AND sc.site_rank IS NOT NULL"
+            "                       AND sc.site_rank_at IS NOT NULL"
+            "                       AND sc.site_rank_at > 0 THEN 0 ELSE 1 END,"
+            "             CASE WHEN sc.site_rank IS NOT NULL THEN 0 ELSE 1 END,"
+            "             CASE WHEN sc.code_key = suk_code_key(sc.code_key) THEN 0 ELSE 1 END,"
+            "             COALESCE(sc.site_rank_at,0) DESC,"
+            "             sc.code_key ASC"
+            "         ) AS _rn"
+            "  FROM site_codes sc"
+            "  WHERE sc.source_id = ?"
+            "    AND suk_code_key(sc.code_key) IN (" + source_keys_sql + ")"
+            " ) WHERE _rn = 1 GROUP BY _norm_key"
+            ") sc ON sc._norm_key = " + source_expr
+        )
+        # 口径必须和列表一致：只算「本源真的抓到过」的种子；JOIN si 已保证。
         where_sql = (
-            "EXISTS(SELECT 1 FROM source_items si WHERE si.infohash = t.infohash AND si.source_id = ?)"
             # 跟列表同一个口径：默认隐藏已下载番号，否则 chip 写 40、点进去只有 34
-            " AND NOT EXISTS(SELECT 1 FROM downloaded_codes dc"
+            "NOT EXISTS(SELECT 1 FROM downloaded_codes dc"
             " WHERE dc.blocked = 1 AND dc.code_key = t.code_key)"
         )
-        params0: list[Any] = [source_id, source_id, source_id]
+        params0: list[Any] = [source_id, source_id, source_id, source_id]
         cat_id = "COALESCE(sc.category_id, t.category_id)"
         cat_name = "COALESCE(sc.category_name, t.category_name)"
-        # 同番号只算一条，而且要在「本源抓到的行」里挑，否则会挑到 nyaa 的那条，
-        # 本源的番号被整条挤掉（46 条的源，分类 chip 只写 17）
-        dedupe = """(t.code_key IS NULL OR t.infohash = (
+        # 同番号只算一条，按本源自己的身份挑代表行，不借全局 code_key。
+        source_group = (
+            "COALESCE(NULLIF(suk_source_code_display(si.source_code_key,"
+            " si.version_title_raw, si.title), ''), 'h:' || t.infohash)"
+        )
+        dedupe = f"""({source_group} = 'h:' || t.infohash OR t.infohash = (
                SELECT v.infohash FROM torrents v
-                WHERE v.code_key = t.code_key
-                  AND v.infohash IN (SELECT si2.infohash FROM source_items si2 WHERE si2.source_id = ?)
-                ORDER BY v.seeders DESC, v.size_bytes DESC LIMIT 1))"""
+                 JOIN source_items si2 ON si2.infohash = v.infohash AND si2.source_id = ?
+                WHERE COALESCE(NULLIF(suk_source_code_display(si2.source_code_key,
+                                 si2.version_title_raw, si2.title), ''),
+                               'h:' || v.infohash) = {source_group}
+                ORDER BY v.seeders DESC, v.size_bytes DESC, v.infohash ASC LIMIT 1))"""
     else:
         from_sql = "torrents t JOIN sources s ON s.id = t.source_id"
         where_sql = (

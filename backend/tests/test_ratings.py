@@ -306,6 +306,241 @@ def test_search_block_does_not_stop_known_url_rows(clean, monkeypatch):
     assert settings_store.get("rating.backoff_until", 0) == 0
 
 
+def test_get_treats_401_as_auth_block_and_gate(clean, monkeypatch):
+    """401 与 403/429/451 一样是明确访问限制，不能记成普通 error 后继续重试。"""
+    import httpx
+
+    from app import collect_reasons as cr
+
+    settings_store.set_many({"collect.site_gates": {}, "rating.used_day": ratings._today(),
+                             "rating.used_today": 0, "rating.backoff_until": 0,
+                             "rating.backoff_hits": 0})
+    req = httpx.Request("GET", "https://javdb.com/v/example")
+    resp = httpx.Response(401, request=req)
+
+    async def fake_get(*_args, **_kwargs):
+        raise httpx.HTTPStatusError("401 Unauthorized", request=req, response=resp)
+
+    monkeypatch.setattr(ratings.net, "get", fake_get)
+    try:
+        with pytest.raises(ratings.Blocked):
+            asyncio.run(ratings._get("https://javdb.com/v/example"))
+        gate = cr.get_gate("javdb")
+        assert gate and gate["reason"] == "auth_fail"
+        assert settings_store.get("rating.backoff_until", 0) > int(time.time())
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
+def _status_error(status: int, final_url: str):
+    import httpx
+
+    req = httpx.Request("GET", final_url)
+    resp = httpx.Response(status, request=req)
+    return httpx.HTTPStatusError(f"{status} error", request=req, response=resp)
+
+
+def _reset_rating_gate_settings() -> None:
+    settings_store.set_many({"collect.site_gates": {}, "rating.used_day": ratings._today(),
+                             "rating.used_today": 0, "rating.backoff_until": 0,
+                             "rating.backoff_hits": 0})
+
+
+@pytest.mark.parametrize(
+    ("url", "status", "gate_reason"),
+    [
+        ("https://javdb.com/v/x", 401, "auth_fail"),
+        ("https://www.javdb.com/v/x", 429, "rate_limited"),
+        ("https://sub.javdb.com/v/x", 451, "auth_fail"),
+        ("https://javdb.com./v/x", 403, "auth_fail"),
+    ],
+)
+def test_get_gate_only_for_trusted_javdb_response_hosts(
+    clean, monkeypatch, url: str, status: int, gate_reason: str
+):
+    from app import collect_reasons as cr
+
+    _reset_rating_gate_settings()
+    exc = _status_error(status, url)
+
+    async def fake_get(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(ratings.net, "get", fake_get)
+    try:
+        with pytest.raises(ratings.Blocked):
+            asyncio.run(ratings._get(url))
+        gate = cr.get_gate("javdb")
+        assert gate and gate["reason"] == gate_reason
+        assert settings_store.get("rating.backoff_until", 0) > int(time.time())
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://eviljavdb.com/v/x",
+        "https://javdb.com.evil.test/v/x",
+        "https://notjavdb.com/javdb.com/v/x",
+        "https://javdb.com@evil.test/v/x",
+    ],
+)
+def test_get_does_not_gate_for_non_javdb_response_host(clean, monkeypatch, url: str):
+    from app import collect_reasons as cr
+
+    _reset_rating_gate_settings()
+    exc = _status_error(403, url)
+
+    async def fake_get(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(ratings.net, "get", fake_get)
+    try:
+        with pytest.raises(ratings.Blocked):
+            asyncio.run(ratings._get(url))
+        assert cr.get_gate("javdb") is None
+        assert settings_store.get("rating.backoff_until", 0) > int(time.time())
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
+def test_get_uses_actual_response_url_after_redirect(clean, monkeypatch):
+    from app import collect_reasons as cr
+
+    # JavDB 请求重定向到外部主机后收到 403：不能污染 JavDB 站点闸门，但保留评分退避。
+    _reset_rating_gate_settings()
+    exc = _status_error(403, "https://cdn.example.test/v/x")
+
+    async def fake_external(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(ratings.net, "get", fake_external)
+    try:
+        with pytest.raises(ratings.Blocked):
+            asyncio.run(ratings._get("https://javdb.com/v/x"))
+        assert cr.get_gate("javdb") is None
+        assert settings_store.get("rating.backoff_until", 0) > int(time.time())
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+    # 反向：外部请求重定向到 JavDB 后收到 403，按最终响应主机设置站点闸门。
+    _reset_rating_gate_settings()
+    exc2 = _status_error(403, "https://javdb.com/v/x")
+
+    async def fake_javdb(*_args, **_kwargs):
+        raise exc2
+
+    monkeypatch.setattr(ratings.net, "get", fake_javdb)
+    try:
+        with pytest.raises(ratings.Blocked):
+            asyncio.run(ratings._get("https://cdn.example.test/redirect"))
+        gate = cr.get_gate("javdb")
+        assert gate and gate["reason"] == "auth_fail"
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
+def test_fetch_one_respects_site_gate_after_backoff_expires(clean, monkeypatch):
+    """评分退避先到期时，JavDB 站点闸门仍在冷却也不能发请求。"""
+    from app import collect_reasons as cr
+
+    now = int(time.time())
+    settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": now - 5,
+                             "rating.backoff_hits": 0})
+    cr.set_gate("javdb", "rate_limited", retry_after=300, stage="metadata-rating", now=now)
+    called: list[int] = []
+
+    async def must_not_fetch(*_args, **_kwargs):
+        called.append(1)
+        raise AssertionError("site gate must block before any network request")
+
+    monkeypatch.setattr(ratings, "_fetch_once", must_not_fetch)
+    try:
+        with pytest.raises(ratings.Blocked) as exc:
+            asyncio.run(ratings.fetch_one("REAL906", url="https://javdb.com/v/x"))
+        assert called == []
+        assert exc.value.retry_after >= 295
+        assert ratings.blocked_remaining(now) >= 295
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
+def test_effective_block_remaining_uses_longer_of_backoff_and_gate(clean):
+    from app import collect_reasons as cr
+
+    now = int(time.time())
+    try:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": now + 120,
+                                 "rating.backoff_hits": 1})
+        cr.set_gate("javdb", "rate_limited", retry_after=300, stage="metadata-rating", now=now)
+        assert 298 <= ratings.blocked_remaining(now) <= 300
+
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": now + 300,
+                                 "rating.backoff_hits": 1})
+        cr.set_gate("javdb", "rate_limited", retry_after=120, stage="metadata-rating", now=now)
+        assert 298 <= ratings.blocked_remaining(now) <= 300
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
+def test_manual_rating_endpoint_reports_longer_gate_wait(clean, monkeypatch):
+    import httpx
+
+    from app import collect_reasons as cr
+    from app.main import app
+
+    now = int(time.time())
+    settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": now + 120,
+                             "rating.backoff_hits": 1})
+    cr.set_gate("javdb", "rate_limited", retry_after=300, stage="metadata-rating", now=now)
+
+    async def must_not_fetch(*_args, **_kwargs):
+        raise AssertionError("manual rating endpoint must not reach network while gated")
+
+    monkeypatch.setattr(ratings, "_fetch_once", must_not_fetch)
+
+    async def call():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://suk.test") as client:
+            return await client.post("/api/ratings/REAL906")
+
+    try:
+        resp = asyncio.run(call())
+        assert resp.status_code == 429
+        detail = resp.json()["detail"]
+        nums = [int(x) for x in re.findall(r"\d+", detail)]
+        assert nums and 295 <= nums[-1] <= 300
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
+def test_backfill_uses_longer_of_backoff_and_gate(clean):
+    from app import collect_reasons as cr
+
+    now = int(time.time())
+    settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": now + 300,
+                             "rating.backoff_hits": 1, "rating.used_day": ratings._today(),
+                             "rating.used_today": 0})
+    cr.set_gate("javdb", "rate_limited", retry_after=120, stage="metadata-rating", now=now)
+    try:
+        out = asyncio.run(ratings.backfill(5))
+        assert out["blocked"] is True
+        nums = [int(x) for x in re.findall(r"\d+", out["reason"])]
+        assert nums and nums[-1] >= 295
+    finally:
+        settings_store.set_many({"collect.site_gates": {}, "rating.backoff_until": 0,
+                                 "rating.backoff_hits": 0})
+
+
 def test_backfill_sets_backoff_when_blocked(clean, monkeypatch):
     repo.upsert_items([_item("REAL906", "a" * 40)])
 

@@ -132,6 +132,7 @@ LIST_HTML = """
 DETAIL_HTML = """
 <html><body>
   <h2 class="title">SSIS-858タイトル one</h2>
+  <div class="panel-block"><strong>番號:</strong><span class="value">SSIS-858</span></div>
   <div class="magnet-name">
     <div class="item odd" data-size="4951" data-files="2" data-date="20261103">
       <a href="magnet:?xt=urn:btih:6c94bd28d2ad120c0634889463283552dd88afe3&amp;dn=x">

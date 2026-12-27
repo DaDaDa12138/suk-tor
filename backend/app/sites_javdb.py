@@ -20,7 +20,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
@@ -32,6 +32,42 @@ logger = logging.getLogger(__name__)
 
 
 _JD_BOX = "div.movie-list a.box"
+_JD_LIST_EMPTY_MARKERS = frozenset({
+    "暫無資料", "暫無數據", "暫無結果", "暫無內容",
+    "暂无数据", "暂无结果", "暂无资料", "暂无内容",
+    "沒有資料", "沒有結果", "没有数据", "没有结果",
+    "NO RESULTS", "NOTHING FOUND", "NO DATA",
+})
+
+
+def _list_page_state(tree: Any) -> str:
+    """Return items|empty|unknown for one JavDB list page."""
+    if tree.css(_JD_BOX):
+        return "items"
+    container = tree.css_first("div.movie-list")
+    if container is not None:
+        text = container.text(strip=True)
+        # selectolax's css("*") includes the container itself; iter() walks
+        # descendants only, so a truly empty container has no child elements.
+        has_children = any(
+            not str(getattr(node, "tag", "") or "").startswith("-")
+            for node in container.iter()
+        )
+        if not has_children and not text:
+            # A truly empty list container is an explicit empty page.
+            return "empty"
+        if not text:
+            # Textless child elements (skeleton/loading placeholders) are not an
+            # explicit empty list; they are an unknown structure.
+            return "unknown"
+        if not container.css("a") and text.upper() in _JD_LIST_EMPTY_MARKERS:
+            return "empty"
+    else:
+        body = tree.css_first("body") or tree.root
+        text = str(body.text(strip=True) if body is not None else "").strip()
+        if text and text.upper() in _JD_LIST_EMPTY_MARKERS:
+            return "empty"
+    return "unknown"
 _JD_BASE = "https://javdb.com"
 # 请求节奏：JavDB 对高频抓取有风控（账号被 ban 过一次）。这里把并发压到 1，
 # 相邻请求间隔拉到 2 秒以上 —— 一个番号 3 次请求，一分钟最多 20 来个页面。
@@ -131,13 +167,6 @@ def _parse_rating(detail: Any) -> tuple[float | None, int | None]:
     return info["score"], info["votes"]
 
 
-_TITLE_CODE_RE = re.compile(
-    r"^(?:FC2[\s_-]*(?:PPV[\s_-]*)?\d{5,8}|\d{3}[A-Z]{2,6}[-_]?\d{3,5}"
-    r"|[A-Z]{2,6}[-_]\d{2,5}|\d{6}[-_]\d{2,3}(?:[-_][A-Z0-9]{2,7})?)",
-    re.I,
-)
-
-
 _IDENTITY_CODE_LABELS = {"番號", "番号"}
 
 
@@ -169,7 +198,7 @@ def _detail_claimed_code(detail: Any) -> str:
 
 def _detail_identity_result(detail: Any, code_key: str) -> DetailIdentity:
     """Panel label first, then a strict title prefix. No fuzzy or substring proof."""
-    from .numbering import normalize_detail_code
+    from .numbering import normalize_detail_code, normalize_detail_title_prefix
 
     want = normalize_detail_code(code_key or "")
     claimed = _detail_claimed_code(detail)
@@ -179,16 +208,10 @@ def _detail_identity_result(detail: Any, code_key: str) -> DetailIdentity:
             return DetailIdentity("unreadable", "none", claimed)
         return DetailIdentity("matched" if got == want else "mismatched", "panel_label", claimed)
     title_node = detail.css_first("h2.title")
-    title = unicodedata.normalize("NFKC", html.unescape(title_node.text(strip=True))) if title_node else ""
-    title = title.strip()
-    m = _TITLE_CODE_RE.match(title)
-    if m:
-        end = m.end()
-        # A longer alphanumeric continuation (e.g. SSIS-85845) is not proof.
-        if end >= len(title) or not (title[end].isascii() and title[end].isalnum()):
-            got = normalize_detail_code(m.group(0))
-            if got and want:
-                return DetailIdentity("matched" if got == want else "mismatched", "title_prefix", m.group(0))
+    title = html.unescape(title_node.text(strip=False)) if title_node else ""
+    got = normalize_detail_title_prefix(title)
+    if got and want:
+        return DetailIdentity("matched" if got == want else "mismatched", "title_prefix", "")
     return DetailIdentity("unreadable", "none", "")
 
 
@@ -426,28 +449,86 @@ def _detail_permission_hint(detail: Any) -> bool:
         return False
 
 
+_DETAIL_MAGNET_SCOPES = (
+    "#magnets-content", "#magnets", ".magnets", ".magnet-list",
+    ".magnet-name", ".movie-magnets", "table.magnet-table",
+)
+# 磁力区之外只接受明确带有“磁力空态”专用语义的节点；通用 alert/notice/
+# message 等全页通知不参与判定。
+_DETAIL_MAGNET_EMPTY_SCOPES = (".magnet-empty", ".magnet-empty-state")
+_DETAIL_EMPTY_EXCLUDE_TAGS = frozenset({
+    "a", "button", "title", "h1", "h2", "h3", "h4", "h5", "h6", "script", "style",
+})
+_DETAIL_EMPTY_EXCLUDE_CLASSES = frozenset({"help", "hint", "tips", "faq"})
+_DETAIL_EMPTY_MARKERS = (
+    re.compile(r"暫\s*無\s*磁\s*力(?:\s*鏈\s*接)?"),
+    re.compile(r"暂\s*无\s*磁\s*力(?:\s*链\s*接)?"),
+    re.compile(r"沒\s*有\s*磁\s*力"),
+    re.compile(r"没\s*有\s*磁\s*力"),
+    re.compile(r"無\s*磁\s*力\s*鏈\s*接"),
+    re.compile(r"无\s*磁\s*力\s*链\s*接"),
+    re.compile(r"(?<![A-Za-z0-9_])no\s+magnets(?![A-Za-z0-9_])", re.I),
+    re.compile(r"(?<![A-Za-z0-9_])no\s+magnet\s+links(?![A-Za-z0-9_])", re.I),
+)
+
+
+def _detail_node_excluded(node: Any) -> bool:
+    """Unified exclusion: candidate itself or any ancestor is link/help/title."""
+    cur = node
+    while cur is not None:
+        tag = str(getattr(cur, "tag", "") or "").lower()
+        if tag in _DETAIL_EMPTY_EXCLUDE_TAGS:
+            return True
+        attrs = getattr(cur, "attributes", None) or {}
+        classes = str(attrs.get("class") or "").split()
+        if any(cls in _DETAIL_EMPTY_EXCLUDE_CLASSES for cls in classes):
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def _detail_standalone_marker_text(node: Any) -> str:
+    """Return node text without links/headings/help fragments, for full-match."""
+    try:
+        if _detail_node_excluded(node):
+            return ""
+        fragment = HTMLParser(node.html or "")
+        for excluded in list(fragment.css("*")):
+            if _detail_node_excluded(excluded):
+                try:
+                    excluded.decompose()
+                except Exception:  # noqa: BLE001
+                    pass
+        return fragment.text(separator=" ", strip=True)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _detail_magnet_structure(detail: Any, anchors: list[Any],
                              permission_hint: bool = False) -> str:
     """Return anchors|permission|empty|unknown.
 
     A magnet container alone is not proof of an empty list: renamed anchors,
     lazy loading and permission placeholders all keep the container.  Only an
-    explicit empty marker is a legal empty result; anything else is unknown and
-    must not advance the success cursor.
+    explicit empty marker in a known magnet area or a dedicated magnet-empty
+    node is a legal empty result.  The marker must be the node's standalone
+    text (links/headings/help sentences never count), not a page-wide substring.
+    Chinese markers tolerate whitespace between characters; English markers
+    ignore case but keep word boundaries and word separation.
     """
     if anchors:
         return "anchors"
     if permission_hint:
         return "permission"
     try:
-        text = detail.text(separator=" ", strip=True)
+        for selector in _DETAIL_MAGNET_SCOPES + _DETAIL_MAGNET_EMPTY_SCOPES:
+            for node in detail.css(selector):
+                text = _detail_standalone_marker_text(node)
+                if text and any(marker.fullmatch(text) for marker in _DETAIL_EMPTY_MARKERS):
+                    return "empty"
     except Exception:  # noqa: BLE001
-        text = ""
-    empty_markers = (
-        "暫無磁力", "暂无磁力", "沒有磁力", "没有磁力", "無磁力鏈接", "无磁力链接",
-        "No magnets", "no magnet links",
-    )
-    return "empty" if any(marker in text for marker in empty_markers) else "unknown"
+        pass
+    return "unknown"
 DETAIL_SUCCESS_RESULTS = frozenset({
     "stored", "all_out_of_range", "no_valid_versions", "no_magnet",
 })
@@ -740,6 +821,47 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
     stats.setdefault("plan_pending", 0)
     stats.setdefault("plan_due", 0)
 
+    def _list_box_entry(node: Any) -> tuple[str, str, str, str] | None:
+        """One validation shared by page-state and rank/sample extraction.
+
+        Parses only the URL path (query/fragment excluded) and requires an
+        actual /v/<non-empty detail id>, a non-empty code, and a normalized
+        code key.  Supports normal relative links and JavDB absolute links.
+        """
+        raw_href = str(node.attributes.get("href") or "").strip()
+        if not raw_href:
+            return None
+        parts = urlsplit(raw_href)
+        if parts.scheme or parts.netloc:
+            scheme = parts.scheme.lower()
+            if scheme and scheme not in ("http", "https"):
+                return None
+            host = (parts.hostname or "").lower()
+            if not (host == "javdb.com" or host.endswith(".javdb.com")):
+                return None
+            if parts.username or parts.password:
+                return None
+            path = parts.path
+            view_url = raw_href if scheme else f"https:{raw_href}"
+        else:
+            if not raw_href.startswith("/v/"):
+                return None
+            path = parts.path
+            view_url = _JD_BASE + raw_href
+        match = re.fullmatch(r"/v/([^/]+)", path)
+        detail_id = match.group(1).strip() if match else ""
+        if not detail_id:
+            return None
+        code_node = node.css_first("div.video-title strong")
+        code = code_node.text(strip=True) if code_node else ""
+        if not code:
+            return None
+        parsed_code = parse_code(code)
+        code_key = parsed_code[1] if parsed_code else normalize_query(code)
+        if not code_key:
+            return None
+        return view_url, code, code_key, detail_id
+
     async def collect(use_headers: dict[str, str]) -> tuple[list[dict[str, Any]], int, list[tuple[str, int, int | None]]]:
         found: list[dict[str, Any]] = []
         ranks: list[tuple[str, int, int | None]] = []
@@ -774,17 +896,42 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             stats["http_requests"] += 1
             tree = HTMLParser(raw.decode("utf-8", errors="replace"))
             nodes = tree.css(_JD_BOX)
+            if not nodes:
+                state = _list_page_state(tree)
+                if state == "unknown":
+                    stats["list_layout"] = 1
+                    if boxes > 0:
+                        raise JavDBListError(
+                            "javdb 列表后页结构无法解析（layout_or_empty），"
+                            "保留上一轮完整榜位，未重试匿名/自动登录"
+                        )
+                    raise JavDBListError(
+                        "javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录"
+                    )
+                # Explicit empty page: legal end-of-list marker, never a layout error.
+                break
+            # A page containing a.box nodes is only a real items page when at
+            # least one box passes the same link + detail-id + code validation
+            # used for rank/sample extraction.
+            page_identities = sum(1 for node in nodes if _list_box_entry(node) is not None)
+            if page_identities == 0:
+                stats["list_layout"] = 1
+                if boxes > 0:
+                    raise JavDBListError(
+                        "javdb 列表后页结构无法解析（layout_or_empty），"
+                        "保留上一轮完整榜位，未重试匿名/自动登录"
+                    )
+                raise JavDBListError(
+                    "javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录"
+                )
             boxes += len(nodes)
             for node in nodes:
                 rank = seen
                 seen += 1
-                href = node.attributes.get("href") or ""
-                if not href.startswith("/v/"):
+                entry = _list_box_entry(node)
+                if entry is None:
                     continue
-                code_node = node.css_first("div.video-title strong")
-                code = code_node.text(strip=True) if code_node else ""
-                if not code:
-                    continue
+                view_url, code, code_key, detail_id = entry
                 meta = node.css_first("div.meta")
                 date_text = meta.text(strip=True) if meta else ""
                 ranks.append((code, rank, _date_ts_or_none(date_text)))
@@ -797,17 +944,13 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                     continue
                 if fresh_only and not ({"今日新種", "今日首種", "Today", "New"} & tags):
                     continue
-                parsed = parse_code(code)
-                code_key = parsed[1] if parsed else normalize_query(code)
-                if not code_key:
-                    continue
                 img = node.css_first("div.cover img")
                 cover = (img.attributes.get("src") or "") if img else ""
                 title_node = node.css_first("div.video-title")
                 title = html.unescape(title_node.text(strip=True)) if title_node else code
                 found.append({
-                    "view_url": _JD_BASE + href,
-                    "detail_key": _detail_identity(href, code_key),
+                    "view_url": view_url,
+                    "detail_key": detail_id,
                     "code": code,
                     "code_key": code_key,
                     "title": title,
@@ -821,12 +964,9 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
 
     candidates, boxes, ranks = await collect(headers)
     if boxes == 0:
-        # An empty list box is a classified state, never proof of an expired
-        # login and never a trigger for an anonymous retry or forced relogin.
-        stats["list_layout"] = 1
+        # Explicit empty list page only (unknown structures already raised above).
         stats["list_empty"] = 1
-        raise JavDBListError("javdb 列表未解析到条目（layout_or_empty），未重试匿名/自动登录")
-    if rank_cb is not None and ranks:
+    if rank_cb is not None and (ranks or stats.get("list_empty")):
         try:
             rank_cb(ranks, rank_at)
         except Exception as exc:  # noqa: BLE001
@@ -1133,7 +1273,12 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             ts = int(dt.timestamp())
             if ts > int(time.time()) + 86400:
                 return None, "unknown", ""
-            precision = "day" if m.group(4) is None else "second"
+            if m.group(4) is None:
+                precision = "day"
+            elif m.group(6) is None:
+                precision = "minute"
+            else:
+                precision = "second"
             return ts, precision, "javdb_detail"
         except Exception:  # noqa: BLE001
             return None, "unknown", ""
@@ -1399,25 +1544,30 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 if t_post is not None:
                     old_t = int(ex.get("torrent_posted_at") or ex.get("source_published_at") or 0)
                     old_trusted = old_t > 0 and str(ex.get("time_kind") or "") == "source_published"
-                    ranked = {"day": 1, "hour": 2, "minute": 2, "second": 3}
+                    old_conflict = int(ex.get("time_conflict") or 0)
+                    old_time_raw = str(ex.get("time_raw") or "")
+                    ranked = {"day": 1, "hour": 2, "minute": 3, "second": 4}
                     if old_trusted:
                         if repo.time_compatible(
                             old_t, str(ex.get("time_precision") or "unknown"),
                             str(ex.get("time_source") or "unknown"), t_post, t_prec, t_source,
                         ):
+                            if old_conflict:
+                                # A compatible refinement after a conflict may refine
+                                # the instant, but must keep every counter-evidence raw.
+                                ex["time_raw"] = repo._combine_time_raw(old_time_raw, time_raw)
                             if ranked.get(t_prec, 0) > ranked.get(str(ex.get("time_precision") or ""), 0):
                                 ex["torrent_posted_at"] = t_post
                                 ex["source_published_at"] = t_post
                                 ex["time_precision"] = t_prec
                                 ex["time_source"] = t_source
-                                ex["time_raw"] = time_raw[:120]
+                                if not old_conflict:
+                                    ex["time_raw"] = time_raw[:120]
                         else:
                             ex["time_conflict"] = 1
                             counts["time_conflict"] += 1
                             merged_conflict = True
-                            old_raw = str(ex.get("time_raw") or "")
-                            if time_raw and old_raw and time_raw != old_raw:
-                                ex["time_raw"] = (old_raw + " | " + time_raw)[:120]
+                            ex["time_raw"] = repo._combine_time_raw(old_time_raw, time_raw)
                     else:
                         ex["torrent_posted_at"] = t_post
                         ex["source_published_at"] = t_post

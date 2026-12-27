@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any
 
-from . import db, discovery, identity, workmeta
+from . import db, discovery, identity, time_evidence, workmeta
 from . import history as history_facts
 from .numbering import parse_code
 
@@ -558,21 +558,49 @@ def list_torrents(
     if preferred not in ("", "preferred", "excluded"):
         preferred = ""
     work_prop_mode = "any" if str(work_prop_mode or "").lower() == "any" else "all"
-    work_tokens = [x.strip() for x in str(work_prop or "").split(",") if x.strip()]
+    work_tokens = sorted(dict.fromkeys(
+        x.strip() for x in str(work_prop or "").split(",") if x.strip()
+    ))
     if history not in ("", "no_history", "same_code_new", "in_qb", "current", "other", "unknown", "not_current"):
         history = ""
     source_view = bool(source_id or code_source_id)
+    added_javdb_compat = False
+    if sort == "added" and source_id and not code_source_id:
+        with db.session() as conn:
+            src_row = conn.execute(
+                "SELECT kind FROM sources WHERE id=?", (int(source_id),)
+            ).fetchone()
+            added_javdb_compat = bool(src_row and str(src_row["kind"] or "") == "javdb")
+    added_uses_stable_id = bool(
+        sort == "added" and not code_source_id and not added_javdb_compat
+    )
     eff_size = "si.size_bytes" if source_view else "t.size_bytes"
     eff_conflict = (
         "si.size_conflict" if source_view
         else "(SELECT MAX(sc.size_conflict) FROM source_items sc WHERE sc.infohash = t.infohash)"
+    )
+    # Source-scoped identity never falls back to the mutable global torrent key:
+    # own title/version evidence wins; an existing per-source key is the final
+    # source-local fallback (legacy hyphen keys / real JavBus adapter).
+    source_identity_expr = (
+        db.source_identity_sql("si", "t")
+        if source_view
+        else "NULLIF(suk_code_key(t.code_key), '')"
+    )
+    source_display_expr = (
+        db.source_display_sql("si", "t")
+        if source_view
+        else "NULLIF(t.code_key, '')"
     )
     # Hard static eligibility shared by the preferred view: valid hash, a code,
     # an enabled source relation, a known own-source size in [1 GiB, 10 GiB),
     # and no conflicting source size evidence. Live seeders/probe are NOT part
     # of this static filter; they are shown as availability in the version modal.
     _hash_ok = "length(t.infohash) = 40 AND t.infohash NOT GLOB '*[^0-9a-f]*'"
-    _code_ok = "t.code_key IS NOT NULL AND t.code_key <> '' AND t.code_key NOT LIKE 'h:%'"
+    if source_view:
+        _code_ok = f"{source_identity_expr} IS NOT NULL AND {source_identity_expr} <> ''"
+    else:
+        _code_ok = "t.code_key IS NOT NULL AND t.code_key <> '' AND t.code_key NOT LIKE 'h:%'"
     _size_ok = f"({eff_size} >= {int(MIN_BYTES)} AND {eff_size} < {int(MAX_BYTES)})"
     _conflict_ok = f"COALESCE({eff_conflict}, 0) = 0"
     if source_view:
@@ -588,18 +616,95 @@ def list_torrents(
     where: list[str] = []
     # 番号站要按「站点视图」筛：番号先被 nyaa 收录也一样要出现在 JavDB 这个源里，
     # 否则用户点开 JavDB 只看到「第一次入库时正好来自 JavDB」的那一小撮。
-    join = ""
-    join_params: list[Any] = []
     # 源归属用 JOIN 而不是 WHERE EXISTS：source_items 主键是 (source_id, infohash)，
     # 一个种子在一个源里最多一行，JOIN 不会放大结果；但 SQLite 可以按主键顺序扫描
     # 这个源的全部条目，比「扫 2 万行 torrents、每行再探一次 EXISTS」快 4 倍。
     # 站点视图与普通源筛选共用这一段，语义不变。
+    base_join = ""
+    base_params: list[Any] = []
     if code_source_id or source_id:
-        join += " JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?"
-        join_params.append(code_source_id or source_id)
-    if code_source_id:
-        join += " LEFT JOIN site_codes sc ON sc.code_key = t.code_key AND sc.source_id = ?"
-        join_params.append(code_source_id)
+        base_join = " JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?"
+        base_params = [code_source_id or source_id]
+    # Filter site_codes by the source's own normalized identities.  The
+    # expression index idx_sc_source_norm(source_id, suk_code_key(code_key))
+    # turns this into an index search instead of a full source/site_codes scan;
+    # historical site rows not present in this source are never touched.
+    source_keys_sql = (
+        "SELECT DISTINCT " + db.source_identity_sql("si2", "t2")
+        + " FROM source_items si2 WHERE si2.source_id = ?"
+    )
+    sc_join = ""
+    sc_params: list[Any] = []
+    source_release_join = ""
+    source_release_params: list[Any] = []
+    global_release_join = ""
+    if source_view:
+        _sid = int(code_source_id or source_id)
+        if code_source_id:
+            # Legacy site_codes rows may still carry a display key (e.g. SSIS-406)
+            # while new rows use the canonical key (SSIS406).  Normalize both sides,
+            # filter to this source's own keys (indexed), and pick one deterministic
+            # row per (source, normalized code).  _max_release is computed in the
+            # same pass so rank/category/release never scan site_codes twice.
+            sc_join = (
+                " LEFT JOIN ("
+                " SELECT * FROM ("
+                "  SELECT sc.*, suk_code_key(sc.code_key) AS _norm_key,"
+                "         MAX(sc.release_at) OVER ("
+                "           PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+                "         ) AS _max_release,"
+                "         ROW_NUMBER() OVER ("
+                "           PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+                "           ORDER BY"
+                "             CASE WHEN COALESCE(sc.site_rank_current,0)=1"
+                "                       AND sc.site_rank IS NOT NULL"
+                "                       AND sc.site_rank_at IS NOT NULL"
+                "                       AND sc.site_rank_at > 0 THEN 0 ELSE 1 END,"
+                "             CASE WHEN sc.site_rank IS NOT NULL THEN 0 ELSE 1 END,"
+                "             CASE WHEN sc.code_key = suk_code_key(sc.code_key) THEN 0 ELSE 1 END,"
+                "             COALESCE(sc.site_rank_at,0) DESC,"
+                "             sc.code_key ASC"
+                "         ) AS _rn"
+                "  FROM site_codes sc"
+                "  WHERE sc.source_id = ?"
+                "    AND suk_code_key(sc.code_key) IN (" + source_keys_sql + ")"
+                " ) WHERE _rn = 1 GROUP BY _norm_key"
+                ") sc ON sc._norm_key = " + source_identity_expr
+            )
+            sc_params = [_sid, _sid]
+            release_expr = "sc._max_release"
+        else:
+            source_release_join = (
+                " LEFT JOIN ("
+                "  SELECT suk_code_key(code_key) AS code_key, MAX(release_at) AS release_at"
+                "  FROM site_codes"
+                "  WHERE source_id = ? AND release_at > 0"
+                "    AND suk_code_key(code_key) IN (" + source_keys_sql + ")"
+                "  GROUP BY suk_code_key(code_key)"
+                ") wrel ON wrel.code_key = " + source_identity_expr
+            )
+            source_release_params = [_sid, _sid]
+            release_expr = "wrel.release_at"
+    else:
+        global_release_join = (
+            " LEFT JOIN (SELECT suk_code_key(code_key) AS code_key,"
+            " MAX(release_at) AS release_at FROM site_codes"
+            " WHERE release_at > 0 GROUP BY suk_code_key(code_key)) wrel"
+            " ON wrel.code_key = NULLIF(suk_code_key(t.code_key), '')"
+        )
+        release_expr = "wrel.release_at"
+    cr_join = " LEFT JOIN code_ratings cr ON cr.code_key = t.code_key"
+    join = base_join
+    join_params: list[Any] = list(base_params)
+    if source_view:
+        if code_source_id:
+            join += sc_join
+            join_params += sc_params
+        else:
+            join += source_release_join
+            join_params += source_release_params
+    else:
+        join += global_release_join
     # Explicit trusted time expressions. Never use work release date / site rank / now
     # as a torrent publish time; missing publish time falls back to first_seen proxy only
     # for the mixed default ordering.
@@ -624,9 +729,7 @@ def list_torrents(
 
     # 观众评分按番号 JOIN 进来（1:1，不影响下面的折叠窗口函数，也不改 total 口径）。
     # 没有 code_key 的行（素人 / 无码散图）天然 JOIN 不上，也就没有评分，符合预期。
-    join += " LEFT JOIN code_ratings cr ON cr.code_key = t.code_key"
-    # Work release date is a work-level fact (site_codes), never the torrent upload time.
-    join += " LEFT JOIN (SELECT code_key, MAX(release_at) AS release_at FROM site_codes WHERE release_at > 0 GROUP BY code_key) wrel ON wrel.code_key = t.code_key"
+    join += cr_join
     if sort == "discovered" and not source_view and discover:
         _dart = int(window_anchor or 0) or int(time.time())
         _dstart = _dart - max(1, days or 7) * 86400
@@ -638,6 +741,13 @@ def list_torrents(
             " GROUP BY sx.infohash) relwin ON relwin.infohash = t.infohash"
         )
         join_params += [_dstart, _dart]
+    # Source view folds by its own normalized identity; a relation without any
+    # source-local identity falls back to its hash instead of borrowing the
+    # global (possibly other-source) code_key.
+    group_expr = (
+        f"COALESCE({source_display_expr}, 'h:' || t.infohash)"
+        if source_view else "COALESCE(t.code_key, 'h:' || t.infohash)"
+    )
     params: list[Any] = []
     if infohash:
         # Explicit single-hash membership probe for the smart final gate
@@ -772,11 +882,12 @@ def list_torrents(
         # then a membership test per row. Semantics are unchanged (the group key
         # is COALESCE(code_key, 'h:'||infohash), never NULL).
         sibling_pref = preferred_expr.replace("t.", "t2.")
-        gk = "COALESCE(t.code_key, 'h:' || t.infohash)"
+        gk = group_expr
         if source_view:
             sibling_pref = sibling_pref.replace("si.", "si2.")
+            sibling_group = f"COALESCE({source_display_expr.replace('si.', 'si2.')}, 'h:' || t2.infohash)"
             where.append(
-                f"{gk} NOT IN (SELECT COALESCE(t2.code_key, 'h:' || t2.infohash)"
+                f"{gk} NOT IN (SELECT {sibling_group}"
                 " FROM torrents t2 JOIN source_items si2"
                 " ON si2.infohash = t2.infohash AND si2.source_id = ?"
                 f" WHERE {sibling_pref} GROUP BY 1)"
@@ -881,17 +992,29 @@ def list_torrents(
                 code_keys = resolved_keys
         except Exception:  # noqa: BLE001 - never fail a listing on alias lookup
             code_keys = [str(code)]
-        where.append("t.code_key IN (" + ",".join("?" for _ in code_keys) + ")")
-        params.extend(code_keys)
+        if source_view:
+            from .numbering import normalize_query
+            norm_keys: list[str] = []
+            for raw_key in code_keys:
+                parsed = parse_code(str(raw_key))
+                nk = parsed[1] if parsed else normalize_query(str(raw_key))
+                if nk and nk not in norm_keys:
+                    norm_keys.append(nk)
+            if not norm_keys:
+                norm_keys = [str(code).strip().upper()]
+            where.append(f"{source_identity_expr} IN (" + ",".join("?" for _ in norm_keys) + ")")
+            params.extend(norm_keys)
+        else:
+            where.append("t.code_key IN (" + ",".join("?" for _ in code_keys) + ")")
+            params.extend(code_keys)
     # 站点视图 / 普通源筛选只显示「这个源自己抓到的种子」：番号出现在站点列表里、
     # 但当初是别的源入库的（nyaa 先发过），要等本源的详情页抓回来再出现——否则
     # JavDB 分类里会冒出 nyaa 的标题和做种数，看起来像抓串了源。实际过滤在 JOIN 里。
     if min_year:
-        # 只要这年（含）以后发售的片：JavDB 的「最新」里混着被补种的老片
-        import time as _time
-
-        where.append("wrel.release_at >= ?")
-        params.append(int(_time.mktime((min_year, 1, 1, 0, 0, 0, 0, 0, -1))))
+        # 只要这年（含）以后发售的片：JavDB/JavBus 发售日按 Asia/Shanghai 日历日解析，
+        # 窗口边界也必须用同一时区，不能跟着宿主机时区漂移。
+        where.append(f"{release_expr} >= ?")
+        params.append(time_evidence.year_start_ts(min_year))
 
     anchor = int(window_anchor or 0)
     if days > 0 and anchor <= 0:
@@ -900,15 +1023,24 @@ def list_torrents(
         anchor = 0
     if days > 0 and not discover:
         # 最近 N 天 must use the selected time dimension, never a hidden mix.
+        # The frozen anchor is both the lower-bound origin and the inclusive upper bound.
         pub = _publish_expr()
         first = _first_expr()
         if sort == "first_seen":
-            where.append(f"({first}) >= ?")
+            time_expr = first
         elif sort == "published":
-            where.append(f"({pub}) >= ?")
+            time_expr = pub
+        elif sort == "added":
+            if code_source_id or added_javdb_compat:
+                # Single JavDB explicit added keeps its original window expression.
+                time_expr = f"COALESCE({pub}, {first})"
+            else:
+                time_expr = first
         else:
-            where.append(f"COALESCE({pub}, {first}) >= ?")
-        params.append(anchor - days * 86400)
+            time_expr = f"COALESCE({pub}, {first})"
+        where.append(f"({time_expr}) >= ?")
+        where.append(f"({time_expr}) <= ?")
+        params.extend([anchor - days * 86400, anchor])
     if discover:
         dart = anchor or int(time.time())
         dstart = dart - max(1, days or 7) * 86400
@@ -994,6 +1126,27 @@ def list_torrents(
         where.append("t.cover_status <> 'ok'")
     clause = (" WHERE " + " AND ".join(where)) if where else ""
 
+    # Count queries need only the joins referenced by WHERE/grouping.  Source
+    # pagination totals for rank/release filters keep their indexed sc/wrel join,
+    # but plain counts and counts without those filters skip site_codes and
+    # ratings entirely instead of materializing unused joins.
+    sc_for_count = bool(source_view and code_source_id and (min_year or category))
+    release_for_count = bool(source_view and not code_source_id and min_year)
+    global_release_for_count = bool(not source_view and min_year)
+    cr_for_count = bool(min_rating > 0 or max_rating > 0 or unrated)
+    count_join = base_join
+    count_params: list[Any] = list(base_params)
+    if sc_for_count:
+        count_join += sc_join
+        count_params += sc_params
+    elif release_for_count:
+        count_join += source_release_join
+        count_params += source_release_params
+    elif global_release_for_count:
+        count_join += global_release_join
+    if cr_for_count:
+        count_join += cr_join
+
     if candidate_mode:
         # 智能发送的候选读取：只按「候选体积上界」降序取有界前缀，不读全库。
         # 源视图用本源 size_bytes（与 feed 的源视图口径一致）；全局视图取该
@@ -1020,7 +1173,8 @@ def list_torrents(
             )
         with db.session() as conn:
             total = int(conn.execute(
-                f"SELECT COUNT(*) AS c FROM torrents t{join}{clause}", join_params + params
+                f"SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
+                count_params + params,
             ).fetchone()["c"])
             rows = conn.execute(
                 f"""SELECT t.infohash, t.code_key, t.code, t.title, t.work_title, t.version_tags,
@@ -1043,12 +1197,13 @@ def list_torrents(
         with db.session() as conn:
             if all_versions:
                 total = conn.execute(
-                    f"SELECT COUNT(*) AS c FROM torrents t{join}{clause}", join_params + params
+                    f"SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
+                    count_params + params,
                 ).fetchone()["c"]
             else:
                 total = conn.execute(
-                    f"SELECT COUNT(DISTINCT COALESCE(t.code_key, 'h:' || t.infohash)) AS c FROM torrents t{join}{clause}",
-                    join_params + params,
+                    f"SELECT COUNT(DISTINCT {group_expr}) AS c FROM torrents t{count_join}{clause}",
+                    count_params + params,
                 ).fetchone()["c"]
         return [], int(total)
 
@@ -1059,18 +1214,34 @@ def list_torrents(
     group_time_cols = ""
     if sort == "added":
         if code_source_id:
-            # Only this source's confirmed site_codes snapshot can define source
-            # order. Missing rank falls back to this source's first-seen batch
-            # time, never to the owner/global torrents.site_rank row.
+            # JavDB single-source keeps its existing site-rank compatibility for
+            # phase 2; this branch is intentionally unchanged.
             keys = [
                 ("COALESCE(sc.site_rank_at, si.first_at, 0)", "desc"),
                 ("COALESCE(sc.site_rank, 1000000)", "asc"),
                 ("t.rowid", "asc"),
             ]
+        elif source_id:
+            if added_javdb_compat:
+                # Keep direct JavDB single-source added compatibility untouched.
+                keys = [
+                    ("t.sort_added", "desc"),
+                    ("COALESCE(t.site_rank, 1000000)", "asc"),
+                    ("t.rowid", "asc"),
+                ]
+            else:
+                # Non-JavDB source view: source first_at, stable infohash tie.
+                keys = [
+                    ("COALESCE(si.first_at, 0)", "desc"),
+                    ("t.infohash", "asc"),
+                    ("t.rowid", "asc"),
+                ]
         else:
+            # Mixed/global added is strictly global first_seen; JavDB site rank
+            # and sample timestamps never participate. Stable infohash breaks ties.
             keys = [
-                ("t.sort_added", "desc"),
-                ("COALESCE(t.site_rank, 1000000)", "asc"),
+                ("t.first_seen", "desc"),
+                ("t.infohash", "asc"),
                 ("t.rowid", "asc"),
             ]
     elif sort == "seeders":
@@ -1090,9 +1261,19 @@ def list_torrents(
     elif sort == "source_order":
         # Site rank is only comparable inside the owning JavDB source view. A mixed
         # or non-JavDB view has no comparable rank: put everything at the neutral end.
-        rank = "COALESCE(sc.site_rank, 1000000)" if code_source_id else "1000000"
-        rank_at = "COALESCE(sc.site_rank_at, si.first_at, 0)" if code_source_id else "COALESCE(si.first_at, t.first_seen, 0)"
-        keys = [(rank, "asc"), (rank_at, "desc"), ("t.rowid", "desc")]
+        # Latest completed sample rows come first by rank; historical rows retained
+        # from older samples are secondary (never ahead of current sample rows).
+        if code_source_id:
+            current = (
+                "CASE WHEN COALESCE(sc.site_rank_current, 0) = 1"
+                " AND sc.site_rank IS NOT NULL AND sc.site_rank_at IS NOT NULL"
+                " AND sc.site_rank_at > 0 THEN 0 ELSE 1 END"
+            )
+            rank = "COALESCE(sc.site_rank, 1000000)"
+            keys = [(current, "asc"), (rank, "asc"), ("t.rowid", "asc")]
+        else:
+            rank_at = "COALESCE(si.first_at, t.first_seen, 0)"
+            keys = [("1000000", "asc"), (rank_at, "desc"), ("t.rowid", "desc")]
     elif sort == "discovered":
         dart = anchor or int(time.time())
         dstart = dart - max(1, days or 7) * 86400
@@ -1110,7 +1291,6 @@ def list_torrents(
         kind_expr = "'discovered'"
         kind_prec_expr = "'second'"
         group_prec_expr = "'second'"
-        group_expr = "COALESCE(t.code_key, 'h:' || t.infohash)"
         if all_versions:
             keys = [(event_expr, "desc"), ("t.infohash", "asc"), ("t.rowid", "desc")]
         else:
@@ -1138,6 +1318,7 @@ def list_torrents(
         # timezone into the group precision instead of adding a second window pass
         # (the feed query is already window-heavy and must stay within its p95 budget).
         day_tz_expr = ("CASE WHEN COALESCE(" + src_expr + ",'') LIKE 'javdb%' "
+                       "OR COALESCE(" + src_expr + ",'') LIKE 'javbus%' "
                        "THEN 'day@Asia/Shanghai' ELSE 'day@UTC' END")
         if sort == "published":
             # NULLs (unknown publish time) sort last and participate safely in keyset cursors.
@@ -1159,7 +1340,6 @@ def list_torrents(
             group_prec_expr = (f"CASE WHEN {pub} IS NULL THEN 'second' "
                                f"WHEN {prec_expr} = 'day' THEN {day_tz_expr} "
                                f"ELSE COALESCE({prec_expr}, 'unknown') END")
-        group_expr = "COALESCE(t.code_key, 'h:' || t.infohash)"
         if all_versions:
             keys = [(time_expr, "desc"), ("t.infohash", "asc"), ("t.rowid", "desc")]
         else:
@@ -1188,8 +1368,21 @@ def list_torrents(
     # Cursor is bound to the exact sort/filter/mode signature. A stale cursor from a
     # previous query must never be mixed into a new ordering; the API turns this into
     # an explicit cursor_invalid error and the UI reloads the first page.
-    cursor_sig = hashlib.sha1(json.dumps({
-        "time_v": 3,
+    rank_sample_sig = 0
+    rank_sample_needed = bool(
+        (sort == "source_order" and code_source_id)
+        or (sort == "added" and (code_source_id or added_javdb_compat))
+    )
+    rank_source_id = int(code_source_id or (source_id if added_javdb_compat else 0))
+    if rank_sample_needed and rank_source_id:
+        with db.session() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(rank_sample_version, 0) AS version FROM sources WHERE id=?",
+                (rank_source_id,),
+            ).fetchone()
+            rank_sample_sig = int(row["version"] or 0) if row else 0
+    sig_payload: dict[str, Any] = {
+        "time_v": 4,
         "sort": sort, "all_versions": bool(all_versions),
         "source_id": source_id, "code_source_id": code_source_id,
         "query": query, "category": category, "scope": scope,
@@ -1198,14 +1391,25 @@ def list_torrents(
         "days": days, "tag": tag, "maker": maker, "min_rating": min_rating,
         "max_rating": max_rating, "unrated": bool(unrated), "lang": lang,
         "hide_downloaded": bool(hide_downloaded), "hide_viewed": bool(hide_viewed),
+        "hide_exact_downloaded": bool(hide_exact_downloaded),
+        "hide_code_history": bool(hide_code_history),
         "include_downloaded": bool(include_downloaded), "min_year": min_year,
         "hide_before": hide_before,
         "history": history, "discover": discover,
+        "work_prop": work_tokens, "work_prop_mode": work_prop_mode,
+        "infohash": str(infohash or "").strip().lower(),
         "watch": hashlib.sha1(watch_user.encode("utf-8")).hexdigest()[:8] if watch_user else "",
         "watch_rev": str(watch_rev or "") if watch_user else "",
         "qb_sig": hashlib.sha1(("\n".join(sorted({str(h).lower() for h in (qb_hashes or []) if h})))
                                 .encode("ascii")).hexdigest()[:16] if history == "in_qb" else "",
-    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    }
+    if rank_sample_needed:
+        # Finite sample-version check: every completed sample bumps the source's
+        # persistent version in the same transaction as its rank rows.
+        sig_payload["rank_sample"] = rank_sample_sig
+    cursor_sig = hashlib.sha1(
+        json.dumps(sig_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
     cursor_where = ""
     cursor_params: list[Any] = []
     if cursor:
@@ -1224,7 +1428,7 @@ def list_torrents(
                     raise CursorInvalid("时间窗口已变化，请从第一页重新加载")
             elif anchor_val != 0:
                 raise CursorInvalid("游标无效，请从第一页重新加载")
-            if sort in ("date", "published", "first_seen", "discovered"):
+            if sort in ("date", "published", "first_seen", "discovered") or added_uses_stable_id:
                 if (not isinstance(vals[0], int) or isinstance(vals[0], bool)
                         or not isinstance(vals[1], str)
                         or not isinstance(vals[2], int) or isinstance(vals[2], bool)):
@@ -1265,14 +1469,18 @@ def list_torrents(
                        si.time_source AS site_time_source,
                        COALESCE(si.time_conflict,0) AS site_time_conflict,
                        si.source_code_key AS site_source_code_key"""
+    if source_view and not code_source_id:
+        site_cols += f""",
+                       {release_expr} AS site_release_at"""
     if code_source_id:
-        site_cols += """,
+        site_cols += f""",
                        sc.category_id AS site_category_id,
                        t.source_scope AS source_scope,
                        sc.category_name AS site_category_name,
                        sc.site_rank AS _sc_rank,
                        sc.site_rank_at AS _sc_rank_at,
-                       sc.release_at AS site_release_at"""
+                       sc.site_rank_current AS _sc_rank_current,
+                       {release_expr} AS site_release_at"""
 
     # 同一个番号常有 4K / 中字 / 720p 好几个种子（不同来源各发一遍）。默认按番号
     # 折叠成一张卡：留做种最多的那条，其余在详情弹窗的「版本」里。不折叠的话，
@@ -1300,9 +1508,9 @@ def list_torrents(
     fast = not all_versions and not row_level
     rn_col = ""
     if not fast:
-        rn_col = """,
+        rn_col = f""",
                    ROW_NUMBER() OVER (
-                       PARTITION BY COALESCE(t.code_key, 'h:' || t.infohash)
+                       PARTITION BY {group_expr}
                        ORDER BY t.seeders DESC, t.size_bytes DESC, t.rowid ASC) AS _rn"""
     rating_cols = """,
                       cr.score AS rating, cr.votes AS rating_votes, cr.at AS rating_at, cr.status AS rating_status,
@@ -1321,10 +1529,10 @@ def list_torrents(
         if source_view:
             src_cols += site_cols
         src_cols += rating_cols + rn_col + group_time_cols
-        src_cols += f", {keys[0][0]} AS _k1, {keys[1][0]} AS _k2, wrel.release_at AS work_release_at"
+        src_cols += f", {keys[0][0]} AS _k1, {keys[1][0]} AS _k2, {release_expr} AS work_release_at"
         src = f"SELECT {src_cols} FROM torrents t{join}{clause}"
     else:
-        src = f"SELECT t.*{site_cols}{rating_cols}{rn_col}{group_time_cols}{key_cols}, wrel.release_at AS work_release_at FROM torrents t{join}{clause}"
+        src = f"SELECT t.*{site_cols}{rating_cols}{rn_col}{group_time_cols}{key_cols}, {release_expr} AS work_release_at FROM torrents t{join}{clause}"
     pick = "" if all_versions else (" AND x.is_primary = 1" if fast else " AND x._rn = 1")
     # v2026-12-23t: the folded list ordered by time can be served by two steps
     # (group keys + total first, then only the page's representatives). It needs
@@ -1340,7 +1548,8 @@ def list_torrents(
         count_started = time.perf_counter()
         if all_versions:
             total = conn.execute(
-                f"SELECT COUNT(*) AS c FROM ({src}) x", join_params + params
+                f"SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
+                count_params + params,
             ).fetchone()["c"]
         elif fast:
             # 默认首页没有行级条件（下载过滤是按番号整条挡的），而 is_primary
@@ -1348,8 +1557,8 @@ def list_torrents(
             # 分组，23k 行约 30–90ms，抓取写入期间会被放大到 500ms。
             fast_where = clause + (" AND " if clause else " WHERE ") + "t.is_primary = 1"
             total = conn.execute(
-                f"SELECT COUNT(*) AS c FROM torrents t{join}{fast_where}",
-                join_params + params,
+                f"SELECT COUNT(*) AS c FROM torrents t{count_join}{fast_where}",
+                count_params + params,
             ).fetchone()["c"]
         elif grouped:
             grouped_rows, total, _g_count_ms, _g_rows_ms = _grouped_page(
@@ -1364,9 +1573,9 @@ def list_torrents(
             # 比再跑一遍窗口函数快十几倍
             total = conn.execute(
                 f"""SELECT COUNT(*) AS c FROM (
-                        SELECT 1 FROM torrents t{join}{clause}
-                         GROUP BY COALESCE(t.code_key, 'h:' || t.infohash))""",
-                join_params + params,
+                        SELECT 1 FROM torrents t{count_join}{clause}
+                         GROUP BY {group_expr})""",
+                count_params + params,
             ).fetchone()["c"]
         count_ms = (time.perf_counter() - count_started) * 1000
         rows_started = time.perf_counter()
@@ -1394,11 +1603,14 @@ def list_torrents(
                     "x.site_time_conflict AS site_time_conflict",
                     "x.site_source_code_key AS site_source_code_key",
                 ]
+                if not code_source_id:
+                    parts.append("x.site_release_at AS site_release_at")
             if code_source_id:
                 parts += [
                     "x.site_category_id AS site_category_id",
                     "x.site_category_name AS site_category_name",
                     "x._sc_rank AS _sc_rank", "x._sc_rank_at AS _sc_rank_at",
+                    "x._sc_rank_current AS _sc_rank_current",
                     "x.site_release_at AS site_release_at",
                 ]
             if group_time_cols:
@@ -1448,6 +1660,7 @@ def list_torrents(
                 "source_scope": r["source_scope"],
                 "site_rank": r["_sc_rank"],
                 "site_rank_at": r["_sc_rank_at"],
+                "site_rank_current": r.get("_sc_rank_current"),
                 "site_first_at": r["site_first_at"],
                 "site_time_kind": r["site_time_kind"],
                 "site_time_precision": r["site_time_precision"],
@@ -1877,9 +2090,10 @@ def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
         code_keys = [str(r["code_key"]) for r in code_rows]
         code_counts = {str(r["code_key"]): int(r["n"] or 0) for r in code_rows}
         source_groups_row = conn.execute(
-            """SELECT COUNT(DISTINCT COALESCE(NULLIF(si.source_code_key,''),
-                                              NULLIF(t.code_key,''),
-                                              'h:' || si.infohash)) AS source_groups,
+            """SELECT COUNT(DISTINCT COALESCE(
+                          NULLIF(suk_source_code_display(si.source_code_key,
+                                 si.version_title_raw, si.title), ''),
+                          'h:' || si.infohash)) AS source_groups,
                       SUM(CASE WHEN COALESCE(si.source_code_key,'')<>''
                                AND COALESCE(t.code_key,'')<>''
                                AND si.source_code_key<>t.code_key THEN 1 ELSE 0 END) AS projection_changed

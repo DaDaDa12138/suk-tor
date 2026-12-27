@@ -299,38 +299,69 @@ def test_search_matches_raw_hyphenated_code_key() -> None:
         assert rows[0]["infohash"] == h1
 
 
-def test_javbus_evidence_v1_repairs_refresh_time_and_text_size_conflict() -> None:
+def test_javbus_evidence_v1_preserves_conflicts_and_repairs_clean_rows() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
     suffix = uuid.uuid4().hex
     sid = int(sources.save_source({
         "name": f"JavBus evidence fixture {suffix}",
         "kind": "javbus",
         "url": f"https://example.invalid/{suffix}/javbus",
     }, allow_formal=True)["id"])
-    h = _hash()
+    h_conflict, h_clean = _hash(), _hash()
     binary = int(round(4.61 * 1024 ** 3))
+    expected = int(datetime(2026, 12, 18, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
     with db.session() as conn:
         conn.execute("DELETE FROM settings WHERE key='migration.javbus_evidence_v1'")
-        conn.execute(
-            """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
-                    time_kind, time_precision, time_source, size_bytes, magnet, version_tags,
-                    work_title, version_title_raw, quality_evidence, quality_conflict,
-                    time_conflict, size_raw, time_raw, size_conflict)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (sid, h, 1, 1798075859, "Synthetic", "https://example.invalid/v",
-             "source_published", "day", "javbus_share_date", binary, "magnet:?xt=urn:btih:" + h,
-             "", "Synthetic", "Synthetic", "{}", 0, 1, "4.61GB", "2026-12-17", 1),
-        )
+        for h, first_at, posted_at, kind, prec, src, conflict, raw in (
+            (h_conflict, 111, 1798075859, "source_published", "day",
+             "javbus_share_date", 1, "2026-12-17"),
+            (h_clean, 222, 999, "source_published", "second",
+             "legacy_source", 0, "2026-12-18"),
+        ):
+            conn.execute(
+                """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
+                        time_kind, time_precision, time_source, size_bytes, magnet, version_tags,
+                        work_title, version_title_raw, quality_evidence, quality_conflict,
+                        time_conflict, size_raw, time_raw, size_conflict)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, h, first_at, posted_at, "Synthetic", "https://example.invalid/v",
+                 kind, prec, src, binary, "magnet:?xt=urn:btih:" + h,
+                 "", "Synthetic", "Synthetic", "{}", 0, conflict, "4.61GB", raw, 1),
+            )
         db._migrate_javbus_evidence_v1(conn)
     with db.session() as conn:
-        row = conn.execute(
-            "SELECT posted_at, time_conflict, size_conflict FROM source_items WHERE source_id=? AND infohash=?",
-            (sid, h),
-        ).fetchone()
-        assert row["posted_at"] == 1797436800  # 2026-12-17 00:00 Asia/Shanghai
-        assert row["time_conflict"] == 0
-        assert row["size_conflict"] == 0
+        conflict = dict(conn.execute(
+            "SELECT first_at, posted_at, time_conflict, time_raw, size_bytes, size_raw, size_conflict "
+            "FROM source_items WHERE source_id=? AND infohash=?", (sid, h_conflict),
+        ).fetchone())
+        clean = dict(conn.execute(
+            "SELECT first_at, posted_at, time_kind, time_precision, time_source, time_conflict, time_raw "
+            "FROM source_items WHERE source_id=? AND infohash=?", (sid, h_clean),
+        ).fetchone())
         marker = conn.execute("SELECT value FROM settings WHERE key='migration.javbus_evidence_v1'").fetchone()
-        assert marker["value"].startswith("time=1,size=1")
+        assert marker["value"] == "time=1,size=0"
+    # Recorded conflict and raw evidence are preserved; no bulk guessing/clearing.
+    assert conflict == {
+        "first_at": 111, "posted_at": 1798075859, "time_conflict": 1,
+        "time_raw": "2026-12-17", "size_bytes": binary, "size_raw": "4.61GB",
+        "size_conflict": 1,
+    }
+    # A clean single-raw row restores derived time metadata only; first_at and raw stay.
+    assert clean == {
+        "first_at": 222, "posted_at": expected, "time_kind": "source_published",
+        "time_precision": "day", "time_source": "javbus_share_date",
+        "time_conflict": 0, "time_raw": "2026-12-18",
+    }
+    with db.session() as conn:
+        db._migrate_javbus_evidence_v1(conn)
+        again = conn.execute(
+            "SELECT first_at, posted_at, time_conflict, size_conflict FROM source_items "
+            "WHERE source_id=? AND infohash=?", (sid, h_conflict),
+        ).fetchone()
+        assert dict(again) == {"first_at": 111, "posted_at": 1798075859,
+                               "time_conflict": 1, "size_conflict": 1}
 
 
 def test_source_code_key_survives_another_source_projection() -> None:

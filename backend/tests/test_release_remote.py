@@ -1,9 +1,14 @@
 """Unit tests for the remote release manager (no Docker/SSH/production)."""
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
+import os
 import pathlib
+import shutil
+import subprocess
+import tempfile
 
 import pytest
 
@@ -35,6 +40,7 @@ class FakeDocker:
         self.compose_up_error: Exception | None = None
         self.compose_up_fail: set[str] = set()
         self.health_fail: set[str] = set()
+        self.stop_error: Exception | None = None
 
     def add(self, tag: str, digest: str, iid: str):
         data = {"Id": iid, "RepoDigests": [f"{IMAGE}@{digest}"]}
@@ -68,6 +74,8 @@ class FakeDocker:
 
     def compose_stop(self):
         self.calls.append(("stop",))
+        if self.stop_error:
+            raise self.stop_error
         self.container = None
 
     def compose_up(self, image_ref: str):
@@ -329,3 +337,534 @@ def test_wrappers_use_release_manager_and_require_immutable_digest():
     assert "imagetools inspect" in workflow
     assert "target_commitish" in workflow
     assert "nick404/suk:latest" in workflow  # CI may still maintain latest; production uses digest
+
+
+def test_compose_up_and_stop_argv_are_service_scoped(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((list(args), (kwargs.get("env") or {}).get("SUK_IMAGE")))
+        return rr.subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(rr.subprocess, "run", fake_run)
+    docker = rr.Docker(IMAGE, tmp_path, "")
+    docker.compose_up(f"{IMAGE}@{A}")
+    assert calls == [(
+        ["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "--no-build", "suk"],
+        f"{IMAGE}@{A}",
+    )]
+    calls.clear()
+
+    def fail_compose_stop(args, **kwargs):
+        calls.append((list(args), (kwargs.get("env") or {}).get("SUK_IMAGE")))
+        if args[:2] == ["docker", "compose"]:
+            return rr.subprocess.CompletedProcess(args, 1, "", "synthetic")
+        if args[:2] == ["docker", "inspect"]:
+            return rr.subprocess.CompletedProcess(
+                args, 0, json.dumps({"Running": False, "Status": "exited"}), "",
+            )
+        return rr.subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(rr.subprocess, "run", fail_compose_stop)
+    docker.compose_stop()
+    assert calls == [
+        (["docker", "compose", "stop", "suk"], None),
+        (["docker", "stop", "suk"], None),
+        (["docker", "inspect", "suk", "--format", "{{json .State}}"], None),
+    ]
+
+
+FAKE_DOCKER = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+state_path = root / "fake-docker-state.json"
+calls_path = root / "fake-docker-calls.jsonl"
+args = sys.argv[1:]
+with calls_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({
+        "argv": ["docker"] + args,
+        "suk_image": os.environ.get("SUK_IMAGE"),
+    }) + "\n")
+state = json.loads(state_path.read_text(encoding="utf-8"))
+
+
+def save():
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+if args[:3] == ["buildx", "imagetools", "inspect"]:
+    digest = state["remote"].get(args[3])
+    if not digest:
+        sys.exit(1)
+    print(digest)
+    sys.exit(0)
+if args[:1] == ["pull"]:
+    sys.exit(0)
+if args[:2] == ["image", "inspect"]:
+    data = state["images"].get(args[2])
+    if not data:
+        sys.exit(1)
+    print(json.dumps(data))
+    sys.exit(0)
+if args[:1] == ["inspect"]:
+    container = state.get("container")
+    if args[1] != "suk" or not container:
+        print("Error: No such object: suk", file=sys.stderr)
+        sys.exit(1)
+    if "--format" in args and args[args.index("--format") + 1] == "{{json .State}}":
+        print(json.dumps(container.get("State") or {}))
+    else:
+        print(json.dumps(container))
+    sys.exit(0)
+if args[:2] == ["compose", "stop"]:
+    if args[2:3] == ["suk"]:
+        state["container"] = None
+        save()
+    sys.exit(0)
+if args[:2] == ["compose", "up"]:
+    ref = os.environ.get("SUK_IMAGE", "")
+    digest = ref.split("@", 1)[1] if "@" in ref else ""
+    if state.get("fail_up_digest") == digest:
+        print("synthetic compose up failure", file=sys.stderr)
+        sys.exit(1)
+    data = state["images"].get(ref) or state["images"].get(f"{state['image']}@{digest}")
+    if not data:
+        sys.exit(1)
+    state["container"] = {
+        "Image": data["Id"],
+        "State": {"Status": "running", "Running": True, "Health": {"Status": "healthy"}},
+    }
+    save()
+    sys.exit(0)
+if args[:1] == ["logs"]:
+    print("synthetic log tail")
+    sys.exit(0)
+if args[:1] == ["run"]:
+    sys.stdin.read()
+    sys.exit(0)
+if args[:1] == ["stop"]:
+    if args[1:2] == ["suk"]:
+        state["container"] = None
+        save()
+    sys.exit(0)
+print("unexpected docker argv: " + repr(args), file=sys.stderr)
+sys.exit(99)
+'''
+
+
+def _fake_docker_state(tags, container, **extra):
+    images = {}
+    remote = {}
+    for tag, (digest, iid) in tags.items():
+        data = {"Id": iid, "RepoDigests": [f"{IMAGE}@{digest}"]}
+        images[f"{IMAGE}:{tag}"] = data
+        images[f"{IMAGE}@{digest}"] = data
+        remote[f"{IMAGE}:{tag}"] = digest
+    state = {
+        "image": IMAGE,
+        "remote": remote,
+        "images": images,
+        "container": (
+            {"Image": container, "State": {"Status": "running", "Running": True, "Health": {"Status": "healthy"}}}
+            if container else None
+        ),
+    }
+    state.update(extra)
+    return state
+
+
+def _fake_docker_setup(tmp_path, monkeypatch, state):
+    bindir = tmp_path / "fake-bin"
+    bindir.mkdir()
+    script = bindir / "docker"
+    script.write_text(FAKE_DOCKER, encoding="utf-8")
+    script.chmod(0o755)
+    (bindir / "fake-docker-state.json").write_text(json.dumps(state), encoding="utf-8")
+    calls_path = bindir / "fake-docker-calls.jsonl"
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return calls_path
+
+
+def _fake_manager(tmp_path):
+    suk_dir = tmp_path / "suk"
+    suk_dir.mkdir()
+    docker = rr.Docker(
+        IMAGE, suk_dir, base64.b64encode(b"# gate\n").decode(), health_timeout=1,
+    )
+    return rr.ReleaseManager(docker, IMAGE, suk_dir, "2026-12-17c", rr.StateStore(suk_dir))
+
+
+def _read_fake_calls(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _compose_up_calls(calls):
+    return [
+        c for c in calls
+        if c["argv"][:3] == ["docker", "compose", "up"]
+    ]
+
+
+def test_upgrade_real_compose_argv_recreates_only_suk_without_deps(tmp_path, monkeypatch):
+    state = _fake_docker_state(
+        {"2026-12-23g": (A, image_id("a")), "2026-12-24a": (B, image_id("b"))},
+        image_id("a"),
+    )
+    calls_path = _fake_docker_setup(tmp_path, monkeypatch, state)
+    m = _fake_manager(tmp_path)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+        "previous": None,
+    })
+    result = m.upgrade("2026-12-24a", B)
+    assert result["current"]["tag"] == "2026-12-24a"
+    calls = _read_fake_calls(calls_path)
+    ups = _compose_up_calls(calls)
+    assert ups == [{
+        "argv": [
+            "docker", "compose", "up", "-d", "--no-deps", "--force-recreate",
+            "--no-build", "suk",
+        ],
+        "suk_image": f"{IMAGE}@{B}",
+    }]
+    assert not any("oneshot" in " ".join(c["argv"]) for c in calls)
+
+
+def test_rollback_real_compose_argv_recreates_only_suk_without_deps(tmp_path, monkeypatch):
+    state = _fake_docker_state(
+        {"2026-12-23g": (A, image_id("a")), "2026-12-24a": (B, image_id("b"))},
+        image_id("b"),
+    )
+    calls_path = _fake_docker_setup(tmp_path, monkeypatch, state)
+    m = _fake_manager(tmp_path)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-24a", "digest": B, "image_id": image_id("b")},
+        "previous": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+    })
+    result = m.rollback()
+    assert result["current"]["tag"] == "2026-12-23g"
+    calls = _read_fake_calls(calls_path)
+    assert ["docker", "compose", "stop", "suk"] in [c["argv"] for c in calls]
+    ups = _compose_up_calls(calls)
+    assert ups == [{
+        "argv": [
+            "docker", "compose", "up", "-d", "--no-deps", "--force-recreate",
+            "--no-build", "suk",
+        ],
+        "suk_image": f"{IMAGE}@{A}",
+    }]
+    assert not any("oneshot" in " ".join(c["argv"]) for c in calls)
+
+
+def test_upgrade_failure_auto_rollback_compose_argv_recreates_only_suk(tmp_path, monkeypatch):
+    state = _fake_docker_state(
+        {"2026-12-23g": (A, image_id("a")), "2026-12-24a": (B, image_id("b"))},
+        image_id("a"),
+        fail_up_digest=B,
+    )
+    calls_path = _fake_docker_setup(tmp_path, monkeypatch, state)
+    m = _fake_manager(tmp_path)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+        "previous": None,
+    })
+    with pytest.raises(rr.ReleaseError, match="upgrade failed; rolled back"):
+        m.upgrade("2026-12-24a", B)
+    calls = _read_fake_calls(calls_path)
+    ups = _compose_up_calls(calls)
+    assert [u["suk_image"] for u in ups] == [f"{IMAGE}@{B}", f"{IMAGE}@{A}"]
+    for up in ups:
+        assert up["argv"] == [
+            "docker", "compose", "up", "-d", "--no-deps", "--force-recreate",
+            "--no-build", "suk",
+        ]
+    assert ["docker", "compose", "stop", "suk"] in [c["argv"] for c in calls]
+    assert not any("oneshot" in " ".join(c["argv"]) for c in calls)
+
+
+FAKE_SSH = r'''#!/usr/bin/env bash
+set -euo pipefail
+cmd="${@: -1}"
+printf '%s\n' "$cmd" >> "$FAKE_SSH_LOG"
+case "$cmd" in
+  "mkdir -p "*)
+    p="$(printf '%s' "${cmd#mkdir -p }" | tr -d "'")"
+    mkdir -p "$p"
+    ;;
+  "cat > "*)
+    p="$(printf '%s' "${cmd#cat > }" | tr -d "'")"
+    cat > "$p"
+    ;;
+  "mv "*)
+    bash -c "$cmd"
+    ;;
+esac
+exit 0
+'''
+
+
+@pytest.mark.parametrize(("script_name", "args", "action"), [
+    ("upgrade.sh", ["2026-12-27a", "sha256:" + "a" * 64], "--action upgrade"),
+    ("rollback.sh", [], "--action rollback"),
+])
+def test_release_wrappers_send_current_remote_code(tmp_path, script_name, args, action):
+    bindir = tmp_path / "fake-ssh-bin"
+    bindir.mkdir()
+    ssh = bindir / "ssh"
+    ssh.write_text(FAKE_SSH, encoding="utf-8")
+    ssh.chmod(0o755)
+    log = tmp_path / "ssh.log"
+    remote_dir = tempfile.mkdtemp(prefix="suk-upgrade-")
+    try:
+        # Simulate the existing production host still running an older copy of
+        # the remote release manager; the wrapper must overwrite it before use.
+        (pathlib.Path(remote_dir) / ".suk-release_remote.py").write_text(
+            "# old remote release manager\n", encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env.update({
+            "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}",
+            "HOST": "test@example.invalid",
+            "SSH_PORT": "22",
+            "SUK_DIR": remote_dir,
+            "FAKE_SSH_LOG": str(log),
+        })
+        proc = subprocess.run(
+            ["bash", str(ROOT / "scripts" / script_name), *args],
+            cwd=ROOT, env=env, capture_output=True, text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        sent = pathlib.Path(remote_dir) / ".suk-release_remote.py"
+        assert sent.read_bytes() == (ROOT / "scripts" / "release_remote.py").read_bytes()
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert any(action in line and str(sent) in line for line in lines)
+    finally:
+        shutil.rmtree(remote_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("args", [
+    ["2026-12-23g"],
+    ["2026-12-23g", "sha256:bad"],
+])
+def test_rollback_wrapper_explicit_tag_requires_fixed_digest(tmp_path, args):
+    bindir = tmp_path / "fake-ssh-bin"
+    bindir.mkdir()
+    ssh = bindir / "ssh"
+    ssh.write_text("#!/usr/bin/env bash\nexit 99\n", encoding="utf-8")
+    ssh.chmod(0o755)
+    env = os.environ.copy()
+    env.update({
+        "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}",
+        "HOST": "test@example.invalid",
+        "SSH_PORT": "22",
+    })
+    proc = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "rollback.sh"), *args],
+        cwd=ROOT, env=env, capture_output=True, text=True,
+    )
+    assert proc.returncode == 2
+    assert "EXPECTED_DIGEST" in proc.stderr
+
+
+def test_compose_stop_both_stop_commands_fail_and_running_is_refused(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args))
+        if args[:2] == ["docker", "compose"]:
+            return rr.subprocess.CompletedProcess(args, 1, "", "compose stop failed")
+        if args[:2] == ["docker", "stop"]:
+            return rr.subprocess.CompletedProcess(args, 1, "", "docker stop failed")
+        if args[:2] == ["docker", "inspect"]:
+            return rr.subprocess.CompletedProcess(
+                args, 0, json.dumps({"Running": True, "Status": "running"}), "",
+            )
+        raise AssertionError(args)
+
+    monkeypatch.setattr(rr.subprocess, "run", fake_run)
+    docker = rr.Docker(IMAGE, tmp_path, "")
+    with pytest.raises(rr.ReleaseError, match="not confirmed stopped"):
+        docker.compose_stop()
+    assert calls == [
+        ["docker", "compose", "stop", "suk"],
+        ["docker", "stop", "suk"],
+        ["docker", "inspect", "suk", "--format", "{{json .State}}"],
+    ]
+
+
+def test_compose_stop_daemon_inspect_failure_is_unknown_not_absent(tmp_path, monkeypatch):
+    def fake_run(args, **kwargs):
+        if args[:2] == ["docker", "compose"]:
+            return rr.subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["docker", "inspect"]:
+            return rr.subprocess.CompletedProcess(
+                args, 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+            )
+        raise AssertionError(args)
+
+    monkeypatch.setattr(rr.subprocess, "run", fake_run)
+    docker = rr.Docker(IMAGE, tmp_path, "")
+    with pytest.raises(rr.ReleaseError, match="cannot verify container suk stopped"):
+        docker.compose_stop()
+
+
+def test_compose_stop_absent_container_is_confirmed_stopped(tmp_path, monkeypatch):
+    def fake_run(args, **kwargs):
+        if args[:2] == ["docker", "compose"]:
+            return rr.subprocess.CompletedProcess(args, 1, "", "compose stop failed")
+        if args[:2] == ["docker", "stop"]:
+            return rr.subprocess.CompletedProcess(args, 1, "", "docker stop failed")
+        if args[:2] == ["docker", "inspect"]:
+            return rr.subprocess.CompletedProcess(args, 1, "", "Error: No such object: suk")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(rr.subprocess, "run", fake_run)
+    docker = rr.Docker(IMAGE, tmp_path, "")
+    docker.compose_stop()  # absent container proves there is no running service
+
+
+def test_compose_stop_malformed_inspect_is_unknown(tmp_path, monkeypatch):
+    def fake_run(args, **kwargs):
+        if args[:2] == ["docker", "compose"]:
+            return rr.subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["docker", "inspect"]:
+            return rr.subprocess.CompletedProcess(args, 0, "not-json", "")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(rr.subprocess, "run", fake_run)
+    docker = rr.Docker(IMAGE, tmp_path, "")
+    with pytest.raises(rr.ReleaseError, match="invalid inspect output"):
+        docker.compose_stop()
+
+
+def test_upgrade_failure_aborts_before_gate_when_stop_unconfirmed(tmp_path):
+    docker = FakeDocker()
+    docker.add("2026-12-23g", A, image_id("a"))
+    docker.add("2026-12-24a", B, image_id("b"))
+    docker.set_running(image_id("a"))
+    m = manager(tmp_path, docker)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+        "previous": None,
+    })
+    before = m.store.load()
+    docker.compose_up_fail.add(f"{IMAGE}@{B}")
+    docker.stop_error = rr.ReleaseError("cannot verify container suk stopped: daemon down")
+    with pytest.raises(rr.ReleaseError, match="cannot verify container suk stopped"):
+        m.upgrade("2026-12-24a", B)
+    assert ("stop",) in docker.calls
+    assert not any(c[0] == "gate" for c in docker.calls)
+    assert not any(c[0] == "up" and c[1] == f"{IMAGE}@{A}" for c in docker.calls)
+    assert m.store.load()["current"] == before["current"]
+    assert m.store.load()["previous"] == before["previous"]
+
+
+def test_default_rollback_aborts_before_gate_when_stop_unconfirmed(tmp_path):
+    docker = FakeDocker()
+    docker.add("2026-12-23g", A, image_id("a"))
+    docker.add("2026-12-24a", B, image_id("b"))
+    docker.set_running(image_id("b"))
+    m = manager(tmp_path, docker)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-24a", "digest": B, "image_id": image_id("b")},
+        "previous": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+    })
+    before = m.store.load()
+    docker.stop_error = rr.ReleaseError("cannot verify container suk stopped: daemon down")
+    with pytest.raises(rr.ReleaseError, match="cannot verify container suk stopped"):
+        m.rollback()
+    assert ("stop",) in docker.calls
+    assert not any(c[0] in ("pull", "gate", "up") for c in docker.calls)
+    assert m.store.load()["current"] == before["current"]
+    assert m.store.load()["previous"] == before["previous"]
+
+
+def test_explicit_rollback_aborts_before_gate_when_stop_unconfirmed(tmp_path):
+    docker = FakeDocker()
+    docker.add("2026-12-23g", A, image_id("a"))
+    docker.add("2026-12-24a", B, image_id("b"))
+    docker.set_running(image_id("b"))
+    m = manager(tmp_path, docker)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-24a", "digest": B, "image_id": image_id("b")},
+        "previous": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+    })
+    before = m.store.load()
+    docker.stop_error = rr.ReleaseError("cannot verify container suk stopped: daemon down")
+    with pytest.raises(rr.ReleaseError, match="cannot verify container suk stopped"):
+        m.rollback("2026-12-23g", A)
+    assert ("stop",) in docker.calls
+    assert not any(c[0] in ("gate", "up") for c in docker.calls)
+    assert m.store.load()["current"] == before["current"]
+    assert m.store.load()["previous"] == before["previous"]
+
+
+def test_explicit_rollback_requires_well_formed_fixed_digest(tmp_path):
+    docker = FakeDocker()
+    docker.add("2026-12-23g", A, image_id("a"))
+    docker.add("2026-12-24a", B, image_id("b"))
+    docker.set_running(image_id("b"))
+    m = manager(tmp_path, docker)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-24a", "digest": B, "image_id": image_id("b")},
+        "previous": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+    })
+    before = m.store.load()
+    for digest in (None, "", "latest", "sha256:" + "a" * 63, "sha256:" + "A" * 64, A + " "):
+        with pytest.raises(rr.ReleaseError, match="fixed EXPECTED_DIGEST"):
+            m.rollback("2026-12-23g", digest)
+    assert docker.calls == []
+    assert m.store.load()["current"] == before["current"]
+    assert m.store.load()["previous"] == before["previous"]
+
+
+def test_explicit_rollback_with_fixed_digest_uses_exact_digest(tmp_path):
+    docker = FakeDocker()
+    docker.add("2026-12-23g", A, image_id("a"))
+    docker.add("2026-12-24a", B, image_id("b"))
+    docker.set_running(image_id("b"))
+    m = manager(tmp_path, docker)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-24a", "digest": B, "image_id": image_id("b")},
+        "previous": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+    })
+    result = m.rollback("2026-12-23g", A)
+    assert result["current"]["digest"] == A
+    assert result["previous"] is None
+    assert ("pull", f"{IMAGE}@{A}") in docker.calls
+    assert ("gate", f"{IMAGE}@{A}", "2026-12-23g") in docker.calls
+    assert ("up", f"{IMAGE}@{A}") in docker.calls
+    assert ("stop",) in docker.calls
+
+
+def test_default_rollback_uses_saved_previous_digest_not_moved_tag(tmp_path):
+    docker = FakeDocker()
+    docker.add("2026-12-23g", A, image_id("a"))
+    docker.add("2026-12-24a", B, image_id("b"))
+    docker.set_running(image_id("b"))
+    m = manager(tmp_path, docker)
+    m.store.write({
+        "schema": 1,
+        "current": {"tag": "2026-12-24a", "digest": B, "image_id": image_id("b")},
+        "previous": {"tag": "2026-12-23g", "digest": A, "image_id": image_id("a")},
+    })
+    docker.remote[f"{IMAGE}:2026-12-23g"] = C
+    result = m.rollback()
+    assert result["current"]["digest"] == A
+    assert ("pull", f"{IMAGE}@{A}") in docker.calls
+    assert ("pull", f"{IMAGE}:2026-12-23g") not in docker.calls
+    assert ("gate", f"{IMAGE}@{A}", "2026-12-23g") in docker.calls
+    assert ("up", f"{IMAGE}@{A}") in docker.calls
+    assert m.store.load()["previous"] is None

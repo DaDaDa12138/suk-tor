@@ -111,8 +111,10 @@ def _parse_pub_time(pub: str) -> tuple[int | None, str, str]:
             # RFC 2822 "-0000" means unknown offset; the configured Nyaa/Sukebei
             # feed is documented as UTC, so interpret naive values as UTC.
             dt = dt.replace(tzinfo=timezone.utc)
-        precision = "second" if (dt.hour or dt.minute or dt.second) else "day"
-        return int(dt.timestamp()), precision, "rss_pubdate"
+        # RFC 2822 always carries a clock time (date-only was handled above).
+        # An explicit UTC midnight is a real second-precision instant, never a
+        # date-only value; do not downgrade it based on hour/minute/second == 0.
+        return int(dt.timestamp()), "second", "rss_pubdate"
     except (TypeError, ValueError, OverflowError):
         return None, "unknown", ""
 
@@ -330,11 +332,16 @@ def item_code_key(item: dict[str, Any]) -> str | None:
     return normalize_query(str(item.get("code") or ""))
 
 
-async def _fetch_nyaa_pages(url: str) -> list[dict[str, Any]]:
+async def _fetch_nyaa_pages(
+    url: str, stats_out: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """按 feed.nyaa_pages 抓 1–3 页 RSS，按 infohash 去重。
 
     sukebei 一页最多 75 条；只抓第一页的话，两次轮询之间新种一多就漏，
     而漏掉的条目不会因为「后来变热」自动补回来（抓取是按发布时间倒序的）。
+    跨页重叠只计入既有采集统计，不增加请求，也不改变按 hash 去重、
+    短页停止与回溯预算：feed_items_dropped 保持既有泛丢弃口径（同页与
+    跨页重复都算），feed_cross_page_overlap 单独记录其中跨页重叠的条目数。
     """
     try:
         pages = int(settings_store.get("feed.nyaa_pages", 2) or 2)
@@ -343,6 +350,8 @@ async def _fetch_nyaa_pages(url: str) -> list[dict[str, Any]]:
     pages = max(1, min(3, pages))
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    entries_seen = 0
+    cross_page_overlap = 0
     for page in range(1, pages + 1):
         page_url = url if page == 1 else f"{url}{'&' if '?' in url else '?'}p={page}"
         # 硬超时：httpx 的 timeout 管不到 getaddrinfo（本机是 fake-IP 代理，DNS 偶尔会卡住），
@@ -351,15 +360,29 @@ async def _fetch_nyaa_pages(url: str) -> list[dict[str, Any]]:
             net.get(page_url, delay=1.0), timeout=config.HTTP_TIMEOUT * 2 + 10
         )
         batch = parse_rss(body.decode("utf-8", errors="replace"))
+        entries_seen += len(batch)
+        previous_pages = set(seen)
         for item in batch:
             key = str(item.get("infohash") or "").lower()
             if key and key in seen:
+                # 只统计落在前序页已见集合里的被丢弃条目；同页内重复仍丢弃，
+                # 它计入 feed_items_dropped（泛丢弃量），但不算跨页重叠。
+                if key in previous_pages:
+                    cross_page_overlap += 1
                 continue
             if key:
                 seen.add(key)
             items.append(item)
         if len(batch) < 75:
             break
+    items_dropped = max(0, entries_seen - len(items))
+    if stats_out is not None:
+        stats_out["feed_entries_seen"] = int(stats_out.get("feed_entries_seen") or 0) + entries_seen
+        stats_out["feed_items_kept"] = int(stats_out.get("feed_items_kept") or 0) + len(items)
+        stats_out["feed_items_dropped"] = int(stats_out.get("feed_items_dropped") or 0) + items_dropped
+        stats_out["feed_cross_page_overlap"] = (
+            int(stats_out.get("feed_cross_page_overlap") or 0) + cross_page_overlap
+        )
     return items
 
 
@@ -407,7 +430,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     pending_success: list[dict[str, Any]] = []
     try:
         if kind == "nyaa":
-            items = await _fetch_nyaa_pages(url)
+            items = await _fetch_nyaa_pages(url, stats_out=stats)
         else:
             from . import sites
 
@@ -535,7 +558,20 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                 # crash can therefore replay the old page (idempotent upsert)
                 # or commit both; it cannot commit items and lose progress.
                 from . import sites_javbus
-                if not sites_javbus.commit_cursor(javbus_cursor):
+                try:
+                    cursor_saved = sites_javbus.commit_cursor(javbus_cursor)
+                except Exception:
+                    # Only the actual checkpoint save failure increments this
+                    # counter; re-raise so the existing persist_failed rollback
+                    # and round accounting paths remain unchanged.
+                    stats["javbus_cursor_save_failed"] = (
+                        int(stats.get("javbus_cursor_save_failed") or 0) + 1
+                    )
+                    raise
+                if not cursor_saved:
+                    stats["javbus_cursor_save_failed"] = (
+                        int(stats.get("javbus_cursor_save_failed") or 0) + 1
+                    )
                     raise cr.CollectorStop(
                         "persist_failed", stage="persist",
                         message="写入 JavBus 检查点失败，本轮结果未提交",

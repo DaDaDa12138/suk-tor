@@ -432,34 +432,38 @@ def test_javdb_source_shows_only_its_own_torrents():
             )
 
 
-def test_added_sort_follows_site_rank():
-    """站点会把老条目重新顶到第一页：同一次抓取里位次小的排前面，新抓的整批排旧批前面。"""
+def test_added_sort_uses_first_seen_not_site_rank():
+    """Mixed/global added uses global first_seen; JavDB rank/sample time cannot override it."""
     import time as _time
 
     from app import db
 
     now = int(_time.time())
     with db.session() as conn:
-        # b 在站点第 1 条（rank 0），a 在第 6 条；a 的 first_seen 更晚也不能排前面
+        # a has rank 0 and a fresh rank_at, but was first collected 2 days ago.
         conn.execute(
             "UPDATE torrents SET first_seen=?, site_rank=?, site_rank_at=? WHERE infohash=?",
-            (now, 5, now, "a" * 40),
+            (now - 2 * 86400, 0, now, "a" * 40),
         )
+        # b has rank 5 and an older rank_at, but is the newest global first_seen.
         conn.execute(
             "UPDATE torrents SET first_seen=?, site_rank=?, site_rank_at=? WHERE infohash=?",
-            (now - 3600, 0, now, "b" * 40),
+            (now - 60, 5, now - 600, "b" * 40),
         )
+        for h in ("c" * 40, "d" * 40, "e" * 40):
+            conn.execute(
+                "UPDATE torrents SET first_seen=? WHERE infohash=?",
+                (now - 3 * 86400, h),
+            )
     try:
         body = call("GET", "/api/feed?sort=added&all_versions=1&limit=5").json()
-        assert [item["infohash"] for item in body["items"]][:2] == ["b" * 40, "a" * 40]
-        # 上一轮抓到的条目（rank_at 更旧）整批排在后面，哪怕位次是 0
-        with db.session() as conn:
-            conn.execute(
-                "UPDATE torrents SET site_rank=0, site_rank_at=? WHERE infohash=?",
-                (now - 600, "a" * 40),
-            )
-        body = call("GET", "/api/feed?sort=added&all_versions=1&limit=5").json()
-        assert [item["infohash"] for item in body["items"]][0] == "b" * 40
+        assert [item["infohash"] for item in body["items"]][:3] == [
+            "b" * 40, "a" * 40, "c" * 40
+        ]
+        # added + days also follows first_seen, not rank_at/sample time.
+        body = call("GET", "/api/feed?sort=added&days=1&all_versions=1&limit=5").json()
+        hashes = {item["infohash"] for item in body["items"]}
+        assert hashes == {"b" * 40}
     finally:
         with db.session() as conn:
             conn.execute(
@@ -470,7 +474,10 @@ def test_added_sort_follows_site_rank():
                 "UPDATE torrents SET first_seen=?, site_rank=NULL, site_rank_at=NULL WHERE infohash=?",
                 (now, "b" * 40),
             )
-
+            for h in ("c" * 40, "d" * 40, "e" * 40):
+                conn.execute(
+                    "UPDATE torrents SET first_seen=? WHERE infohash=?", (now, h)
+                )
 
 def test_mark_viewed_and_hide_viewed() -> None:
     with db.session() as conn:
@@ -667,8 +674,9 @@ def test_site_view_uses_site_release_date_not_upload_time():
         repo.touch_site_ranks([("SIRO-5715", 0, release)], at=int(_time.time()), source_id=sid)
         with db.session() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at) VALUES(?,?,?)",
-                (sid, h, int(_time.time())),
+                "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at, source_code_key, title) "
+                "VALUES(?,?,?,?,?)",
+                (sid, h, int(_time.time()), "SIRO-5715", "[FHD] SIRO-5715 大学生 中字"),
             )
         body = call("GET", f"/api/feed?source_id={sid}&all_versions=1&limit=5").json()
         row = next(i for i in body["items"] if i["infohash"] == h)
@@ -706,8 +714,9 @@ def test_site_view_reads_rank_from_site_codes_only():
                 "UPDATE torrents SET site_rank=7, site_rank_at=? WHERE infohash=?", (old, h)
             )
             conn.execute(
-                "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at) VALUES(?,?,?)",
-                (sid, h, now),
+                "INSERT OR IGNORE INTO source_items(source_id, infohash, first_at, source_code_key, title) "
+                "VALUES(?,?,?,?,?)",
+                (sid, h, now, "SIRO-5716", "[FHD] SIRO-5716 大学生 中字"),
             )
         repo.touch_site_ranks([("SIRO-5716", 1)], at=now, source_id=sid)
         # 行上的位次没被改（否则 nyaa 视图的卡片会显示「更新 刚刚」）

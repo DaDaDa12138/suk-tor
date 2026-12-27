@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { bytes } from "../format";
 import { HISTORY_LABELS, feedShareUrl, type FeedState, type HistoryFilter } from "../urlState";
+import { SORT_OPTIONS, effectiveFeedSort } from "../feedSort";
 import { useToast } from "../ui";
 import type { ActiveFilter } from "../feedFilters";
 import type { FeedFiltersApi } from "../hooks/useFeedFilters";
@@ -25,22 +26,14 @@ const SIZES = [
   { value: 10 * 1024 ** 3, label: "≥ 10 GiB" },
 ];
 
-const SORTS = [
-  { value: "date", label: "最新发现（发现时间或可信发布时间）" },
-  { value: "published", label: "可信发布时间（仅已确认）" },
-  { value: "first_seen", label: "首次发现" },
-  { value: "source_order", label: "源站顺序（仅当前来源已确认位次）" },
-  { value: "added", label: "最近收录" },
-  { value: "rating", label: "评分最高" },
-  { value: "seeders", label: "做种最多" },
-  { value: "leechers", label: "下载最多" },
-  { value: "size", label: "体积最大" },
-];
+const SORTS = SORT_OPTIONS;
+const SORT_HELP = "date：可信发布时间优先，缺失或冲突回退首次发现；source_order：仅当前 JavDB 来源的站点位次快照（位次采样时间不是发布/分享/收录时间）";
 
 /** v2026-12-23t：筛选工作台的草稿。只改草稿不发请求，应用时一次原子 patch。 */
 type Draft = {
   pref: "preferred" | "all" | "excluded";
   sort: string;
+  sortExplicit: boolean;
   minSeeders: number;
   minSize: number;
   days: number;
@@ -59,6 +52,7 @@ type Draft = {
 const DRAFT_DEFAULTS: Draft = {
   pref: "preferred",
   sort: "date",
+  sortExplicit: false,
   minSeeders: 0,
   minSize: 0,
   days: 0,
@@ -78,6 +72,7 @@ function snapshot(f: FeedFiltersApi): Draft {
   return {
     pref: f.pref,
     sort: f.sort,
+    sortExplicit: f.sortExplicit,
     minSeeders: f.minSeeders,
     minSize: f.minSize,
     days: f.days,
@@ -100,6 +95,7 @@ function draftPatch(draft: Draft): Partial<FeedState> {
   return {
     pref: draft.pref,
     sort: draft.sort,
+    sortExplicit: draft.sortExplicit,
     seeders: draft.minSeeders,
     size: draft.minSize,
     days: draft.days,
@@ -213,6 +209,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
     window.scrollTo({ top: 0 });
   };
   const resetDraft = () => {
+    // 重置只恢复默认筛选值；排序回到隐式默认（按应用后的来源解析）。
     setDraft({ ...DRAFT_DEFAULTS, sourceId: draft.sourceId });
     toast("info", "已重置草稿，点「应用筛选」后生效");
   };
@@ -267,17 +264,18 @@ export function FeedToolbar(props: FeedToolbarProps) {
   }, [filtersOpen, setFiltersOpen]);
 
   const {
-    query, setQuery, sort, setSort, minSize, setMinSize,
+    query, setQuery, setSort, minSize, setMinSize,
     sourceId, catFilter, cat, setCat, tag, setTag, minRating, setMinRating,
     feedFilters, applyFilterPatch, pref, setPref,
   } = f;
 
-  // source_order 只表示「当前来源列表的位次」；混合视图里没有这个语义，
-  // 不能借用全局 rank，所以这里直接隐藏并回到默认时间排序。
+  // 主工具栏按已应用来源；筛选草稿按草稿来源解析，两者互不覆盖。
+  const effectiveSort = effectiveFeedSort(f.sort, f.sortExplicit, isJavdb);
   const visibleSorts = SORTS.filter((item) => item.value !== "source_order" || isJavdb);
-  useEffect(() => {
-    if (!isJavdb && sort === "source_order") setSort("date");
-  }, [isJavdb, sort, setSort]);
+  const draftSource = draft.sourceId ? sources.find((item) => item.id === draft.sourceId) : undefined;
+  const draftIsJavdb = draftSource?.kind === "javdb";
+  const draftEffectiveSort = effectiveFeedSort(draft.sort, draft.sortExplicit, draftIsJavdb);
+  const draftVisibleSorts = SORTS.filter((item) => item.value !== "source_order" || draftIsJavdb);
 
   const sourceOptions = useMemo(() => {
     const plain = sources.filter((s) => s.kind !== "javdb");
@@ -332,7 +330,12 @@ export function FeedToolbar(props: FeedToolbarProps) {
         </div>
 
         <div className="toolbar-primary">
-          <select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="排序">
+          <select
+            value={effectiveSort}
+            onChange={(event) => setSort(event.target.value)}
+            aria-label="排序"
+            title={SORT_HELP}
+          >
             {visibleSorts.map((item) => (
               <option key={item.value} value={item.value}>
                 {item.label}
@@ -444,8 +447,12 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
                     <label>
                       <span>排序</span>
-                      <select value={draft.sort} onChange={(event) => patchDraft({ sort: event.target.value })}>
-                        {visibleSorts.map((item) => (
+                      <select
+                        value={draftEffectiveSort}
+                        onChange={(event) => patchDraft({ sort: event.target.value, sortExplicit: true })}
+                        title={SORT_HELP}
+                      >
+                        {draftVisibleSorts.map((item) => (
                           <option key={item.value} value={item.value}>
                             {item.label}
                           </option>
@@ -486,7 +493,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
                       <select
                         value={draft.days}
                         onChange={(event) => patchDraft({ days: Number(event.target.value) })}
-                        title="按有效时间筛选：可信发布时间优先，未确认时回退首次发现；时间证据冲突的条目不按发布时间匹配"
+                        title="按有效时间筛选：date 口径为可信发布时间优先，缺失或冲突回退首次发现；published 只按可信发布时间；first_seen 只按首次发现"
                       >
                         {DAYS.map((item) => (
                           <option key={item.value} value={item.value}>
@@ -745,6 +752,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
             onClick={() =>
               applyFilterPatch({
                 sort: "date",
+                sortExplicit: false,
                 seeders: 0,
                 size: 0,
                 days: 0,

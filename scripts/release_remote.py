@@ -216,16 +216,57 @@ class Docker:
             return None
         return data if isinstance(data, dict) else None
 
+    def inspect_state(self, name: str = "suk") -> dict[str, Any] | None:
+        """Read only the container State; None means docker proved it absent.
+
+        Daemon/CLI failures and malformed output raise ReleaseError so callers
+        never mistake an unreadable container for a stopped one.
+        """
+        proc = self._run(["docker", "inspect", name, "--format", "{{json .State}}"])
+        if proc.returncode == 0:
+            try:
+                state = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                raise ReleaseError(
+                    f"cannot verify container {name} stopped: invalid inspect output: {exc}"
+                ) from exc
+            if not isinstance(state, dict):
+                raise ReleaseError(f"cannot verify container {name} stopped: invalid inspect output")
+            return state
+        err = (proc.stderr or "").strip()
+        if re.search(r"no such (?:object|container)", err, re.IGNORECASE):
+            return None
+        raise ReleaseError(
+            f"cannot verify container {name} stopped: docker inspect failed: {err[-300:]}"
+        )
+
+    def ensure_stopped(self, name: str = "suk") -> None:
+        state = self.inspect_state(name)
+        if state is None:
+            return
+        running = state.get("Running")
+        status = state.get("Status")
+        if running is False and status in ("created", "exited", "dead"):
+            return
+        raise ReleaseError(
+            f"container {name} is not confirmed stopped: status={status!r} running={running!r}"
+        )
+
     def compose_stop(self) -> None:
         proc = self._run(["docker", "compose", "stop", "suk"], cwd=str(self.suk_dir))
         if proc.returncode != 0:
             self._run(["docker", "stop", "suk"])
+        self.ensure_stopped("suk")
 
     def compose_up(self, image_ref: str) -> None:
         env = os.environ.copy()
         env["SUK_IMAGE"] = image_ref
+        # The production compose project also contains an independent `oneshot`
+        # service.  Target `suk` explicitly and do not start dependencies so a
+        # release/rollback only recreates the Suk container.
         proc = self._run(
-            ["docker", "compose", "up", "-d", "--force-recreate", "--no-build"],
+            ["docker", "compose", "up", "-d", "--no-deps", "--force-recreate",
+             "--no-build", "suk"],
             cwd=str(self.suk_dir), env=env,
         )
         if proc.returncode != 0:
@@ -502,6 +543,10 @@ class ReleaseManager:
         if tag:
             if not canonical_tag(tag):
                 raise ReleaseError(f"invalid rollback tag: {tag}")
+            if not expected_digest or not DIGEST_RE.match(expected_digest):
+                raise ReleaseError(
+                    "explicit rollback tag requires a fixed EXPECTED_DIGEST (sha256:...)"
+                )
             if current and tag == current.get("tag"):
                 raise ReleaseError("rollback target is the current release")
             target = self.resolve_target(tag, expected_digest)

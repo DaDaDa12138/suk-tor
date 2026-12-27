@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { FEED_DEFAULTS, readFeedState, takeFeedNotice } from "./urlState";
+import { FEED_DEFAULTS, feedShareUrl, readFeedState, takeFeedNotice, writeFeedState } from "./urlState";
 
 describe("优选视图默认值", () => {
   beforeEach(() => {
@@ -52,6 +52,63 @@ describe("作品属性筛选", () => {
     window.history.replaceState({}, "", "/");
     writeFeedState(state);
     expect(window.location.search).toContain("wp=genre%3Ag1%2Cstar%3As1");
+  });
+});
+
+describe("排序显式与隐式默认", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("无 sort 参数是隐式默认；URL 里的 sort=date 也算显式", () => {
+    expect(readFeedState()).toMatchObject({ sort: "date", sortExplicit: false });
+    window.history.replaceState({}, "", "/?sort=date");
+    expect(readFeedState()).toMatchObject({ sort: "date", sortExplicit: true });
+    window.history.replaceState({}, "", "/?sort=added");
+    expect(readFeedState()).toMatchObject({ sort: "added", sortExplicit: true });
+  });
+
+  it("旧 localStorage 的默认 date 视为隐式，非默认排序视为显式", () => {
+    window.localStorage.setItem("suk.feed.filters.v3", JSON.stringify({ sort: "date" }));
+    expect(readFeedState()).toMatchObject({ sort: "date", sortExplicit: false });
+    window.localStorage.setItem("suk.feed.filters.v3", JSON.stringify({ sort: "added" }));
+    expect(readFeedState()).toMatchObject({ sort: "added", sortExplicit: true });
+    window.localStorage.setItem("suk.feed.filters.v3", JSON.stringify({ sort: "date", sortExplicit: true }));
+    expect(readFeedState()).toMatchObject({ sort: "date", sortExplicit: true });
+  });
+
+  it("写 URL/分享链接时只写显式排序，显式 date 也会保留", () => {
+    writeFeedState({ ...FEED_DEFAULTS, src: 1 });
+    expect(window.location.search).not.toContain("sort=");
+    expect(feedShareUrl({ ...FEED_DEFAULTS, src: 1 })).not.toContain("sort=");
+
+    window.history.replaceState({}, "", "/");
+    writeFeedState({ ...FEED_DEFAULTS, src: 1, sort: "date", sortExplicit: true });
+    expect(window.location.search).toContain("sort=date");
+    expect(feedShareUrl({ ...FEED_DEFAULTS, src: 1, sort: "date", sortExplicit: true })).toContain("sort=date");
+  });
+
+  it("普通入口保留本地偏好，深链接与历史还原不继承缓存来源/排序", () => {
+    window.localStorage.setItem("suk.feed.filters.v3", JSON.stringify({
+      src: 11, sort: "added", sortExplicit: true, pref: "all",
+    }));
+    // 普通入口 /：允许延续既有偏好
+    expect(readFeedState()).toMatchObject({ src: 11, sort: "added", sortExplicit: true, pref: "all" });
+
+    // 无 sort 的来源分享链接：首次打开按 URL 恢复来源/默认筛选，排序回到隐式
+    window.history.replaceState({}, "", "/?src=11");
+    expect(readFeedState()).toMatchObject({ src: 11, sort: "date", sortExplicit: false, pref: "preferred" });
+
+    // 不带 src 的深链接：全库，不继承缓存单源
+    window.history.replaceState({}, "", "/?q=SSIS");
+    expect(readFeedState()).toMatchObject({ src: 0, sort: "date", sortExplicit: false });
+
+    // 历史还原：整条 URL 为准，缺 src 即全库，缺 sort 即隐式
+    window.history.replaceState({}, "", "/");
+    expect(readFeedState({ history: true })).toMatchObject({ src: 0, sort: "date", sortExplicit: false });
+    window.history.replaceState({}, "", "/?src=11");
+    expect(readFeedState({ history: true })).toMatchObject({ src: 11, sort: "date", sortExplicit: false });
   });
 });
 

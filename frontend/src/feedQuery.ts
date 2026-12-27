@@ -59,6 +59,7 @@ export function feedStateToInputs(state: FeedState) {
   return {
     query: state.q,
     sort: state.sort,
+    sortExplicit: state.sortExplicit,
     minSeeders: state.seeders,
     minSize: state.size,
     coverOnly: state.cover,

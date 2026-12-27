@@ -215,7 +215,13 @@ def test_javdb_detail_structure_permission_and_rating_evidence() -> None:
     # A container alone is not proof of an empty list (renamed anchors/loading).
     assert sites_javdb._detail_magnet_structure(soup("<div id='magnets-content'></div>"), []) == "unknown"
     assert sites_javdb._detail_magnet_structure(soup("<div>普通区块</div>"), []) == "unknown"
-    assert sites_javdb._detail_magnet_structure(soup("<div>暫無磁力鏈接</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>暫無磁力鏈接</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='magnet-empty'>暫無磁力鏈接</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='notice'>暫無磁力鏈接</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(soup("<div>暫無磁力鏈接</div>"), []) == "unknown"
     assert sites_javdb._detail_magnet_structure(soup("<div>請先登入</div>"), [], True) == "permission"
     anchors = [{"magnet": "magnet:?xt=urn:btih:" + "a" * 40}]
     assert sites_javdb._detail_magnet_structure(soup("<div class='magnet-name'>x</div>"), anchors) == "anchors"
@@ -230,6 +236,85 @@ def test_javdb_detail_structure_permission_and_rating_evidence() -> None:
     assert "detail_structure_unknown" not in sites_javdb.DETAIL_SUCCESS_RESULTS
     info = sites_javdb._parse_rating_info(soup("<div class='panel'><strong>評分</strong><span class='score-stars'></span></div>"))
     assert info == {"score": None, "votes": None, "status": "schema_changed"}
+
+
+def test_javdb_detail_empty_marker_matching_is_narrow_and_whitespace_tolerant() -> None:
+    from selectolax.lexbor import LexborHTMLParser as HTMLParser
+
+    def soup(html: str):
+        return HTMLParser(html)
+
+    anchors = [{"magnet": "magnet:?xt=urn:btih:" + "a" * 40}]
+    # 中文显式标记允许字符间空白（DOM 文本节点拼接会产生空格/换行），
+    # 但只从磁力区或磁力空态专用节点读取。
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'><span>暫無</span><span>磁力</span></div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='magnet-empty'>暫無 磁力鏈接</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='magnet-empty-state'>暫 無 磁 力</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>暂\n无 磁力</div>"), []) == "empty"
+    # 英文忽略大小写，但保留词边界和单词间空白。
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>No Magnets</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='magnet-empty'>NO MAGNET LINKS</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>No\nMagnets</div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>NoMagnets</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>no magnetsXYZ</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>Xno magnets</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>no magnetlinks</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>暫-無-磁-力</div>"), []) == "unknown"
+    # 通用 div、区外通用通知、帮助链接、标题/提示句片段都不算空态证据。
+    assert sites_javdb._detail_magnet_structure(soup("<div>暫無磁力鏈接</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='notice'><a href='/help'>暫無磁力時怎麼辦？</a></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='notice'>NO MAGNETS</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'><a href='/help'>暫無磁力時怎麼辦？</a></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'><a href='/help'>暫無磁力</a></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>暫無磁力時怎麼辦？</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'><div class='help'>暫無磁力</div></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'><a href='/help'><span class='magnet-name'>暫無磁力</span></a></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'><div class='help'><span class='magnet-name'>暫無磁力</span></div></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<a href='/help'><div class='magnet-empty'>NO MAGNETS</div></a>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='hint'><span class='magnet-empty-state'>暫無磁力</span></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'><span class='magnet-empty'>暫無磁力</span></div>"), []) == "empty"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>暫無磁力 <a href='/help'>幫助</a></div>"), []) == "empty"
+    legal_page = """
+    <html><body>
+      <h2 class="title">SSIS-858 暫無磁力 合成标题</h2>
+      <div class="panel-block"><strong>番號:</strong><span class="value">SSIS-858</span></div>
+      <div class="panel-block"><strong>簡介:</strong><span class="value">简介提到暫無磁力鏈接</span></div>
+      <div id="magnets-content"></div>
+    </body></html>
+    """
+    assert sites_javdb._detail_magnet_structure(soup(legal_page), []) == "unknown"
+    # 真实链接优先；空容器、加载中或不明确提示保持 unknown。
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div id='magnets-content'>暫無磁力</div><div class='magnet-name'>x</div>"), anchors) == "anchors"
+    assert sites_javdb._detail_magnet_structure(
+        soup("<div class='magnet-empty'>No magnets</div>"), anchors, True) == "anchors"
+    assert sites_javdb._detail_magnet_structure(soup("<div id='magnets-content'></div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(soup("<div class='magnet-name'>loading</div>"), []) == "unknown"
+    assert sites_javdb._detail_magnet_structure(soup("<div class='magnet-empty'>磁力暫時不可用</div>"), []) == "unknown"
 
 
 def test_source_health_reports_translation_and_rating_counters() -> None:

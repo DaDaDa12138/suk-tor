@@ -46,11 +46,12 @@ def _seed_torrent(h: str, *, size_bytes: int = 8 * 1024**3) -> None:
         )
         conn.execute(
             """INSERT INTO source_items(source_id, infohash, first_at, title,
-                   size_bytes, magnet, time_kind, time_precision)
-               VALUES(?,?,?,?,?,?,?,?)
+                   source_code_key, size_bytes, magnet, time_kind, time_precision)
+               VALUES(?,?,?,?,?,?,?,?,?)
                ON CONFLICT(source_id, infohash) DO UPDATE SET
-                   title=excluded.title, size_bytes=excluded.size_bytes""",
-            (sid, h, now, f"候补 {h[:8]} 1080p",
+                   title=excluded.title, source_code_key=excluded.source_code_key,
+                   size_bytes=excluded.size_bytes""",
+            (sid, h, now, f"候补 {h[:8]} 1080p", f"TEST-{h[:6]}",
              size_bytes, "magnet:?xt=urn:btih:" + h, "first_seen", "unknown"),
         )
 

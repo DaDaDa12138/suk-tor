@@ -118,6 +118,24 @@ def normalize_query(text: str) -> str | None:
     return key
 
 
+_DETAIL_FC2_RE = re.compile(r"FC2[\s_-]*(?:PPV[\s_-]*)?\d{5,8}", re.I)
+_DETAIL_TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*")
+# 原始 token 的合法位置先校验：分隔符只能出现在已知番号形态的边界，
+# 避免 SSIS-85-8 / H264-10 / FHD-1080P-60 被 _clean 后误并成 SSIS858 等。
+_DETAIL_RAW_RE = re.compile(
+    r"(?:"
+    r"FC2[\s_-]*(?:PPV[\s_-]*)?\d{5,8}"
+    r"|\d{6}[-_]?\d{2,3}(?:[-_]?[A-Za-z0-9]{2,7})?"
+    r"|\d{1,3}[A-Za-z]{2,10}[-_]?\d{2,6}"
+    r"|[A-Za-z]{2,10}[-_]?\d{2,6}"
+    r"|[A-Za-z]\d{1,2}[-_]\d{2,6}"
+    r"|[A-Za-z][-_]?\d{4,6}"
+    r"|[A-Za-z]\d[A-Za-z][-_]?\d{2,6}"
+    r")",
+    re.I,
+)
+
+
 def normalize_detail_code(text: str) -> str | None:
     """严格归一一个**页面身份字段里的完整番号**；只用于详情页身份核对。
 
@@ -129,28 +147,74 @@ def normalize_detail_code(text: str) -> str | None:
     if not text:
         return None
     raw = unicodedata.normalize("NFKC", str(text)).strip().strip(":：").strip()
-    if not raw:
+    # NFKC 把全角兼容字符规范成 ASCII 后，剩余任何非 ASCII 字符都不是番号；
+    # 不能交给 _clean() 静默删除（例如 SSIS-858中 / 零宽字符）。
+    if not raw or not raw.isascii():
         return None
     # Allow spaces only inside the FC2/PPV spelling; other identity values must
-    # be a single tight token (no "code + extra text" as proof).
-    if re.fullmatch(r"FC2[\s_-]*(?:PPV[\s_-]*)?\d{5,8}", raw, re.I):
-        pass
-    elif not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", raw):
+    # be a single tight token with separators in legal code positions.
+    if not _DETAIL_RAW_RE.fullmatch(raw):
+        return None
+    if not _DETAIL_FC2_RE.fullmatch(raw) and not (4 <= len(raw) <= 32):
         return None
     key = _clean(raw)
+    if any(key.startswith(word) and key[len(word):].isdigit() for word in _BLOCKLIST):
+        return None
     if key.startswith("FC2PPV") and key[6:].isdigit():
         key = "FC2" + key[6:]
     if re.fullmatch(r"FC2\d{5,8}", key):
-        return key
-    if re.fullmatch(r"\d{3}[A-Z]{2,6}\d{3,5}", key):
-        return key
-    if re.fullmatch(r"[A-Z]{2,6}\d{2,5}", key) and re.match(r"^[A-Z]{2,6}", key).group(0) not in _BLOCKLIST:
         return key
     if re.fullmatch(r"\d{6}\d{2,3}", key):
         return key
     if re.fullmatch(r"\d{6}\d{2,3}[A-Z0-9]{2,7}", key) and re.search(r"[A-Z]", key[8:]):
         return key
+    # 数字前缀厂牌：300MIUM-1451 / 3DSVR-1912（前缀不一定恰好三位）。
+    if re.fullmatch(r"\d{1,3}[A-Z]{2,10}\d{2,6}", key):
+        return key
+    # 字母厂牌 + 序号：SSIS-858 / MURIKURI-013 / T28-123 / N1234 / AB-12。
+    # 保留旧规则 [A-Z]{2,6}\d{2,5} 的有效输入（如 AB-12），同时允许长厂牌和
+    # 单字母厂牌；单字母前缀要求至少 4 位数字，避免把 H264 一类词当番号。
+    match = re.fullmatch(r"([A-Z]{1,10})(\d{2,6})", key)
+    if match and match.group(1) not in _BLOCKLIST and key not in _BLOCKLIST:
+        letters, digits = match.groups()
+        if len(letters) >= 2 or len(digits) >= 4:
+            return key
+    # 字母/数字交替厂牌：S2M-123 一类。
+    if re.fullmatch(r"[A-Z]{1,10}\d{1,6}[A-Z]{1,10}\d{2,6}", key):
+        return key
     return None
+
+
+def _detail_title_boundary_ok(raw: str, end: int) -> bool:
+    """Reject a code prefix glued to a following alnum/Unicode character."""
+    if end >= len(raw):
+        return True
+    ch = raw[end]
+    if not ch.isascii():
+        # Unicode whitespace (e.g. NBSP in existing fixtures) is a separator;
+        # any other adjacent Unicode character must not be truncated.
+        return ch.isspace()
+    return not (ch.isalnum() or ch in "_-")
+
+
+def normalize_detail_title_prefix(title: str) -> str | None:
+    """从详情页标题开头取出完整番号，并用与面板值相同的规则归一。
+
+    只取标题最前面的完整 ASCII token（或 FC2 允许空格的形式），不截断更长的
+    数字/字母/Unicode 后缀；再由 ``normalize_detail_code`` 做最终验证，保证
+    标题回退与面板身份证据使用同一套白名单。
+    """
+    raw = unicodedata.normalize("NFKC", str(title or "")).strip()
+    if not raw:
+        return None
+    m = _DETAIL_FC2_RE.match(raw)
+    if m:
+        if _detail_title_boundary_ok(raw, m.end()):
+            return normalize_detail_code(m.group(0))
+    m = _DETAIL_TITLE_TOKEN_RE.match(raw)
+    if not m or not _detail_title_boundary_ok(raw, m.end()):
+        return None
+    return normalize_detail_code(m.group(0))
 
 # ---------------------------------------------------------------------------
 # 同一份文件：番号 + 体积

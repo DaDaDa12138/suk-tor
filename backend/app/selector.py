@@ -12,8 +12,8 @@ import re
 import time
 from typing import Any, Iterable
 
-from . import db, discovery, evidence, history as history_facts, peers, redact, repo
-from .numbering import normalize_query
+from . import db, discovery, evidence, history as history_facts, peers, redact, repo, time_evidence
+from .numbering import normalize_query, parse_code
 
 logger = logging.getLogger(__name__)
 
@@ -163,23 +163,54 @@ def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = Non
     else:
         query_keys = [str(k).strip().upper() for k in dict.fromkeys(alias_keys or [key, raw]) if str(k).strip()]
     marks = ",".join("?" for _ in query_keys)
-    sql = """SELECT t.*, (
-                   SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
-                   WHERE si.infohash=t.infohash"""
-    args: list[Any] = []
     if source_id:
-        sql += " AND si.source_id=?"
-        args.append(int(source_id))
-    sql += """ LIMIT 1
-               ) AS source_kind,
-               EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
-                         AND sc.size_conflict=1) AS size_conflict
-               FROM torrents t
-               WHERE UPPER(t.code_key) IN (""" + marks + ")"
-    args.extend(query_keys)
-    if source_id:
-        sql += " AND EXISTS (SELECT 1 FROM source_items sx WHERE sx.source_id=? AND sx.infohash=t.infohash)"
-        args.append(int(source_id))
+        # Source-scoped version lookup must follow this source's own identity,
+        # never the mutable global torrents.code_key.  exact_key keeps the
+        # stored-key exactness used by send/deferred authorization.
+        if exact_key is not None:
+            norm_exact: list[str] = []
+            for raw_key in query_keys:
+                nk = normalize_query(raw_key) or raw_key
+                if nk not in norm_exact:
+                    norm_exact.append(nk)
+            marks_norm_exact = ",".join("?" for _ in norm_exact)
+            where_sql = (
+                "(UPPER(si_rel.source_code_key) IN (" + marks + ")"
+                " OR (COALESCE(si_rel.source_code_key,'')=''"
+                "   AND " + db.source_identity_sql("si_rel", "t")
+                + " IN (" + marks_norm_exact + ")))"
+            )
+            where_args = [*query_keys, *norm_exact]
+        else:
+            norm_keys: list[str] = []
+            for raw_key in query_keys:
+                nk = normalize_query(raw_key) or raw_key
+                if nk not in norm_keys:
+                    norm_keys.append(nk)
+            marks_norm = ",".join("?" for _ in norm_keys)
+            where_sql = db.source_identity_sql("si_rel", "t") + " IN (" + marks_norm + ")"
+            where_args = norm_keys
+        sql = """SELECT t.*, (
+                       SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
+                       WHERE si.infohash=t.infohash AND si.source_id=? LIMIT 1
+                   ) AS source_kind,
+                   EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
+                             AND sc.size_conflict=1) AS size_conflict
+                   FROM torrents t
+                   JOIN source_items si_rel ON si_rel.infohash=t.infohash
+                        AND si_rel.source_id=?
+                   WHERE """ + where_sql
+        args: list[Any] = [int(source_id), int(source_id), *where_args]
+    else:
+        sql = """SELECT t.*, (
+                       SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
+                       WHERE si.infohash=t.infohash LIMIT 1
+                   ) AS source_kind,
+                   EXISTS(SELECT 1 FROM source_items sc WHERE sc.infohash=t.infohash
+                             AND sc.size_conflict=1) AS size_conflict
+                   FROM torrents t
+                   WHERE UPPER(t.code_key) IN (""" + marks + ")"
+        args = list(query_keys)
     cap = max(1, min(limit, 1000))
     # Bounded pool, priority for in-range rows so oversized rows cannot crowd out
     # valid candidates; final ordering uses the selected source's own evidence.
@@ -534,6 +565,20 @@ def scope_versions(
     d_days, d_anchor, d_start = discovery.window(days or 7, anchor)
     hide_before_eff = int(hide_before or 0) or 2**31 - 1
     source_is_javdb = bool(source_id and str(evaluated[0].get("source_kind") or "") == "javdb") if evaluated else False
+    norm_code_keys = (
+        {normalize_query(str(k)) or str(k).strip().upper() for k in code_keys}
+        if source_id and code_keys is not None else None
+    )
+
+    def _row_source_key(r: dict[str, Any]) -> str:
+        raw = str(r.get("source_code_key") or "").strip()
+        if raw:
+            return normalize_query(raw) or raw.upper()
+        for field in ("version_title_raw", "title"):
+            parsed = parse_code(str(r.get(field) or ""))
+            if parsed:
+                return parsed[1]
+        return ""
 
     def _preferred_ok(r: dict[str, Any]) -> bool:
         infohash = str(r.get("infohash") or "").lower()
@@ -646,13 +691,23 @@ def scope_versions(
                 continue
         if min_year:
             release_at = int(r.get("work_release_at") or 0)
-            if release_at < int(time.mktime((int(min_year), 1, 1, 0, 0, 0, 0, 0, -1))):
+            if release_at < time_evidence.year_start_ts(int(min_year)):
                 continue
         if code_keys is not None:
-            if code_key not in code_keys:
+            if source_id:
+                candidate = _row_source_key(r)
+                if not candidate or candidate not in (norm_code_keys or set()):
+                    continue
+            elif code_key not in code_keys:
                 continue
-        elif code and code_key != code:
-            continue
+        elif code:
+            if source_id:
+                candidate = _row_source_key(r)
+                wanted = normalize_query(code) or str(code).strip().upper()
+                if not candidate or candidate != wanted:
+                    continue
+            elif code_key != code:
+                continue
         if q:
             if len(q) >= 3 and db.FTS_ENABLED:
                 title = r.get("title")
@@ -679,10 +734,17 @@ def scope_versions(
         if days > 0:
             if source_id:
                 first = int(r.get("source_first_seen") or 0) if "source_first_seen" in r else int(r.get("first_seen") or 0)
-                pub = int(r.get("torrent_posted_at") or 0) if r.get("time_kind") == "source_published" else 0
             else:
                 first = int(r.get("first_seen") or 0)
+            # Trusted publish time only: conflict/unknown never enter a published
+            # window; missing values stay unknown instead of borrowing first_seen.
+            if (
+                int(r.get("time_conflict") or 0) == 0
+                and str(r.get("time_kind") or "") == "source_published"
+            ):
                 pub = int(r.get("torrent_posted_at") or r.get("source_published_at") or 0)
+            else:
+                pub = 0
             if sort == "first_seen":
                 stamp = first
             elif sort == "published":
@@ -691,10 +753,14 @@ def scope_versions(
                 stamp = discovery.event_at(
                     r, discover or "all", d_start, d_anchor, source_view=bool(source_id)
                 )
+            elif sort == "added":
+                # Mixed/non-JavDB added windows follow first collection; single
+                # JavDB explicit added keeps its legacy mixed window expression.
+                stamp = (pub or first) if (source_id and source_is_javdb) else first
             else:
                 # Same mixed default semantics as repo_list: COALESCE(pub, first).
                 stamp = pub or first
-            if stamp < cutoff:
+            if stamp < cutoff or stamp > anchor:
                 continue
         out.append(r)
     return out

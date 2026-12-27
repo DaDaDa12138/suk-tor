@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { asset } from "../api";
 import type { Torrent } from "../types";
 import { bytes, compactDateTime, dateOnly, dateTime, relative } from "../format";
+import { siteRankOf } from "../siteRank";
 import { codeLabel } from "./VersionsModal";
 import {
   isSmartBusy,
@@ -181,6 +182,8 @@ export function TorrentCard({
   flash,
   lang = "zh",
   siteView = false,
+  sort,
+  discover = false,
   priority = false,
   allVersions = false,
   onSmart,
@@ -204,6 +207,10 @@ export function TorrentCard({
   flash?: boolean;
   lang?: "zh" | "src";
   siteView?: boolean;
+  /** 当前列表实际生效的排序（用于区分主动 first_seen / date 回退/新发现分组） */
+  sort?: string;
+  /** 当前已提交结果是否处于新发现视图；旧列表保留期间不随新选择提前变化 */
+  discover?: boolean;
   /** 首屏前几张：图片提前抓、不延迟解码 */
   priority?: boolean;
   /** 全版本视图：只展示本条 hash 自身属性，不混入同番号推荐 */
@@ -319,9 +326,15 @@ export function TorrentCard({
   const groupTime = item.group_time_at && item.group_time_at > 0 ? item.group_time_at : 0;
   const groupKind = item.group_time_kind || "";
   const groupPrecision = item.group_time_precision || "unknown";
+  const discoverMode = Boolean(discover) || groupKind === "discovered";
+  const siteRank = siteRankOf(item, siteView);
   const shownTime = groupTime || trustedTime || firstSeen;
   const shownKind = groupTime
-    ? groupKind === "source_published" ? "source_published" : "first_seen"
+    ? discoverMode
+      ? "discovered"
+      : groupKind === "source_published"
+        ? "source_published"
+        : "first_seen"
     : trustedTime ? "source_published" : "first_seen";
   const isProxy = shownKind !== "source_published";
   const dayPrecision = groupTime
@@ -334,12 +347,29 @@ export function TorrentCard({
       ? ((item.time_precision === "day" ? item.time_date || dateOnly(trustedTime) : compactDateTime(trustedTime)))
       : firstSeen ? compactDateTime(firstSeen) : "";
   const timeLabel = groupTime
-    ? (shownKind === "source_published" ? "最新发布" : "最近发现")
+    ? (shownKind === "source_published" ? "最新发布" : shownKind === "discovered" ? "新发现" : "最近发现")
     : shownKind === "source_published" ? "发布" : firstSeen ? "发现" : "未确认";
   const timeConflict = Boolean(item.time_conflict);
+  const groupTimeText = groupTime ? (dayPrecision ? dayText : dateTime(groupTime)) : "";
+  const groupTimeKindText = groupTime
+    ? discoverMode
+      ? "新发现分组时间：本库收录/新增来源事件，不是种子发布时间"
+      : groupKind === "source_published"
+        ? "可信发布时间（种子发布）"
+        : groupKind === "first_seen" && sort === "first_seen"
+          ? "首次发现：主动选择 first_seen 排序"
+          : groupKind === "first_seen" && sort === "date"
+            ? "首次发现：date 回退（可信发布时间缺失或冲突）"
+            : groupKind === "first_seen"
+              ? "首次发现（未确认排序口径）"
+              : "分组时间口径未知（不推断为回退）"
+    : "";
+  // 分组时间（first_seen / 新发现）与当前版本自己的发布时间分开：只有版本时间
+  // 真实缺失或冲突时才提示「发布时间未确认」，不能因为分组用了发现时间就误报。
+  const showPublishNote = timeConflict || (!trustedTime && isProxy);
   const timeTitle = [
     groupTime
-      ? `分组排序时间：${dayPrecision ? dayText : dateTime(groupTime)}（${groupKind === "source_published" ? "种子发布" : "首次发现"}${item.group_time_hash ? "，" + item.group_time_hash.slice(0, 8) : ""}${groupTime && shownKind === "source_published" && dayPrecision ? "，" + (item.group_time_tz || "源站时区") : ""}）`
+      ? `分组排序时间：${groupTimeText}（${groupTimeKindText}${item.group_time_hash ? "，" + item.group_time_hash.slice(0, 8) : ""}${groupTime && shownKind === "source_published" && dayPrecision ? "，" + (item.group_time_tz || "源站时区") : ""}）`
       : "",
     timeConflict
       ? "种子发布时间：证据冲突，已按未确认处理（不参与发布时间排序与筛选）"
@@ -646,7 +676,7 @@ export function TorrentCard({
               {timeLabel}
             </span>
             <span className="card-pub">{dayText}</span>
-            {isProxy ? <span className="card-time-note">{timeConflict ? "时间冲突 · 发布时间未确认" : "发布时间未确认"}</span> : null}
+            {showPublishNote ? <span className="card-time-note">{timeConflict ? "时间冲突 · 发布时间未确认" : "发布时间未确认"}</span> : null}
             {workRelease ? (
               <span className="card-meta-release">· 作品发售 {dateOnly(workRelease)}</span>
             ) : null}
@@ -730,9 +760,12 @@ export function TorrentCard({
         ) : null}
 
         <div className="card-actions">
-          <span className="card-time" title={timeTitle}>
-            {siteView && item.site_rank_at
-              ? "站点第 " + ((item.site_rank ?? 0) + 1) + " 位 · 更新 " + relative(item.site_rank_at)
+          <span
+            className="card-time"
+            title={siteRank ? siteRank.title : timeTitle}
+          >
+            {siteRank
+              ? `站点位次 第 ${siteRank.rankNumber} 位 · ${siteRank.label} · 位次采样时间 ${relative(siteRank.rankAt)}`
               : shownTime
                 ? timeLabel + " " + relative(shownTime)
                 : "发布时间未确认"}

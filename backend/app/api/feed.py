@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, watchlist, workmeta
+from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, time_evidence, watchlist, workmeta
 from .. import history as history_facts
 
 router = APIRouter()
@@ -23,8 +23,8 @@ def _calendar_date(ts: Any, precision: Any, source: Any) -> tuple[str | None, st
     """Calendar date in the evidence's source timezone for day-precision time."""
     if not ts or str(precision or "") != "day":
         return None, None
-    tz = ZoneInfo("Asia/Shanghai") if str(source or "").startswith("javdb") else ZoneInfo("UTC")
-    return datetime.fromtimestamp(int(ts), tz=tz).date().isoformat(), str(tz)
+    tz_name = time_evidence.source_timezone_name(source)
+    return datetime.fromtimestamp(int(ts), tz=ZoneInfo(tz_name)).date().isoformat(), tz_name
 
 
 def serialize(row: dict[str, Any]) -> dict[str, Any]:
@@ -40,11 +40,17 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
             view_url = f"https://javdb.com/search?q={quote(term)}&f=all"
     source_view = row.get("site_first_at") is not None or "source_first_seen" in row
     if source_view:
-        t_posted = row.get("site_posted_at") if row.get("site_first_at") is not None else row.get("torrent_posted_at")
-        s_published = row.get("site_posted_at") if row.get("site_first_at") is not None else row.get("source_published_at")
-        time_kind = (row.get("site_time_kind") if row.get("site_first_at") is not None else row.get("time_kind")) or ("source_published" if t_posted else "unknown")
-        time_precision = (row.get("site_time_precision") if row.get("site_first_at") is not None else row.get("time_precision")) or ("second" if t_posted else "unknown")
         time_source = (row.get("site_time_source") if row.get("site_first_at") is not None else row.get("time_source")) or ""
+        if row.get("site_first_at") is not None:
+            s_published = row.get("site_posted_at")
+            # JavBus shareDate is a source share time, not a torrent-level
+            # posted timestamp; keep it in source_published_at only.
+            t_posted = None if str(time_source).startswith("javbus") else row.get("site_posted_at")
+        else:
+            t_posted = row.get("torrent_posted_at")
+            s_published = row.get("source_published_at")
+        time_kind = (row.get("site_time_kind") if row.get("site_first_at") is not None else row.get("time_kind")) or ("source_published" if (t_posted or s_published) else "unknown")
+        time_precision = (row.get("site_time_precision") if row.get("site_first_at") is not None else row.get("time_precision")) or ("second" if (t_posted or s_published) else "unknown")
         first_seen = int(row.get("site_first_at") if row.get("site_first_at") is not None else (row.get("source_first_seen") or 0))
         conflict = int((row.get("site_time_conflict") if row.get("site_first_at") is not None else row.get("time_conflict")) or 0)
     else:
@@ -71,8 +77,12 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         t_posted = None
     if not s_published:
         s_published = None
-    time_is_proxy = conflict or time_kind in ("first_seen", "unknown") or not t_posted
-    time_date, time_tz = _calendar_date(t_posted, time_precision, time_source) if not time_is_proxy else (None, None)
+    effective_time = t_posted or s_published
+    time_is_proxy = conflict or time_kind in ("first_seen", "unknown") or not effective_time
+    time_date, time_tz = (
+        _calendar_date(effective_time, time_precision, time_source)
+        if not time_is_proxy else (None, None)
+    )
     group_time_at = int(row.get("_g_time")) if row.get("_g_time") not in (None, -1) else None
     group_kind = row.get("_g_kind") if group_time_at is not None else None
     group_prec = row.get("_g_prec") if group_time_at is not None else None
@@ -83,6 +93,18 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         group_prec = "day"
         if group_time_at is not None and group_kind == "source_published" and group_tz:
             group_date = datetime.fromtimestamp(group_time_at, tz=ZoneInfo(group_tz)).date().isoformat()
+    raw_rank_current = row.get("site_rank_current")
+    has_rank_evidence = (
+        row.get("site_rank") is not None
+        and row.get("site_rank_at") is not None
+        and int(row.get("site_rank_at") or 0) > 0
+    )
+    if raw_rank_current is None or not has_rank_evidence:
+        rank_current = False
+        rank_state = "none"
+    else:
+        rank_current = bool(int(raw_rank_current))
+        rank_state = "current" if rank_current else "historical"
     group_key = f"c:{row['code_key']}" if row.get("code_key") else f"h:{row['infohash']}"
     rating_votes_raw = row.get("rating_votes")
     try:
@@ -159,6 +181,10 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         # 番号站列表页的位次与抓取时间：首页按它还原站点顺序，卡片用它算「更新多久前」
         "site_rank": row.get("site_rank"),
         "site_rank_at": row.get("site_rank_at"),
+        **(
+            {"site_rank_current": rank_current, "site_rank_state": rank_state}
+            if source_view or row.get("site_rank_current") is not None else {}
+        ),
         # 站点列表上写的发售日（JavDB 只有日期）。同一个种子常在 nyaa 先入库，
         # 那行的 published_at 是上传时刻；站点视图的「发行」要用这一列才跟站点一致。
         "site_release_at": row.get("site_release_at"),

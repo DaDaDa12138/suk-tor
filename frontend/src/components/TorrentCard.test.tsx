@@ -130,6 +130,191 @@ describe("TorrentCard 时间与推荐", () => {
     expect(screen.getByText(compactDateTime(1_799_500_000))).toBeTruthy();
   });
 
+  it("新发现分组、主动 first_seen 与 date 回退分别描述，证据不足不标 date 回退", () => {
+    const props = {
+      blur: false,
+      busy: false,
+      onOpen: () => {},
+      onDownload: () => {},
+    };
+    const base = torrent({
+      group_time_at: 1_799_500_000,
+      group_time_kind: "first_seen",
+      group_time_precision: "second",
+      group_time_hash: "b".repeat(40),
+    });
+    const titleOf = (container: HTMLElement) =>
+      container.querySelector(".card-time-row")?.getAttribute("title") ?? "";
+    const view = render(
+      <TorrentCard item={{ ...base, group_time_kind: "discovered" }} sort="date" {...props} />,
+    );
+    expect(screen.getByText("新发现")).toBeTruthy();
+    expect(titleOf(view.container)).toContain("新发现分组时间");
+    expect(titleOf(view.container)).not.toContain("date 回退");
+
+    view.rerender(<TorrentCard item={base} sort="first_seen" {...props} />);
+    expect(titleOf(view.container)).toContain("主动选择 first_seen");
+    expect(titleOf(view.container)).not.toContain("date 回退");
+
+    view.rerender(<TorrentCard item={base} sort="date" {...props} />);
+    expect(titleOf(view.container)).toContain("date 回退");
+    expect(titleOf(view.container)).toContain("可信发布时间缺失或冲突");
+
+    view.rerender(<TorrentCard item={base} {...props} />);
+    expect(titleOf(view.container)).not.toContain("date 回退");
+    expect(titleOf(view.container)).toContain("未确认排序口径");
+
+    view.rerender(<TorrentCard item={{ ...base, group_time_kind: undefined }} sort="date" {...props} />);
+    expect(titleOf(view.container)).not.toContain("date 回退");
+    expect(titleOf(view.container)).toContain("分组时间口径未知");
+  });
+
+  it("站点位次按 current / historical 展示，旧响应缺字段不猜为当前", () => {
+    const props = { blur: false, busy: false, onOpen: () => {}, onDownload: () => {} };
+    const view = render(
+      <TorrentCard
+        item={torrent({
+          site_rank: 2, site_rank_at: 1_800_000_000,
+          site_rank_current: true, site_rank_state: "current",
+        })}
+        siteView
+        {...props}
+      />,
+    );
+    expect(screen.getByText(/站点位次 第 3 位 · 当前采样 · 位次采样时间/)).toBeTruthy();
+    expect(screen.getByTitle(/当前采样/)).toBeTruthy();
+    expect(screen.queryByText(/更新/)).toBeNull();
+
+    view.rerender(
+      <TorrentCard
+        item={torrent({
+          site_rank: 2, site_rank_at: 1_800_000_000,
+          site_rank_current: false, site_rank_state: "historical",
+        })}
+        siteView
+        {...props}
+      />,
+    );
+    expect(screen.getByText(/站点位次 第 3 位 · 历史位次 · 位次采样时间/)).toBeTruthy();
+    expect(screen.getByTitle(/历史位次/)).toBeTruthy();
+
+    view.rerender(
+      <TorrentCard
+        item={torrent({ site_rank: 2, site_rank_at: 1_800_000_000 })}
+        siteView
+        {...props}
+      />,
+    );
+    expect(screen.getByText(/站点位次 第 3 位 · 采样状态未记录 · 位次采样时间/)).toBeTruthy();
+    expect(screen.getByTitle(/不推断为当前/)).toBeTruthy();
+    expect(screen.queryByText(/当前采样/)).toBeNull();
+
+    view.rerender(
+      <TorrentCard
+        item={torrent({
+          site_rank: 2, site_rank_at: 1_800_000_000,
+          site_rank_current: true, site_rank_state: "current",
+        })}
+        siteView={false}
+        {...props}
+      />,
+    );
+    expect(screen.queryByText(/站点位次/)).toBeNull();
+    expect(screen.queryByText(/当前采样/)).toBeNull();
+
+    view.rerender(
+      <TorrentCard
+        item={torrent({
+          site_rank_at: 1_800_000_000,
+          site_rank_current: true, site_rank_state: "current",
+        })}
+        siteView
+        {...props}
+      />,
+    );
+    expect(screen.queryByText(/站点位次/)).toBeNull();
+    expect(screen.queryByText(/第 1 位/)).toBeNull();
+  });
+
+  it("主动 first_seen 分组同时有可信发布时间时不误报发布时间未确认", () => {
+    render(
+      <TorrentCard
+        item={torrent({
+          group_time_at: 1_799_500_000,
+          group_time_kind: "first_seen",
+          group_time_precision: "second",
+          group_time_hash: "b".repeat(40),
+          torrent_posted_at: 1_799_000_000,
+          time_kind: "source_published",
+          time_precision: "second",
+          time_is_proxy: false,
+        })}
+        sort="first_seen"
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={() => {}}
+      />,
+    );
+    expect(screen.getByText("最近发现")).toBeTruthy();
+    expect(screen.queryByText("发布时间未确认")).toBeNull();
+    const title = document.querySelector(".card-time-row")?.getAttribute("title") ?? "";
+    expect(title).toContain("分组排序时间");
+    expect(title).toContain("主动选择 first_seen");
+    expect(title).toContain("种子发布：");
+  });
+
+  it("新发现分组同时有可信发布时间时不误报发布时间未确认", () => {
+    render(
+      <TorrentCard
+        item={torrent({
+          group_time_at: 1_799_500_000,
+          group_time_kind: "discovered",
+          group_time_precision: "second",
+          group_time_hash: "b".repeat(40),
+          torrent_posted_at: 1_799_000_000,
+          time_kind: "source_published",
+          time_precision: "second",
+          time_is_proxy: false,
+        })}
+        sort="date"
+        discover
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={() => {}}
+      />,
+    );
+    expect(screen.getByText("新发现")).toBeTruthy();
+    expect(screen.queryByText("发布时间未确认")).toBeNull();
+    const title = document.querySelector(".card-time-row")?.getAttribute("title") ?? "";
+    expect(title).toContain("新发现分组时间");
+    expect(title).toContain("种子发布：");
+  });
+
+  it("分组用发现时间但版本发布时间真实缺失或冲突时保留提示", () => {
+    const props = { blur: false, busy: false, onOpen: () => {}, onDownload: () => {} };
+    const base = torrent({
+      group_time_at: 1_799_500_000,
+      group_time_kind: "first_seen",
+      group_time_precision: "second",
+      torrent_posted_at: null,
+      source_published_at: null,
+      time_kind: "unknown",
+      time_is_proxy: true,
+    });
+    const view = render(<TorrentCard item={base} sort="first_seen" {...props} />);
+    expect(screen.getByText("发布时间未确认")).toBeTruthy();
+    view.rerender(
+      <TorrentCard
+        item={{ ...base, torrent_posted_at: 1_799_000_000, time_conflict: true }}
+        sort="first_seen"
+        {...props}
+      />,
+    );
+    expect(screen.getByText("时间冲突 · 发布时间未确认")).toBeTruthy();
+  });
+
   it("全部版本模式显示自身属性，不混入推荐 hash 的大小与做种", () => {
     render(
       <TorrentCard

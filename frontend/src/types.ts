@@ -238,6 +238,7 @@ export type SourceCoverage = {
   evidence?: SourceEvidenceCounters;
   known?: { scanned: boolean; attempted: boolean; persisted: boolean };
   external?: SourceExternalCoverage;
+  parser?: SourceParserCoverage;
 };
 
 export type SourceExternalCoverage = {
@@ -249,6 +250,59 @@ export type SourceExternalCoverage = {
   magnets: number | null;
   magnets_rejected: number | null;
   items: number | null;
+  pages_read?: number | null;
+  movies_rejected?: number | null;
+  details_attempted?: number | null;
+  magnets_failed?: number | null;
+  seeders_unknown?: number | null;
+  versions_blocked?: number | null;
+  cursor_hit?: number | null;
+  cursor_reset?: number | null;
+  cursor_wrapped?: number | null;
+  cursor_realigned?: number | null;
+  cursor_anchor_miss?: number | null;
+  cursor_save_failed?: number | null;
+  size_text_ok?: number | null;
+  size_text_invalid?: number | null;
+  size_missing?: number | null;
+  size_number_invalid?: number | null;
+  size_consistent?: number | null;
+  size_mismatch?: number | null;
+  size_text_only?: number | null;
+  size_number_only?: number | null;
+  size_unknown?: number | null;
+  time_ok?: number | null;
+  time_unknown?: number | null;
+  time_invalid?: number | null;
+  time_day?: number | null;
+  time_minute?: number | null;
+  time_second?: number | null;
+  date_ok?: number | null;
+  date_unknown?: number | null;
+  date_invalid?: number | null;
+  meta_ok?: number | null;
+  meta_invalid?: number | null;
+  meta_missing?: number | null;
+  meta_legacy?: number | null;
+};
+
+export type SourceParserCoverage = {
+  entries_seen?: number | null;
+  items_kept?: number | null;
+  items_dropped?: number | null;
+  cross_page_overlap?: number | null;
+  seeders_provided?: number | null;
+  seeders_zero?: number | null;
+  seeders_missing?: number | null;
+  seeders_conflict?: number | null;
+  seeders_attr?: number | null;
+  seeders_field?: number | null;
+  seeders_description?: number | null;
+  time_source_published?: number | null;
+  time_article_only?: number | null;
+  time_both?: number | null;
+  time_unknown?: number | null;
+  time_exact_midnight?: number | null;
 };
 
 export type SourceReason = {
@@ -574,7 +628,7 @@ export type Torrent = {
   group_time_at?: number | null;
   /** 提供分组时间的版本 infohash */
   group_time_hash?: string | null;
-  /** source_published / first_seen */
+  /** source_published / first_seen / discovered */
   group_time_kind?: string | null;
   /** second / day / unknown */
   group_time_precision?: string | null;
@@ -666,6 +720,10 @@ export type Torrent = {
   release_date?: number | null;
   site_rank?: number | null;
   site_rank_at?: number | null;
+  /** 后端契约：当前完整采样快照里是否仍为当前位次；旧响应可能缺字段 */
+  site_rank_current?: boolean | null;
+  /** current / historical / none；旧响应可能缺字段，缺字段时不得推断为 current */
+  site_rank_state?: "current" | "historical" | "none" | string | null;
   /** 站点列表上写的发售日（JavDB 只有日期）；nyaa 那边 published_at 是上传时刻 */
   site_release_at?: number | null;
   /** 来源类型：nyaa / knaben / apibay / javdb / rss */

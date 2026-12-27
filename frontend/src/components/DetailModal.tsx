@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, asset } from "../api";
 import { bytes, dateOnly, dateTime } from "../format";
+import { siteRankOf } from "../siteRank";
 import type { GalleryImage, Torrent, TorrentDetail } from "../types";
 import { sendOutcomeFromError, type SendOutcome } from "../downloadErrors";
 import { Modal, Spinner, useToast } from "../ui";
@@ -18,6 +19,7 @@ export function DetailModal({
   onViewed,
   onTagClick,
   onWorkPropClick,
+  sourceView,
 }: {
   item: Torrent;
   blur: boolean;
@@ -33,6 +35,8 @@ export function DetailModal({
   onTagClick?: (tag: string) => void;
   /** 点详情里的作品属性：仅稳定 Property ID 可筛选，旧字符串不扩权 */
   onWorkPropClick?: (role: string, propertyId: string) => void;
+  /** 列表已提交结果的来源视图口径；旧响应缺 source_view 时仍沿用同一上下文 */
+  sourceView?: boolean;
 }) {
   const toast = useToast();
   const [detail, setDetail] = useState<TorrentDetail | null>(null);
@@ -87,6 +91,7 @@ export function DetailModal({
   viewedCb.current = onViewed;
 
   const trustedTime = item.torrent_posted_at || item.source_published_at || 0;
+  const siteRank = siteRankOf(item, sourceView !== undefined ? sourceView : item.source_view === true);
   const titleZh = detail?.title_zh ?? item.title_zh ?? null;
   const titleSrc = detail?.title_original ?? detail?.title ?? item.title_original ?? item.title;
   const titleStatus = detail?.translation_status ?? detail?.title_zh_status ?? item.translation_status ?? item.title_zh_status ?? "";
@@ -493,14 +498,16 @@ export function DetailModal({
             {item.first_seen ? (
               <div>
                 <dt>首次发现</dt>
-                <dd title="我们第一次见到这条种子的时间，不是种子发布时间">{dateTime(item.first_seen)}</dd>
+                <dd title="我们第一次见到这条种子的时间，不是种子发布时间；列表 date 排序在可信发布时间缺失或冲突时回退到它">
+                  {dateTime(item.first_seen)}
+                </dd>
               </div>
             ) : null}
-            {item.site_rank_at ? (
+            {siteRank ? (
               <div>
-                <dt>站点</dt>
-                <dd>
-                  第 {(item.site_rank ?? 0) + 1} 位 · 更新 {dateTime(item.site_rank_at)}
+                <dt>站点位次</dt>
+                <dd title={siteRank.title}>
+                  第 {siteRank.rankNumber} 位 · {siteRank.label} · 位次采样时间 {dateTime(siteRank.rankAt)}
                 </dd>
               </div>
             ) : null}

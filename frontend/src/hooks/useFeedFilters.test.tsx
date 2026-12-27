@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FEED_DEFAULTS } from "../urlState";
+import { FEED_DEFAULTS, readFeedState } from "../urlState";
 import { useFeedFilters } from "./useFeedFilters";
 
 describe("useFeedFilters", () => {
@@ -36,6 +36,52 @@ describe("useFeedFilters", () => {
     expect(result.current.minSeeders).toBe(10);
     expect(result.current.coverOnly).toBe(true);
     expect(result.current.sort).toBe(FEED_DEFAULTS.sort);
+    expect(result.current.sortExplicit).toBe(false);
+  });
+
+  it("显式选择 date 写进 URL，重置为隐式后移除 sort 参数", () => {
+    const { result } = renderHook(() => useFeedFilters(FEED_DEFAULTS));
+    act(() => result.current.setSort("date"));
+    act(() => vi.advanceTimersByTime(250));
+    expect(result.current.sortExplicit).toBe(true);
+    expect(window.location.search).toContain("sort=date");
+    act(() => result.current.applyFilterPatch({ sort: "date", sortExplicit: false }));
+    act(() => vi.advanceTimersByTime(250));
+    expect(result.current.sortExplicit).toBe(false);
+    expect(window.location.search).not.toContain("sort=");
+  });
+
+  it("初始隐式默认不会在防抖写回时被写成显式 sort", () => {
+    renderHook(() => useFeedFilters({ ...FEED_DEFAULTS, src: 1 }));
+    act(() => vi.advanceTimersByTime(250));
+    expect(window.location.search).not.toContain("sort=");
+    const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+    expect(stored.sortExplicit).toBe(false);
+  });
+
+  it("浏览器返回/前进按 URL 恢复：无 sort 回隐式，无 src 回全库", () => {
+    window.localStorage.setItem("suk.feed.filters.v3", JSON.stringify({
+      src: 11, sort: "added", sortExplicit: true,
+    }));
+    window.history.replaceState(null, "", "/?src=11&sort=added");
+    const { result } = renderHook(() => useFeedFilters(readFeedState()));
+    expect(result.current.sort).toBe("added");
+    expect(result.current.sortExplicit).toBe(true);
+    expect(result.current.sourceId).toBe(11);
+    window.history.replaceState(null, "", "/?src=11");
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(result.current.sort).toBe("date");
+    expect(result.current.sortExplicit).toBe(false);
+    expect(result.current.sourceId).toBe(11);
+    window.history.replaceState(null, "", "/");
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(result.current.sourceId).toBe(0);
+    expect(result.current.sort).toBe("date");
+    expect(result.current.sortExplicit).toBe(false);
   });
 
   it("tagJump 只在 n 变化时应用一次", () => {

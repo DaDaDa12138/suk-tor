@@ -13,8 +13,9 @@ import { SourceHealthPanel } from "./SourceHealthPanel";
 import { SourceWorkbenchModal } from "./SourceWorkbenchModal";
 import { useToast } from "../ui";
 import { feedQueryFrom, feedQuerySignature } from "../feedQuery";
+import { effectiveFeedSort } from "../feedSort";
 import { takeFeedNotice, type FeedState } from "../urlState";
-import { torrentGroupKey } from "../feedList";
+import { torrentListKey } from "../feedList";
 import { activeFilters } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
 import { useFeedPagination, FEED_TIMEOUT_MS, type FeedErrorKind } from "../hooks/useFeedPagination";
@@ -124,7 +125,7 @@ export function FeedPage({
 }: {
   blur: boolean;
   pageSize: number;
-  onOpen: (item: Torrent, list?: Torrent[]) => void;
+  onOpen: (item: Torrent, list?: Torrent[], sourceView?: boolean) => void;
   /** 把「当前列表 / 还能不能再拉」交给上层，详情弹窗翻到末尾时能自动续页 */
   onFeedApi?: (api: { list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean }) => void;
   onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => Promise<boolean | import("../downloadErrors").SendOutcome>;
@@ -256,6 +257,9 @@ export function FeedPage({
   // 放在 fetchPage 之前是因为发请求时要用它决定 category/scope 走哪个参数
   const activeSource = sourceId ? sources.find((item) => item.id === sourceId) : undefined;
   const isJavdb = activeSource?.kind === "javdb";
+  // 只有「来源元数据已确认且未显式指定排序」才解析为 source_order；其它视图 date。
+  const effectiveSort = effectiveFeedSort(feedFilters.sort, feedFilters.sortExplicit, isJavdb);
+  const discoverKey = discOpen ? `${discCat}:${discDays}:${discAnchor}` : "";
 
   const hideBeforeRef = useRef(Math.floor(Date.now() / 1000));
   // 结果签名直接派生自发给服务端的完整查询（含 limit、分类口径、来源、评分、语言等），
@@ -263,12 +267,12 @@ export function FeedPage({
   const filterSig = useMemo(
     () =>
       feedQuerySignature(
-        { ...feedFilters, q: debounced },
+        { ...feedFilters, sort: effectiveSort, q: debounced },
         { limit: pageSize, scopeIsCat: isJavdb },
       ) + (discOpen
         ? "|discover:" + discCat + ":" + discDays + ":" + discAnchor
         : feedFilters.days > 0 ? "|window:" + anchorNonce : ""),
-    [feedFilters, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, anchorNonce],
+    [feedFilters, effectiveSort, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, anchorNonce],
   );
   // One time-window anchor per filter signature: feed pages, scope token and
   // smart validation all share the exact same cutoff.
@@ -276,7 +280,7 @@ export function FeedPage({
   const coverageFilters = useMemo(
     () => ({
       ...feedQueryFrom(
-        { ...feedFilters, q: debounced },
+        { ...feedFilters, sort: effectiveSort, q: debounced },
         {
           page: 1,
           limit: pageSize,
@@ -288,7 +292,7 @@ export function FeedPage({
       discover: discOpen ? discCat : undefined,
       days: discOpen ? discDays : feedFilters.days,
     }),
-    [feedFilters, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, windowAnchor],
+    [feedFilters, effectiveSort, debounced, pageSize, isJavdb, discOpen, discCat, discDays, discAnchor, windowAnchor],
   );
   // 覆盖摘要：切筛选时保留上一次的数字并标「更新中」，不再先清空——原来每次筛选
   // 都 setSourceCov(null)，摘要条整块闪掉、布局跟着跳。只有换来源才清空（数字属于
@@ -334,7 +338,7 @@ export function FeedPage({
       api.feed(
         {
           ...feedQueryFrom(
-            { ...feedFilters, q: debounced },
+            { ...feedFilters, sort: effectiveSort, q: debounced },
             {
               page,
               limit: pageSize,
@@ -349,13 +353,14 @@ export function FeedPage({
         },
         { signal, timeoutMs: FEED_TIMEOUT_MS },
       ),
-    [pageSize, debounced, feedFilters, isJavdb, windowAnchor, discOpen, discCat, discDays, discAnchor],
+    [pageSize, debounced, feedFilters, effectiveSort, isJavdb, windowAnchor, discOpen, discCat, discDays, discAnchor],
   );
 
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
     loading, loadKind, loadingMore, error, errorKind, moreError, moreErrorKind,
-    resultSig, stale, discoverInfo,
+    cursorNotice, canLoadMore,
+    resultSig, resultAllVersions, resultSort, resultDiscover, resultSourceView, stale, discoverInfo,
     loadFirst, loadMore, mergeTop, applyPending, cancel,
   } = useFeedPagination({
     fetchPage,
@@ -364,6 +369,10 @@ export function FeedPage({
     activated,
     reloadKey,
     refreshToken,
+    allVersions,
+    sort: effectiveSort,
+    discover: discoverKey,
+    sourceView: isJavdb,
     patch,
   });
 
@@ -465,7 +474,7 @@ export function FeedPage({
       });
       const query = {
         ...feedQueryFrom(
-          { ...feedFilters, q: debounced },
+          { ...feedFilters, sort: effectiveSort, q: debounced },
           {
             page: 1, limit: pageSize, hideBefore: hideBeforeRef.current,
             windowAnchor: discOpen ? discAnchor : feedFilters.days > 0 ? windowAnchor : undefined,
@@ -596,7 +605,7 @@ export function FeedPage({
         toast("err", shown);
       }
     },
-    [allVersions, debounced, feedFilters, isJavdb, onSmartDone, pageSize, pickedSource, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
+    [allVersions, debounced, feedFilters, effectiveSort, isJavdb, onSmartDone, pageSize, pickedSource, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
   );
 
   // 刷新/重新登录后只读恢复最近请求的结果；不重发、不存 token。
@@ -663,7 +672,7 @@ export function FeedPage({
   // 上层（详情弹窗）翻到下一条时要知道还能不能继续拉，以及拉完后的最新列表
   const moreRef = useRef<() => Promise<void>>(async () => undefined);
   const hasMoreRef = useRef(false);
-  hasMoreRef.current = loaded > 0 && loaded < pages;
+  hasMoreRef.current = canLoadMore;
 
   useEffect(() => {
     moreRef.current = loadMore;
@@ -682,16 +691,18 @@ export function FeedPage({
     blockHeights.current.set(id, height);
   }, []);
 
-  // 块的 id 取块首分组键（而非代表 infohash）：同一番号推荐版本变化时
-  // 代表种子会换，用分组键才能让高度缓存和挂载状态保持稳定，不跳屏。
+  // 块的 id 取块首列表身份键：折叠模式用分组键（代表种子换了也不跳屏），
+  // 全版本模式用独立规范 hash，避免同番号不同版本共用块 id/高度缓存。
+  // 必须用已提交列表对应的 resultAllVersions：切模式后旧列表还在屏幕上时，
+  // 新 allVersions 尚未对应到这些条目，不能让两个版本块首撞成同一个 group key。
   const blocks = useMemo(() => {
     const out: { id: string; rows: Torrent[] }[] = [];
     for (let i = 0; i < items.length; i += pageSize) {
       const rows = items.slice(i, i + pageSize);
-      out.push({ id: rows[0] ? torrentGroupKey(rows[0]) : `block-${i}`, rows });
+      out.push({ id: rows[0] ? torrentListKey(rows[0], resultAllVersions) : `block-${i}`, rows });
     }
     return out;
-  }, [items, pageSize]);
+  }, [items, pageSize, resultAllVersions]);
 
   const reachedEnd = loaded > 0 && loaded >= pages;
   // 摘要只列「和默认值不同」的项；默认展示已下载不该算一条筛选。
@@ -702,7 +713,10 @@ export function FeedPage({
     }),
     [sources, sourceId, cats, cat],
   );
-  const chips = useMemo(() => activeFilters(feedFilters, filterNames), [feedFilters, filterNames]);
+  const chips = useMemo(
+    () => activeFilters(feedFilters, filterNames, effectiveSort),
+    [feedFilters, filterNames, effectiveSort],
+  );
 
   // 分类条只对 sukebei 有意义：混入 Knaben / TPB / 通用 RSS 时，它们的
   // category_id 不是 1_1 / 2_2 这套编号，硬显示会多出「5001000」这种看不懂的 chip。
@@ -819,7 +833,7 @@ export function FeedPage({
 
   return (
     <div className="page">
-      <div className="discover-bar" role="region" aria-label="新发现">
+      <div className={`discover-bar${discOpen ? " is-open" : " is-collapsed"}`} role="region" aria-label="新发现">
         <div className="discover-head">
           <button type="button" className={discOpen ? "primary-btn" : "ghost-btn"}
             onClick={() => (discOpen ? closeDiscover() : openDiscover())} aria-pressed={discOpen}>
@@ -1032,6 +1046,26 @@ export function FeedPage({
           </span>
         </div>
       ) : null}
+      {cursorNotice ? (
+        <div
+          className={`feed-banner${cursorNotice.tone === "error" ? " alert" : " quiet"}`}
+          role={cursorNotice.tone === "error" ? "alert" : "status"}
+          aria-live="polite"
+        >
+          <span>{cursorNotice.text}</span>
+          {cursorNotice.tone === "error" ? (
+            <span className="feed-banner-actions">
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => void loadFirst(true, { cursorRecovery: true, expectedSig: cursorNotice.sig })}
+              >
+                重试加载第一页
+              </button>
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className={`feed${loading && items.length === 0 ? " loading" : ""}`}>
         {loading && items.length === 0 ? (
@@ -1064,7 +1098,7 @@ export function FeedPage({
                   blur={blur}
                   busy={busy.has(item.infohash)}
                   flash={justAdded === item.infohash}
-                  onOpen={(picked) => onOpen(picked, items)}
+                  onOpen={(picked) => onOpen(picked, items, resultSourceView)}
                   onDownload={onDownload}
                   onCode={setVersions}
                   onSmart={handleSmart}
@@ -1072,7 +1106,9 @@ export function FeedPage({
                   onGoSendHistory={onGoSendHistory}
                   onRefresh={() => void loadFirst(true)}
                   lang={lang}
-                  siteView={isJavdb}
+                  siteView={resultSourceView}
+                  sort={resultSort}
+                  discover={Boolean(resultDiscover)}
                   priority={index === 0 && i < 8}
                   allVersions={allVersions}
                   followed={Boolean(item.code_key && followedCodes?.has(item.code_key))}
@@ -1113,20 +1149,33 @@ export function FeedPage({
         ) : null}
         {!loading && !error && items.length === 0 ? (
           <div className="empty-state">
+            <span className="empty-icon" aria-hidden>⌕</span>
             {discOpen ? (
               <p>此窗口没有新增，可扩大范围到近 7 天，或返回种子库。</p>
             ) : (
               <p>{cat ? `「${cats.find((item) => item.id === cat)?.label ?? cat}」还没有入库的种子` : "没有匹配的种子"}</p>
             )}
-            {chips.length ? (
-              <button className="ghost-btn" onClick={() => applyFilterPatch({
-                sort: "date", seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
-                cover: false, src: 0, cat: "", tag: "", allVer: false, showDl: true, history: "", viewed: false,
-                pref: "preferred",
-              })}>
-                清空筛选
-              </button>
+            {!discOpen && query.trim() ? (
+              <p className="muted small">
+                当前搜索「{query.trim()}」没有命中；可以清空搜索，或调整筛选后再试。
+              </p>
             ) : null}
+            <div className="empty-action">
+              {!discOpen && query.trim() ? (
+                <button className="primary-btn" onClick={() => { setQuery(""); searchRef.current?.focus(); }}>
+                  清空搜索
+                </button>
+              ) : null}
+              {chips.length ? (
+                <button className="ghost-btn" onClick={() => applyFilterPatch({
+                  sort: "date", sortExplicit: false, seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
+                  cover: false, src: 0, cat: "", tag: "", allVer: false, showDl: true, history: "", viewed: false,
+                  pref: "preferred",
+                })}>
+                  清空筛选
+                </button>
+              ) : null}
+            </div>
             {cat ? (
               <>
                 <p className="muted small">
@@ -1163,7 +1212,7 @@ export function FeedPage({
             </>
           ) : null}
           {reachedEnd ? <span>已经到底了 · 已加载 {items.length} / 共 {total} 条</span> : null}
-          {!reachedEnd && !loadingMore && !moreError ? (
+          {canLoadMore && !moreError ? (
             <button className="ghost-btn" onClick={() => void loadMore()}>
               加载更多
             </button>
@@ -1184,7 +1233,7 @@ export function FeedPage({
             // Canonical feed query: the modal must see the same ordinary time
             // window, anchor, sort, hide_before, watch and discovery scope.
             const full = feedQueryFrom(
-              { ...feedFilters, q: debounced },
+              { ...feedFilters, sort: effectiveSort, q: debounced },
               {
                 page: 1,
                 limit: pageSize,
@@ -1210,7 +1259,7 @@ export function FeedPage({
           initialSourceId={healthSourceId}
           coverageFilters={{
             ...feedQueryFrom(
-              { ...feedFilters, q: debounced },
+              { ...feedFilters, sort: effectiveSort, q: debounced },
               {
                 page: 1,
                 limit: pageSize,

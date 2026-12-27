@@ -25,7 +25,7 @@ import threading
 import re
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
@@ -52,9 +52,10 @@ class Blocked(Exception):
     番号可抓，就不该让一次搜索限流把整轮停下来。``search=False`` 才是真该全局退避的情况。
     """
 
-    def __init__(self, message: str = "", *, search: bool = False) -> None:
+    def __init__(self, message: str = "", *, search: bool = False, retry_after: int = 0) -> None:
         super().__init__(message)
         self.search = search
+        self.retry_after = max(0, int(retry_after or 0))
 
 
 class BudgetExhausted(RuntimeError):
@@ -108,6 +109,29 @@ def _backoff_until() -> int:
     return int(_setting("rating.backoff_until", 0) or 0)
 
 
+def _block_state(now: int | None = None) -> dict[str, Any] | None:
+    """Combined rating backoff + JavDB site gate; effective wait is the longer one."""
+    at = int(time.time() if now is None else now)
+    gate = cr.get_gate("javdb", at)
+    gate_until = int(gate["until"]) if gate else 0
+    backoff_until = _backoff_until()
+    until = max(gate_until, backoff_until)
+    if until <= at:
+        return None
+    return {
+        "reason": "gate" if gate_until >= backoff_until else "backoff",
+        "remaining": until - at,
+        "until": until,
+        "gate": gate,
+    }
+
+
+def blocked_remaining(now: int | None = None) -> int:
+    """Remaining seconds until both rating backoff and JavDB site gate clear."""
+    state = _block_state(now)
+    return int(state["remaining"]) if state else 0
+
+
 def _set_backoff(hits: int) -> int:
     """第 n 次撞墙：120 * 2^(n-1) 秒，最长 6 小时。"""
     until = int(time.time()) + min(MAX_BACKOFF, 120 * (2 ** max(0, min(6, hits - 1))))
@@ -134,6 +158,23 @@ def format_code(code_key: str) -> str:
     return key
 
 
+def _is_trusted_javdb_response(exc: BaseException) -> bool:
+    """True only when the actual HTTP response URL is on a JavDB host."""
+    response = getattr(exc, "response", None)
+    raw_url = getattr(response, "url", None)
+    if not raw_url:
+        request = getattr(response, "request", None)
+        raw_url = getattr(request, "url", None)
+    try:
+        parsed = urlparse(str(raw_url or ""))
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return host == "javdb.com" or host.endswith(".javdb.com")
+
+
 async def _get(url: str, *, proxy: str | None = None, slot: str | None = None) -> str:
     """带节奏的一次请求；403/429 抛 Blocked，其它错误也往上抛给调用方计数。
 
@@ -149,13 +190,14 @@ async def _get(url: str, *, proxy: str | None = None, slot: str | None = None) -
         )
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code if exc.response is not None else 0
-        if status in (403, 429, 451):
-            # Any explicit block stops the whole queue and starts a cooldown.
-            # Do not rotate exit IPs to evade the site's rate limit.
+        if status in (401, 403, 429, 451):
+            # Rating backoff stays global as before; only a trusted JavDB
+            # response URL may write the shared JavDB site gate.
             _set_backoff(int(_setting("rating.backoff_hits", 0) or 0) + 1)
-            reason = "rate_limited" if status == 429 else "auth_fail"
-            cr.set_gate("javdb", reason, retry_after=cr.retry_after_seconds(exc),
-                        stage="metadata-rating")
+            if _is_trusted_javdb_response(exc):
+                reason = "rate_limited" if status == 429 else "auth_fail"
+                cr.set_gate("javdb", reason, retry_after=cr.retry_after_seconds(exc),
+                            stage="metadata-rating")
             raise Blocked(str(status)) from exc
         raise
     return raw.decode("utf-8", errors="replace")
@@ -217,8 +259,12 @@ async def fetch_one(code_key: str, url: str | None = None, *,
     搜索被限流时**尤其**要换节点：javdb 的搜索一个 IP 打一两次就 403，但
     `on_block` 换的是组里的节点（端口不变、出口 IP 变），换完就能继续搜。
     """
-    if _backoff_until() > int(time.time()):
-        raise Blocked("backoff")
+    state = _block_state()
+    if state:
+        raise Blocked(
+            "site_gate" if state["reason"] == "gate" else "backoff",
+            retry_after=int(state["remaining"]),
+        )
     last: Exception | None = None
     for attempt in range(max(1, retries)):
         try:
@@ -325,14 +371,16 @@ async def backfill(limit: int | None = None) -> dict[str, Any]:
         result["reason"] = "评分抓取已关闭"
         return result
     now = int(time.time())
-    gate = cr.get_gate("javdb", now)
-    if gate:
-        result["reason"] = f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"
+    block = _block_state(now)
+    if block:
         result["blocked"] = True
-        return result
-    if _backoff_until() > now:
-        result["reason"] = f"被限流，{_backoff_until() - now} 秒后再试"
-        result["blocked"] = True
+        if block["reason"] == "gate":
+            gate = block["gate"]
+            result["reason"] = (
+                f"同站访问限制冷却中（{gate['label']}），约 {block['remaining']} 秒后再试"
+            )
+        else:
+            result["reason"] = f"被限流，{block['remaining']} 秒后再试"
         return result
     left = _budget_left()
     result["budget_left"] = left

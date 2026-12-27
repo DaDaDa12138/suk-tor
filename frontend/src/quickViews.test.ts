@@ -127,4 +127,29 @@ describe("quickViews model", () => {
     expect(lines).toContain("≥ 3 做种");
     expect(lines).toContain("下载记录：在 qB 中（只读）");
   });
+
+  it("保存/读取保留显式与隐式排序，旧视图的排序按显式预设保留", () => {
+    const implicit = filtersFromFeed({ ...base, src: 1 });
+    expect(implicit).toMatchObject({ sort: "date", sortExplicit: false });
+    expect(describeQuickView({ id: "i", name: "隐式", filters: implicit, discover: null })).not.toContain(
+      "排序：最新发现（可信发布时间优先，缺失回退首次发现）",
+    );
+
+    const explicit = filtersFromFeed({ ...base, src: 1, sort: "date", sortExplicit: true });
+    expect(explicit).toMatchObject({ sort: "date", sortExplicit: true });
+    expect(describeQuickView({ id: "e", name: "显式", filters: explicit, discover: null })).toContain(
+      "排序：最新发现（可信发布时间优先，缺失回退首次发现）",
+    );
+
+    const legacyRaw = { ...filtersFromFeed(base), sort: "added" } as Record<string, unknown>;
+    delete legacyRaw.sortExplicit;
+    const legacy = sanitizeQuickFilters(legacyRaw);
+    expect(legacy).toMatchObject({ sort: "added", sortExplicit: true });
+
+    expect(viewMatches(
+      { id: "e", name: "显式", filters: explicit, discover: null },
+      { ...base, src: 1, sort: "date", sortExplicit: false },
+      null,
+    )).toBe(false);
+  });
 });

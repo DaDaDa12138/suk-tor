@@ -15,8 +15,9 @@
 
 ## 0. 不可变 digest 发布与回滚（v2026-12-23h / i / j / k / l / m / n / o / p / q）
 
+- 候选发布说明：`docs/RELEASE-NOTES-v2026-12-27a.md`（README 当前版本指向 `v2026-12-27a`）；实际镜像 digest、CI 结果、previous 与部署状态由发布/部署流程按实际结果记录，不预填。
 - 正式镜像只由 GitHub Actions `Release image` 在完整 CI（backend / frontend / rust）通过后构建；workflow 拒绝移动已存在的 git tag 或镜像 tag，Release 记录 `nick404/suk@sha256:...`。本地 `scripts/release.sh` 只构建/推送 `candidate-<tag>-<epoch>` 候选，不覆盖正式 tag 或 `latest`。
-- `scripts/upgrade.sh TAG EXPECTED_DIGEST` 必须提供 CI 发布 digest。远端 `release_remote.py` 校验 registry digest 与运行镜像 ID，使用 `SUK_IMAGE=image@digest docker compose up -d --force-recreate --no-build` 部署，不使用可变 tag。
+- `scripts/upgrade.sh TAG EXPECTED_DIGEST` 必须提供 CI 发布 digest。远端 `release_remote.py` 校验 registry digest 与运行镜像 ID，使用 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 部署（只重建 `suk` 服务、不启动依赖，避免带动同项目 `oneshot`），不使用可变 tag。本地 release tooling 回归 54 项通过（含停机确认与显式 digest 安全边界），但尚未在生产使用（生产未用）。
 - 状态文件 `/opt/suk/.suk-release.json`（schema 1）保存 `current`/`previous` 的 `{tag,digest,image_id}`，并同步 `.suk-image`、`.suk-image-digest`、`.suk-previous`、`.suk-previous-digest`。同 tag 同 digest 视为重启，不推进 previous；同 tag 不同 digest 拒绝；新 tag 新 digest 在健康检查通过后才把 current 设为 previous。
 - 回滚（`scripts/rollback.sh [TAG] [EXPECTED_DIGEST]`）只选择与当前 digest 不同的有效目标（previous 或显式 tag），要求 tag ≥ `MIN_SAFE_TAG`、先停服务并运行回滚安全闸（确认 `worker 已停止`）、按 digest 拉取并核对镜像 ID、健康检查通过后才提交状态。无可靠目标时停止服务并保留原状态，不猜测、不降到 `latest`。
 - v2026-12-23g 的 `.suk-previous` 与 `.suk-image` 相同，旧文件不视为可信 previous。首次升级到 v2026-12-23h 时，从 `.suk-image`、运行容器与本地 tag 的 RepoDigests 推导 current，previous 置空；i 健康部署后 g 成为「不同的已验证上一版本」；j 健康部署后 i 成为 previous；k 健康部署后 j 成为 previous；l 健康部署后 k 成为 previous；m 健康部署后 l 成为 previous；n 健康部署后 m 成为 previous；o 健康部署后 n 成为 previous；p 健康部署后 o 成为 previous；q 健康部署后 p 成为 previous；r 健康部署后 q 成为 previous；s 健康部署后 r 成为 previous；t 健康部署后 s 成为 previous；u 健康部署后 t 成为 previous；v 健康部署后 u 成为 previous；w 健康部署后 v 成为 previous；x 健康部署后 w 成为 previous；y 健康部署后 x 成为 previous。h 已发布但未部署。在 i/j 之前不得把 f 或 g 当作已验证回滚目标，也不要手工改 `.suk-previous` 冒充证据。
@@ -24,14 +25,15 @@
 
 ## 1. 构建与推送
 
+正式镜像只由 GitHub Actions `Release image` 在完整 CI（backend / frontend / rust）通过后构建并发布，发布记录带不可变 digest；不要从本地直接 push `latest` 或正式日期 tag。本地只构建/推送候选镜像：
+
 ```bash
 cd /opt/projects/suk
-docker build -t nick404/suk:latest -t nick404/suk:$(date +%F) .
-docker push nick404/suk:latest
-docker push nick404/suk:$(date +%F)
+scripts/release.sh <TAG>                 # 只产生 candidate-<TAG>-<epoch>，不覆盖正式 tag/latest
+PUSH=0 scripts/release.sh <TAG>          # 只本地构建，不推送
 ```
 
-镜像内是**前端已构建好的 dist + FastAPI**，跑起来不需要 Node。构建产物 185 MB，运行用户 `uid 10001`（entrypoint 会先把 `/data` chown 给它）。
+镜像内是**前端已构建好的 dist + FastAPI**，跑起来不需要 Node。构建产物 185 MB，运行用户 `uid 10001`（entrypoint 会先把 `/data` chown 给它）。发布与远端升级流程见 §0、§13。
 
 ## 2. 远端拉起容器
 
@@ -72,7 +74,7 @@ curl -s localhost:18787/api/health
 > **2026-11-25 修**：远端 compose 曾把 image 写死成 `nick404/suk:2026-11-24n`，
 > 升级脚本 retag `latest` 后 `compose up` 仍然重建同一个旧 tag，容器健康检查也照样通过，
 > 结果「升级成功」但跑的是旧镜像。现在 image 必须是 `${SUK_IMAGE:-nick404/suk:latest}`；
-> `scripts/upgrade.sh` 也会比对运行中容器的 Image ID 与目标 tag 的 ID，不一致按失败回滚。
+> `scripts/upgrade.sh` 以 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 拉起容器，并比对运行中容器的 Image ID 与目标 digest 解析出的 image_id，不一致按失败处理。
 
 ## 3. 反向代理（1Panel OpenResty）
 
@@ -214,16 +216,8 @@ print('ok')
 
   或者等封禁过期、在面板里解封后再直连。
 
-- **`docker compose pull` 可能拿到旧 manifest**：远端拉 `latest` 时曾一直返回上一个 digest（Docker Hub 侧缓存/镜像源所致），
-  表现为「pull 成功但前端 bundle 没变」。可靠的写法是**推一个日期 tag 并显式拉它**：
-
-  ```bash
-  docker push nick404/suk:2026-11-12i
-  ssh ... 'docker pull nick404/suk:2026-11-12i && docker tag nick404/suk:2026-11-12i nick404/suk:latest && cd /opt/suk && docker compose up -d --force-recreate'
-  ```
-
-  验证方式：`curl -s https://suk.example.com/ | grep -o 'assets/index-[^"]*\.js'` 与本地容器对比，
-  bundle 名一致才算真的更新了。
+- **`docker compose pull` 可能拿到旧 manifest（历史记录）**：远端拉 `latest` 时曾一直返回上一个 digest（Docker Hub 侧缓存/镜像源所致），
+  表现为「pull 成功但前端 bundle 没变」。现行发布/升级统一使用 §13 的不可变 digest 流程，不再手工推/拉 tag 或改 `latest`。
 
 ---
 
@@ -286,12 +280,14 @@ docker logs --tail 20 suk-oneshot
 也容易触发风控（2026-11-12 就是这样被封的）。本地要临时验证抓取时，手动
 `POST /api/refresh` 或点页面上的「抓取最新」，只发一轮，不影响远端节奏。
 
-## 10. 更新镜像时的一个坑：`latest` 可能是旧的
+## 10. 更新镜像时的一个坑：`latest` 可能是旧的（历史记录）
+
+> 以下为 2026-11 历史绕法，仅保留排障背景；现行生产发布/升级统一走 §13 的 `scripts/upgrade.sh TAG EXPECTED_DIGEST` 不可变 digest 流程，不要再手工 `docker tag ... latest` 或依赖 `latest`。
 
 远端这台机器的 Docker 配了镜像加速器，`docker pull nick404/suk:latest` 有时会拿回**上一次的 manifest**
 （本地 `docker images --digests` 显示的 digest 与远端不一致，容器里跑的还是旧前端）。
 
-稳妥的更新顺序：
+当时的更新顺序（历史记录）：
 
 ```bash
 docker pull nick404/suk:2026-11-16c     # 用具体 tag，绕开 latest 缓存
@@ -440,59 +436,50 @@ docker exec suk sh -c 'curl -s -X POST -H "content-type: application/json" \
 
   注意别同时起两份——两个循环会抢同一份「每 IP 两次」的搜索额度，反而更慢。
 
-### 12.3 备份策略（2026-11-24a 起默认不带封面）
+### 12.3 备份策略（数据库归档 + 可选媒体；不是完整数据目录备份）
 
-远端磁盘上最占地方的一项从来不是数据库（74 MB），而是 `data/backups`：
+备份 API/脚本生成 `/opt/suk/data/backups/suk-YYYYMMDD-HHMMSS.tar.gz`。按当前 `backend/app/backup.py` 与 `maintenance.py` 实现：
 
-```
--rw-r--r-- 733374152  suk-20261120-235821.tar.gz
--rw-r--r-- 729341285  suk-20261122-000803.tar.gz
--rw-r--r-- 762108963  suk-20261123-002022.tar.gz     ← 2.1 G，三个包
-```
+| 备份内容 | 默认（`media=false`） | `media=true` / `--media` |
+| --- | --- | --- |
+| SQLite 一致性快照 `suk.db` | 包含（SQLite backup API，WAL 下不拿半截事务） | 包含 |
+| `secret.key`（存在时） | 包含 | 包含 |
+| `meta.json` | **不包含** | **不包含** |
+| `covers/`、`gallery/` | 不包含 | 存在目录时包含 |
+| 完整 `/opt/suk/data` 目录 | **不包含** | **仍不包含**（不含 `logs/`、`backups/` 及其他文件） |
 
-每个包都把 `covers/`（623 M、1.3 万张 webp）整个塞进去。封面是可再生的——真出事时列表
-立刻能用，图慢慢重抓就行——所以 2026-11-24a 起默认只备份数据库：
+因此默认包是「数据库归档备份（`suk.db` + 存在时的 `secret.key`）」，不是只含数据库、也不是完整数据目录；`--media` 只额外打包可再生的封面与图集，适合整机迁移时减少重抓，但仍不是完整 data 目录复制。需要完整目录级备份时应在宿主机另行归档 `/opt/suk/data`（不属于本 API/脚本行为）。
 
 ```bash
-# 默认：只打 suk.db + meta.json，21 MB，0.8 秒
+# 容器内脚本（宿主机执行，落点 /data/backups 即宿主机 ./data/backups）
+./scripts/backup.sh                     # 默认：suk.db + secret.key
+./scripts/backup.sh --media             # 额外包含 covers/ 与 gallery/
+./scripts/backup.sh --keep 14           # 保留份数覆盖（默认 7）
+python scripts/backup.py --verify data/backups/suk-YYYYMMDD-HHMMSS.tar.gz
+
+# HTTP API（默认 media 取设置 db.backup_media，默认 0/false）
 curl -s -X POST -H "Cookie: suk_session=$CK" -H 'Content-Type: application/json' \
      -d '{}' http://127.0.0.1:18787/api/backup
-
-# 需要带图时（面板「备份含封面」开关，或显式传 media）
 curl -s -X POST ... -d '{"media":true}' http://127.0.0.1:18787/api/backup
 ```
 
-落点不变，仍是 `/opt/suk/data/backups/`，文件名 `suk-YYYYMMDD-HHMMSS.tar.gz`。
-`GET /api/backup` 每行带 `media` 字段（按 >200 MB 判定），顶层有 `media`/`max_mb`/`media_count`。
+`GET /api/backup` 顶层返回 `dir/items/count/bytes/keep/hours/last_backup/media/max_mb/media_count`；每行带 `name/bytes/at/media`，其中 `media` 是按文件大小 `> 200 MB` 的**启发式标记**，不是可靠内容清单（大库的 slim 包也可能超过阈值，小媒体包也可能低于阈值）。
 
-三项设置：
+三项设置（默认值见 `backend/app/defaults.py`）：
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `db.backup_keep` | 7 | 保留几份（0 = 不自动备份） |
-| `db.backup_hours` | 24 | 每隔几小时打一次（0 = 不自动备份） |
-| `db.backup_max_mb` | 2000 | 备份目录总量上限，超了先删最老的；0 = 不限 |
+| `db.backup_hours` | 24 | 每隔几小时打一次（0 = 不自动备份）；`backup_loop` 每 30 分钟检查一次 |
+| `db.backup_max_mb` | 2000 | 备份目录总量上限，超了先删最老的；0 = 不限（当前包始终保留） |
+| `db.backup_media` | 0 | 自动/手动备份默认是否包含 `covers/` 与 `gallery/`；请求显式 `media` 可覆盖 |
 
-保留策略是**双闸**：份数超了就删，总量超了也删，取先触发的那个。这样即使有人手动连点
-几次「立刻备份」并勾上含封面，也不会把盘塞满。
-
-远端实测（2026-11-23）：
-
-```
-清理前：2.1 G（3 个包）      data 总量 2.9 G
-POST /api/backup（默认）  →  {"bytes":21091090,"media":false}   21 MB
-POST /api/backup/verify   →  {"torrents":13936,"covers":12960,"members":2}
-删掉两个旧的大包
-清理后：21 M                 data 总量 813 M      df 27G/98G
-```
+保留策略是**双闸**：先按份数删最老，再按总量上限删最老（当前新包不删），取先触发的那个。
 
 **注意两点**：
 
-1. `verify` 返回的 `covers` 是**数据库里记了多少张封面**（`cover_status='ok'` 的行数），
-   不是包里真有几个文件。slim 包的 `members` 只有 2（`suk.db` + `meta.json`），
-   `covers` 有 12 960 —— 这两个数字不矛盾，前者数行、后者数文件。
-2. 换镜像 tag 时如果顺手把 `/opt/suk/data` 清掉，备份就一起没了。备份目录和 `suk.db`
-   在同一个卷上，真要异地容灾得另外 `scp` 出来。
+1. `POST /api/backup/verify`（及 `backup.verify`）解出 `suk.db` 校验并返回 `members`、`torrents`、`covers`、`bytes`；其中 `covers` 是**数据库里 `cover_status='ok'` 的行数**，不是归档里的封面文件数。默认 slim 包通常 `members=2`（`suk.db` + `secret.key`），若 `secret.key` 不存在则更少；`media` 包会多出 `covers/`、`gallery/` 成员。这两个数字口径不同，不要互相校验。
+2. 备份目录和 `suk.db` 在同一个 `/opt/suk/data` 卷上，换镜像或清理数据目录时不会自动保留异地副本；真要容灾需另行复制备份包到远端之外。
 
 ### 12.4 同名 tag 重建后远端还是旧镜像（2026-11-24l 踩的）
 
@@ -525,44 +512,75 @@ ssh root@HOST "docker pull nick404/suk@sha256:92eed27d37f7… && \
   cd /opt/suk && docker compose up -d --force-recreate"
 ```
 
-**以后的做法**：每次 push 完把 digest 记下来，部署时对比本地与远端的 image ID；
+**以后的做法（历史说明）**：每次 push 完把 digest 记下来，部署时对比本地与远端的 image ID；
 不一致就按 digest 拉。`/tmp/remote_deploy.sh` 只做「同名 tag 首次上线」，重建同名 tag 时不够用。
 
-## 13. 发布脚本（2026-11 起）
+> 现行生产发布/升级统一走 §13 的 `scripts/upgrade.sh TAG EXPECTED_DIGEST` 不可变 digest 流程；不再手工 `docker tag`、手工 `docker compose up` 或使用 `/tmp/remote_deploy.sh` 做生产发布。
 
-本地只负责构建、测试和版本验证；生产容器只在远端运行。四个脚本把这条线固定下来：
+## 13. 发布脚本（不可变 digest 流程）
+
+本地只负责构建、测试和候选验证；生产容器只在远端运行，且始终按不可变 digest 部署。旧的「按 tag 拉取并改 `latest`」流程已废弃，不再作为生产操作方式。
 
 ```bash
-# 1) 本地：跑测试、构建镜像、推日期 tag
+# 1) 本地：完整检查 / 冒烟（临时数据目录，不碰 ./data）
 scripts/ci.sh
-scripts/release.sh 2026-11-25a          # PUSH=0 只构建不推；PLATFORM=linux/arm64 交叉构建
+scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>
 
-# 2) 本地：升级远端（HOST 必填，SSH_PORT 默认 22）
-HOST=root@your-server scripts/upgrade.sh 2026-11-25a
+# 2) 本地候选构建（可选；只产生 candidate-<TAG>-<epoch>，不发布正式 tag/latest）
+scripts/release.sh <TAG>                 # PUSH=0 只构建不推；PLATFORM=linux/arm64 交叉构建
 
-# 3) 出问题时回滚到 .suk-previous
-scripts/rollback.sh
+# 3) 正式镜像由 GitHub Actions "Release image" 在完整 CI 后发布；
+#    发布记录/Release 中记录 nick404/suk@sha256:<CI_DIGEST>
 
-# 4) 上线前/发布前的本地冒烟（临时数据目录，不碰 ./data）
-scripts/verify.sh nick404/suk:2026-11-25a
+# 4) 本地：升级远端（HOST 必填，SSH_PORT 默认 22；EXPECTED_DIGEST 必填）
+HOST=<HOST> SSH_PORT=<SSH_PORT> \
+  scripts/upgrade.sh <TAG> sha256:<CI_DIGEST>
+
+# 5) 出问题时回滚到已验证 previous，或显式指定安全 tag
+HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/rollback.sh
+HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/rollback.sh <TAG> sha256:<CI_DIGEST>
 ```
 
-`upgrade.sh` 的顺序是**先 `docker pull $IMAGE:$TAG`，再 `docker tag $IMAGE:$TAG $IMAGE:latest`，
-最后 `docker compose up -d --force-recreate`**，然后每 3 秒查一次 health，90 秒不健康就打印最后 80 行日志
-并自动回滚到 `.suk-previous` 里的 tag。这样绕开了第 10 节记录的「`pull latest` 拿到旧 manifest」的坑，
-也不用修改远端的 compose 文件。
+`<TAG>` 必须是 `YYYY-MM-DDx` 形式（日期 + 一个或多个小写字母后缀）；`<CI_DIGEST>` 必须是完整 `sha256:<64位十六进制>`。`scripts/release.sh` 只构建/推送候选 tag，不会覆盖正式 tag 或 `latest`；正式 tag 只能由 CI Release workflow 发布，已存在的 git tag / 镜像 tag 不可移动。
 
-发布记录：远端 `/opt/suk/.suk-image` 是当前成功版本，`/opt/suk/.suk-previous` 是上一版。
-两个文件都只在容器健康之后才写，失败回滚不会污染它们。
+### 升级流程（`scripts/upgrade.sh` → `scripts/release_remote.py`）
 
-本地 `docker-compose.yml` 的 image 现在是 `${SUK_IMAGE:-nick404/suk:latest}`，本地想固定版本时：
+1. 本地校验参数：`TAG`、`EXPECTED_DIGEST`（必填）、`MIN_SAFE_TAG`、`SUK_DIR` 格式；把 `release_remote.py` 上传到远端后执行。
+2. 远端先解析发布 tag 的 registry digest（`docker buildx imagetools inspect`），必须与 `EXPECTED_DIGEST` 一致；若当前记录的是同 tag 但 digest 不同，会在拉取前拒绝，避免移动已发布 tag 或污染本地 tag。
+3. 拉取 `IMAGE:TAG` 后核对 RepoDigest 与 `EXPECTED_DIGEST`，并检查目标镜像 `image_id`；随后以 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 拉起容器（显式只重建 `suk`、不启动依赖，避免带动同项目 `oneshot`），**不 retag/使用 `latest`**。本地发布工具回归 **54 项**通过（含停机确认/显式 digest 安全边界），但尚未在生产使用（生产未用）；生产升级前仍需最终联验/部署确认。
+4. 健康检查等待容器 `healthy`，并核对运行中容器的 `Image` ID 等于目标 `image_id`；不是只看 health=200。
+5. 成功后的状态语义：
+   - 同 tag 同 digest：视为重启，不推进 `previous`；
+   - 同 tag 不同 digest：拒绝，不移动已发布 tag；
+   - 新 tag 同 digest：更新 `current`，保留 `previous`；
+   - 新 tag 新 digest：健康后才把旧 `current` 记为 `previous`。
+6. 失败处理：
+   - 同 tag 同 digest 的重启失败：停止服务并保留已记录状态，不伪装成回滚；
+   - 其它升级失败/不健康：停止服务，从候选 `[当前 current, 已记录 previous]` 中选一个**digest 不同且通过最低安全版本校验**的目标，按 digest 拉取、核对 image_id、以 `--network none` 运行回滚安全闸（确认 worker 已停止）、按 digest 拉起并健康检查；没有可靠目标或回滚失败时停止服务，不猜测、不降到 `latest`。
+7. 状态文件：远端 `/opt/suk/.suk-release.json`（schema 1）保存 `current`/`previous` 的 `{tag, digest, image_id}`，并同步 `.suk-image`、`.suk-image-digest`、`.suk-previous`、`.suk-previous-digest`；状态在健康检查通过后原子写入，写状态失败会停止服务。状态文件损坏或记录与运行容器不一致时拒绝继续，需人工核对。
+
+### 回滚（`scripts/rollback.sh`）
+
+- 默认目标读取状态文件中的 `previous`；也可显式传 `TAG EXPECTED_DIGEST`（此时 `EXPECTED_DIGEST` 必填，必须是完整 `sha256:<64位十六进制>`；缺失/非法会在解析目标或停服前拒绝）。目标必须与当前 digest 不同、≥最低安全版本，并先停服务、按 digest 拉取、核对 image_id、运行回滚安全闸、健康检查通过后才提交状态；成功后 `current` 变为目标，`previous` 清空（需再次升级建立新的 previous）。默认 previous 直接使用 `.suk-release.json` 中保存的 `{tag,digest,image_id}`，不通过 registry tag 重新解析。
+- 无可靠目标、目标与当前相同或校验失败时停止服务并保留原状态，不猜测、不降到 `latest`。
+
+### 停机确认与显式 digest 安全边界（固定摘要）
+
+- `Docker.inspect_state()` 只读取 `docker inspect <name> --format '{{json .State}}'`（不读取进程环境）：退出码 0 且合法 JSON 返回 State；非 0 且 stderr 匹配 `no such (object|container)`（大小写不敏感）视为容器不存在/已停；其它非 0（如 Docker daemon 不可连接）、非法 JSON 或非对象 State 均抛错，状态未知按 fail closed 处理。
+- `Docker.ensure_stopped()`：容器不存在视为已停；否则仅当 `State.Running is False` 且 `State.Status ∈ {created, exited, dead}` 才视为已停；否则拒绝继续。`compose_stop()` 先 `docker compose stop suk`，失败回退 `docker stop suk`，随后必须 `ensure_stopped()`；无法证明停止则报错退出，不进入回滚安全闸、不启动目标、不更新状态。升级失败/重启失败/状态写入失败/无安全回滚目标/显式或默认回滚的所有停止点都走该路径。
+- 显式 tag 回滚要求固定 `EXPECTED_DIGEST`；默认 previous 使用已保存 digest（不重新解析 registry tag）；`compose_up` 固定为 `docker compose up -d --no-deps --force-recreate --no-build suk`。
+- 只读挂载核对显示只有 `suk` 挂载数据目录 `/opt/suk/data`，`suk-oneshot` 无数据挂载；停 `suk` 即停止项目对数据目录的写入，不需要停止 `suk-oneshot`。本阶段未执行停服、发布或生产操作；本地发布工具回归 **54 项**通过（`test_release_remote.py` + `test_rollback_gate.py`），**生产未使用**。
+
+### 本地固定镜像
+
+本地 `docker-compose.yml` 的 image 仍是 `${SUK_IMAGE:-nick404/suk:latest}`；本地验证固定版本建议用 digest：
 
 ```bash
-SUK_IMAGE=nick404/suk:2026-11-25a docker compose up -d --force-recreate
+SUK_IMAGE=nick404/suk@sha256:<CI_DIGEST> \
+  docker compose up -d --no-deps --force-recreate --no-build suk
 ```
 
-注意本地 compose 带 `SUK_WORKERS=0`：本地容器不会跑 RSS/封面/翻译循环，别拿它当生产预演；
-生产行为只在远端验证。
+注意本地 compose 带 `SUK_WORKERS=0`：本地容器不会跑 RSS/封面/翻译循环，别拿它当生产预演；生产行为只在远端验证。§7、§10、§12.4 中出现的按 tag/latest 手工拉取或重打 tag 的命令仅作历史排障记录，现行操作以本节为准。
 
 ## 14. 封面/列表修复后的存量处理（2026-11-25b 起）
 
