@@ -95,6 +95,8 @@ class _Env:
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Env]:
     db.init_db()
+    with db.session() as conn:
+        conn.execute("DELETE FROM deferred_downloads")
     old_save = settings_store.get("qbit.savepath")
     old_cat = settings_store.get("qbit.category")
     settings_store.set_many({"qbit.savepath": "/tmp/opencode/deferred-switch-save",

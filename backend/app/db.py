@@ -1358,6 +1358,42 @@ def _setup_fts(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def _correct_source_item_urls(conn: sqlite3.Connection, ident_expr: str) -> None:
+    if not conn.execute(
+        """SELECT 1 FROM source_items WHERE url IS NOT NULL
+             AND source_id IN (SELECT id FROM sources WHERE kind='javdb') LIMIT 1"""
+    ).fetchone():
+        return
+
+    # Index the evidence just for this migration. A URL may belong to several
+    # works, and different raw keys can normalize to the same identity.
+    conn.execute(
+        """CREATE TEMP TABLE _rating_urls (
+               url TEXT, code_key TEXT, PRIMARY KEY (url, code_key)
+           ) WITHOUT ROWID"""
+    )
+    try:
+        conn.execute(
+            """INSERT OR IGNORE INTO temp._rating_urls(url, code_key)
+               SELECT url, suk_code_key(code_key) FROM code_ratings
+               WHERE url IS NOT NULL AND COALESCE(suk_code_key(code_key), '') <> ''"""
+        )
+        # With no matching identity, any nonempty key proves a different work.
+        conn.execute(
+            f"""UPDATE source_items SET url = NULL
+                 WHERE url IS NOT NULL
+                   AND source_id IN (SELECT id FROM sources WHERE kind='javdb')
+                   AND {ident_expr} IS NOT NULL
+                   AND {ident_expr} <> ''
+                   AND EXISTS (SELECT 1 FROM temp._rating_urls r
+                                WHERE r.url = source_items.url)
+                   AND NOT EXISTS (SELECT 1 FROM temp._rating_urls r
+                                    WHERE r.url = source_items.url AND r.code_key = {ident_expr})"""
+        )
+    finally:
+        conn.execute("DROP TABLE temp._rating_urls")
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """轻量迁移：老库缺列就地补，并把番号回填出来。"""
     from .numbering import parse_code, payload_key as make_payload_key
@@ -1987,22 +2023,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if not conn.execute(
         "SELECT 1 FROM settings WHERE key='migration.source_items_url_v2'"
     ).fetchone():
-        conn.execute(
-            f"""UPDATE source_items SET url = NULL
-                 WHERE url IS NOT NULL
-                   AND source_id IN (SELECT id FROM sources WHERE kind='javdb')
-                   AND {ident_expr} IS NOT NULL
-                   AND {ident_expr} <> ''
-                   AND EXISTS (
-                       SELECT 1 FROM code_ratings cr
-                        WHERE cr.url = source_items.url
-                          AND COALESCE(suk_code_key(cr.code_key),'') <> ''
-                          AND suk_code_key(cr.code_key) <> {ident_expr})
-                   AND NOT EXISTS (
-                       SELECT 1 FROM code_ratings cr2
-                        WHERE cr2.url = source_items.url
-                          AND COALESCE(suk_code_key(cr2.code_key),'') = {ident_expr})"""
-        )
+        _correct_source_item_urls(conn, ident_expr)
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
             ("migration.source_items_url_v2", "1", int(time.time())),
