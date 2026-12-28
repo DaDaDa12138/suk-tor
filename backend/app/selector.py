@@ -168,19 +168,8 @@ def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = Non
         # never the mutable global torrents.code_key.  exact_key keeps the
         # stored-key exactness used by send/deferred authorization.
         if exact_key is not None:
-            norm_exact: list[str] = []
-            for raw_key in query_keys:
-                nk = normalize_query(raw_key) or raw_key
-                if nk not in norm_exact:
-                    norm_exact.append(nk)
-            marks_norm_exact = ",".join("?" for _ in norm_exact)
-            where_sql = (
-                "(UPPER(si_rel.source_code_key) IN (" + marks + ")"
-                " OR (COALESCE(si_rel.source_code_key,'')=''"
-                "   AND " + db.source_identity_sql("si_rel", "t")
-                + " IN (" + marks_norm_exact + ")))"
-            )
-            where_args = [*query_keys, *norm_exact]
+            where_sql = "UPPER(" + db.source_display_sql("si_rel", "t") + ") IN (" + marks + ")"
+            where_args = list(query_keys)
         else:
             norm_keys: list[str] = []
             for raw_key in query_keys:
@@ -571,6 +560,19 @@ def scope_versions(
     )
 
     def _row_source_key(r: dict[str, Any]) -> str:
+        if source_id:
+            ident = str(r.get("_source_identity") or "")
+            if ident:
+                return ident
+            for field in ("version_title_raw", "title"):
+                parsed = parse_code(str(r.get(field) or ""))
+                if parsed:
+                    return parsed[1]
+            state = str(r.get("source_code_state") or "").strip()
+            display = str(r.get("code_key") or "").strip()
+            if display and (not state or state in ("own", "source")):
+                return normalize_query(display) or display.upper()
+            return ""
         raw = str(r.get("source_code_key") or "").strip()
         if raw:
             return normalize_query(raw) or raw.upper()
@@ -862,15 +864,14 @@ def _source_release_evidence(
             for start in range(0, len(clean), 400):
                 chunk = clean[start:start + 400]
                 marks = ",".join("?" for _ in chunk)
+                item_identity = db.source_identity_sql("si", "t")
                 for row in conn.execute(
                     f"""SELECT si.infohash AS infohash, MAX(sc.release_at) AS release_at
                           FROM source_items si
+                          LEFT JOIN torrents t ON t.infohash = si.infohash
                           LEFT JOIN site_codes sc
                             ON sc.source_id = si.source_id
-                           AND suk_code_key(sc.code_key) =
-                               NULLIF(suk_source_code_key(si.source_code_key,
-                                                          si.version_title_raw,
-                                                          si.title), '')
+                           AND suk_code_key(sc.code_key) = {item_identity}
                          WHERE si.source_id=? AND si.infohash IN ({marks})
                          GROUP BY si.infohash""",
                     (int(source_id), *chunk),
@@ -882,14 +883,13 @@ def _source_release_evidence(
                         rel = 0
                     if h in out and rel > 0:
                         out[h]["site_release_at"] = rel
+                item_identity = db.source_identity_sql("si", "t")
                 for row in conn.execute(
                     f"""SELECT swv.infohash AS infohash, sw.work_key AS work_key,
                                sw.release_date AS release_date,
                                sw.release_precision AS release_precision,
                                sw.release_at AS release_at,
-                               NULLIF(suk_source_code_key(si.source_code_key,
-                                                          si.version_title_raw,
-                                                          si.title), '') AS item_identity,
+                               {item_identity} AS item_identity,
                                suk_code_key(sw.work_key) AS work_identity
                           FROM source_work_versions swv
                           JOIN source_works sw
@@ -898,6 +898,7 @@ def _source_release_evidence(
                           JOIN source_items si
                             ON si.source_id = swv.source_id
                            AND si.infohash = swv.infohash
+                          LEFT JOIN torrents t ON t.infohash = si.infohash
                          WHERE swv.source_id=? AND swv.infohash IN ({marks})
                          ORDER BY swv.infohash ASC, sw.work_key ASC""",
                     (int(source_id), *chunk),
@@ -1083,10 +1084,6 @@ def resolve_candidate(
     if not base:
         return {"ok": False, "http": 404, "error_code": "not_found",
                 "error": "未找到该种子"}
-    code_key = base.get("code_key") or ""
-    if not code_key:
-        return {"ok": False, "http": 409, "error_code": "source_mismatch",
-                "error": "该种子没有可用番号/来源归属，不能发送"}
     relations = source_relations(infohash)
     if source_id is None:
         if len(relations) != 1:
@@ -1103,12 +1100,27 @@ def resolve_candidate(
         if sid not in {int(r["source_id"]) for r in relations}:
             return {"ok": False, "http": 409, "error_code": "source_mismatch",
                     "error": "所选来源已禁用或没有这条种子的证据"}
-    versions = version_rows(code_key, limit=1000, source_id=sid, exact_key=code_key)
-    row = next((r for r in versions if str(r.get("infohash") or "").lower() == infohash), None)
-    if row is None:
+    src_row = repo.apply_source_evidence([dict(base)], sid)[0]
+    if src_row.get("evidence_source") == "source":
+        # Use the selected source's own exact display key, never the mutable
+        # global torrents.code_key (same hash may carry different codes per source).
+        code_key = str(src_row.get("code_key") or "")
+        if not code_key:
+            return {"ok": False, "http": 409, "error_code": "source_mismatch",
+                    "error": "所选来源没有可验证的本源番号证据"}
+        versions = version_rows(code_key, limit=1000, source_id=sid, exact_key=code_key)
+        row = next((r for r in versions if str(r.get("infohash") or "").lower() == infohash), None)
+        if row is None:
+            return {"ok": False, "http": 409, "error_code": "source_mismatch",
+                    "error": "所选来源没有这条种子的证据"}
+    else:
         # Owner-only legacy row without a source_items relation.
         rel = next((r for r in relations if int(r["source_id"]) == sid), None)
         if rel and rel.get("via") == "owner":
+            code_key = str(base.get("code_key") or "")
+            if not code_key:
+                return {"ok": False, "http": 409, "error_code": "source_mismatch",
+                        "error": "该种子没有可用番号/来源归属，不能发送"}
             row = dict(base)
             row["source_id"] = sid
             row["source_kind"] = rel.get("kind") or base.get("source_kind")

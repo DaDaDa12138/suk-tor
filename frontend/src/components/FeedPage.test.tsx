@@ -1,9 +1,11 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { useState, type ReactNode } from "react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ToastHost } from "../ui";
-import type { FeedResponse, Source, Torrent } from "../types";
+import { Modal, ToastHost } from "../ui";
+import type { Category, FeedResponse, Source, Torrent } from "../types";
 import { FEED_DEFAULTS } from "../urlState";
+import { FEED_TIMEOUT_MS } from "../hooks/useFeedPagination";
 import { filtersFromFeed, saveViews } from "../quickViews";
 
 const feed = vi.fn();
@@ -17,6 +19,10 @@ const smartOperations = vi.fn();
 const codeVersions = vi.fn();
 const codeLive = vi.fn();
 const waitDeferred = vi.fn();
+const refresh = vi.fn();
+const sourceWorks = vi.fn();
+const sourceWork = vi.fn();
+const torrentRelations = vi.fn();
 
 vi.mock("../api", () => ({
   ApiError: class ApiError extends Error {
@@ -46,13 +52,16 @@ vi.mock("../api", () => ({
     externalApiCandidate: vi.fn().mockResolvedValue({
       configured: false, summary_line: "外部 API：未配置", production_enabled: false, credential_set: false,
     }),
-    refresh: vi.fn(),
+    refresh: (...args: unknown[]) => refresh(...args),
+    sourceWorks: (...args: unknown[]) => sourceWorks(...args),
+    sourceWork: (...args: unknown[]) => sourceWork(...args),
+    torrentRelations: (...args: unknown[]) => torrentRelations(...args),
   },
 }));
 
 import { ApiError } from "../api";
 import { FeedPage } from "./FeedPage";
-import { rememberSmartRef, resetSmartStore } from "../smart";
+import { rememberSmartRef, resetSmartStore, setSmart } from "../smart";
 
 const row = {
   infohash: "a".repeat(40),
@@ -66,6 +75,78 @@ const row = {
   source_kind: "nyaa",
   tags: [],
 } as unknown as Torrent;
+
+function feedTree(
+  extra?: ReactNode,
+  refreshToken = 0,
+  onFeedApi?: (api: { list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean }) => void,
+) {
+  return (
+    <ToastHost>
+      <FeedPage
+        blur={false}
+        pageSize={48}
+        onOpen={() => undefined}
+        onFeedApi={onFeedApi}
+        onDownload={async () => true}
+        busy={new Set()}
+        refreshToken={refreshToken}
+        onStats={() => undefined}
+      />
+      {extra}
+    </ToastHost>
+  );
+}
+
+function renderFeed(extra?: ReactNode, refreshToken = 0) {
+  return render(feedTree(extra, refreshToken));
+}
+
+function pressSlash(target: EventTarget, init: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", {
+    key: "/",
+    bubbles: true,
+    cancelable: true,
+    ...init,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+function ModalFixture() {
+  const [open, setOpen] = useState(true);
+  if (!open) return null;
+  return (
+    <Modal title="合成弹窗" onClose={() => setOpen(false)}>
+      <button type="button">弹窗操作</button>
+    </Modal>
+  );
+}
+
+function metaResponse(sources: Source[], categories: Category[] = []) {
+  return {
+    sources: { items: sources, count: sources.length },
+    presets: { items: [] },
+    categories: { categories, filters: [] },
+  };
+}
+
+function coverageResponse(selected: number, sourceId = 11) {
+  return {
+    source_id: sourceId,
+    relations: selected,
+    distinct_hashes: selected,
+    groups: selected,
+    missing_torrents: 0,
+    identity_issue: 0,
+    size: { conflict: 0, unknown: 0, out_of_range: 0, in_range: selected },
+    time: { conflict: 0, trusted: selected, unknown: 0 },
+    availability: { unknown: 0, known: selected },
+    views: { default: selected, total: selected, preferred: selected, excluded: 0, selected },
+    filters: {},
+    as_of: 1_800_000_000,
+  };
+}
 
 describe("FeedPage", () => {
   beforeEach(() => {
@@ -94,6 +175,10 @@ describe("FeedPage", () => {
       code: "SSIS-001", code_key: "SSIS-001", items: [], checked_at: 1_800_000_000, cached: false,
     });
     waitDeferred.mockReset().mockResolvedValue({ ok: true });
+    refresh.mockReset().mockResolvedValue({ ok: true, new: 0 });
+    sourceWorks.mockReset();
+    sourceWork.mockReset();
+    torrentRelations.mockReset().mockResolvedValue({ total: 0, items: [], limit: 20, offset: 0 });
     feed.mockReset().mockResolvedValue({
       items: [row],
       total: 1,
@@ -254,7 +339,7 @@ describe("FeedPage", () => {
     });
   });
 
-  it("版本弹窗与详情来源绑定已提交列表：A→B 延迟/失败仍用 A，B 成功后才用 B", async () => {
+  it("版本弹窗与详情来源绑定已提交列表；切源时旧源卡片立即隐藏，B 成功后才用 B", async () => {
     const user = userEvent.setup();
     window.history.replaceState(null, "", "/?src=11");
     const sourceA = { id: 11, name: "源 A", kind: "nyaa", enabled: true } as Source;
@@ -300,12 +385,8 @@ describe("FeedPage", () => {
       </ToastHost>,
     );
     expect(await screen.findByText("A 源卡片")).toBeInTheDocument();
-    const srcBar = await screen.findByRole("group", { name: "订阅源" });
-    await user.click(within(srcBar).getByRole("button", { name: /源 B/ }));
-    await waitFor(() => expect(feed.mock.calls.length).toBe(2));
-    expect(screen.getByText("A 源卡片")).toBeInTheDocument();
 
-    // B 延迟期间，旧 A 卡的详情和版本弹窗仍请求已提交的 A。
+    // A 为当前已提交结果时，详情和版本弹窗使用 A 的来源快照。
     await user.click(screen.getByRole("button", { name: "查看详情：A 源卡片" }));
     expect(onOpen.mock.calls.at(-1)?.[3]).toBe(11);
     await user.click(screen.getByRole("button", { name: "查看 AAA-001 的版本（1 个）" }));
@@ -315,32 +396,36 @@ describe("FeedPage", () => {
     expect(codeVersions.mock.calls[0][3]).toMatchObject({ source_id: 11, sort: "date" });
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
 
-    // B 首屏失败后旧 A 仍是已提交结果，版本仍用 A 快照。
+    const srcBar = await screen.findByRole("group", { name: "订阅源" });
+    await user.click(within(srcBar).getByRole("button", { name: /源 B/ }));
+    await waitFor(() => expect(feed.mock.calls.length).toBe(2));
+    // 切源首帧/在途：旧 A 卡片不能继续作为当前列表显示。
+    expect(screen.queryByText("A 源卡片")).toBeNull();
+    expect(document.querySelector(".skeleton-grid")).not.toBeNull();
+
+    // B 首屏失败后显示当前源错误，不保留 A 卡片。
     await act(async () => {
       rejectB(new Error("B 首屏失败"));
       await Promise.resolve();
     });
-    expect(await screen.findByText(/B 首屏失败/)).toBeInTheDocument();
-    expect(screen.getByText("A 源卡片")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "查看 AAA-001 的版本（1 个）" }));
-    await waitFor(() => expect(codeVersions).toHaveBeenCalledTimes(2));
-    expect(codeVersions.mock.calls[1][1]).toBe(11);
-    expect(codeVersions.mock.calls[1][3]).toMatchObject({ source_id: 11 });
-    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
+    expect(await screen.findByText(/加载失败：B 首屏失败/)).toBeInTheDocument();
+    expect(screen.queryByText("A 源卡片")).toBeNull();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
 
-    // B 成功提交后才切到 B 的来源与查询快照。
+    // 重试 B 成功后才显示 B 的来源与查询快照。
     await user.click(screen.getByRole("button", { name: "重试" }));
     expect(await screen.findByText("B 源卡片")).toBeInTheDocument();
+    expect(screen.queryByText("A 源卡片")).toBeNull();
     await user.click(screen.getByRole("button", { name: "查看详情：B 源卡片" }));
     expect(onOpen.mock.calls.at(-1)?.[3]).toBe(12);
     await user.click(screen.getByRole("button", { name: "查看 BBB-001 的版本（1 个）" }));
-    await waitFor(() => expect(codeVersions).toHaveBeenCalledTimes(3));
-    expect(codeVersions.mock.calls[2][0]).toBe("BBB001");
-    expect(codeVersions.mock.calls[2][1]).toBe(12);
-    expect(codeVersions.mock.calls[2][3]).toMatchObject({ source_id: 12, sort: "date" });
+    await waitFor(() => expect(codeVersions).toHaveBeenCalledTimes(2));
+    expect(codeVersions.mock.calls[1][0]).toBe("BBB001");
+    expect(codeVersions.mock.calls[1][1]).toBe(12);
+    expect(codeVersions.mock.calls[1][3]).toMatchObject({ source_id: 12, sort: "date" });
   });
 
-  it("卡片站点位次使用已提交来源视图口径：切到全库未返回前旧卡仍保留，成功后隐藏", async () => {
+  it("卡片站点位次使用已提交来源视图口径：切到全库时旧卡隐藏，成功后按全库口径", async () => {
     window.history.replaceState(null, "", "/?src=11");
     const user = userEvent.setup();
     const javdb = { id: 11, name: "JavDB 主源", kind: "javdb", enabled: true } as Source;
@@ -378,14 +463,18 @@ describe("FeedPage", () => {
     await user.click(screen.getByRole("button", { name: "查看详情：SSIS-001 テスト" }));
     expect(onOpen.mock.calls.at(-1)?.[2]).toBe(true);
     let resolveMixed: (value: FeedResponse) => void = () => undefined;
+    const before = feed.mock.calls.length;
     feed.mockImplementationOnce(() => new Promise<FeedResponse>((resolve) => { resolveMixed = resolve; }));
     const srcBar = screen.getByRole("group", { name: "订阅源" });
     await user.click(within(srcBar).getByRole("button", { name: /^全部/ }));
-    await waitFor(() => expect(feed.mock.calls.length).toBeGreaterThanOrEqual(3));
-    expect(screen.getByText(/当前采样/)).toBeInTheDocument();
+    await waitFor(() => expect(feed.mock.calls.length).toBe(before + 1));
+    // 切源在途：旧 JavDB 卡片和站点位次不能当全库结果显示。
+    expect(screen.queryByText("SSIS-001 テスト")).toBeNull();
+    expect(screen.queryByText(/当前采样/)).toBeNull();
     await act(async () => {
       resolveMixed({ items: [ranked], total: 1, page: 1, pages: 1, next_cursor: "" });
     });
+    expect(await screen.findByText("SSIS-001 テスト")).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByText(/站点位次/)).toBeNull());
     expect(screen.queryByText(/当前采样/)).toBeNull();
     await user.click(screen.getByRole("button", { name: "查看详情：SSIS-001 テスト" }));
@@ -806,7 +895,7 @@ describe("FeedPage", () => {
     expect(screen.queryByRole("button", { name: "加载更多" })).toBeNull();
   });
 
-  it("A 阻断后切 B 首屏失败不显示 A 重试，回 A 才恢复同查询阻断提示与重试", async () => {
+  it("A 阻断后切 B 首屏失败不显示 A 内容或重试，回 A 重新加载", async () => {
     const user = userEvent.setup();
     const javdb = { id: 11, name: "JavDB 主源", kind: "javdb", enabled: true } as Source;
     const sukebei = { id: 12, name: "Sukebei", kind: "nyaa", enabled: true } as Source;
@@ -844,15 +933,17 @@ describe("FeedPage", () => {
 
     const srcBar = await screen.findByRole("group", { name: "订阅源" });
     await user.click(within(srcBar).getByRole("button", { name: /Sukebei/ }));
-    await waitFor(() => expect(screen.getByText(/B 首屏失败/)).toBeInTheDocument());
+    expect(await screen.findByText(/加载失败：B 首屏失败/)).toBeInTheDocument();
     expect(screen.queryByText(/游标已失效/)).toBeNull();
     expect(screen.queryByRole("button", { name: "重试加载第一页" })).toBeNull();
-    expect(screen.getByText("SSIS-001 テスト")).toBeInTheDocument();
+    expect(screen.queryByText("SSIS-001 テスト")).toBeNull();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
 
     await user.click(within(srcBar).getByRole("button", { name: /^全部/ }));
-    expect(await screen.findByText(/游标已失效，重新加载第一页失败：A 再失败/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "重试加载第一页" })).toBeInTheDocument();
+    expect(await screen.findByText(/加载失败：A 再失败/)).toBeInTheDocument();
     expect(screen.queryByText(/B 首屏失败/)).toBeNull();
+    expect(screen.queryByText("SSIS-001 テスト")).toBeNull();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
   });
 
   it("游标自动重载期间触底/按钮/详情续页均被阻断，成功后用新游标续页", async () => {
@@ -1142,6 +1233,7 @@ describe("FeedPage", () => {
     expect(body).toMatchObject({ mode: "work", code_key: "SSIS-001", scope_token: "scope-token" });
     expect(body.request_id).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
     expect(body.infohash).toBeUndefined();
+    expect(body.source_id).toBeUndefined();
     await waitFor(() => expect(onSmartDone).toHaveBeenCalledWith(selected, "sent"));
     expect(onDownload).not.toHaveBeenCalled();
     const done = screen.getByRole("button", { name: "查看任务：SSIS-001" });
@@ -1519,6 +1611,8 @@ describe("FeedPage v2026-12-23r 超大确认与卡片来源", () => {
     await user.click(within(dialog).getByRole("button", { name: "确认发送" }));
     await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(2));
     const second = smartDownload.mock.calls[1][0];
+    expect(smartDownload.mock.calls[0][0]).toMatchObject({ mode: "exact", infohash: row.infohash });
+    expect(second).toMatchObject({ mode: "exact", infohash: row.infohash });
     expect(second.confirmation_token).toBe("tok-1");
     expect(second.scope_token).toBe("scope-1");
     expect(second.request_id).not.toBe(smartDownload.mock.calls[0][0].request_id);
@@ -1562,8 +1656,104 @@ describe("FeedPage v2026-12-23r 超大确认与卡片来源", () => {
     expect(feedScope.mock.calls[0][0]).toMatchObject({ source_id: 15 });
     await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(1));
     expect(smartDownload.mock.calls[0][0]).toMatchObject({ source_id: 15, code_key: "SSIS-001" });
+    expect(feedScope.mock.calls[0][1]).toMatchObject({ mode: "work", infohash: row.infohash });
+    expect(smartDownload.mock.calls[0][0]).toMatchObject({ mode: "work", infohash: row.infohash });
     // 全局列表请求没有被来源选择改写（仍是原来的 feed 调用）
     expect(feed.mock.calls.at(-1)?.[0]).not.toMatchObject({ source_id: 15 });
+  });
+
+  it("卡片选源后 work 超大确认：重试沿用所选来源和原条目，成功回传同源候选版本", async () => {
+    const user = userEvent.setup();
+    const onSmartDone = vi.fn();
+    const source_relations = [14, 15].map((source_id) => ({
+      source_id, display_name: `测试来源 ${source_id}`, kind: "nyaa", enabled: true,
+      via: source_id === 14 ? "owner" : "relation", has_magnet: true, size_bytes: row.size_bytes,
+      evidence_status: "verified", can_send: true, selected: source_id === 14, reason: "",
+    }));
+    const other = { ...row, infohash: "b".repeat(40), code: "TEST-002", code_key: "TEST-002", title: "另一张卡片" };
+    feed.mockResolvedValue({
+      items: [{ ...other, source_relations }, { ...row, source_relations }], total: 2, page: 1, pages: 1, next_cursor: "",
+    });
+    feedScope.mockResolvedValue({ ok: true, scope_token: "scope-work", mode: "work", target: row.code_key });
+    // work 可在同源内选中不同版本；确认框展示候选，提交仍用原卡片的 hash。
+    const selected = {
+      code: row.code, code_key: row.code_key, infohash: "c".repeat(40), source_id: 15, source_name: "测试来源 15",
+      evidence_rev: "rev-c", quality_label: "4K", size_bytes: 12 * 1024 ** 3, seeders: 7, checked_at: 1_800_000_000,
+    };
+    smartDownload
+      .mockImplementationOnce(async ({ request_id }) => ({
+        ok: false, request_id, status: "confirmation_required", reason: "oversize", selected,
+        confirmation_token: "confirm-work", submit_disposition: "not_attempted",
+      }))
+      .mockImplementationOnce(async ({ request_id }) => ({ ok: true, request_id, status: "sent", selected }));
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false} pageSize={48} onOpen={() => undefined} onDownload={async () => true}
+          busy={new Set()} refreshToken={0} onStats={() => undefined} onSmartDone={onSmartDone}
+        />
+      </ToastHost>,
+    );
+
+    const card = within((await screen.findByText(row.title)).closest("article")!);
+    await user.click(card.getByRole("button", { name: /测试来源 14/ }));
+    await user.click(screen.getByRole("option", { name: /测试来源 15/ }));
+    await user.click(card.getByRole("button", { name: `一键发送：${row.code}` }));
+
+    const dialog = await screen.findByRole("dialog", { name: /超过默认 10 GiB/ });
+    expect(dialog).toHaveTextContent(selected.source_name);
+    expect(dialog).toHaveTextContent(selected.infohash.slice(0, 12));
+    const target = { mode: "work", code_key: row.code_key, infohash: row.infohash };
+    expect(feedScope.mock.calls[0][0]).toMatchObject({ source_id: 15 });
+    expect(feedScope.mock.calls[0][1]).toMatchObject(target);
+    const submission = { ...target, source_id: 15, scope_token: "scope-work" };
+    expect(smartDownload).toHaveBeenCalledTimes(1);
+    const first = smartDownload.mock.calls[0][0];
+    expect(first).toMatchObject(submission);
+    expect(first.request_id).toMatch(/\S/);
+    expect(first.confirmation_token).toBeUndefined();
+    expect(onSmartDone).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole("button", { name: "确认发送" }));
+    await card.findByRole("button", { name: `查看任务：${row.code}` });
+    expect(dialog).not.toBeInTheDocument();
+    expect(feedScope).toHaveBeenCalledTimes(1);
+    expect(smartDownload).toHaveBeenCalledTimes(2);
+    const retry = smartDownload.mock.calls[1][0];
+    expect(retry).toMatchObject({ ...submission, confirmation_token: "confirm-work" });
+    expect(retry.request_id).toMatch(/\S/);
+    expect(retry.request_id).not.toBe(first.request_id);
+    expect(onSmartDone).toHaveBeenCalledTimes(1);
+    expect(onSmartDone).toHaveBeenCalledWith(expect.objectContaining({ infohash: selected.infohash, source_id: 15 }), "sent");
+  });
+
+  it("选源后原条目失效时提示刷新，点击刷新不重复提交", async () => {
+    const user = userEvent.setup();
+    const source_relations = [14, 15].map((source_id) => ({
+      source_id, display_name: `测试来源 ${source_id}`, kind: "nyaa", enabled: true,
+      via: source_id === 14 ? "owner" : "relation", has_magnet: true, size_bytes: row.size_bytes,
+      evidence_status: "verified", can_send: true, selected: source_id === 14, reason: "",
+    }));
+    feed.mockResolvedValue({ items: [{ ...row, source_relations }], total: 1, page: 1, pages: 1, next_cursor: "" });
+    feedScope.mockResolvedValue({ ok: true, scope_token: "scope-selected", mode: "work", target: row.code_key });
+    const error = "所选来源没有可验证的本源番号证据，请刷新后重试";
+    smartDownload.mockImplementation(async ({ request_id }) => ({
+      request_id, status: "scope_changed", submit_disposition: "not_attempted", error,
+    }));
+    renderFeed();
+    await user.click(await screen.findByRole("button", { name: /测试来源 14/ }));
+    await user.click(screen.getByRole("option", { name: /测试来源 15/ }));
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+    const refreshButton = await screen.findByRole("button", { name: "刷新后重试：SSIS-001" });
+    expect(screen.getAllByText(error).length).toBeGreaterThan(0);
+    expect(smartDownload.mock.calls[0][0]).toMatchObject({
+      mode: "work", source_id: 15, infohash: row.infohash, code_key: row.code_key,
+    });
+    const before = feed.mock.calls.length;
+    await user.click(refreshButton);
+    await waitFor(() => expect(feed.mock.calls.length).toBeGreaterThan(before));
+    expect(feedScope).toHaveBeenCalledTimes(1);
+    expect(smartDownload).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1621,5 +1811,1791 @@ describe("FeedPage v2026-12-23r 超大确认与卡片来源", () => {
     expect(await screen.findByText(/加载失败：请求超时（超过 30 秒）/)).toBeInTheDocument();
     expect(screen.getByText(/30 秒内没有返回，本次请求已中止/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+  });
+
+  it("只看关注/抓取过滤有可见 chip，空态清空筛选后保留搜索词与显示偏好", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?q=needle&watch=1&flt=1&pref=all&density=compact&cols=5&lang=src");
+    bootstrapMeta.mockReset().mockResolvedValue({
+      sources: { items: [], count: 0 },
+      presets: { items: [] },
+      categories: {
+        categories: [],
+        filters: [
+          { id: "0", name: "No filter（含搬运/重制）" },
+          { id: "1", name: "No remakes（排除重制）" },
+        ],
+      },
+    });
+    feed.mockReset().mockResolvedValue({ items: [], total: 0, page: 1, pages: 1, next_cursor: "" });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("没有匹配的种子")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "移除筛选：只看关注" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "移除筛选：抓取过滤：No remakes" })).toBeInTheDocument();
+    const clearButtons = screen.getAllByRole("button", { name: "清空筛选" });
+    expect(clearButtons.length).toBeGreaterThanOrEqual(1);
+
+    await user.click(clearButtons[0]);
+    await waitFor(() => {
+      const call = feed.mock.calls.at(-1)?.[0];
+      expect(call).toMatchObject({ q: "needle", preferred: "preferred" });
+      expect(call.watch).toBeUndefined();
+      expect(call.filter).not.toBe("1");
+    });
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored).toMatchObject({
+        q: "needle",
+        density: "compact",
+        cols: 5,
+        lang: "src",
+        watch: false,
+        workProps: [],
+        pref: "preferred",
+      });
+    }, { timeout: 2000 });
+    expect(screen.queryByRole("button", { name: "移除筛选：只看关注" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "清空筛选" })).toBeNull();
+  });
+
+  it("来源条换源复用兼容语义：切到 JavBus 清 tag/cat/评分，不丢搜索词与显示偏好", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?q=needle&src=23&cat=2_2&tag=keep&minr=4.5&density=compact&cols=5&lang=src");
+    bootstrapMeta.mockReset().mockResolvedValue({
+      sources: {
+        items: [
+          { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+          { id: 21, name: "JavBus 合成源", kind: "javbus", enabled: true } as Source,
+        ],
+        count: 2,
+      },
+      presets: { items: [] },
+      categories: { categories: [], filters: [] },
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    const srcBar = await screen.findByRole("group", { name: "订阅源" });
+    await user.click(within(srcBar).getByRole("button", { name: /JavBus 合成源/ }));
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ source_id: 21 }));
+    const call = feed.mock.calls.at(-1)?.[0];
+    expect(call.q).toBe("needle");
+    expect(call.min_rating).toBeUndefined();
+    expect(call.tag).toBeFalsy();
+    expect(call.scope).toBeFalsy();
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored).toMatchObject({
+        q: "needle",
+        density: "compact",
+        cols: 5,
+        lang: "src",
+        tag: "",
+        cat: "",
+        minRating: 0,
+      });
+    }, { timeout: 2000 });
+  });
+
+  it("JavDB 的 ranking 切到 Nyaa 后不会作为 category 发送", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValue({
+      sources: {
+        items: [
+          { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+          { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+        ],
+        count: 2,
+      },
+      presets: { items: [] },
+      categories: {
+        categories: [
+          { id: "2_2", name: "Videos", parent: "2_0", depth: 1, label: "Real Life · Videos", count: 1 },
+        ],
+        filters: [],
+      },
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    const srcBar = await screen.findByRole("group", { name: "订阅源" });
+    await user.click(within(srcBar).getByRole("button", { name: /Sukebei 合成源/ }));
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ source_id: 23 }));
+    const call = feed.mock.calls.at(-1)?.[0];
+    expect(call.scope).toBeFalsy();
+    expect(call.category).toBeFalsy();
+    expect(call.category).not.toBe("ranking");
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored.src).toBe(23);
+      expect(stored.cat).toBe("");
+    }, { timeout: 2000 });
+  });
+
+  it("Nyaa 兼容来源之间保留现有有效分类 2_2 并发送 category=2_2", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=23&cat=2_2");
+    bootstrapMeta.mockReset().mockResolvedValue({
+      sources: {
+        items: [
+          { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+          { id: 24, name: "Sukebei 二号源", kind: "nyaa", enabled: true } as Source,
+        ],
+        count: 2,
+      },
+      presets: { items: [] },
+      categories: {
+        categories: [
+          { id: "2_0", name: "Real Life", parent: null, depth: 0, label: "Real Life", count: 0 },
+          { id: "2_2", name: "Videos", parent: "2_0", depth: 1, label: "Real Life · Videos", count: 1 },
+        ],
+        filters: [],
+      },
+    });
+    render(
+      <ToastHost>
+        <FeedPage
+          blur={false}
+          pageSize={48}
+          onOpen={() => undefined}
+          onDownload={async () => true}
+          busy={new Set()}
+          refreshToken={0}
+          onStats={() => undefined}
+        />
+      </ToastHost>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    const srcBar = await screen.findByRole("group", { name: "订阅源" });
+    await user.click(within(srcBar).getByRole("button", { name: /Sukebei 二号源/ }));
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ source_id: 24, category: "2_2" }));
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored.src).toBe(24);
+      expect(stored.cat).toBe("2_2");
+    }, { timeout: 2000 });
+  });
+
+  it("无弹窗且非编辑目标时 / 仍聚焦搜索框，Escape 行为不变", async () => {
+    const user = userEvent.setup();
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    const search = screen.getByLabelText("搜索标题或 infohash") as HTMLInputElement;
+
+    const slash = pressSlash(document.body);
+    expect(slash.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+
+    await user.type(search, "SSIS");
+    expect(search.value).toBe("SSIS");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(search.value).toBe(""));
+    expect(document.activeElement).toBe(search);
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).not.toBe(search);
+  });
+
+  it("筛选工作台打开时 / 不抢焦点也不 preventDefault，关闭后恢复", async () => {
+    const user = userEvent.setup();
+    const { container } = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(container.querySelector(".filter-toggle") as HTMLElement);
+    const sheet = screen.getByRole("dialog", { name: "筛选工作台" });
+    const close = within(sheet).getByRole("button", { name: "关闭" });
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    close.focus();
+
+    const slash = pressSlash(close);
+    expect(slash.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(close);
+    expect(document.activeElement).not.toBe(search);
+
+    await user.click(close);
+    expect(screen.queryByRole("dialog", { name: "筛选工作台" })).toBeNull();
+    const restored = pressSlash(document.body);
+    expect(restored.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("Modal 弹窗（详情同一组件）打开时 / 不抢焦点，关闭后恢复", async () => {
+    const user = userEvent.setup();
+    renderFeed(<ModalFixture />);
+    await screen.findByText("SSIS-001 テスト");
+    const dialog = await screen.findByRole("dialog", { name: "合成弹窗" });
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    const action = within(dialog).getByRole("button", { name: "弹窗操作" });
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    action.focus();
+
+    const slash = pressSlash(action);
+    expect(slash.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(action);
+    expect(document.activeElement).not.toBe(search);
+
+    await user.click(within(dialog).getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "合成弹窗" })).toBeNull());
+    const restored = pressSlash(document.body);
+    expect(restored.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("快速视图管理打开时 / 不抢焦点，关闭后恢复", async () => {
+    const user = userEvent.setup();
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    const manage = screen.getByRole("button", { name: /^管理/ });
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    await user.click(manage);
+    const panel = screen.getByRole("dialog", { name: "管理快速视图" });
+    manage.focus();
+
+    const slash = pressSlash(manage);
+    expect(slash.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(manage);
+    expect(document.activeElement).not.toBe(search);
+
+    await user.click(within(panel).getByRole("button", { name: "关闭" }));
+    expect(screen.queryByRole("dialog", { name: "管理快速视图" })).toBeNull();
+    const restored = pressSlash(document.body);
+    expect(restored.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("隐藏或已关闭的 dialog 不会让 / 失效", async () => {
+    renderFeed(
+      <>
+        <div role="dialog" aria-label="隐藏属性弹窗" hidden>隐藏</div>
+        <div style={{ display: "none" }}>
+          <div role="dialog" aria-label="display-none 弹窗">关闭</div>
+        </div>
+        <div role="dialog" aria-label="visibility-hidden 弹窗" style={{ visibility: "hidden" }}>关闭</div>
+        <div aria-hidden="true">
+          <div role="dialog" aria-label="aria-hidden 弹窗">关闭</div>
+        </div>
+      </>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    (document.activeElement as HTMLElement | null)?.blur();
+
+    const slash = pressSlash(document.body);
+    expect(slash.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("目标为表单输入、select 或可编辑区域时 / 放行", async () => {
+    renderFeed(
+      <div>
+        <input aria-label="合成输入框" />
+        <textarea aria-label="合成文本域" />
+        <select aria-label="合成下拉"><option value="1">一</option></select>
+        <div aria-label="合成编辑区" contentEditable suppressContentEditableWarning>可编辑</div>
+      </div>,
+    );
+    await screen.findByText("SSIS-001 テスト");
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    const controls = [
+      screen.getByLabelText("合成输入框"),
+      screen.getByLabelText("合成文本域"),
+      screen.getByLabelText("合成下拉"),
+      screen.getByLabelText("合成编辑区"),
+    ];
+    for (const control of controls) {
+      control.focus();
+      const slash = pressSlash(control);
+      expect(slash.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(control);
+    }
+    (document.activeElement as HTMLElement | null)?.blur();
+    const normal = pressSlash(document.body);
+    expect(normal.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("Ctrl/Meta/Alt 修饰键组合 / 不触发单键快捷键", async () => {
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+      (document.activeElement as HTMLElement | null)?.blur();
+      const slash = pressSlash(document.body, init);
+      expect(slash.defaultPrevented).toBe(false);
+      expect(document.activeElement).not.toBe(search);
+    }
+    const normal = pressSlash(document.body);
+    expect(normal.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("输入法组合输入期间 / 不抢焦点，结束后恢复", async () => {
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    const search = screen.getByLabelText("搜索标题或 infohash");
+
+    const composing = pressSlash(document.body, { isComposing: true });
+    expect(composing.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(search);
+
+    const legacyComposing = pressSlash(document.body, { keyCode: 229 });
+    expect(legacyComposing.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(search);
+
+    const normal = pressSlash(document.body);
+    expect(normal.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("JavDB 榜单深链接等待来源资料后首个列表请求直接带 scope=ranking", async () => {
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    renderFeed();
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    expect(bootstrapMeta.mock.calls[0][0]).toEqual({ timeoutMs: FEED_TIMEOUT_MS });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+        { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+      ]));
+    });
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({
+      source_id: 11,
+      scope: "ranking",
+      sort: "source_order",
+    });
+    expect(feed.mock.calls[0][0].category).toBeUndefined();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).toHaveBeenCalledTimes(1);
+  });
+
+  it("JavDB 榜单深链接来源立即返回时也只发一次 scope=ranking", async () => {
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValue(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    renderFeed();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect(feed.mock.calls[0][0].category).toBeUndefined();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).toHaveBeenCalledTimes(1);
+  });
+
+  it("来源资料失败时显示可重试提示且不发猜测分类，重试后首发 scope", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset()
+      .mockRejectedValueOnce(new Error("请求超时（超过 30 秒）"))
+      .mockResolvedValueOnce(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    renderFeed();
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    expect(bootstrapMeta.mock.calls[0][0]).toEqual({ timeoutMs: FEED_TIMEOUT_MS });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "来源资料加载失败，无法确认分类参数：请求超时（超过 30 秒）",
+    );
+    expect(screen.getByRole("button", { name: "重试加载来源" })).toBeInTheDocument();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).not.toHaveBeenCalled();
+    expect(sourceCoverage).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "重试加载来源" }));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect(feed.mock.calls[0][0].category).toBeUndefined();
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(1));
+    const covArgs = sourceCoverage.mock.calls[0] as unknown[];
+    expect(covArgs[0]).toBe(11);
+    expect(covArgs[1]).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect((covArgs[1] as Record<string, unknown>).category).toBeUndefined();
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("无分类时不等来源资料，来源失败也继续正常加载", async () => {
+    window.history.replaceState(null, "", "/?src=11");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    const first = renderFeed();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 11, sort: "date" });
+    expect(feed.mock.calls[0][0].category).toBeFalsy();
+    expect(feed.mock.calls[0][0].scope).toBeUndefined();
+    first.unmount();
+
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    bootstrapMeta.mockReset().mockRejectedValueOnce(new Error("来源资料失败"));
+    window.history.replaceState(null, "", "/?src=11");
+    renderFeed();
+    expect(await screen.findByText("SSIS-001 テスト")).toBeInTheDocument();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 11 });
+    expect(feed.mock.calls[0][0].category).toBeFalsy();
+    expect(feed.mock.calls[0][0].scope).toBeUndefined();
+    expect(screen.getByRole("button", { name: "重试加载来源" })).toBeInTheDocument();
+    expect(screen.getByText(/当前列表仍可正常加载/)).toBeInTheDocument();
+    void resolveMeta;
+  });
+
+  it("Nyaa 深链接等待来源资料后保留有效分类 category=2_2", async () => {
+    window.history.replaceState(null, "", "/?src=23&cat=2_2");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    renderFeed();
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    expect(feed).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+        { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+        { id: 21, name: "JavBus 合成源", kind: "javbus", enabled: true } as Source,
+      ], [
+        { id: "2_0", name: "Real Life", parent: null, depth: 0, label: "Real Life", count: 0 },
+        { id: "2_2", name: "Videos", parent: "2_0", depth: 1, label: "Real Life · Videos", count: 1 },
+      ]));
+    });
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 23, category: "2_2" });
+    expect(feed.mock.calls[0][0].scope).toBeUndefined();
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored).toMatchObject({ src: 23, cat: "2_2" });
+    }, { timeout: 2000 });
+  });
+
+  it("未知来源不把无效分类当已应用，也不把所选来源换成全库", async () => {
+    window.history.replaceState(null, "", "/?src=99&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValue(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+    ]));
+    renderFeed();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 99 });
+    expect(feed.mock.calls[0][0].category).toBeFalsy();
+    expect(feed.mock.calls[0][0].scope).toBeUndefined();
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored).toMatchObject({ src: 99, cat: "" });
+    }, { timeout: 2000 });
+    expect(window.location.search).toContain("src=99");
+    expect(window.location.search).not.toContain("cat=");
+    expect(screen.queryByRole("button", { name: /移除筛选：分类/ })).toBeNull();
+  });
+
+  it("不支持分类的 JavBus 与全局混合来源只清分类并保留所选来源", async () => {
+    window.history.replaceState(null, "", "/?src=21&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValue(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+      { id: 21, name: "JavBus 合成源", kind: "javbus", enabled: true } as Source,
+    ]));
+    const first = renderFeed();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 21 });
+    expect(feed.mock.calls[0][0].category).toBeFalsy();
+    expect(feed.mock.calls[0][0].scope).toBeUndefined();
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored).toMatchObject({ src: 21, cat: "" });
+    }, { timeout: 2000 });
+    expect(window.location.search).toContain("src=21");
+    expect(window.location.search).not.toContain("cat=");
+    first.unmount();
+    window.localStorage.clear();
+
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    bootstrapMeta.mockReset().mockResolvedValue(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+      { id: 21, name: "JavBus 合成源", kind: "javbus", enabled: true } as Source,
+    ]));
+    window.history.replaceState(null, "", "/?src=0&cat=ranking");
+    renderFeed();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 0 });
+    expect(feed.mock.calls[0][0].category).toBeFalsy();
+    expect(feed.mock.calls[0][0].scope).toBeUndefined();
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored.cat).toBe("");
+      expect(window.location.search).not.toContain("cat=");
+    }, { timeout: 2000 });
+  });
+
+  it("等待来源资料期间用户改动搜索词不被旧来源结果覆盖", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    renderFeed();
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    await user.type(search, "needle");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 360)); });
+    expect(feed).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    });
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({
+      source_id: 11,
+      q: "needle",
+      scope: "ranking",
+    });
+    expect(feed.mock.calls[0][0].category).toBeUndefined();
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored).toMatchObject({ src: 11, q: "needle", cat: "ranking" });
+    }, { timeout: 2000 });
+  });
+
+  it("等待来源资料期间用户清除分类立即按无分类加载，且旧分类不会被回写", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    renderFeed();
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    expect(feed).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "移除筛选：分类：ranking" }));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 11 });
+    expect(feed.mock.calls[0][0].category).toBeFalsy();
+    expect(feed.mock.calls[0][0].scope).toBeUndefined();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    });
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}");
+      expect(stored).toMatchObject({ src: 11, cat: "" });
+    }, { timeout: 2000 });
+    expect(feed.mock.calls.every((call) => {
+      const query = call[0] as Record<string, unknown>;
+      return query.source_id === 11 && !query.category && !query.scope;
+    })).toBe(true);
+  });
+
+  it("JavDB 榜单刷新时列表和来源先后失败，列表重试不发 category=ranking，恢复后 scope 正确", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset()
+      .mockResolvedValueOnce(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]))
+      .mockResolvedValueOnce(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]))
+      .mockRejectedValueOnce(new Error("来源刷新失败"))
+      .mockResolvedValueOnce(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    feed.mockReset()
+      .mockResolvedValueOnce({ items: [row], total: 1, page: 1, pages: 1, next_cursor: "" })
+      .mockRejectedValueOnce(new Error("列表刷新失败"))
+      .mockResolvedValue({ items: [row], total: 1, page: 1, pages: 1, next_cursor: "" });
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+
+    view.rerender(feedTree(undefined, 1));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/刷新未完成：列表刷新失败/)).toBeInTheDocument();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+
+    view.rerender(feedTree(undefined, 2));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(3));
+    expect(await screen.findByRole("button", { name: "重试加载来源" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/来源刷新失败/)).toBeInTheDocument());
+    const beforeRetry = feed.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed.mock.calls.length).toBe(beforeRetry);
+    expect(feed.mock.calls.some((call) => {
+      const query = call[0] as Record<string, unknown>;
+      return query.category === "ranking";
+    })).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "重试加载来源" }));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(feed.mock.calls.length).toBeGreaterThan(beforeRetry));
+    const recovered = feed.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(recovered).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect(recovered.category).toBeUndefined();
+    await waitFor(() => expect(screen.queryByText(/列表刷新失败/)).toBeNull());
+  });
+
+  it("显式刷新重新确认来源时等待元数据且只产生一个有效首屏请求", async () => {
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValueOnce(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    view.rerender(feedTree(undefined, 1));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    });
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    const query = feed.mock.calls[0][0] as Record<string, unknown>;
+    const opts = feed.mock.calls[0][1] as { signal?: AbortSignal } | undefined;
+    expect(query).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect(query.category).toBeUndefined();
+    expect(opts?.signal?.aborted).toBe(false);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).toHaveBeenCalledTimes(1);
+  });
+
+  it("工具栏刷新（reloadKey）也等待来源重确认且只发一个 scope 首屏请求", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValueOnce(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    refresh.mockReset().mockResolvedValue({ ok: true, new: 0 });
+    await user.click(screen.getByRole("button", { name: "抓取最新" }));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    });
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect(feed.mock.calls[0][0].category).toBeUndefined();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).toHaveBeenCalledTimes(1);
+  });
+
+  it("无分类显式刷新不等待来源资料，列表仍立即刷新", async () => {
+    window.history.replaceState(null, "", "/?src=11");
+    bootstrapMeta.mockReset().mockResolvedValueOnce(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({
+      source_id: 11,
+      sort: "source_order",
+    }));
+
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    view.rerender(feedTree(undefined, 1));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 11 });
+    expect(feed.mock.calls[0][0].category).toBeFalsy();
+    expect(feed.mock.calls[0][0].scope).toBeFalsy();
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(feed).toHaveBeenCalledTimes(1);
+  });
+
+  it("分类已解析时列表重试仍按当前 scope 重试首屏", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValueOnce(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    feed.mockReset()
+      .mockResolvedValueOnce({ items: [row], total: 1, page: 1, pages: 1, next_cursor: "" })
+      .mockRejectedValueOnce(new Error("列表刷新失败"))
+      .mockResolvedValue({ items: [row], total: 1, page: 1, pages: 1, next_cursor: "" });
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+
+    bootstrapMeta.mockResolvedValueOnce(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    view.rerender(feedTree(undefined, 1));
+    expect(await screen.findByText(/刷新未完成：列表刷新失败/)).toBeInTheDocument();
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(3));
+    expect(feed.mock.calls[2][0]).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect(feed.mock.calls[2][0].category).toBeUndefined();
+    await waitFor(() => expect(screen.queryByText(/列表刷新失败/)).toBeNull());
+  });
+
+  it("分类解析完成后翻页仍按当前 scope 请求下一页", async () => {
+    const user = userEvent.setup();
+    const secondRow = {
+      ...row,
+      infohash: "b".repeat(40),
+      title: "SSIS-002 テスト",
+      code: "SSIS-002",
+      code_key: "SSIS-002",
+    };
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValueOnce(metaResponse([
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    feed.mockReset()
+      .mockResolvedValueOnce({ items: [row], total: 2, page: 1, pages: 2, next_cursor: "c1" })
+      .mockResolvedValueOnce({ items: [row, secondRow], total: 2, page: 2, pages: 2, next_cursor: "" });
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(await screen.findByRole("button", { name: "加载更多" }));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+    expect(feed.mock.calls[1][0]).toMatchObject({
+      page: 2,
+      cursor: "c1",
+      source_id: 11,
+      scope: "ranking",
+    });
+    expect(feed.mock.calls[1][0].category).toBeUndefined();
+  });
+
+  it("分类解析等待期间切换来源/查询隐藏旧覆盖统计，恢复后覆盖请求使用榜单 scope", async () => {
+    const user = userEvent.setup();
+    const javdb1 = { id: 11, name: "JavDB 榜单源", kind: "javdb", enabled: true } as Source;
+    const javdb2 = { id: 12, name: "JavDB 二号源", kind: "javdb", enabled: true } as Source;
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset().mockResolvedValueOnce(metaResponse([javdb1, javdb2]));
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    sourceCoverage.mockReset().mockResolvedValue(coverageResponse(777, 11));
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(view.container.querySelector(".source-coverage-strip")?.textContent).toContain("777");
+    });
+
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    view.rerender(feedTree(undefined, 1));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(view.container.querySelector(".source-coverage-strip")).toBeNull();
+
+    const search = screen.getByLabelText("搜索标题或 infohash");
+    await user.type(search, "needle");
+    const srcBar = screen.getByRole("group", { name: "订阅源" });
+    await user.selectOptions(within(srcBar).getByRole("combobox", { name: "站点" }), "12");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 360)); });
+    expect(sourceCoverage).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector(".source-coverage-strip")).toBeNull();
+
+    await act(async () => {
+      resolveMeta(metaResponse([javdb1, javdb2]));
+    });
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(2));
+    const args = sourceCoverage.mock.calls.at(-1) as unknown[];
+    expect(args[0]).toBe(12);
+    expect(args[1]).toMatchObject({ source_id: 12, scope: "ranking", q: "needle" });
+    expect((args[1] as Record<string, unknown>).category).toBeUndefined();
+    await waitFor(() => {
+      expect(view.container.querySelector(".source-coverage-strip")?.textContent).toContain("777");
+    });
+  });
+
+  it("Nyaa 分类等待/解析后覆盖与列表均保留 category=2_2，不发送 scope", async () => {
+    window.history.replaceState(null, "", "/?src=23&cat=2_2");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    sourceCoverage.mockReset().mockResolvedValue(coverageResponse(555, 23));
+    renderFeed();
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+    expect(feed).not.toHaveBeenCalled();
+    expect(sourceCoverage).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+        { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+      ], [
+        { id: "2_0", name: "Real Life", parent: null, depth: 0, label: "Real Life", count: 0 },
+        { id: "2_2", name: "Videos", parent: "2_0", depth: 1, label: "Real Life · Videos", count: 1 },
+      ]));
+    });
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(1));
+    const feedQuery = feed.mock.calls[0][0] as Record<string, unknown>;
+    expect(feedQuery).toMatchObject({ source_id: 23, category: "2_2" });
+    expect(feedQuery.scope).toBeUndefined();
+    const covArgs = sourceCoverage.mock.calls[0] as unknown[];
+    expect(covArgs[0]).toBe(23);
+    expect(covArgs[1]).toMatchObject({ source_id: 23, category: "2_2" });
+    expect((covArgs[1] as Record<string, unknown>).scope).toBeUndefined();
+  });
+
+  it("迟到的旧覆盖响应不会覆盖当前来源统计", async () => {
+    let resolveOldCoverage: (value: unknown) => void = () => undefined;
+    window.history.replaceState(null, "", "/?src=23&cat=2_2");
+    bootstrapMeta.mockReset().mockResolvedValueOnce(metaResponse([
+      { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+      { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+    ]));
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    sourceCoverage.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveOldCoverage = resolve; }),
+    );
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(1));
+    sourceCoverage.mockResolvedValue(coverageResponse(999, 23));
+
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    view.rerender(feedTree(undefined, 1));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      resolveOldCoverage(coverageResponse(888, 23));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(view.container.querySelector(".source-coverage-strip")).toBeNull();
+
+    await act(async () => {
+      resolveMeta(metaResponse([
+        { id: 23, name: "Sukebei 合成源", kind: "nyaa", enabled: true } as Source,
+        { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source,
+      ]));
+    });
+    await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      const text = view.container.querySelector(".source-coverage-strip")?.textContent ?? "";
+      expect(text).toContain("999");
+      expect(text).not.toContain("888");
+    });
+  });
+
+  it("分类等待时已有游标的加载更多禁用，确认后恢复翻页且 hasMore 同步", async () => {
+    const user = userEvent.setup();
+    const javdb = { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source;
+    const secondRow = {
+      ...row,
+      infohash: "b".repeat(40),
+      title: "SSIS-002 テスト",
+      code: "SSIS-002",
+      code_key: "SSIS-002",
+    };
+    const page1 = { items: [row], total: 2, page: 1, pages: 2, next_cursor: "c1" };
+    const page2 = { items: [row, secondRow], total: 2, page: 2, pages: 2, next_cursor: "" };
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset()
+      .mockResolvedValueOnce(metaResponse([javdb]))
+      .mockImplementationOnce(
+        () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+      );
+    feed.mockReset()
+      .mockResolvedValueOnce(page1)
+      .mockResolvedValueOnce(page1)
+      .mockResolvedValueOnce(page2);
+    type FeedApi = { list: () => Torrent[]; loadMore: () => Promise<void>; hasMore: () => boolean };
+    let feedApi: FeedApi = { list: () => [], loadMore: async () => undefined, hasMore: () => false };
+    const onFeedApi = (api: FeedApi) => { feedApi = api; };
+    const view = render(feedTree(undefined, 0, onFeedApi));
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(feedApi.hasMore()).toBe(true));
+    expect(screen.getByRole("button", { name: "加载更多" })).toBeEnabled();
+
+    view.rerender(feedTree(undefined, 1, onFeedApi));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(2));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(screen.getByText("SSIS-001 テスト")).toBeInTheDocument();
+    const blocked = screen.getByRole("button", { name: "加载更多" });
+    expect(blocked).toBeDisabled();
+    expect(feedApi.hasMore()).toBe(false);
+    fireEvent.click(blocked);
+    expect(feed).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveMeta(metaResponse([javdb])); });
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "加载更多" })).toBeEnabled());
+    expect(feedApi.hasMore()).toBe(true);
+    await user.click(screen.getByRole("button", { name: "加载更多" }));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(3));
+    expect(feed.mock.calls[2][0]).toMatchObject({
+      page: 2,
+      cursor: "c1",
+      source_id: 11,
+      scope: "ranking",
+    });
+  });
+
+  it("分类等待时旧列表重试禁用，来源重试入口保持且恢复后 scope 正确", async () => {
+    const user = userEvent.setup();
+    const javdb = { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source;
+    const page = { items: [row], total: 1, page: 1, pages: 1, next_cursor: "" };
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    bootstrapMeta.mockReset()
+      .mockResolvedValueOnce(metaResponse([javdb]))
+      .mockResolvedValueOnce(metaResponse([javdb]))
+      .mockRejectedValueOnce(new Error("来源刷新失败"))
+      .mockResolvedValueOnce(metaResponse([javdb]));
+    feed.mockReset()
+      .mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(new Error("列表刷新失败"))
+      .mockResolvedValue(page);
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+
+    view.rerender(feedTree(undefined, 1));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/刷新未完成：列表刷新失败/)).toBeInTheDocument();
+
+    view.rerender(feedTree(undefined, 2));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(3));
+    expect(await screen.findByRole("button", { name: "重试加载来源" })).toBeEnabled();
+    const listRetry = screen.getByRole("button", { name: "重试" });
+    expect(listRetry).toBeDisabled();
+    fireEvent.click(listRetry);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(feed).toHaveBeenCalledTimes(2);
+
+    await user.click(screen.getByRole("button", { name: "重试加载来源" }));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(3));
+    expect(feed.mock.calls[2][0]).toMatchObject({ source_id: 11, scope: "ranking" });
+    expect(feed.mock.calls[2][0].category).toBeUndefined();
+    await waitFor(() => expect(screen.queryByText(/列表刷新失败/)).toBeNull());
+  });
+
+  it("无分类时来源资料等待期间仍可正常翻页", async () => {
+    const user = userEvent.setup();
+    const secondRow = {
+      ...row,
+      infohash: "b".repeat(40),
+      title: "SSIS-002 テスト",
+      code: "SSIS-002",
+      code_key: "SSIS-002",
+    };
+    const page1 = { items: [row], total: 2, page: 1, pages: 2, next_cursor: "c1" };
+    const page2 = { items: [row, secondRow], total: 2, page: 2, pages: 2, next_cursor: "" };
+    window.history.replaceState(null, "", "/?src=11");
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    feed.mockReset()
+      .mockResolvedValueOnce(page1)
+      .mockResolvedValueOnce(page2);
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    const loadMore = screen.getByRole("button", { name: "加载更多" });
+    expect(loadMore).toBeEnabled();
+    await user.click(loadMore);
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+    expect(feed.mock.calls[1][0]).toMatchObject({
+      page: 2,
+      cursor: "c1",
+      source_id: 11,
+    });
+    void resolveMeta;
+  });
+
+  it("从卡片来源选择器打开工作台时使用被点击来源的 kind", async () => {
+    const user = userEvent.setup();
+    const javbus = {
+      id: 14, name: "JavBus 合成源", kind: "javbus", enabled: true,
+      url: "https://synthetic.invalid/javbus", default_category: null,
+      last_run: null, last_count: null, last_error: null,
+    } as Source;
+    const item = {
+      ...row,
+      source_kind: "javbus",
+      source_relations: [{
+        source_id: 14,
+        display_name: "JavBus 合成源",
+        kind: "javbus",
+        enabled: true,
+        via: "owner",
+        has_magnet: true,
+        size_bytes: 1024 ** 3,
+        evidence_status: "verified",
+        can_send: true,
+        selected: true,
+        reason: "",
+      }],
+    } as Torrent;
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    window.history.replaceState(null, "", "/?src=14");
+    bootstrapMeta.mockReset().mockResolvedValue(metaResponse([javbus]));
+    feed.mockReset().mockResolvedValue({
+      items: [item], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    sourceWorks.mockReset().mockResolvedValue({
+      source_id: 14, total: 1, limit: 20, offset: 0, status: "",
+      status_options: ["detail"], status_labels: { detail: "详情资料齐全" },
+      summary: { total: 1, by_status: { detail: 1 }, with_versions: 1, metadata_only: 0, filtered_total: 1 },
+      field_labels: { title: "标题" }, capabilities: [],
+      items: [{
+        source_id: 14, work_key: "WORK-001", work_id: "WORK-001", title: "合成作品",
+        title_source: "detail", release_date: "2026-10-01", release_precision: "day",
+        duration_min: 120, duration_status: "valid", cover_width: 800, cover_height: 538,
+        cover_status: "reference_only", metadata_status: "detail", metadata_revision: 1,
+        observed_at: 1_800_000_000, properties: [], tags: [], similar: [], version_count: 1,
+        metadata_only: false, fields: {},
+      }],
+    });
+    sourceWork.mockReset().mockResolvedValue({
+      source_id: 14,
+      work: {
+        source_id: 14, work_key: "WORK-001", work_id: "WORK-001", title: "合成作品",
+        title_source: "detail", release_date: "2026-10-01", release_precision: "day",
+        duration_min: 120, duration_status: "valid", cover_width: 800, cover_height: 538,
+        cover_status: "reference_only", metadata_status: "detail", metadata_revision: 1,
+        observed_at: 1_800_000_000, properties: [], tags: [], similar: [], version_count: 1,
+        metadata_only: false, fields: {},
+      },
+      fields: {},
+      versions: [{
+        infohash: "a".repeat(40),
+        first_at: ts("2026-10-10T12:00:00+08:00"),
+        last_at: ts("2026-10-10T12:01:00+08:00"),
+        title: "可信时间版本",
+        version_title_raw: "v-trusted",
+        size_bytes: 4 * 1024 ** 3,
+        size_raw: "4GB",
+        magnet_id: "m1",
+        is_hd: 1,
+        has_subtitle: 0,
+        version_tags: "HD",
+        time_kind: "source_published",
+        posted_at: ts("2026-10-06T10:30:00+08:00"),
+        has_local_item: true,
+      }],
+      as_of: 1_800_000_000, data_version: 1, capabilities: [],
+      field_labels: { title: "标题" }, status_labels: { detail: "详情资料齐全" },
+    });
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(document.querySelector(".src-pill") as HTMLElement);
+    await user.click(screen.getByRole("button", { name: "查看该来源作品资料" }));
+    await user.click(await screen.findByRole("button", { name: /合成作品/ }));
+    await waitFor(() => expect(screen.getByText("可信时间版本")).toBeInTheDocument());
+    const section = screen.getByText("本地版本记录").closest(".wk-section") as HTMLElement;
+    const line = section.querySelector(".wk-version-meta")?.textContent ?? "";
+    expect(line).toContain("JavBus 分享时间 2026-10-06 10:30:00");
+    expect(line).not.toContain("来源发布时间");
+  });
+
+  it("智能下载 JavBus 兜底 rate_limited 显示明确上游限流并保留重试入口", async () => {
+    const user = userEvent.setup();
+    const generic = "原来源没有合格候选，JavBus 兜底暂时不可用；未发送";
+    feedScope.mockResolvedValue({
+      ok: true, scope_token: "scope-token", expires_at: 1_800_000_600, mode: "work", target: "SSIS-001",
+    });
+    smartDownload.mockResolvedValue({
+      ok: false, request_id: "req-rate-1", status: "no_eligible", error: generic,
+      submit_disposition: "not_attempted",
+      fallback_attempted: true, fallback_result: "rate_limited", fallback_reason: "rate_limited",
+    });
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+    await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("button", { name: "重试发送：SSIS-001" })).toBeEnabled();
+    await waitFor(() => expect(screen.getAllByText(/上游.*限流/).length).toBeGreaterThan(0));
+    expect(screen.queryAllByText(generic)).toHaveLength(0);
+  });
+
+  it("分类来源等待与失败时禁用刷新列表和刷新后重试，来源重试恢复后两入口正确刷新", async () => {
+    const user = userEvent.setup();
+    const javdb = { id: 11, name: "JavDB 合成源", kind: "javdb", enabled: true } as Source;
+    const row2 = {
+      ...row,
+      infohash: "b".repeat(40),
+      title: "SSIS-002 テスト",
+      code: "SSIS-002",
+      code_key: "SSIS-002",
+    } as unknown as Torrent;
+    window.history.replaceState(null, "", "/?src=11&cat=ranking");
+    setSmart("c:SSIS-001", {
+      key: "c:SSIS-001", requestId: "req-scope", status: "scope_changed", startedAt: 1_800_000_000,
+      result: { ok: false, request_id: "req-scope", status: "scope_changed", error: "筛选范围已失效", submit_disposition: "not_attempted" },
+    });
+    setSmart("c:SSIS-002", {
+      key: "c:SSIS-002", requestId: "req-target", status: "target_changed", startedAt: 1_800_000_000,
+      result: { ok: false, request_id: "req-target", status: "target_changed", error: "目标已变化", submit_disposition: "not_attempted" },
+    });
+    let rejectMeta: (err: Error) => void = () => {};
+    bootstrapMeta.mockReset()
+      .mockResolvedValueOnce(metaResponse([javdb]))
+      .mockImplementationOnce(() => new Promise<unknown>((_resolve, reject) => { rejectMeta = reject; }))
+      .mockResolvedValueOnce(metaResponse([javdb]));
+    feed.mockReset().mockResolvedValue({
+      items: [row, row2], total: 2, page: 1, pages: 1, next_cursor: "",
+    });
+    const view = renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await screen.findByText("SSIS-002 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "刷新列表" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新后重试：SSIS-001" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新后重试：SSIS-002" })).toBeEnabled();
+
+    view.rerender(feedTree(undefined, 1));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(2));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    const waitingLink = screen.getByRole("button", { name: "刷新列表" });
+    const waitingScopeCta = screen.getByRole("button", { name: "刷新后重试：SSIS-001" });
+    const waitingTargetCta = screen.getByRole("button", { name: "刷新后重试：SSIS-002" });
+    expect(waitingLink).toBeDisabled();
+    expect(waitingScopeCta).toBeDisabled();
+    expect(waitingTargetCta).toBeDisabled();
+    fireEvent.click(waitingLink);
+    fireEvent.click(waitingScopeCta);
+    fireEvent.click(waitingTargetCta);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(feed).toHaveBeenCalledTimes(1);
+
+    await act(async () => { rejectMeta(new Error("来源刷新失败")); });
+    expect(await screen.findByRole("button", { name: "重试加载来源" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新列表" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "刷新后重试：SSIS-001" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "刷新后重试：SSIS-002" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "刷新列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新后重试：SSIS-001" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新后重试：SSIS-002" }));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(feed).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "重试加载来源" }));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新列表" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新后重试：SSIS-001" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新后重试：SSIS-002" })).toBeEnabled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+
+    const otherCalls = () => JSON.stringify([
+      bootstrapMeta.mock.calls.length,
+      sourceCoverage.mock.calls.length,
+      feedScope.mock.calls.length,
+      smartDownload.mock.calls.length,
+      smartOperations.mock.calls.length,
+      codeVersions.mock.calls.length,
+      codeLive.mock.calls.length,
+      javdbFacets.mock.calls.length,
+      sourceHealth.mock.calls.length,
+      waitDeferred.mock.calls.length,
+      refresh.mock.calls.length,
+      sourceWorks.mock.calls.length,
+      sourceWork.mock.calls.length,
+    ]);
+    const othersBefore = otherCalls();
+    const assertRefreshCall = async (name: string) => {
+      const before = feed.mock.calls.length;
+      await user.click(screen.getByRole("button", { name }));
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(before + 1));
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      expect(feed).toHaveBeenCalledTimes(before + 1);
+      expect(feed.mock.calls[before][0]).toMatchObject({ source_id: 11, scope: "ranking" });
+      expect(feed.mock.calls[before][0].category).toBeUndefined();
+      expect(otherCalls()).toBe(othersBefore);
+    };
+
+    await assertRefreshCall("刷新列表");
+    await assertRefreshCall("刷新后重试：SSIS-001");
+    await assertRefreshCall("刷新后重试：SSIS-002");
+  });
+
+  it("无分类时来源待确认不禁用刷新入口，点击刷新只发一次列表请求", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, "", "/?src=11");
+    setSmart("c:SSIS-001", {
+      key: "c:SSIS-001", requestId: "req-scope", status: "scope_changed", startedAt: 1_800_000_000,
+      result: { ok: false, request_id: "req-scope", status: "scope_changed", error: "筛选范围已失效", submit_disposition: "not_attempted" },
+    });
+    let resolveMeta: (value: unknown) => void = () => undefined;
+    bootstrapMeta.mockReset().mockImplementationOnce(
+      () => new Promise<unknown>((resolve) => { resolveMeta = resolve; }),
+    );
+    feed.mockReset().mockResolvedValue({
+      items: [row], total: 1, page: 1, pages: 1, next_cursor: "",
+    });
+    renderFeed();
+    await screen.findByText("SSIS-001 テスト");
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(bootstrapMeta).toHaveBeenCalledTimes(1));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+
+    expect(screen.getByRole("button", { name: "刷新列表" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新后重试：SSIS-001" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "刷新列表" }));
+    await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+    expect(feed.mock.calls[1][0]).toMatchObject({ source_id: 11 });
+    expect(feed.mock.calls[1][0].category ?? "").toBe("");
+    void resolveMeta;
+  });
+
+  describe("JavDB/SUK 来源隔离", () => {
+    const javdbSource = { id: 11, name: "JavDB 主源", kind: "javdb", enabled: true } as Source;
+    const sukSource = { id: 12, name: "SUK", kind: "nyaa", enabled: true } as Source;
+    const iso = (over: Record<string, unknown>) => ({ ...row, ...over }) as unknown as Torrent;
+    const hashJ = "a".repeat(40);
+    const hashS = "b".repeat(40);
+    const hashSame = "c".repeat(40);
+    const jItems: Torrent[] = [
+      iso({ infohash: hashJ, title: "JAVDB 独有作品", code: "JAVDB-001", code_key: "JAVDB001", source_kind: "javdb" }),
+      iso({ infohash: hashSame, title: "同 hash JAVDB 标题", code: "SAME-001", code_key: "SAME001", source_kind: "javdb" }),
+    ];
+    const sItems: Torrent[] = [
+      iso({ infohash: hashS, title: "SUK 独有作品", code: "SUK-001", code_key: "SUK001", source_kind: "nyaa" }),
+      iso({ infohash: hashSame, title: "同 hash SUK 标题", code: "SAME-001", code_key: "SAME001", source_kind: "nyaa" }),
+    ];
+    const isoResponse = (items: Torrent[], sourceId: number): FeedResponse => ({
+      items, total: items.length, page: 1, pages: 1, next_cursor: "",
+      source_id: sourceId,
+    } as FeedResponse);
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    }
+    let javdbEmpty = false;
+
+    beforeEach(() => {
+      javdbEmpty = false;
+      bootstrapMeta.mockReset().mockResolvedValue(metaResponse([javdbSource, sukSource]));
+      javdbFacets.mockReset().mockResolvedValue({ categories: [], tags: [], makers: [] });
+      feed.mockReset().mockImplementation(async (q: Record<string, unknown>) => {
+        const sid = Number(q.source_id || 0);
+        if (sid === 11) return isoResponse(javdbEmpty ? [] : jItems, 11);
+        if (sid === 12) return isoResponse(sItems, 12);
+        return isoResponse([...jItems, ...sItems], 0);
+      });
+      sourceCoverage.mockReset().mockImplementation(async (sid: number) =>
+        coverageResponse(Number(sid) === 11 ? 2 : 3, Number(sid)));
+    });
+
+    it("SUK↔JavDB 双向切换：慢请求隐藏旧源、独有/同 hash 元数据与请求/覆盖隔离", async () => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, "", "/?src=12");
+      renderFeed();
+      expect(await screen.findByText("SUK 独有作品")).toBeInTheDocument();
+      expect(screen.getByText("同 hash SUK 标题")).toBeInTheDocument();
+      expect(feed.mock.calls[0][0]).toMatchObject({ source_id: 12, sort: "date" });
+      expect((feed.mock.calls[0][0] as Record<string, unknown>).scope).toBeUndefined();
+
+      let resolveJ: (value: unknown) => void = () => undefined;
+      feed.mockImplementationOnce(() => new Promise<unknown>((resolve) => { resolveJ = resolve; }));
+      const srcBar = screen.getByRole("group", { name: "订阅源" });
+      await user.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+      // 慢请求在途：旧 SUK 卡片、计数与分页尾部立即隐藏，显示当前来源加载态。
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+      expect(screen.queryByText("同 hash SUK 标题")).toBeNull();
+      expect(document.querySelector(".skeleton-grid")).not.toBeNull();
+      expect(document.querySelector(".feed-foot")).toBeNull();
+      expect(document.querySelector(".source-coverage-strip")?.textContent ?? "").not.toContain("3 当前作品");
+      expect(feed.mock.calls[1][0]).toMatchObject({ source_id: 11, sort: "source_order" });
+      expect((feed.mock.calls[1][0] as Record<string, unknown>).category).toBeFalsy();
+      expect((feed.mock.calls[1][0] as Record<string, unknown>).scope).toBeFalsy();
+      expect(window.location.search).toContain("src=11");
+
+      await act(async () => { resolveJ(isoResponse(jItems, 11)); });
+      expect(await screen.findByText("JAVDB 独有作品")).toBeInTheDocument();
+      expect(screen.getByText("同 hash JAVDB 标题")).toBeInTheDocument();
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+      expect(screen.queryByText("同 hash SUK 标题")).toBeNull();
+      await waitFor(() => expect(sourceCoverage.mock.calls.some((c) => Number(c[0]) === 11)).toBe(true));
+      await waitFor(() => {
+        expect(JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}").src).toBe(11);
+      });
+
+      await user.click(within(srcBar).getByRole("button", { name: /^SUK/ }));
+      expect(await screen.findByText("SUK 独有作品")).toBeInTheDocument();
+      expect(screen.getByText("同 hash SUK 标题")).toBeInTheDocument();
+      expect(screen.queryByText("JAVDB 独有作品")).toBeNull();
+      expect(screen.queryByText("同 hash JAVDB 标题")).toBeNull();
+      expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ source_id: 12, sort: "date" });
+      expect(feed.mock.calls.length).toBe(3);
+      expect(window.location.search).toContain("src=12");
+    });
+
+    it("切源失败显示当前源错误，重试恢复；旧源卡片/计数/分页尾部不残留", async () => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, "", "/?src=12");
+      renderFeed();
+      await screen.findByText("SUK 独有作品");
+      expect(document.querySelector(".feed-foot")?.textContent).toContain("共 2 条");
+      let rejectJ: (err: Error) => void = () => undefined;
+      feed.mockImplementationOnce(() => new Promise<never>((_resolve, reject) => { rejectJ = reject; }));
+      const srcBar = screen.getByRole("group", { name: "订阅源" });
+      await user.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+      expect(document.querySelector(".feed-foot")).toBeNull();
+
+      await act(async () => { rejectJ(new Error("JavDB 失败")); });
+      expect(await screen.findByText(/加载失败：JavDB 失败/)).toBeInTheDocument();
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+      expect(screen.queryByText(/已加载/)).toBeNull();
+      await waitFor(() => expect(document.querySelector(".source-coverage-strip")?.textContent).toContain("2 当前作品"));
+      expect(document.querySelector(".source-coverage-strip")?.textContent ?? "").not.toContain("3 当前作品");
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+
+      await user.click(screen.getByRole("button", { name: "重试" }));
+      expect(await screen.findByText("JAVDB 独有作品")).toBeInTheDocument();
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+      expect(feed.mock.calls.map((c) => Number((c[0] as Record<string, unknown>).source_id))).toEqual([12, 11, 11]);
+    });
+
+    it("选 JavDB 后立即刷新/重挂恢复 JavDB，不读回旧 SUK", async () => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, "", "/?src=12");
+      const view = renderFeed();
+      await screen.findByText("SUK 独有作品");
+      let resolveJ: (value: unknown) => void = () => undefined;
+      feed.mockImplementationOnce(() => new Promise<unknown>((resolve) => { resolveJ = resolve; }));
+      const srcBar = screen.getByRole("group", { name: "订阅源" });
+      await user.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+      // 来源选择立即同步 URL/localStorage，即使 JavDB 请求尚未返回。
+      expect(window.location.search).toContain("src=11");
+      expect(JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}").src).toBe(11);
+
+      view.unmount();
+      renderFeed();
+      await waitFor(() => expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ source_id: 11, sort: "source_order" }));
+      expect(await screen.findByText("JAVDB 独有作品")).toBeInTheDocument();
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+      expect(window.location.search).toContain("src=11");
+      void resolveJ;
+    });
+
+    it("空 JavDB 源显示空态，不保留 SUK 卡片", async () => {
+      const user = userEvent.setup();
+      javdbEmpty = true;
+      window.history.replaceState(null, "", "/?src=12");
+      renderFeed();
+      await screen.findByText("SUK 独有作品");
+      const srcBar = screen.getByRole("group", { name: "订阅源" });
+      await user.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      expect(await screen.findByText("没有匹配的种子")).toBeInTheDocument();
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+      expect(screen.queryByText("JAVDB 独有作品")).toBeNull();
+      expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ source_id: 11, sort: "source_order" });
+    });
+
+    it("旧源迟到成功/失败不覆盖新源", async () => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, "", "/?src=12");
+      let resolveOldSuk: (value: unknown) => void = () => undefined;
+      feed.mockImplementationOnce(() => new Promise<unknown>((resolve) => { resolveOldSuk = resolve; }));
+      renderFeed();
+      const srcBar = await screen.findByRole("group", { name: "订阅源" });
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(1));
+      await user.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(2));
+      expect(await screen.findByText("JAVDB 独有作品")).toBeInTheDocument();
+      await act(async () => {
+        resolveOldSuk(isoResponse(sItems, 12));
+        await Promise.resolve();
+      });
+      expect(screen.getByText("JAVDB 独有作品")).toBeInTheDocument();
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+
+      let rejectSuk2: (err: Error) => void = () => undefined;
+      feed.mockImplementationOnce(() => new Promise<never>((_resolve, reject) => { rejectSuk2 = reject; }));
+      await user.click(within(srcBar).getByRole("button", { name: /^SUK/ }));
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(3));
+      await user.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await waitFor(() => expect(feed).toHaveBeenCalledTimes(4));
+      expect(await screen.findByText("JAVDB 独有作品")).toBeInTheDocument();
+      await act(async () => {
+        rejectSuk2(new Error("旧 SUK 失败"));
+        await Promise.resolve();
+      });
+      expect(screen.queryByText(/旧 SUK 失败/)).toBeNull();
+      expect(screen.getByText("JAVDB 独有作品")).toBeInTheDocument();
+      expect(screen.queryByText("SUK 独有作品")).toBeNull();
+    });
+
+    it("JavDB facets 绑定来源代际：A→B→A 隐藏旧分面，迟到响应/错误不覆盖，切非 JavDB 隐藏", async () => {
+      const user = userEvent.setup();
+      const jdA = { id: 11, name: "JavDB A", kind: "javdb", enabled: true } as Source;
+      const jdB = { id: 14, name: "JavDB B", kind: "javdb", enabled: true } as Source;
+      const suk = { id: 12, name: "SUK", kind: "nyaa", enabled: true } as Source;
+      bootstrapMeta.mockReset().mockResolvedValue(metaResponse([jdA, jdB, suk]));
+      const fA1 = deferred<unknown>();
+      const fB1 = deferred<unknown>();
+      const fA2 = deferred<unknown>();
+      const fB2 = deferred<unknown>();
+      const fA3 = deferred<unknown>();
+      javdbFacets.mockReset()
+        .mockImplementationOnce(() => fA1.promise)
+        .mockImplementationOnce(() => fB1.promise)
+        .mockImplementationOnce(() => fA2.promise)
+        .mockImplementationOnce(() => fB2.promise)
+        .mockImplementationOnce(() => fA3.promise);
+      feed.mockImplementation(async (q: Record<string, unknown>) =>
+        isoResponse([iso({ source_kind: "javdb" })], Number(q.source_id || 0)));
+      window.history.replaceState(null, "", "/?src=11");
+      renderFeed();
+      await screen.findByText("SSIS-001 テスト");
+      const srcBar = await screen.findByRole("group", { name: "订阅源" });
+      await waitFor(() => expect(javdbFacets).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        fA1.resolve({ categories: [{ key: "censored", label: "A有码", count: 1 }], tags: [], makers: [] });
+      });
+      expect(await screen.findByRole("button", { name: /A有码/ })).toBeInTheDocument();
+
+      const site = within(srcBar).getByRole("combobox", { name: "站点" });
+      await user.selectOptions(site, "14");
+      await waitFor(() => expect(javdbFacets).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText(/A有码/)).toBeNull();
+
+      await user.selectOptions(site, "11");
+      await waitFor(() => expect(javdbFacets).toHaveBeenCalledTimes(3));
+      await act(async () => {
+        fB1.resolve({ categories: [{ key: "uncensored", label: "B迟到", count: 1 }], tags: [], makers: [] });
+        await Promise.resolve();
+      });
+      expect(screen.queryByText(/B迟到/)).toBeNull();
+      await act(async () => {
+        fA2.resolve({ categories: [{ key: "censored", label: "A新分面", count: 1 }], tags: [], makers: [] });
+      });
+      expect(await screen.findByRole("button", { name: /A新分面/ })).toBeInTheDocument();
+
+      await user.selectOptions(site, "14");
+      await waitFor(() => expect(javdbFacets).toHaveBeenCalledTimes(4));
+      await user.selectOptions(site, "11");
+      await waitFor(() => expect(javdbFacets).toHaveBeenCalledTimes(5));
+      await act(async () => {
+        fA3.resolve({ categories: [{ key: "censored", label: "A最终", count: 1 }], tags: [], makers: [] });
+      });
+      expect(await screen.findByRole("button", { name: /A最终/ })).toBeInTheDocument();
+      await act(async () => {
+        fB2.reject(new Error("旧 B 分面失败"));
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("button", { name: /A最终/ })).toBeInTheDocument();
+
+      await user.click(within(srcBar).getByRole("button", { name: /^SUK/ }));
+      await waitFor(() => expect(screen.queryByText(/A最终/)).toBeNull());
+      expect(screen.queryByRole("group", { name: "JavDB 分类" })).toBeNull();
+      expect(javdbFacets).toHaveBeenCalledTimes(5);
+    });
+
+    it("JavDB 同源刷新仍只发一次 facets 请求，并在刷新期间保留旧分面直到新结果", async () => {
+      const user = userEvent.setup();
+      const jd = { id: 11, name: "JavDB A", kind: "javdb", enabled: true } as Source;
+      bootstrapMeta.mockReset().mockResolvedValue(metaResponse([jd]));
+      const f1 = deferred<unknown>();
+      const f2 = deferred<unknown>();
+      javdbFacets.mockReset()
+        .mockImplementationOnce(() => f1.promise)
+        .mockImplementationOnce(() => f2.promise);
+      feed.mockImplementation(async (q: Record<string, unknown>) =>
+        isoResponse([iso({ source_kind: "javdb" })], Number(q.source_id || 0)));
+      window.history.replaceState(null, "", "/?src=11");
+      renderFeed();
+      await screen.findByText("SSIS-001 テスト");
+      await waitFor(() => expect(javdbFacets).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        f1.resolve({ categories: [{ key: "censored", label: "刷新前", count: 1 }], tags: [], makers: [] });
+      });
+      expect(await screen.findByRole("button", { name: /刷新前/ })).toBeInTheDocument();
+      refresh.mockResolvedValue({ ok: true, new: 0 });
+      await user.click(screen.getByRole("button", { name: "抓取最新" }));
+      await waitFor(() => expect(javdbFacets).toHaveBeenCalledTimes(2));
+      expect(screen.getByRole("button", { name: /刷新前/ })).toBeInTheDocument();
+      await act(async () => {
+        f2.resolve({ categories: [{ key: "censored", label: "刷新后", count: 2 }], tags: [], makers: [] });
+      });
+      expect(await screen.findByRole("button", { name: /刷新后/ })).toBeInTheDocument();
+      expect(screen.queryByText(/刷新前/)).toBeNull();
+      expect(javdbFacets).toHaveBeenCalledTimes(2);
+    });
+
+    it("切源关闭版本/关系弹窗，迟到 smart 确认不会在新源重开，重试确认也不回灌", async () => {
+      const user = userEvent.setup();
+      const item = iso({
+        source_relations: [{
+          source_id: 12, display_name: "SUK", kind: "nyaa", enabled: true, via: "owner",
+          has_magnet: true, size_bytes: 6 * 1024 ** 3, evidence_status: "verified", can_send: true,
+          selected: true, reason: "",
+        }],
+      });
+      feed.mockImplementation(async (q: Record<string, unknown>) =>
+        isoResponse([item], Number(q.source_id || 0)));
+      feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1_800_000_600, mode: "work", target: "SSIS-001" });
+      torrentRelations.mockResolvedValue({ total: 1, items: [], limit: 20, offset: 0 });
+      window.history.replaceState(null, "", "/?src=12");
+      renderFeed();
+      await screen.findByText("SSIS-001 テスト");
+      const srcBar = await screen.findByRole("group", { name: "订阅源" });
+
+      await user.click(screen.getByRole("button", { name: "查看 SSIS-001 的版本（1 个）" }));
+      expect(await screen.findByRole("dialog")).toBeInTheDocument();
+      fireEvent.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      await user.click(within(srcBar).getByRole("button", { name: /^SUK/ }));
+      await screen.findByText("SSIS-001 テスト");
+      await user.click(document.querySelector(".src-pill") as HTMLElement);
+      await user.click(screen.getByRole("button", { name: "查看来源证据详情" }));
+      expect(await screen.findByRole("dialog")).toBeInTheDocument();
+      fireEvent.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      await user.click(within(srcBar).getByRole("button", { name: /^SUK/ }));
+      await screen.findByText("SSIS-001 テスト");
+      const late = deferred<unknown>();
+      smartDownload.mockImplementationOnce(() => late.promise);
+      await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+      await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(1));
+      fireEvent.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await act(async () => {
+        late.resolve({
+          ok: false, request_id: "req-late", status: "confirmation_required", confirmation_token: "tok-late",
+          submit_disposition: "not_attempted",
+          selected: { code: "SSIS-001", code_key: "SSIS001", infohash: "a".repeat(40), source_id: 12, source_name: "SUK", size_bytes: 12 * 1024 ** 3, seeders: 5, checked_at: 1_800_000_000 },
+        });
+        await Promise.resolve();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(screen.queryByText("超过默认 10 GiB，需要再次确认")).toBeNull();
+
+      await user.click(within(srcBar).getByRole("button", { name: /^SUK/ }));
+      await screen.findByText("SSIS-001 テスト");
+      const retry = deferred<unknown>();
+      smartDownload
+        .mockResolvedValueOnce({
+          ok: false, request_id: "req-open", status: "confirmation_required", confirmation_token: "tok-open",
+          submit_disposition: "not_attempted",
+          selected: { code: "SSIS-001", code_key: "SSIS001", infohash: "a".repeat(40), source_id: 12, source_name: "SUK", size_bytes: 12 * 1024 ** 3, seeders: 5, checked_at: 1_800_000_000 },
+        })
+        .mockImplementationOnce(() => retry.promise);
+      await user.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+      expect(await screen.findByText("超过默认 10 GiB，需要再次确认")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "确认发送" }));
+      await waitFor(() => expect(smartDownload).toHaveBeenCalledTimes(3));
+      fireEvent.click(within(srcBar).getByRole("button", { name: "JavDB" }));
+      await act(async () => {
+        retry.resolve({
+          ok: false, request_id: "req-retry", status: "confirmation_required", confirmation_token: "tok-retry",
+          submit_disposition: "not_attempted",
+          selected: { code: "SSIS-001", code_key: "SSIS001", infohash: "a".repeat(40), source_id: 12, source_name: "SUK", size_bytes: 12 * 1024 ** 3, seeders: 5, checked_at: 1_800_000_000 },
+        });
+        await Promise.resolve();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(screen.queryByText("超过默认 10 GiB，需要再次确认")).toBeNull();
+      expect(smartDownload).toHaveBeenCalledTimes(3);
+    });
+
+    it("A→B→A：旧来源列表/续页迟到不覆盖当前源", async () => {
+      const user = userEvent.setup();
+      const jdA = { id: 11, name: "JavDB A", kind: "javdb", enabled: true } as Source;
+      const jdB = { id: 14, name: "JavDB B", kind: "javdb", enabled: true } as Source;
+      bootstrapMeta.mockReset().mockResolvedValue(metaResponse([jdA, jdB]));
+      const aPage1 = { items: [iso({ infohash: "1".repeat(40), title: "A 第一页" })], total: 2, page: 1, pages: 2, next_cursor: "c1" };
+      const aPage2 = { items: [iso({ infohash: "1".repeat(40), title: "A 第一页" }), iso({ infohash: "2".repeat(40), title: "A 旧续页" })], total: 2, page: 2, pages: 2, next_cursor: "" };
+      const bPage = isoResponse([iso({ infohash: "3".repeat(40), title: "B 卡片" })], 14);
+      const aFresh = isoResponse([iso({ infohash: "4".repeat(40), title: "A 新首屏" })], 11);
+      const loadMore = deferred<FeedResponse>();
+      const lateB = deferred<FeedResponse>();
+      const freshA = deferred<FeedResponse>();
+      let bPending = false;
+      let aFreshPending = false;
+      feed.mockReset().mockImplementation((q: Record<string, unknown>) => {
+        const sid = Number(q.source_id || 0);
+        if (sid === 11) {
+          if (q.cursor === "c1") return loadMore.promise;
+          if (aFreshPending) return freshA.promise;
+          return Promise.resolve(aPage1 as FeedResponse);
+        }
+        if (sid === 14) return bPending ? lateB.promise : Promise.resolve(bPage);
+        return Promise.resolve(isoResponse([], sid));
+      });
+      window.history.replaceState(null, "", "/?src=11");
+      renderFeed();
+      expect(await screen.findByText("A 第一页")).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole("button", { name: "加载更多" })).toBeEnabled());
+      await user.click(screen.getByRole("button", { name: "加载更多" }));
+      await waitFor(() => expect(feed.mock.calls.some((c) => (c[0] as Record<string, unknown>).cursor === "c1")).toBe(true));
+      const srcBar = screen.getByRole("group", { name: "订阅源" });
+      const site = within(srcBar).getByRole("combobox", { name: "站点" });
+      bPending = true;
+      await user.selectOptions(site, "14");
+      await waitFor(() => expect(feed.mock.calls.some((c) => Number((c[0] as Record<string, unknown>).source_id) === 14)).toBe(true));
+      bPending = false;
+      aFreshPending = true;
+      await user.selectOptions(site, "11");
+      await waitFor(() => expect(feed.mock.calls.filter((c) => Number((c[0] as Record<string, unknown>).source_id) === 11).length).toBeGreaterThanOrEqual(3));
+      await act(async () => {
+        freshA.resolve(aFresh);
+        await Promise.resolve();
+      });
+      expect(await screen.findByText("A 新首屏")).toBeInTheDocument();
+      await act(async () => {
+        loadMore.resolve(aPage2 as FeedResponse);
+        lateB.resolve(bPage);
+        await Promise.resolve();
+      });
+      expect(screen.getByText("A 新首屏")).toBeInTheDocument();
+      expect(screen.queryByText("A 旧续页")).toBeNull();
+      expect(screen.queryByText("B 卡片")).toBeNull();
+      expect(feed.mock.calls.at(-1)?.[0]).toMatchObject({ source_id: 11 });
+    });
+
+    it("A→B→A：覆盖统计乱序响应只保留当前 A 的最新结果", async () => {
+      const user = userEvent.setup();
+      const jdA = { id: 11, name: "JavDB A", kind: "javdb", enabled: true } as Source;
+      const jdB = { id: 14, name: "JavDB B", kind: "javdb", enabled: true } as Source;
+      bootstrapMeta.mockReset().mockResolvedValue(metaResponse([jdA, jdB]));
+      feed.mockImplementation(async (q: Record<string, unknown>) =>
+        isoResponse([iso({ source_kind: "javdb" })], Number(q.source_id || 0)));
+      sourceCoverage.mockReset().mockResolvedValue(coverageResponse(100, 11));
+      window.history.replaceState(null, "", "/?src=11");
+      renderFeed();
+      await screen.findByText("SSIS-001 テスト");
+      await waitFor(() => expect(document.querySelector(".source-coverage-strip")?.textContent).toContain("100"));
+      const srcBar = await screen.findByRole("group", { name: "订阅源" });
+      const site = within(srcBar).getByRole("combobox", { name: "站点" });
+      const covB = deferred<unknown>();
+      const covA2 = deferred<unknown>();
+      sourceCoverage.mockReset()
+        .mockImplementationOnce(() => covB.promise)
+        .mockImplementationOnce(() => covA2.promise);
+      await user.selectOptions(site, "14");
+      await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(1));
+      await user.selectOptions(site, "11");
+      await waitFor(() => expect(sourceCoverage).toHaveBeenCalledTimes(2));
+      await act(async () => {
+        covA2.resolve(coverageResponse(222, 11));
+      });
+      await waitFor(() => expect(document.querySelector(".source-coverage-strip")?.textContent).toContain("222"));
+      await act(async () => {
+        covB.resolve(coverageResponse(333, 14));
+        await Promise.resolve();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const text = document.querySelector(".source-coverage-strip")?.textContent ?? "";
+      expect(text).toContain("222");
+      expect(text).not.toContain("333");
+    });
   });
 });

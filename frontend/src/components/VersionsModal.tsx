@@ -3,7 +3,7 @@ import { api } from "../api";
 import type { CodeLive, CodeVersions, LiveVersion, SourceOption, Torrent } from "../types";
 import { bytes, compactDateTime, dateTime, formatEvidenceTime, issueTimeOf, precisionLabel, relative, workReleaseOf } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
-import { useSmart, smartLimited, smartMaxLabel, smartResultLine, smartSuccess } from "../smart";
+import { useSmart, smartFallbackRateLimitText, smartLimited, smartMaxLabel, smartResultLine, smartSuccess } from "../smart";
 
 /**
  * 同一番号的多版本选择器。
@@ -992,7 +992,7 @@ export function VersionsModal({
             智能下载按可信体积优先：在 1–10 GiB 内先取体积最大，同体积比较实测做种，再按 hash、来源决胜；清晰度只展示，不影响选择。体积未知或冲突、来源不符、实测低于阈值的候选不会被自动发送。
           </p>
           <p className={smartOk ? "smart-decision-ok" : "smart-decision-err"}>
-            {smartOk ? smartResultLine(smartResult) : smartResult.error || smartResultLine(smartResult)}
+            {smartOk ? smartResultLine(smartResult) : smartFallbackRateLimitText(smartResult) || smartResult.error || smartResultLine(smartResult)}
           </p>
           {smartSel && smartSel.infohash ? (
             <p className="muted small">
@@ -1027,7 +1027,7 @@ export function VersionsModal({
                 .join("；")}
             </p>
           ) : null}
-          {smartResult.candidate_summary?.reason ? (
+          {smartResult.candidate_summary?.reason && !smartFallbackRateLimitText(smartResult) ? (
             <p className="muted small">候选说明：{smartResult.candidate_summary.reason}</p>
           ) : null}
           {smartLimited(smartResult.candidate_summary) ? (

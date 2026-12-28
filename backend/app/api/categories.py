@@ -114,7 +114,7 @@ def _codes_stamp() -> tuple[int, int, int]:
 @router.get("/api/javdb/facets")
 def javdb_facets(source_id: int = 0) -> dict[str, object]:
     """JavDB 条目的本地分面：有码/无码、标签（高清、字幕、巨乳…）、片商。"""
-    key = (source_id, _codes_stamp())
+    key = (source_id, _codes_stamp(), repo.metadata_generation())
     now = time.monotonic()
     hit = _facet_cache.get(key)
     if hit and now - hit[0] < _FACET_TTL:

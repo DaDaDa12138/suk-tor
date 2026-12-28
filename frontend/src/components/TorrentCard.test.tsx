@@ -1,7 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Torrent } from "../types";
 import { compactDateTimeSeconds, dateOnly } from "../format";
+import { resetSmartStore, setSmart } from "../smart";
 import { TorrentCard } from "./TorrentCard";
 
 function torrent(over: Partial<Torrent> = {}): Torrent {
@@ -875,6 +876,163 @@ describe("TorrentCard v2026-12-23r 来源选择与下载历史", () => {
       expect(picker?.parentElement).not.toBe(document.body);
     } finally {
       (window as unknown as { matchMedia: unknown }).matchMedia = original;
+    }
+  });
+});
+
+describe("TorrentCard 刷新列表控件就绪", () => {
+  const KEY = "c:ABC001";
+  const item = torrent({ code: "ABC-001", code_key: "ABC001" });
+
+  function seedSmart(status: "scope_changed" | "target_changed", requestId: string) {
+    setSmart(KEY, {
+      key: KEY,
+      requestId,
+      status,
+      result: { ok: false, request_id: requestId, status, error: "需刷新", submit_disposition: "not_attempted" },
+      startedAt: 1_800_000_000,
+    });
+  }
+
+  function card(over: {
+    onRefresh?: () => void;
+    refreshDisabled?: boolean;
+    onSmart?: (item: Torrent, mode: "work" | "exact") => void;
+    onDownload?: (item: Torrent) => void;
+  }) {
+    return (
+      <TorrentCard
+        item={item}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={over.onDownload ?? (() => {})}
+        onSmart={over.onSmart}
+        onRefresh={over.onRefresh}
+        refreshDisabled={over.refreshDisabled}
+      />
+    );
+  }
+
+  beforeEach(() => {
+    resetSmartStore();
+  });
+
+  it("scope_changed 的「刷新列表」与「刷新后重试」随 refreshDisabled 禁用/恢复", () => {
+    seedSmart("scope_changed", "req-scope");
+    const onRefresh = vi.fn();
+    const view = render(card({ onRefresh, refreshDisabled: true }));
+    const link = screen.getByRole("button", { name: "刷新列表" });
+    const cta = screen.getByRole("button", { name: "刷新后重试：ABC-001" });
+    expect(link).toBeDisabled();
+    expect(cta).toBeDisabled();
+    fireEvent.click(link);
+    fireEvent.click(cta);
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    view.rerender(card({ onRefresh, refreshDisabled: false }));
+    expect(screen.getByRole("button", { name: "刷新列表" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新后重试：ABC-001" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "刷新列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新后重试：ABC-001" }));
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("target_changed 的「刷新后重试」同样受 refreshDisabled 约束，且不显示 scope_changed 专属链接", () => {
+    seedSmart("target_changed", "req-target");
+    const onRefresh = vi.fn();
+    const view = render(card({ onRefresh, refreshDisabled: true }));
+    expect(screen.queryByRole("button", { name: "刷新列表" })).toBeNull();
+    const cta = screen.getByRole("button", { name: "刷新后重试：ABC-001" });
+    expect(cta).toBeDisabled();
+    fireEvent.click(cta);
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    view.rerender(card({ onRefresh, refreshDisabled: false }));
+    expect(screen.getByRole("button", { name: "刷新后重试：ABC-001" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "刷新后重试：ABC-001" }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshDisabled 不影响非刷新发送与可重试下载", () => {
+    const onSmart = vi.fn();
+    const onRefresh = vi.fn();
+    const onDownload = vi.fn();
+    const view = render(card({ onSmart, onRefresh, onDownload, refreshDisabled: true }));
+    const send = screen.getByRole("button", { name: "一键发送：ABC-001" });
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    expect(onSmart).toHaveBeenCalledWith(item, "work");
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    resetSmartStore();
+    setSmart(KEY, {
+      key: KEY,
+      requestId: "req-retry",
+      status: "no_eligible",
+      result: {
+        ok: false, request_id: "req-retry", status: "no_eligible",
+        error: "未提交", submit_disposition: "not_attempted",
+      },
+      startedAt: 1_800_000_000,
+    });
+    view.rerender(card({ onSmart, onRefresh, onDownload, refreshDisabled: true }));
+    const retry = screen.getByRole("button", { name: "重试发送：ABC-001" });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    expect(onSmart).toHaveBeenCalledTimes(2);
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(onDownload).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["deferred", "scope_changed", "立即检查：ABC-001"],
+    ["deferred", "target_changed", "立即检查：ABC-001"],
+    ["downloaded", "scope_changed", "再次下载：ABC-001"],
+    ["downloaded", "target_changed", "再次下载：ABC-001"],
+  ] as const)("refreshDisabled 下 %s + %s 主按钮仍执行原非刷新动作", (ops, state, label) => {
+    seedSmart(state, `req-${ops}-${state}`);
+    const cardItem = torrent({
+      code: "ABC-001",
+      code_key: "ABC001",
+      ...(ops === "deferred" ? { deferred: true } : { downloaded: true }),
+    });
+    const onDownload = vi.fn();
+    const onCode = vi.fn();
+    const onRefresh = vi.fn();
+    const onSmart = vi.fn();
+    render(
+      <TorrentCard
+        item={cardItem}
+        blur={false}
+        busy={false}
+        onOpen={() => {}}
+        onDownload={onDownload}
+        onCode={onCode}
+        onSmart={onSmart}
+        onRefresh={onRefresh}
+        refreshDisabled={true}
+      />,
+    );
+    const primary = screen.getByRole("button", { name: label });
+    expect(primary).toBeEnabled();
+    fireEvent.click(primary);
+    if (ops === "deferred") {
+      expect(onDownload).toHaveBeenCalledWith(cardItem);
+      expect(onCode).not.toHaveBeenCalled();
+    } else {
+      expect(onCode).toHaveBeenCalledWith(cardItem);
+      expect(onDownload).not.toHaveBeenCalled();
+    }
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(onSmart).not.toHaveBeenCalled();
+    if (state === "scope_changed") {
+      const link = screen.getByRole("button", { name: "刷新列表" });
+      expect(link).toBeDisabled();
+      fireEvent.click(link);
+      expect(onRefresh).not.toHaveBeenCalled();
+    } else {
+      expect(screen.queryByRole("button", { name: "刷新列表" })).toBeNull();
     }
   });
 });

@@ -264,7 +264,8 @@ CREATE TABLE IF NOT EXISTS deferred_downloads (
     selected_hash TEXT,
     selected_source_id INTEGER,
     selected_rev TEXT,
-    preview_token TEXT
+    preview_token TEXT,
+    task_revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_due ON deferred_downloads(status, next_at);
 
@@ -366,6 +367,20 @@ CREATE TABLE IF NOT EXISTS source_items (
     PRIMARY KEY (source_id, infohash)
 );
 CREATE INDEX IF NOT EXISTS idx_si_hash ON source_items(infohash);
+
+-- Per-source write evidence for detail-page fields that live in the shared
+-- torrents row.  Presence of a row means that source wrote the field; the value
+-- is the source-local observation.  Shared hash-level fields (cover/files/...)
+-- do not use this table.
+CREATE TABLE IF NOT EXISTS source_detail_fields (
+    source_id INTEGER NOT NULL,
+    infohash  TEXT NOT NULL,
+    field     TEXT NOT NULL,
+    value     TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source_id, infohash, field)
+);
+CREATE INDEX IF NOT EXISTS idx_sdf_hash_field ON source_detail_fields(infohash, field);
 
 -- v2026-12-23m: source-scoped work metadata.  Work identity is the source's own
 -- upstream id (JavBus movie id), never a global code_key or one infohash.

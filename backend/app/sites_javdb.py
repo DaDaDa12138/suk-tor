@@ -247,27 +247,56 @@ def _parse_samples(detail: Any, limit: int = 20) -> list[str]:
     return out
 
 
-def _parse_meta(detail: Any, *, scope: str = "") -> dict[str, Any]:
-    """从详情页抠出「類別」标签、片商、磁力块标签。"""
+def _parse_meta_fields(detail: Any) -> dict[str, Any]:
+    """Parse page metadata while keeping field presence separate from emptiness.
+
+    ``*_present`` means the page actually exposed that field's panel/anchor
+    (even when it contains no values); absence means upstream did not expose
+    the field at all and callers must preserve the source's previous value.
+    """
     genres = [
         a.text(strip=True)
         for a in detail.css('a[href^="/tags?c"]')
         if a.text(strip=True) and a.attributes.get("href") != "/tags?c10=1"
     ]
+    genres_panel = False
+    maker_panel = False
     maker = ""
     for block in detail.css("div.panel-block"):
         label = block.css_first("strong")
-        if label and label.text(strip=True).startswith("片商"):
+        if not label:
+            continue
+        label_text = label.text(strip=True)
+        if label_text.startswith(("類別", "类别")):
+            genres_panel = True
+        if label_text.startswith("片商") and not maker_panel:
+            maker_panel = True
             link = block.css_first('a[href^="/makers/"]')
             if link:
                 maker = link.text(strip=True)
-            break
+    return {
+        "genres": genres,
+        "genres_present": bool(genres_panel or genres),
+        "maker": maker,
+        "maker_present": maker_panel,
+    }
+
+
+def _parse_meta(detail: Any, *, scope: str = "") -> dict[str, Any]:
+    """从详情页抠出「類別」标签、片商、磁力块标签。
+
+    Missing upstream fields return ``None`` (unobserved / preserve old source
+    value); explicitly present-but-empty fields return ``[]`` / ``""`` (clear).
+    """
+    fields = _parse_meta_fields(detail)
     magnet_tags = [t.text(strip=True) for t in detail.css("div.magnet-name span.tag") if t.text(strip=True)]
-    tags = list(dict.fromkeys(magnet_tags + genres))
+    tags = list(dict.fromkeys(magnet_tags + fields["genres"]))
+    tags_present = bool(fields["genres_present"] or magnet_tags)
+    maker_present = bool(fields["maker_present"])
     rating, rating_votes = _parse_rating(detail)
     return {
-        "tags": tags,
-        "maker": maker or None,
+        "tags": tags if tags_present else None,
+        "maker": fields["maker"] if maker_present else None,
         "samples": _parse_samples(detail),
         "category_id": scope or None,
         "category_name": JD_SCOPE_LABEL.get(scope) if scope else None,
@@ -346,16 +375,25 @@ async def backfill_meta(limit: int = 40, stats_out: dict[str, Any] | None = None
             detail = HTMLParser(raw.decode("utf-8", errors="replace"))
             if not _detail_identity_ok(detail, row.get("code_key") or ""):
                 return 0
-            meta = _parse_meta(detail)
+            try:
+                meta = _parse_meta(detail)
+            except Exception as exc:  # noqa: BLE001 - parse failure stays retryable
+                logger.warning("javdb metadata parse failed %s: %s", row.get("infohash", "")[:8], exc)
+                stats["backfill_failed"] += 1
+                return 0
             if meta["tags"] or meta["maker"]:
                 break
-        if not meta or (not meta["tags"] and not meta["maker"] and not meta.get("samples")):
+        if not meta or (
+            meta.get("tags") is None
+            and meta.get("maker") is None
+            and not meta.get("samples")
+        ):
             # 详情页啥都没解析到（页面删了/结构变了）：打个已扫描标记，别每轮重试同一批
-            repo.mark_meta_scanned(row["infohash"])
+            repo.mark_meta_scanned(row["infohash"], source_id=row.get("source_id"))
             return 0
         score = meta.pop("rating", None)
         votes = meta.pop("rating_votes", 0)
-        repo.set_meta(row["infohash"], **meta)
+        repo.set_meta(row["infohash"], source_id=row.get("source_id"), **meta)
         if score and row.get("code_key"):
             repo.set_rating(row["code_key"], score, votes, url=row.get("view_url"),
                             detail_id=_detail_identity(row.get("view_url", ""), row.get("code_key", "")))
@@ -1404,19 +1442,17 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         if code and full_title.startswith(code) and len(full_title) > len(code) and not full_title[len(code)].isspace():
             full_title = f"{code} {full_title[len(code):]}"
 
-        genres = [
-            a.text(strip=True) for a in detail.css('a[href^="/tags?c"]')
-            if a.text(strip=True) and a.attributes.get("href") != "/tags?c10=1"
-        ]
-        maker = ""
-        for block in detail.css("div.panel-block"):
-            label = block.css_first("strong")
-            if label and label.text(strip=True).startswith("片商"):
-                link = block.css_first('a[href^="/makers/"]')
-                if link:
-                    maker = link.text(strip=True)
-                break
-        samples = _parse_samples(detail)
+        try:
+            meta_fields = _parse_meta_fields(detail)
+            samples = _parse_samples(detail)
+        except Exception as exc:  # noqa: BLE001 - keep old source metadata and retry
+            logger.warning("javdb detail metadata parse failed %s: %s", cand.get("code_key", ""), exc)
+            return [], "parse_error", {
+                "empty": 0, "fail": 1, "parse_error": 1, **ident_counts}
+        genres = meta_fields["genres"]
+        genres_present = bool(meta_fields["genres_present"])
+        maker = meta_fields["maker"]
+        maker_present = bool(meta_fields["maker_present"])
         release_ts = _date_ts_or_none(cand["date_text"])
         counts = {"parsed": 0, "out_of_range": 0, "unknown_size": 0, "unknown_time": 0,
                   "invalid_hash": 0, "anchors_total": len(anchors), "duplicate": 0,
@@ -1508,6 +1544,10 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
             version_tags = [
                 t.text(strip=True) for t in row_node.css("span.tag") if t.text(strip=True)
             ] if row_node is not None else []
+            tags_observed = bool(genres_present or version_tags)
+            item_tags = (
+                list(dict.fromkeys(version_tags + genres)) if tags_observed else None
+            )
             anchor_label = html.unescape(anchor.text(strip=True)) if anchor is not None else ""
             time_raw = _row_time(row_node) if row_node is not None else ""
             t_post, t_prec, t_source = _parse_abs_time(time_raw)
@@ -1612,7 +1652,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 "magnet": href,
                 "category_id": scope,
                 "category_name": JD_SCOPE_LABEL.get(scope, "JavDB"),
-                "tags": list(dict.fromkeys(version_tags + genres)),
+                "tags": item_tags,
                 "version_tags": version_tags,
                 "version_title_raw": anchor_label[:300],
                 "quality_evidence": evidence.dumps(q),
@@ -1623,7 +1663,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 "time_raw": time_raw[:120],
                 "code": code,
                 "code_key": cand.get("code_key"),
-                "maker": maker or None,
+                "maker": maker if maker_present else None,
                 "samples": samples,
                 "size_bytes": size_bytes,
                 "seeders": 0,

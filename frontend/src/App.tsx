@@ -179,7 +179,14 @@ function Shell() {
       `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`,
     );
   }, [tab]);
-  const [total, setTotal] = useState(0);
+  const [total, setTotal] = useState<number | null>(null);
+  const feedSourceEpochRef = useRef(0);
+  const handleFeedSourceChange = useCallback(() => {
+    feedSourceEpochRef.current += 1;
+    setTotal(null);
+    oversizeRetry.current = null;
+    setOversize(null);
+  }, []);
 
 
 
@@ -243,6 +250,7 @@ function Shell() {
       item: Torrent,
       opts?: { source_id?: number; evidence_rev?: string },
     ): Promise<import("./downloadErrors").SendOutcome> => {
+      const requestEpoch = feedSourceEpochRef.current;
       setBusy((prev) => new Set(prev).add(item.infohash));
       try {
         if (item.deferred) {
@@ -269,8 +277,12 @@ function Shell() {
         });
         if (result.status === "confirmation_required" && result.confirmation_token && result.selected) {
           // >10 GiB：服务端核验后返回一次性 token；此时尚未提交，等用户明确确认
+          if (feedSourceEpochRef.current !== requestEpoch) {
+            return { kind: "confirmed_not_sent", message: "来源已切换，未提交；请在新来源重新选择版本" };
+          }
           const sel = result.selected;
           const retry = async (token: string) => {
+            if (feedSourceEpochRef.current !== requestEpoch) return;
             setOversize((prev) => (prev ? { ...prev, busy: true, error: "" } : prev));
             try {
               const res2 = await api.download(item.infohash, {
@@ -279,6 +291,7 @@ function Shell() {
                 confirmation_token: token,
               });
               if (res2.status === "confirmation_required" && res2.confirmation_token && res2.selected) {
+                if (feedSourceEpochRef.current !== requestEpoch) return;
                 const s2 = res2.selected;
                 setOversize({
                   data: {
@@ -302,6 +315,7 @@ function Shell() {
               window.setTimeout(() => setJustAdded(null), 2400);
               setOversize(null);
             } catch (err2) {
+              if (feedSourceEpochRef.current !== requestEpoch) return;
               const msg2 = err2 instanceof Error ? err2.message : "发送失败";
               setOversize((prev) => (prev ? { ...prev, busy: false, error: msg2 } : prev));
             }
@@ -482,7 +496,12 @@ function Shell() {
         <nav className="tabs" aria-label="主导航">
           <button className={tab === "feed" ? "active" : ""} aria-current={tab === "feed" ? "page" : undefined} onClick={() => go("feed")}>
             种子库
-            <span className="count">{total || health?.db.total || 0}</span>
+            <span
+              className="count"
+              title={total === null && health?.db.total != null ? "全库种子总数（当前来源结果等待或失败时的回退值）" : undefined}
+            >
+              {total !== null ? total : health?.db.total != null ? `全库 ${health.db.total}` : 0}
+            </span>
           </button>
           <button className={tab === "watch" ? "active" : ""} aria-current={tab === "watch" ? "page" : undefined} onClick={() => go("watch")}>
             我的关注
@@ -572,6 +591,7 @@ function Shell() {
             busy={busy}
             refreshToken={refreshToken}
             onStats={setTotal}
+            onSourceChange={handleFeedSourceChange}
             tagJump={tagJump}
             workPropJump={workPropJump}
             active={tab === "feed"}

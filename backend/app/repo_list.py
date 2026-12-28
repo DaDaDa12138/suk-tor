@@ -25,6 +25,7 @@ from .numbering import parse_code
 # 与 repo.DONE_STATUSES 同源，改动要两边一起。
 DONE_STATUSES = ("added", "exists", "completed", "removed")
 _STATUS_SQL = "(" + ", ".join("'" + name + "'" for name in DONE_STATUSES) + ")"
+_JD_SCOPES = ("ranking", "censored", "uncensored", "western", "fc2", "anime")
 
 # The per-row overlay of the folded list. Kept in one place so the single-query
 # path and the two-step grouped path (see _grouped_page) select exactly the same
@@ -124,10 +125,17 @@ def _relation_items(
         size = int(rel["size_bytes"] or 0)
         magnet = str(rel["magnet"] or "")
         conflict = int(rel["size_conflict"] or 0)
+        owner_sid = rel.get("owner_source_id")
+        is_non_owner = owner_sid is None or int(owner_sid) != sid
+        display = db.source_display_value(
+            rel.get("source_code_key"), rel.get("version_title_raw"), rel.get("title"),
+            is_non_owner=is_non_owner,
+            source_code_state=rel.get("source_code_state"),
+        )
         probe = {
             "infohash": h,
-            "code": row.get("code") or "",
-            "code_key": row.get("code_key") or "",
+            "code": display or "",
+            "code_key": display or "",
             "title": rel.get("title") or "",
             "size_bytes": size,
             "size_conflict": conflict,
@@ -187,9 +195,14 @@ def _source_rows_for(conn: Any, hashes: list[str]) -> dict[str, list[dict[str, A
         f"""SELECT si.infohash AS infohash, si.source_id AS source_id,
                    si.size_bytes AS size_bytes, si.magnet AS magnet,
                    si.size_conflict AS size_conflict, si.title AS title,
+                   si.source_code_key AS source_code_key,
+                   si.source_code_state AS source_code_state,
+                   si.version_title_raw AS version_title_raw,
                    si.first_at AS first_at, si.posted_at AS posted_at,
+                   t.source_id AS owner_source_id,
                    s.name AS name, s.kind AS kind, s.enabled AS enabled
               FROM source_items si JOIN sources s ON s.id = si.source_id
+              LEFT JOIN torrents t ON t.infohash = si.infohash
              WHERE si.infohash IN ({marks})""",
         tuple(hashes),
     ).fetchall():
@@ -326,11 +339,15 @@ def discover_counts(*, days: int = 7, anchor: int = 0, source_id: int = 0) -> di
     out: dict[str, Any] = {"anchor": anchor, "since": start, "days": d, "hashes": 0, "categories": {}}
     cats = ("all", "new_work", "new_version", "new_relation", "downloaded_new")
     cols = []
-    params: list[Any] = [source_id] if source_id else []
+    params: list[Any] = []
     for cat in cats:
         pred, p = discovery.predicate_sql(cat, start, anchor, source_view=bool(source_id))
         cols.append(f"COUNT(DISTINCT CASE WHEN ({pred}) THEN t.infohash END) AS c_{cat}")
         params += p
+    if source_id:
+        # The JOIN placeholder appears after the SELECT-list predicates in SQL
+        # text, so it must bind last (not first).
+        params.append(source_id)
     sql = f"SELECT {', '.join(cols)} FROM torrents t{join} WHERE length(t.infohash) = 40"
     with db.session() as conn:
         row = conn.execute(sql, params).fetchone()
@@ -592,6 +609,14 @@ def list_torrents(
         if source_view
         else "NULLIF(t.code_key, '')"
     )
+    if source_view:
+        _view_is_javdb = bool(code_source_id)
+        _view_sc = "sc" if _view_is_javdb else None
+        source_category_expr = db.source_category_id_sql("si", _view_sc, javdb=_view_is_javdb)
+        source_scope_expr = db.source_scope_sql("si", _view_sc, javdb=_view_is_javdb)
+    else:
+        source_category_expr = "t.category_id"
+        source_scope_expr = "t.source_scope"
     # Hard static eligibility shared by the preferred view: valid hash, a code,
     # an enabled source relation, a known own-source size in [1 GiB, 10 GiB),
     # and no conflicting source size evidence. Live seeders/probe are NOT part
@@ -631,7 +656,8 @@ def list_torrents(
     # historical site rows not present in this source are never touched.
     source_keys_sql = (
         "SELECT DISTINCT " + db.source_identity_sql("si2", "t2")
-        + " FROM source_items si2 WHERE si2.source_id = ?"
+        + " FROM source_items si2 LEFT JOIN torrents t2 ON t2.infohash = si2.infohash"
+        + " WHERE si2.source_id = ?"
     )
     sc_join = ""
     sc_params: list[Any] = []
@@ -824,14 +850,23 @@ def list_torrents(
                 branches.append("t.infohash = ?")
                 params.append(stripped.lower())
             if code_key and not ambiguous_identity:
-                branches.append("(t.code_key >= ? AND t.code_key < ?)")
+                if source_view:
+                    branches.append(f"({source_identity_expr} >= ? AND {source_identity_expr} < ?)")
+                else:
+                    branches.append("(t.code_key >= ? AND t.code_key < ?)")
                 params += [code_key, code_key + "\uffff"]
             if stripped:
-                branches.append("UPPER(t.code_key) = ?")
+                if source_view:
+                    branches.append(f"UPPER({source_display_expr}) = ?")
+                else:
+                    branches.append("UPPER(t.code_key) = ?")
                 params.append(stripped.upper())
             if alias_keys:
                 marks = ",".join("?" for _ in alias_keys)
-                branches.append(f"t.code_key IN ({marks})")
+                if source_view:
+                    branches.append(f"{source_identity_expr} IN ({marks})")
+                else:
+                    branches.append(f"t.code_key IN ({marks})")
                 params += alias_keys
             where.append("(" + " OR ".join(branches) + ")")
         else:
@@ -839,15 +874,19 @@ def list_torrents(
             alias_sql = ""
             if alias_keys:
                 marks = ",".join("?" for _ in alias_keys)
-                alias_sql = f" OR t.code_key IN ({marks})"
+                if source_view:
+                    alias_sql = f" OR {source_identity_expr} IN ({marks})"
+                else:
+                    alias_sql = f" OR t.code_key IN ({marks})"
             raw_key = stripped.upper()
             if source_view:
-                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR t.code_key LIKE ? OR UPPER(t.code_key) = ?"
+                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR "
+                             + source_identity_expr + " LIKE ?"
                              + alias_sql + " OR ("
                              + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                              " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
                              " AND st2.source_id = si.source_id)))")
-                params += [like, like, key_like, raw_key]
+                params += [like, like, key_like]
                 if alias_keys:
                     params += alias_keys
                 params.append(like)
@@ -907,7 +946,7 @@ def list_torrents(
         params.append(str(watch_user))
     if category:
         # 站点视图里分类要用来源自己的口径（JavDB 有碼/無碼），不是种子原始来源的 nyaa 分类
-        col = "COALESCE(sc.category_id, t.category_id)" if code_source_id else "t.category_id"
+        col = source_category_expr
         # 父分类（`2_0`）在站点里不会出现在条目的 categoryId 上，按前缀匹配整棵子树
         if category.endswith("_0"):
             where.append(f"{col} LIKE ?")
@@ -916,9 +955,8 @@ def list_torrents(
             where.append(f"{col} = ?")
             params.append(category)
     if scope:
-        # 番号站自己的口径（有碼/無碼/歐美/FC2/動漫/榜單）走独立的 source_scope 列，
-        # 不再和 nyaa 的 category_id（`2_2` 这种）挤在同一个字段里
-        where.append("t.source_scope = ?")
+        # 番号站自己的口径（有碼/無碼/歐美/FC2/動漫/榜單）走统一规范表达式，不借全局 source_scope
+        where.append(f"{source_scope_expr} = ?")
         params.append(scope)
     if min_seeders > 0:
         where.append("t.seeders >= ?")
@@ -932,7 +970,7 @@ def list_torrents(
         params.append(max_size)
     if tag:
         # tags 存成 |高清|字幕|，用两侧竖线保证是整词匹配（否则「巨」会命中「巨乳」）
-        where.append("t.tags LIKE ?")
+        where.append(("si.tags LIKE ?" if source_view else "t.tags LIKE ?"))
         params.append(f"%|{tag}|%")
     if work_tokens:
         # Work properties are source-scoped and only stable upstream property ids
@@ -964,7 +1002,7 @@ def list_torrents(
             where.append("(" + joiner.join(branches) + ")")
             params.extend(branch_params)
     if maker:
-        where.append("t.maker = ?")
+        where.append(("si.maker = ?" if source_view else "t.maker = ?"))
         params.append(maker)
     # 评分区间。cr 已经在 JOIN 里（sort=rating 用的就是它），不额外加表。
     # 「没评分的排在最后」是排序语义，这里说的是一旦要筛，没评分的就进不来。
@@ -1055,11 +1093,12 @@ def list_torrents(
     if not include_downloaded:
         # 台账里的番号默认整条不显示（blocked=1 才算；用户解除后 blocked=0 就放出来）。
         # 没有番号的种子继续用 download_log 的 infohash 判定，避免误伤。
+        dc_key_expr = source_identity_expr if source_view else "t.code_key"
         where.append(
-            """NOT EXISTS (SELECT 1 FROM downloaded_codes dc
-                            WHERE dc.blocked = 1 AND dc.code_key = t.code_key
+            f"""NOT EXISTS (SELECT 1 FROM downloaded_codes dc
+                            WHERE dc.blocked = 1 AND dc.code_key = {dc_key_expr}
                               AND dc.last_at < ?)
-                AND (t.code_key IS NOT NULL
+                AND ({dc_key_expr} IS NOT NULL
                      OR NOT EXISTS (SELECT 1 FROM download_log d
                                      WHERE d.infohash = t.infohash AND d.status IN """
             + _STATUS_SQL
@@ -1130,7 +1169,7 @@ def list_torrents(
     # pagination totals for rank/release filters keep their indexed sc/wrel join,
     # but plain counts and counts without those filters skip site_codes and
     # ratings entirely instead of materializing unused joins.
-    sc_for_count = bool(source_view and code_source_id and (min_year or category))
+    sc_for_count = bool(source_view and code_source_id and (min_year or category or scope))
     release_for_count = bool(source_view and not code_source_id and min_year)
     global_release_for_count = bool(not source_view and min_year)
     cr_for_count = bool(min_rating > 0 or max_rating > 0 or unrated)
@@ -1461,21 +1500,30 @@ def list_torrents(
     offset = max(0, (page - 1) * limit)
     site_cols = ""
     if source_id or code_source_id:
-        site_cols += """,
+        site_cols += f""",
                        CASE WHEN COALESCE(si.time_kind,'') = 'source_published' AND COALESCE(si.time_conflict,0)=0 AND COALESCE(si.posted_at,0)>0 THEN si.posted_at ELSE NULL END AS site_posted_at,
                        si.first_at AS site_first_at,
                        si.time_kind AS site_time_kind,
                        si.time_precision AS site_time_precision,
                        si.time_source AS site_time_source,
                        COALESCE(si.time_conflict,0) AS site_time_conflict,
-                       si.source_code_key AS site_source_code_key"""
+                       si.source_code_key AS site_source_code_key,
+                       {source_identity_expr} AS _src_identity,
+                       {source_display_expr} AS _src_display,
+                       si.title AS si_title,
+                       si.url AS si_url,
+                       si.tags AS si_tags,
+                       si.maker AS si_maker,
+                       si.category_id AS si_category_id,
+                       si.category_name AS si_category_name,
+                       si.source_scope AS si_source_scope,
+                       si.category_evidence AS si_category_evidence"""
     if source_view and not code_source_id:
         site_cols += f""",
                        {release_expr} AS site_release_at"""
     if code_source_id:
         site_cols += f""",
                        sc.category_id AS site_category_id,
-                       t.source_scope AS source_scope,
                        sc.category_name AS site_category_name,
                        sc.site_rank AS _sc_rank,
                        sc.site_rank_at AS _sc_rank_at,
@@ -1543,6 +1591,23 @@ def list_torrents(
         and sort in ("date", "published", "first_seen")
     )
 
+    row_tail_sql = _ROW_TAIL_SQL
+    if source_view:
+        sid_int = int(source_id or code_source_id)
+        row_tail_sql = _ROW_TAIL_SQL.replace("x.code_key", "x._src_identity")
+        row_tail_sql = row_tail_sql.replace(
+            """(SELECT COUNT(*) FROM torrents v
+                         WHERE v.code_key IS NOT NULL AND v.code_key = x._src_identity) AS variants""",
+            f"""(SELECT COUNT(*) FROM torrents v JOIN source_items siv
+                         ON siv.infohash = v.infohash AND siv.source_id = {sid_int}
+                        WHERE COALESCE({db.source_display_sql('siv', 'v')}, 'h:' || v.infohash)
+                              = COALESCE(x._src_display, 'h:' || x.infohash)) AS variants""",
+        )
+        row_tail_sql = row_tail_sql.replace(
+            "(SELECT s.kind FROM sources s WHERE s.id = x.source_id) AS source_kind",
+            f"(SELECT s.kind FROM sources s WHERE s.id = {sid_int}) AS source_kind",
+        )
+
     started = time.perf_counter()
     with db.session() as conn:
         count_started = time.perf_counter()
@@ -1602,6 +1667,16 @@ def list_torrents(
                     "x.site_time_source AS site_time_source",
                     "x.site_time_conflict AS site_time_conflict",
                     "x.site_source_code_key AS site_source_code_key",
+                    "x._src_identity AS _src_identity",
+                    "x._src_display AS _src_display",
+                    "x.si_title AS si_title",
+                    "x.si_url AS si_url",
+                    "x.si_tags AS si_tags",
+                    "x.si_maker AS si_maker",
+                    "x.si_category_id AS si_category_id",
+                    "x.si_category_name AS si_category_name",
+                    "x.si_source_scope AS si_source_scope",
+                    "x.si_category_evidence AS si_category_evidence",
                 ]
                 if not code_source_id:
                     parts.append("x.site_release_at AS site_release_at")
@@ -1623,7 +1698,7 @@ def list_torrents(
             from_sql = f"({src}) x"
         if not grouped:
             rows = conn.execute(
-                f"""SELECT {select_cols}, {_ROW_TAIL_SQL}
+                f"""SELECT {select_cols}, {row_tail_sql}
                     FROM {from_sql} WHERE 1=1{pick}{cursor_where} ORDER BY {order} LIMIT ?{"" if cursor_where else " OFFSET ?"}""",
                 [*join_params, *params, *cursor_params, limit, *([] if cursor_where else [offset])],
             ).fetchall()
@@ -1632,45 +1707,64 @@ def list_torrents(
     if rows:
         rows[-1]["_cursor"] = json.dumps(["v4", cursor_sig, rows[-1].get("_k1"), rows[-1].get("_k2"), rows[-1].get("_rid"), anchor])
     site_started = time.perf_counter()
-    if code_source_id:
-        # 站点视图：分类按来源口径显示（有碼/無碼），别把 nyaa 的「Real Life - Videos」带进来；
-        # 位次/更新也一律用本源的 site_codes——同一个种子可能先在 nyaa 入库，
-        # torrents.site_rank_at 是「nyaa 那行」的时间，拿它当「站点更新」就串味了。
-        hashes = [r["infohash"] for r in rows]
-        site_meta: dict[str, dict[str, Any]] = {}
-        site_kind = None
-        if hashes:
+    if source_view:
+        # 源视图的所有展示/筛选字段都只认本源关系；不得用全局 torrents 的
+        # title/tags/maker/category/scope 或别的源的身份兜底。
+        sid = int(source_id or code_source_id)
+        source_kind = None
+        if rows:
             with db.session() as conn:
-                marks = ",".join("?" for _ in hashes)
-                for r in conn.execute(
-                    f"SELECT infohash, title, url FROM source_items "
-                    f"WHERE source_id = ? AND infohash IN ({marks})",
-                    [code_source_id, *hashes],
-                ):
-                    site_meta[r["infohash"]] = {"title": r["title"], "url": r["url"]}
                 kind_row = conn.execute(
-                    "SELECT kind FROM sources WHERE id = ?", (code_source_id,)
+                    "SELECT kind FROM sources WHERE id = ?", (sid,)
                 ).fetchone()
-                site_kind = kind_row["kind"] if kind_row else None
-        rows = [
-            {
-                **dict(r),
-                "category_id": r["site_category_id"] or r["category_id"],
-                "category_name": r["site_category_name"] or r["category_name"],
-                "source_scope": r["source_scope"],
-                "site_rank": r["_sc_rank"],
-                "site_rank_at": r["_sc_rank_at"],
-                "site_rank_current": r.get("_sc_rank_current"),
-                "site_first_at": r["site_first_at"],
-                "site_time_kind": r["site_time_kind"],
-                "site_time_precision": r["site_time_precision"],
-                "site_time_source": r["site_time_source"],
-                "site_title": (site_meta.get(r["infohash"]) or {}).get("title"),
-                "site_url": (site_meta.get(r["infohash"]) or {}).get("url"),
-                "site_kind": site_kind,
-            }
-            for r in rows
-        ]
+                source_kind = kind_row["kind"] if kind_row else None
+        converted: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            si_title = d.get("si_title") or ""
+            si_url = d.get("si_url") or ""
+            d["title"] = si_title
+            d["title_original"] = si_title
+            usable_url = si_url if d.get("_src_identity") else ""
+            d["view_url"] = usable_url
+            d["site_title"] = d.get("si_title")
+            d["site_url"] = usable_url
+            d["site_kind"] = source_kind
+            d["source_kind"] = source_kind
+            d["source_id"] = sid
+            d["source_code_key"] = d.get("site_source_code_key") or ""
+            d["site_source_code_key"] = d.get("site_source_code_key") or ""
+            d["tags"] = d.get("si_tags") or ""
+            d["maker"] = d.get("si_maker") or None
+            cat_evidence = d.get("si_category_evidence")
+            if str(cat_evidence or "").strip() == "site_codes" and not d.get("_src_identity"):
+                cat_evidence = None
+            cat_id, cat_name, scope = db.canonical_source_category(
+                javdb=bool(code_source_id),
+                site_category_id=d.get("site_category_id") if code_source_id else None,
+                site_category_name=d.get("site_category_name") if code_source_id else None,
+                si_category_id=d.get("si_category_id"),
+                si_category_name=d.get("si_category_name"),
+                si_source_scope=d.get("si_source_scope"),
+                category_evidence=cat_evidence,
+            )
+            d["category_id"] = cat_id
+            d["category_name"] = cat_name
+            d["source_scope"] = scope
+            d["code"] = d.get("_src_display") or None
+            d["code_key"] = d.get("_src_display") or None
+            d["_source_identity"] = d.get("_src_identity") or ""
+            d["_source_display"] = d.get("_src_display") or ""
+            if code_source_id:
+                d["site_rank"] = d.get("_sc_rank")
+                d["site_rank_at"] = d.get("_sc_rank_at")
+                d["site_rank_current"] = d.get("_sc_rank_current")
+            else:
+                d["site_rank"] = None
+                d["site_rank_at"] = None
+                d["site_rank_current"] = None
+            converted.append(d)
+        rows = converted
     site_ms = (time.perf_counter() - site_started) * 1000
     if _TRACE:
         logger.warning(
@@ -1713,7 +1807,9 @@ def attach_work_metadata(rows: list[dict[str, Any]], source_id: int | None = Non
     for row in rows:
         if source_id:
             sid = int(source_id)
-            key = workmeta.work_key_for(row.get("site_source_code_key") or row.get("source_code_key"))
+            key = workmeta.work_key_for(
+                row.get("_src_display") or row.get("_source_display")
+            )
         else:
             sid = int(row.get("source_id") or 0)
             key = workmeta.work_key_for(row.get("source_code_key") or row.get("code_key"))
@@ -1847,8 +1943,12 @@ def list_source_works(source_id: int, *, query: str = "", role: str = "",
     base_where = ["w.source_id = ?"]
     base_params: list[Any] = [int(source_id)]
     if q:
-        base_where.append("(w.title LIKE ? OR w.work_id LIKE ?)")
-        base_params.extend([f"%{q}%", f"%{q}%"])
+        # Escape LIKE wildcards (and the escape character itself) so q is a
+        # literal substring match rather than a user-controlled pattern.
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        base_where.append("(w.title LIKE ? ESCAPE '\\' OR w.work_id LIKE ? ESCAPE '\\')")
+        base_params.extend([pattern, pattern])
     if role:
         base_where.append("""EXISTS (SELECT 1 FROM source_work_properties p
                               WHERE p.source_id=w.source_id AND p.work_key=w.work_key
@@ -1871,22 +1971,22 @@ def list_source_works(source_id: int, *, query: str = "", role: str = "",
     base_clause = " WHERE " + " AND ".join(base_where)
     with db.read_snapshot() as conn:
         meta = db.snapshot_info(conn)
-        total = int(conn.execute(
-            f"SELECT COUNT(*) FROM source_works w{clause}", params
-        ).fetchone()[0])
         by_status = {k: 0 for k in WORK_METADATA_STATUSES}
+        with_versions = 0
         for r in conn.execute(
-            f"""SELECT w.metadata_status AS s, COUNT(*) AS c FROM source_works w{base_clause}
+            f"""SELECT w.metadata_status AS s, COUNT(*) AS c,
+                       SUM(CASE WHEN EXISTS (
+                           SELECT 1 FROM source_work_versions v
+                            WHERE v.source_id=w.source_id AND v.work_key=w.work_key
+                       ) THEN 1 ELSE 0 END) AS with_versions
+                  FROM source_works w{base_clause}
                  GROUP BY w.metadata_status""", base_params,
         ):
             key = str(r["s"] or "unknown")
             by_status[key] = by_status.get(key, 0) + int(r["c"])
-        with_versions = int(conn.execute(
-            f"""SELECT COUNT(*) FROM source_works w{base_clause}
-                  AND EXISTS (SELECT 1 FROM source_work_versions v
-                               WHERE v.source_id=w.source_id AND v.work_key=w.work_key)""",
-            base_params,
-        ).fetchone()[0])
+            with_versions += int(r["with_versions"] or 0)
+        # status filters only the page and filtered_total; summary stays whole-scope.
+        total = by_status.get(status, 0) if status else sum(by_status.values())
         rows = [dict(r) for r in conn.execute(
             f"""SELECT w.*, (SELECT COUNT(*) FROM source_work_versions v
                                WHERE v.source_id=w.source_id AND v.work_key=w.work_key) AS version_count
@@ -2003,17 +2103,22 @@ def get_source_work(source_id: int, work_key: str) -> dict[str, Any] | None:
                 "attempt_status": r["attempt_status"] or "", "attempt_at": int(r["attempt_at"] or 0),
                 "truncated": bool(r["truncated"]),
             }
+        # Mirror the same-source Feed trusted-time rule: conflicting evidence is
+        # not exposed as source_published and keeps only its local first_at link.
         versions = [{
             "infohash": r["infohash"], "first_at": r["first_at"], "last_at": r["last_at"],
             "title": r["title"], "version_title_raw": r["version_title_raw"],
             "size_bytes": r["size_bytes"], "size_raw": r["size_raw"],
             "magnet_id": r["magnet_id"], "is_hd": r["is_hd"], "has_subtitle": r["has_subtitle"],
-            "version_tags": r["version_tags"], "time_kind": r["time_kind"],
-            "posted_at": r["posted_at"], "has_local_item": bool(r["has_item"]),
+            "version_tags": r["version_tags"],
+            "time_kind": "unknown" if int(r["time_conflict"] or 0) else r["time_kind"],
+            "posted_at": None if int(r["time_conflict"] or 0) else r["posted_at"],
+            "has_local_item": bool(r["has_item"]),
         } for r in conn.execute(
             """SELECT v.infohash, v.first_at, v.last_at, si.title, si.version_title_raw,
                       si.size_bytes, si.size_raw, si.magnet_id, si.is_hd, si.has_subtitle,
                       si.version_tags, si.time_kind, si.posted_at,
+                      COALESCE(si.time_conflict, 0) AS time_conflict,
                       (si.infohash IS NOT NULL) AS has_item
                  FROM source_work_versions v
                  LEFT JOIN source_items si
@@ -2089,14 +2194,12 @@ def source_coverage(source_id: int, **filters: Any) -> dict[str, Any]:
         ).fetchall()
         code_keys = [str(r["code_key"]) for r in code_rows]
         code_counts = {str(r["code_key"]): int(r["n"] or 0) for r in code_rows}
+        source_display = db.source_display_sql("si", "t")
         source_groups_row = conn.execute(
-            """SELECT COUNT(DISTINCT COALESCE(
-                          NULLIF(suk_source_code_display(si.source_code_key,
-                                 si.version_title_raw, si.title), ''),
-                          'h:' || si.infohash)) AS source_groups,
-                      SUM(CASE WHEN COALESCE(si.source_code_key,'')<>''
+            f"""SELECT COUNT(DISTINCT COALESCE({source_display}, 'h:' || si.infohash)) AS source_groups,
+                      SUM(CASE WHEN {source_display} IS NOT NULL
                                AND COALESCE(t.code_key,'')<>''
-                               AND si.source_code_key<>t.code_key THEN 1 ELSE 0 END) AS projection_changed
+                               AND {source_display}<>t.code_key THEN 1 ELSE 0 END) AS projection_changed
                  FROM source_items si
                  LEFT JOIN torrents t ON t.infohash=si.infohash
                 WHERE si.source_id=?""",

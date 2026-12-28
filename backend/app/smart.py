@@ -1006,7 +1006,8 @@ def _op_public(op: dict[str, Any]) -> dict[str, Any]:
 
 
 def list_operations(user: str, *, limit: int = 30, offset: int = 0, status: str = "",
-                    code_key: str = "", request_ids: list[str] | None = None) -> dict[str, Any]:
+                    code_key: str = "", request_ids: list[str] | None = None,
+                    legacy_lowercase_fallback: bool = False) -> dict[str, Any]:
     limit = max(1, min(100, int(limit or 30)))
     offset = max(0, int(offset or 0))
     where = ["user=?"]
@@ -1020,12 +1021,23 @@ def list_operations(user: str, *, limit: int = 30, offset: int = 0, status: str 
     if request_ids:
         clean = [str(rid) for rid in request_ids if str(rid or "").strip()][:40]
         if clean:
-            where.append("request_id IN (" + ",".join("?" for _ in clean) + ")")
-            args.extend(clean)
+            keys = []
+            for rid in dict.fromkeys(clean):
+                if legacy_lowercase_fallback and rid != rid.lower():
+                    # Resolve identity within this user before applying status/code filters.
+                    keys.append("COALESCE((SELECT request_id FROM smart_operations WHERE user=? AND request_id=?), ?)")
+                    args.extend((user, rid, rid.lower()))
+                else:
+                    keys.append("?")
+                    args.append(rid)
+            where.append("request_id IN (" + ",".join(keys) + ")")
     sql_where = " AND ".join(where)
     with db.session() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) AS c FROM smart_operations WHERE {sql_where}", args).fetchone()["c"])
-        global_total = int(conn.execute("SELECT COUNT(*) AS c FROM smart_operations WHERE user=?", [user]).fetchone()["c"])
+        if len(where) == 1:  # Only the user constraint applies.
+            global_total = total
+        else:
+            global_total = int(conn.execute("SELECT COUNT(*) AS c FROM smart_operations WHERE user=?", [user]).fetchone()["c"])
         rows = conn.execute(
             f"SELECT * FROM smart_operations WHERE {sql_where} ORDER BY CASE WHEN status IN ('in_progress','uncertain') THEN 0 ELSE 1 END, updated_at DESC, created_at DESC LIMIT ? OFFSET ?",
             [*args, limit, offset],
@@ -1247,6 +1259,26 @@ def qb_sig_from_hashes(hashes: Iterable[str]) -> str:
     return hashlib.sha1("\n".join(clean).encode("ascii")).hexdigest()[:16]
 
 
+def _norm_code(value: Any) -> str:
+    raw = str(value or "").strip()
+    return (selector.normalize_query(raw) or raw).upper()
+
+
+def scope_target_code(infohash: str, source_id: int) -> tuple[str | None, str]:
+    """Resolve the requested item for preflight and submission. None means missing item."""
+    row = repo.get(infohash)
+    if not row:
+        return None, ""
+    if not source_id:
+        return str(row.get("code_key") or ""), ""
+    src = repo.apply_source_evidence([dict(row)], source_id)[0]
+    if src.get("evidence_source") != "source" or not src.get("source_enabled"):
+        return "", "所选来源已禁用或没有这条种子的证据"
+    if not src.get("_source_identity") or not src.get("code_key"):
+        return "", "所选来源没有可验证的本源番号证据"
+    return str(src["code_key"]), ""
+
+
 def _scope_has_hash(scope: dict[str, Any], code_key: str, infohash: str) -> bool:
     """Single-hash membership probe under the exact scope filters."""
     rows, _total, _truncated = scope_rows_meta(scope, code_key, limit=2, infohash=infohash)
@@ -1291,28 +1323,32 @@ async def _handle_smart_impl(body: Any, user: str, client: Any, config_error: st
     token_target = str(payload.get("target") or "")
     if token_mode != mode or mode not in ("work", "exact"):
         return {**base_result, "status": "scope_changed", "error": "筛选范围与请求不匹配，请刷新列表后重试"}
-    if mode == "work":
-        if not code_key or (token_target and token_target != code_key):
-            return {**base_result, "status": "scope_changed", "error": "目标番号不在当前筛选范围内，请刷新后重试"}
-        if infohash:
-            target = repo.get(infohash)
-            if not target or str(target.get("code_key") or "").upper() != code_key:
-                return {**base_result, "status": "scope_changed", "error": "目标与番号不匹配，请刷新后重试"}
-    else:
-        if not infohash or token_target != infohash:
-            return {**base_result, "status": "scope_changed", "error": "目标版本不在当前筛选范围内，请刷新后重试"}
-        target = repo.get(infohash)
-        if not target:
-            return {**base_result, "status": "scope_changed", "error": "该版本已不存在，请刷新后重试"}
-        if code_key and str(target.get("code_key") or "").upper() != code_key:
-            return {**base_result, "status": "scope_changed", "error": "目标与番号不匹配，请刷新后重试"}
-        code_key = str(target.get("code_key") or "").upper()
-    if not code_key:
-        return {**base_result, "status": "scope_changed", "error": "该版本没有可用番号，请刷新后重试"}
+    target_sid = int(scope.get("source_id") or source_id or 0)
+
+    if mode == "exact" and (not infohash or token_target != infohash):
+        return {**base_result, "status": "scope_changed", "error": "目标版本不在当前筛选范围内，请刷新后重试"}
     if scope.get("source_id") and source_id and int(source_id) != int(scope["source_id"]):
         return {**base_result, "status": "scope_changed", "error": "所选来源不在当前筛选范围内，请刷新后重试"}
-    fingerprint = _fingerprint(mode, code_key, infohash, source_id, scope)
+
     prior = _op_get(request_id)
+    if prior and target_sid and infohash:
+        # An item-only request derived its code on first submission. Replay uses
+        # that recorded identity, still subject to the user/fingerprint checks below.
+        code_key = code_key or prior["code_key"]
+    elif infohash:
+        target_code, source_error = scope_target_code(infohash, target_sid)
+        if target_code is None:
+            return {**base_result, "status": "scope_changed", "error": "该版本已不存在，请刷新后重试"}
+        if source_error:
+            return {**base_result, "status": "scope_changed", "error": f"{source_error}，请刷新后重试"}
+        if code_key and _norm_code(target_code) != _norm_code(code_key):
+            return {**base_result, "status": "scope_changed", "error": "目标与番号不匹配，请刷新后重试"}
+        code_key = _norm_code(target_code)
+    if mode == "work" and (not code_key or (token_target and token_target != code_key)):
+        return {**base_result, "status": "scope_changed", "error": "目标番号不在当前筛选范围内，请刷新后重试"}
+    if not code_key:
+        return {**base_result, "status": "scope_changed", "error": "该版本没有可用番号，请刷新后重试"}
+    fingerprint = _fingerprint(mode, code_key, infohash, source_id, scope)
     if prior:
         if prior["fingerprint"] != fingerprint or prior["user"] != user:
             return {**base_result, "status": "scope_changed", "error": "该请求编号已绑定到其他目标，请刷新后重试"}
@@ -1712,6 +1748,13 @@ async def _run_smart(request_id: str, owner: str, mode: str, code_key: str, info
         if _target_changed(client, config_fp) or not _client_current(client):
             return {**base_result, "status": "target_changed", "selected": selected, "candidate_summary": summary,
                     "error": "qBittorrent 目标配置已变化，未提交种子；请刷新后重试"}
+        # Work ranking can choose a sibling. Recheck the original source item
+        # after probing as well as the actual candidate checked by _finalize_smart.
+        if mode == "work" and infohash and fb_sid:
+            original_code, source_error = scope_target_code(infohash, fb_sid)
+            if source_error or not original_code or _norm_code(original_code) != code_key:
+                return {**base_result, "status": "scope_changed",
+                        "error": "所选条目的来源或番号已变化，请刷新后重试"}
         out = await _finalize_smart(request_id, owner, mode, code_key, chosen, selected, summary, stats, scope,
                                     threshold, client, check_now, config_fp=config_fp,
                                     target=target or {}, snapshot=snapshot, chosen_size=chosen_size,

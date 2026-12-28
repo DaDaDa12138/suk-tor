@@ -5,7 +5,7 @@ import re
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from . import net, repo, settings_store
+from . import db, net, repo, settings_store
 
 _COMMENTS_RE = re.compile(r"Comments\s*-\s*(\d+)")
 
@@ -69,18 +69,61 @@ def parse_view(page: str) -> dict:
     }
 
 
-async def fetch_detail(infohash: str, *, force: bool = False) -> dict | None:
+async def fetch_detail(
+    infohash: str, *, force: bool = False, source_id: int | None = None,
+) -> dict | None:
     row = repo.get(infohash)
     if not row:
         return None
-    if not force and row.get("detail_at") and row.get("desc_text") is not None:
-        return row
+    sid = int(source_id) if source_id is not None else None
+    local_detail_at: int | None = None
+    if sid is not None:
+        with db.session() as conn:
+            rel = conn.execute(
+                """SELECT url, source_code_key, version_title_raw, title, source_code_state
+                     FROM source_items WHERE source_id=? AND infohash=?""",
+                (sid, infohash),
+            ).fetchone()
+            if rel is None:
+                return row
+            local = conn.execute(
+                "SELECT value FROM source_detail_fields "
+                "WHERE source_id=? AND infohash=? AND field='detail_at'",
+                (sid, infohash),
+            ).fetchone()
+            url = db.source_detail_url_value(
+                conn,
+                url=rel["url"],
+                source_code_key=rel["source_code_key"],
+                version_title_raw=rel["version_title_raw"],
+                title=rel["title"],
+                source_code_state=rel["source_code_state"],
+            )
+        if local and local["value"] not in (None, ""):
+            try:
+                local_detail_at = int(local["value"])
+            except (TypeError, ValueError):
+                local_detail_at = None
+        if not force and (
+            local_detail_at
+            or (row.get("detail_at") and row.get("desc_text") is not None)
+        ):
+            return row
+        if not url:
+            # No confirmed source-local URL: never borrow the global/owner URL.
+            return row
+    else:
+        if not force and row.get("detail_at") and row.get("desc_text") is not None:
+            return row
+        url = str(row.get("view_url") or "").strip()
+        if not url:
+            return row
     # 详情页只有几十 KB，抓封面时是整条链路的瓶颈：把起跑间隔压到 cover.delay_sec
     # 的一半（最低 0.6s）并允许 3 个并发，单条链路大约快一倍。
     delay = float(settings_store.get("cover.delay_sec") or 2.0)
     try:
         body, _ctype, _final = await net.get(
-            row["view_url"], delay=max(0.6, delay / 2), concurrency=3
+            url, delay=max(0.6, delay / 2), concurrency=3
         )
     except Exception:  # noqa: BLE001 - caller decides
         return row
@@ -91,5 +134,6 @@ async def fetch_detail(infohash: str, *, force: bool = False) -> dict | None:
         files=data["files"],
         magnet=data["magnet"],
         submitter=data["submitter"],
+        source_id=sid,
     )
     return repo.get(infohash)

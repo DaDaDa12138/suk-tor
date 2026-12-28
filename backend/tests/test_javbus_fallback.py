@@ -310,3 +310,165 @@ def test_fallback_rechecks_authorization_after_fetch(monkeypatch) -> None:
         assert conn.execute(
             "SELECT COUNT(*) c FROM source_items WHERE source_id=? AND infohash=?", (jb, HASH)
         ).fetchone()["c"] == 0
+
+
+def test_on_demand_magnet_rate_limit_is_not_reported_as_no_magnet(monkeypatch) -> None:
+    """Magnet-stage 429 must keep the true reason and still retain work metadata."""
+    jb = _jb_source()
+    fake = FakeQbit()
+    monkeypatch.setattr(downloads, "shared_client", lambda: fake)
+    monkeypatch.setattr(selector, "live_stats", _live({}))
+    code_arg, work_id = "RATE901", "RATE-901"
+    seen: list[str] = []
+
+    async def fake_fetch(url: str, **kwargs: Any):
+        seen.append(url)
+        assert kwargs["allow_redirects"] is False
+        if "/api/movies/search" in url:
+            body = {"movies": [{"date": "2026-12-20", "id": work_id,
+                                "title": "rate limited title", "tags": []}],
+                    "pagination": {"currentPage": 1, "hasNextPage": False,
+                                   "nextPage": 0, "pages": [1]}}
+            return json.dumps(body).encode(), "application/json", url
+        if f"/api/movies/{work_id}" in url:
+            body = {"id": work_id, "title": "rate limited title", "date": "2026-12-20",
+                    "videoLength": 120, "gid": "g1", "uc": "u1", "genres": []}
+            return json.dumps(body).encode(), "application/json", url
+        if f"/api/magnets/{work_id}" in url:
+            from app import safefetch
+            raise safefetch.SafeFetchError("rate_limited", "synthetic 429",
+                                          status=429, retry_after=60)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(sites_javbus.external_api, "_token", lambda: "test-token")
+    monkeypatch.setattr(sites_javbus.safefetch, "fetch", fake_fetch)
+    token = _mint("work", code_arg, source_id=jb, preferred="all")
+    r = _call("POST", "/api/downloads/smart", json={
+        "request_id": "req-fb-rate-1", "mode": "work", "code_key": code_arg,
+        "scope_token": token,
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "no_eligible"
+    assert body["fallback_attempted"] is True
+    assert body["fallback_result"] == "rate_limited"
+    assert body["fallback_reason"] == "rate_limited"
+    assert body["fallback_metadata_only"] == 1
+    assert "没有可核验的磁链" not in body["error"]
+    assert "兜底暂时不可用" in body["error"]
+    assert fake.add_calls == 0
+    # Search -> detail -> magnets only; no retries or extra requests.
+    assert len(seen) == 3
+    assert "/api/movies/search" in seen[0]
+    assert f"/api/movies/{work_id}" in seen[1]
+    assert f"/api/magnets/{work_id}" in seen[2]
+    with db.session() as conn:
+        work = conn.execute(
+            "SELECT work_id, metadata_status FROM source_works"
+            " WHERE source_id=? AND work_id=?",
+            (jb, work_id),
+        ).fetchone()
+        assert work is not None and work["work_id"] == work_id
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_items WHERE source_id=?", (jb,)
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_work_versions WHERE source_id=?", (jb,)
+        ).fetchone()[0] == 0
+
+
+def test_on_demand_magnet_stage_keeps_no_magnet_success_and_early_rate_limit(monkeypatch) -> None:
+    """Cover true empty magnets, normal success and early-stage rate-limit priority."""
+    jb = _jb_source()
+    cases = {
+        "NONE901": "NONE-901",
+        "GOOD901": "GOOD-901",
+        "EARLY901": "EARLY-901",
+    }
+    good_hash = "9" * 40
+    seen: dict[str, list[str]] = {arg: [] for arg in cases}
+
+    def arg_for(url: str) -> str:
+        for arg, work_id in cases.items():
+            if arg in url or work_id in url:
+                return arg
+        raise AssertionError(url)
+
+    async def fake_fetch(url: str, **kwargs: Any):
+        arg = arg_for(url)
+        work_id = cases[arg]
+        seen[arg].append(url)
+        if "/api/movies/search" in url:
+            if arg == "EARLY901":
+                from app import safefetch
+                raise safefetch.SafeFetchError("rate_limited", "synthetic 429",
+                                              status=429, retry_after=60)
+            body = {"movies": [{"date": "2026-12-20", "id": work_id,
+                                "title": f"{work_id} title", "tags": []}],
+                    "pagination": {"currentPage": 1, "hasNextPage": False,
+                                   "nextPage": 0, "pages": [1]}}
+            return json.dumps(body).encode(), "application/json", url
+        if f"/api/movies/{work_id}" in url:
+            body = {"id": work_id, "title": f"{work_id} title", "date": "2026-12-20",
+                    "videoLength": 120, "gid": "g1", "uc": "u1", "genres": []}
+            return json.dumps(body).encode(), "application/json", url
+        if f"/api/magnets/{work_id}" in url:
+            if arg == "NONE901":
+                return b"[]", "application/json", url
+            magnets = [{"id": "m1", "link": "magnet:?xt=urn:btih:" + good_hash,
+                        "size": "5GiB", "numberSize": 5 * GIB,
+                        "shareDate": "2026-12-20 10:00:00", "title": "5G"}]
+            return json.dumps(magnets).encode(), "application/json", url
+        raise AssertionError(url)
+
+    monkeypatch.setattr(sites_javbus.external_api, "_token", lambda: "test-token")
+    monkeypatch.setattr(sites_javbus.safefetch, "fetch", fake_fetch)
+
+    none_out = asyncio.run(fallback.javbus_fallback(jb, "NONE901"))
+    assert none_out["fallback_result"] == "no_magnet"
+    assert none_out["fallback_metadata_only"] == 1
+    with db.session() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_works WHERE source_id=? AND work_id=?",
+            (jb, "NONE-901"),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_items WHERE source_id=?", (jb,)
+        ).fetchone()[0] == 0
+
+    good_out = asyncio.run(fallback.javbus_fallback(jb, "GOOD901"))
+    assert good_out["fallback_result"] == "ok"
+    assert good_out["fallback_count"] == 1
+    assert good_out["hashes"] == [good_hash]
+    assert not good_out.get("fallback_metadata_only")
+    with db.session() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_works WHERE source_id=? AND work_id=?",
+            (jb, "GOOD-901"),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_items WHERE source_id=? AND infohash=?",
+            (jb, good_hash),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_work_versions WHERE source_id=? AND infohash=?",
+            (jb, good_hash),
+        ).fetchone()[0] == 1
+
+    early_out = asyncio.run(fallback.javbus_fallback(jb, "EARLY901"))
+    assert early_out["fallback_result"] == "unavailable"
+    assert early_out["fallback_reason"] == "rate_limited"
+    assert not early_out.get("fallback_metadata_only")
+    with db.session() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_works WHERE source_id=? AND work_id=?",
+            (jb, "EARLY-901"),
+        ).fetchone()[0] == 0
+
+    # No case retries or widens the fixed search -> detail -> magnets path.
+    assert len(seen["NONE901"]) == 3 and len(seen["GOOD901"]) == 3
+    assert len(seen["EARLY901"]) == 1
+    for arg in ("NONE901", "GOOD901"):
+        assert "/api/movies/search" in seen[arg][0]
+        assert f"/api/movies/{cases[arg]}" in seen[arg][1]
+        assert f"/api/magnets/{cases[arg]}" in seen[arg][2]

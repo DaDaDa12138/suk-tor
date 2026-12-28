@@ -50,3 +50,25 @@ describe("api.torrent source_id", () => {
     expect(String(fetchMock.mock.calls[1][0])).not.toContain("source_id");
   });
 });
+
+describe("api.bootstrapMeta timeout", () => {
+  it("复用现有请求超时机制，超时后返回 timeout 错误", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => (
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        })
+      ));
+      vi.stubGlobal("fetch", fetchMock);
+      const pending = api.bootstrapMeta({ timeoutMs: 30_000 }).catch((err) => err);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(pending).resolves.toMatchObject({ code: "timeout" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

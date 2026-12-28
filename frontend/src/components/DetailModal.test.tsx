@@ -426,6 +426,12 @@ describe("DetailModal 来源选择", () => {
     expect(screen.getByText("本源详情标题")).toBeInTheDocument();
     expect(screen.getByText("JavBus 分享")).toBeInTheDocument();
     expect(screen.queryByText("种子发布")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "重新抓取" }));
+    expect(buildGallery.mock.calls).toEqual([
+      [listItem.infohash, false, 1],
+      [listItem.infohash, true, 1],
+    ]);
+    expect(select).toHaveValue("2");
   });
 
   it("JavBus 分享真冲突与缺值不猜测，也不拿作品发售或收录时间代替", async () => {
@@ -547,5 +553,321 @@ describe("DetailModal 作品资料", () => {
     await user.click(screen.getByRole("button", { name: /类型：剧情/ }));
     expect(onWorkPropClick).toHaveBeenCalledWith("genre", "g1");
     expect(screen.getByRole("button", { name: /系列：旧系列/ })).toBeDisabled();
+  });
+});
+
+describe("DetailModal 图集来源", () => {
+  const infohash = "a".repeat(40);
+
+  beforeEach(() => {
+    torrent.mockReset();
+    markViewed.mockReset().mockResolvedValue({ ok: true });
+    buildGallery.mockReset().mockResolvedValue({ ok: true, status: "pending" });
+    window.scrollTo = vi.fn();
+  });
+
+  it("来源视图普通生成与重新抓取都携带当前 sourceId", async () => {
+    const user = userEvent.setup();
+    const item = {
+      ...baseItem([option(1, "JavBus 来源", true, 5 * GIB, "rev-a")]),
+      source_view: true,
+    };
+    torrent.mockResolvedValue({ ...item, images: [], gallery_status: "idle" });
+    render(
+      <ToastHost>
+        <DetailModal item={item} sourceId={1} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, false, 1));
+    expect(buildGallery).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "重新抓取" }));
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, true, 1));
+    expect(buildGallery).toHaveBeenCalledTimes(2);
+  });
+
+  it("全局/无来源保持原调用语义，不额外传 sourceId", async () => {
+    const user = userEvent.setup();
+    const item = {
+      ...baseItem([option(1, "JavBus 来源", true, 5 * GIB, "rev-a")]),
+      source_view: false,
+    };
+    torrent.mockResolvedValue({ ...item, images: [], gallery_status: "idle" });
+    render(
+      <ToastHost>
+        <DetailModal item={item} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash));
+    expect(buildGallery.mock.calls[0]).toHaveLength(1);
+
+    await user.click(screen.getByRole("button", { name: "重新抓取" }));
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, true));
+    expect(buildGallery.mock.calls[1]).toHaveLength(2);
+  });
+
+  it("sourceId=0 按全局处理，不发送 source_id", async () => {
+    const item = {
+      ...baseItem([option(1, "JavBus 来源", true, 5 * GIB, "rev-a")]),
+      source_view: false,
+    };
+    torrent.mockResolvedValue({ ...item, images: [], gallery_status: "idle" });
+    render(
+      <ToastHost>
+        <DetailModal item={item} sourceId={0} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash));
+    expect(buildGallery.mock.calls[0]).toHaveLength(1);
+  });
+
+  it("同 hash 切源时迟到旧详情不冒充新来源，也不触发额外生成", async () => {
+    const itemA = {
+      ...baseItem([option(11, "来源 A", true, 5 * GIB, "rev-a")]),
+      title: "A 列表",
+      source_view: true,
+    };
+    const itemB = {
+      ...baseItem([option(12, "来源 B", true, 6 * GIB, "rev-b")]),
+      title: "B 列表",
+      source_view: true,
+    };
+    let resolveA: (value: unknown) => void = () => undefined;
+    let resolveB: (value: unknown) => void = () => undefined;
+    torrent
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveA = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveB = resolve; }));
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} sourceId={11} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledWith(infohash, false, 11));
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} sourceId={12} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledWith(infohash, false, 12));
+
+    await act(async () => {
+      resolveA({
+        ...itemA,
+        title: "A 迟到详情",
+        images: [{ path: `gallery/${infohash}/source-11/0.webp`, w: 40, h: 60 }],
+        gallery_status: "ok",
+      });
+    });
+    expect(screen.queryByText("A 迟到详情")).toBeNull();
+    expect(screen.queryByTitle("查看第 1 张")).toBeNull();
+    expect(buildGallery).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveB({ ...itemB, title: "B 当前详情", images: [], gallery_status: "idle" });
+    });
+    expect(await screen.findByText("B 当前详情")).toBeInTheDocument();
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, false, 12));
+    expect(buildGallery).toHaveBeenCalledTimes(1);
+  });
+
+  it("同 hash A→B→A 切源不为已入队来源重复生成", async () => {
+    const itemA = {
+      ...baseItem([option(11, "来源 A", true, 5 * GIB, "rev-a")]),
+      source_view: true,
+    };
+    const itemB = {
+      ...baseItem([option(12, "来源 B", true, 6 * GIB, "rev-b")]),
+      source_view: true,
+    };
+    torrent
+      .mockResolvedValueOnce({ ...itemA, images: [], gallery_status: "idle" })
+      .mockResolvedValueOnce({ ...itemB, images: [], gallery_status: "idle" })
+      .mockResolvedValueOnce({ ...itemA, images: [], gallery_status: "idle" });
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} sourceId={11} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, false, 11));
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} sourceId={12} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, false, 12));
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemA} sourceId={11} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(3));
+    await act(async () => { await Promise.resolve(); });
+    expect(buildGallery.mock.calls).toEqual([
+      [infohash, false, 11],
+      [infohash, false, 12],
+    ]);
+  });
+
+  it("已缓存图集在切回本源时失效：仅在首次需要生成时入队", async () => {
+    const item = baseItem([]);
+    const modal = (sourceId: number) => (
+      <ToastHost>
+        <DetailModal item={item} sourceId={sourceId} blur={false} busy={false} onClose={() => {}} onDownload={vi.fn()} />
+      </ToastHost>
+    );
+    const cached = (sid: number) => ({
+      ...item, title: `缓存 ${sid}`, gallery_status: "ok",
+      images: [{ path: `gallery/${infohash}/source-${sid}/0.webp`, w: 40, h: 60 }],
+    });
+    torrent.mockResolvedValueOnce(cached(11)).mockResolvedValueOnce(cached(12))
+      .mockResolvedValueOnce({ ...item, title: "本源新样片", gallery_status: "idle", images: [] });
+    const view = render(modal(11));
+    await screen.findByText("缓存 11");
+    view.rerender(modal(12));
+    await screen.findByText("缓存 12");
+    expect(buildGallery).not.toHaveBeenCalled();
+    view.rerender(modal(11));
+    await screen.findByText("本源新样片");
+    expect(screen.queryByTitle("查看第 1 张")).toBeNull();
+    expect(buildGallery.mock.calls).toEqual([[infohash, false, 11]]);
+  });
+
+  it("切源立即清除旧图集，旧重新抓取错误不污染新来源，下载仍可用", async () => {
+    const user = userEvent.setup();
+    const itemA = {
+      ...baseItem([option(11, "来源 A", true, 5 * GIB, "rev-a")]),
+      title: "A 列表",
+      source_view: true,
+    };
+    const itemB = {
+      ...baseItem([option(12, "来源 B", true, 6 * GIB, "rev-b")]),
+      title: "B 列表",
+      source_view: true,
+    };
+    let rejectARebuild: (err: Error) => void = () => undefined;
+    let resolveB: (value: unknown) => void = () => undefined;
+    buildGallery
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectARebuild = reject; }))
+      .mockResolvedValueOnce({ ok: true, status: "pending" });
+    torrent
+      .mockResolvedValueOnce({
+        ...itemA,
+        title: "A 详情",
+        images: [{ path: `gallery/${infohash}/source-11/0.webp`, w: 40, h: 60 }],
+        gallery_status: "ok",
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveB = resolve; }));
+    const onDownload = vi.fn(async () => true);
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} sourceId={11} blur={false} busy={false} onClose={() => {}} onDownload={onDownload} />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("A 详情")).toBeInTheDocument();
+    expect(screen.getByTitle("查看第 1 张")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "重新抓取" }));
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, true, 11));
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} sourceId={12} blur={false} busy={false} onClose={() => {}} onDownload={onDownload} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledWith(infohash, false, 12));
+    expect(screen.queryByText("A 详情")).toBeNull();
+    expect(screen.queryByTitle("查看第 1 张")).toBeNull();
+    expect(screen.getByRole("button", { name: "重新抓取" })).toBeDisabled();
+    expect(buildGallery.mock.calls).toEqual([[infohash, true, 11]]);
+
+    await act(async () => {
+      resolveB({
+        ...itemB,
+        title: "B 当前详情",
+        images: [],
+        gallery_status: "idle",
+      });
+    });
+    expect(await screen.findByText("B 当前详情")).toBeInTheDocument();
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, false, 12));
+
+    await act(async () => {
+      rejectARebuild(new Error("A 旧图集请求失败"));
+    });
+    expect(screen.queryByText("抓取失败，可点「重新抓取」")).toBeNull();
+    expect(screen.getByText("B 当前详情")).toBeInTheDocument();
+
+    const send = screen.getByRole("button", { name: /发送到 qBittorrent/ });
+    expect(send).not.toBeDisabled();
+    await user.click(send);
+    await waitFor(() => expect(onDownload).toHaveBeenCalledWith(
+      expect.objectContaining({ infohash }),
+      { source_id: 12, evidence_rev: "rev-b" },
+    ));
+  });
+
+  it("重新抓取已有图集时重读当前来源详情，迟到旧轮询不覆盖新来源", async () => {
+    const user = userEvent.setup();
+    const itemA = {
+      ...baseItem([option(11, "来源 A", true, 5 * GIB, "rev-a")]),
+      title: "A 列表",
+      source_view: true,
+    };
+    const itemB = {
+      ...baseItem([option(12, "来源 B", true, 6 * GIB, "rev-b")]),
+      title: "B 列表",
+      source_view: true,
+    };
+    let resolveOldPoll: (value: unknown) => void = () => undefined;
+    torrent
+      .mockResolvedValueOnce({
+        ...itemA,
+        title: "A 详情",
+        images: [{ path: `gallery/${infohash}/source-11/0.webp`, w: 40, h: 60 }],
+        gallery_status: "ok",
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOldPoll = resolve; }))
+      .mockResolvedValueOnce({
+        ...itemB,
+        title: "B 详情",
+        images: [{ path: `gallery/${infohash}/source-12/0.webp`, w: 40, h: 60 }],
+        gallery_status: "ok",
+      });
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} sourceId={11} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("A 详情")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "重新抓取" }));
+    await waitFor(() => expect(buildGallery).toHaveBeenCalledWith(infohash, true, 11));
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    expect(torrent).toHaveBeenLastCalledWith(infohash, false, 11);
+
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} sourceId={12} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("B 详情")).toBeInTheDocument();
+    expect(document.querySelector(".gallery-item img")?.getAttribute("src")).toContain("source-12/0.webp");
+
+    await act(async () => {
+      resolveOldPoll({
+        ...itemA,
+        title: "A 迟到轮询详情",
+        images: [{ path: `gallery/${infohash}/source-11/9.webp`, w: 40, h: 60 }],
+        gallery_status: "ok",
+      });
+    });
+    expect(screen.getByText("B 详情")).toBeInTheDocument();
+    expect(screen.queryByText("A 迟到轮询详情")).toBeNull();
+    expect(document.querySelector(".gallery-item img")?.getAttribute("src")).toContain("source-12/0.webp");
+    expect(document.querySelector(".gallery-item img")?.getAttribute("src")).not.toContain("source-11/9.webp");
+    expect(buildGallery.mock.calls).toEqual([[infohash, true, 11]]);
   });
 });

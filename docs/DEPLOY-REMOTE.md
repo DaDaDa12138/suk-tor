@@ -13,11 +13,11 @@
 | 反代 | 1Panel 的 OpenResty 容器（`1Panel-openresty`），配置在 `/opt/1panel/www/conf.d/suk.example.com.conf` |
 | 证书 | Let's Encrypt（certbot webroot），续期钩子自动同步到站点目录并 reload |
 
-## 0. 不可变 digest 发布与回滚（v2026-12-23h / i / j / k / l / m / n / o / p / q）
+## 0. 不可变 digest 发布与回滚
 
-- 候选发布说明：`docs/RELEASE-NOTES-v2026-12-27a.md`（README 当前版本指向 `v2026-12-27a`）；实际镜像 digest、CI 结果、previous 与部署状态由发布/部署流程按实际结果记录，不预填。
+- 本轮候选：[v2026-12-28a 发布说明](RELEASE-NOTES-v2026-12-28a.md)。含来源证据迁移和候补修订，升级及回退前必须落实 §13 的维护措施。镜像 digest、CI 结果、previous 与部署状态按实际结果记录。
 - 正式镜像只由 GitHub Actions `Release image` 在完整 CI（backend / frontend / rust）通过后构建；workflow 拒绝移动已存在的 git tag 或镜像 tag，Release 记录 `nick404/suk@sha256:...`。本地 `scripts/release.sh` 只构建/推送 `candidate-<tag>-<epoch>` 候选，不覆盖正式 tag 或 `latest`。
-- `scripts/upgrade.sh TAG EXPECTED_DIGEST` 必须提供 CI 发布 digest。远端 `release_remote.py` 校验 registry digest 与运行镜像 ID，使用 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 部署（只重建 `suk` 服务、不启动依赖，避免带动同项目 `oneshot`），不使用可变 tag。本地 release tooling 回归 54 项通过（含停机确认与显式 digest 安全边界），但尚未在生产使用（生产未用）。
+- `scripts/upgrade.sh TAG EXPECTED_DIGEST` 必须提供 CI 发布 digest。远端 `release_remote.py` 校验 registry digest 与运行镜像 ID，使用 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 部署（只重建 `suk` 服务、不启动依赖，避免带动同项目 `oneshot`），不使用可变 tag。
 - 状态文件 `/opt/suk/.suk-release.json`（schema 1）保存 `current`/`previous` 的 `{tag,digest,image_id}`，并同步 `.suk-image`、`.suk-image-digest`、`.suk-previous`、`.suk-previous-digest`。同 tag 同 digest 视为重启，不推进 previous；同 tag 不同 digest 拒绝；新 tag 新 digest 在健康检查通过后才把 current 设为 previous。
 - 回滚（`scripts/rollback.sh [TAG] [EXPECTED_DIGEST]`）只选择与当前 digest 不同的有效目标（previous 或显式 tag），要求 tag ≥ `MIN_SAFE_TAG`、先停服务并运行回滚安全闸（确认 `worker 已停止`）、按 digest 拉取并核对镜像 ID、健康检查通过后才提交状态。无可靠目标时停止服务并保留原状态，不猜测、不降到 `latest`。
 - v2026-12-23g 的 `.suk-previous` 与 `.suk-image` 相同，旧文件不视为可信 previous。首次升级到 v2026-12-23h 时，从 `.suk-image`、运行容器与本地 tag 的 RepoDigests 推导 current，previous 置空；i 健康部署后 g 成为「不同的已验证上一版本」；j 健康部署后 i 成为 previous；k 健康部署后 j 成为 previous；l 健康部署后 k 成为 previous；m 健康部署后 l 成为 previous；n 健康部署后 m 成为 previous；o 健康部署后 n 成为 previous；p 健康部署后 o 成为 previous；q 健康部署后 p 成为 previous；r 健康部署后 q 成为 previous；s 健康部署后 r 成为 previous；t 健康部署后 s 成为 previous；u 健康部署后 t 成为 previous；v 健康部署后 u 成为 previous；w 健康部署后 v 成为 previous；x 健康部署后 w 成为 previous；y 健康部署后 x 成为 previous。h 已发布但未部署。在 i/j 之前不得把 f 或 g 当作已验证回滚目标，也不要手工改 `.suk-previous` 冒充证据。
@@ -521,22 +521,34 @@ ssh root@HOST "docker pull nick404/suk@sha256:92eed27d37f7… && \
 
 本地只负责构建、测试和候选验证；生产容器只在远端运行，且始终按不可变 digest 部署。旧的「按 tag 拉取并改 `latest`」流程已废弃，不再作为生产操作方式。
 
+### v2026-12-28a 升级前置条件与候补保护
+
+以下是本次部署要求，需由运维执行。`upgrade.sh` 不会自动备份、阻断写入口或禁用后台任务。`rollback_gate.py` 对 `2026-12-27b` 不检查 `task_revision`，也不会自动阻断 `authorized_waiting`。旧版后台循环启动后即可处理候补，不能等自动回退完成后再暂停。
+
+1. **冻结和核对版本。** 确认 `main` 目标提交的 CI 和手动 `Release image` 均成功，Git 标签、Release 和工作流对应同一提交，版本镜像与 `latest` 的顶层摘要均等于 Release 记录。CI 包含后端测试和迁移矩阵、前端测试/类型检查/构建、Rust 格式检查/Clippy/测试。`scripts/ci.sh` 只覆盖其中一部分；默认迁移矩阵也未含 `v2026-12-27b`，需单独验证基线升级、重复初始化及回退兼容性。按隔离演练耗时设置 `HEALTH_TIMEOUT`，默认 90 秒。
+2. **进入维护窗口。** 隔离业务写入口，等待在途提交结束，确认没有其他写入者。核对当前运行镜像 ID、状态文件和回退镜像，停 `suk` 并确认已停。按 §12.3 保留最新一致恢复点，使用受限目录和独立保留策略保护数据库与配套密钥，避免自动清理；验证副本完整性和恢复能力。停服后不能使用依赖运行中容器的 `backup.sh`，可用已核验的旧版固定摘要以 `--network none`、独立入口仅运行备份程序。迁移演练只用副本，禁止把测试服务接到生产数据目录。
+3. **让升级和自动回退都关闭后台任务。** 在远端为 `suk` 设置临时 Compose 覆盖 `SUK_WORKERS: "0"`，保持镜像变量和挂载不变。须确认发布脚本所在目录的默认 `docker compose` 会加载该覆盖，分别用目标和回退摘要校验生效配置，仅查看必要字段。仅在本地导出变量无效。若无法保证两条路径均生效，停止升级。关闭后台任务仍会执行启动迁移，也允许 API 请求，写入口应继续隔离。
+4. **分两次启动。** 先按固定摘要升级，检查健康、实际镜像 ID、`current`/`previous` 和后台任务确已关闭。若发生回退，保持维护和暂停状态，核对数据库兼容性、候补授权与在途操作，未确认前不得恢复旧版后台任务。镜像回退不还原数据库；需要恢复时先停服并核对切换后的写入和外部提交，避免重复发送。
+5. **确认新版本可投入运行后**，仅撤销本次临时覆盖，再用相同 tag 和 digest 运行升级脚本。这次为同版本重启，不推进 `previous`，启动失败会停服。重新核对健康、镜像和后台任务状态后开放入口。此后如需手动回退，先重新落实维护、备份及关闭后台任务的措施。
+
+### 发布命令示例
+
 ```bash
-# 1) 本地：完整检查 / 冒烟（临时数据目录，不碰 ./data）
+# 1) 本地：前后端自检；正式镜像发布后再按 digest 做隔离冒烟
 scripts/ci.sh
-scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>
 
 # 2) 本地候选构建（可选；只产生 candidate-<TAG>-<epoch>，不发布正式 tag/latest）
 scripts/release.sh <TAG>                 # PUSH=0 只构建不推；PLATFORM=linux/arm64 交叉构建
 
 # 3) 正式镜像由 GitHub Actions "Release image" 在完整 CI 后发布；
 #    发布记录/Release 中记录 nick404/suk@sha256:<CI_DIGEST>
+scripts/verify.sh nick404/suk@sha256:<CI_DIGEST>
 
-# 4) 本地：升级远端（HOST 必填，SSH_PORT 默认 22；EXPECTED_DIGEST 必填）
+# 4) 维护措施生效后升级远端（HOST 必填，SSH_PORT 默认 22；EXPECTED_DIGEST 必填）
 HOST=<HOST> SSH_PORT=<SSH_PORT> \
   scripts/upgrade.sh <TAG> sha256:<CI_DIGEST>
 
-# 5) 出问题时回滚到已验证 previous，或显式指定安全 tag
+# 5) 仅在需要手动回退且已重新落实维护措施时，二选一。先核对自动回退后的实际状态。
 HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/rollback.sh
 HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/rollback.sh <TAG> sha256:<CI_DIGEST>
 ```
@@ -547,7 +559,7 @@ HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/rollback.sh <TAG> sha256:<CI_DIGEST>
 
 1. 本地校验参数：`TAG`、`EXPECTED_DIGEST`（必填）、`MIN_SAFE_TAG`、`SUK_DIR` 格式；把 `release_remote.py` 上传到远端后执行。
 2. 远端先解析发布 tag 的 registry digest（`docker buildx imagetools inspect`），必须与 `EXPECTED_DIGEST` 一致；若当前记录的是同 tag 但 digest 不同，会在拉取前拒绝，避免移动已发布 tag 或污染本地 tag。
-3. 拉取 `IMAGE:TAG` 后核对 RepoDigest 与 `EXPECTED_DIGEST`，并检查目标镜像 `image_id`；随后以 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 拉起容器（显式只重建 `suk`、不启动依赖，避免带动同项目 `oneshot`），**不 retag/使用 `latest`**。本地发布工具回归 **54 项**通过（含停机确认/显式 digest 安全边界），但尚未在生产使用（生产未用）；生产升级前仍需最终联验/部署确认。
+3. 拉取 `IMAGE:TAG` 后核对 RepoDigest 与 `EXPECTED_DIGEST`，并检查目标镜像 `image_id`；随后以 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 拉起容器（显式只重建 `suk`、不启动依赖，避免带动同项目 `oneshot`），**不 retag/使用 `latest`**。
 4. 健康检查等待容器 `healthy`，并核对运行中容器的 `Image` ID 等于目标 `image_id`；不是只看 health=200。
 5. 成功后的状态语义：
    - 同 tag 同 digest：视为重启，不推进 `previous`；
@@ -569,7 +581,7 @@ HOST=<HOST> SSH_PORT=<SSH_PORT> scripts/rollback.sh <TAG> sha256:<CI_DIGEST>
 - `Docker.inspect_state()` 只读取 `docker inspect <name> --format '{{json .State}}'`（不读取进程环境）：退出码 0 且合法 JSON 返回 State；非 0 且 stderr 匹配 `no such (object|container)`（大小写不敏感）视为容器不存在/已停；其它非 0（如 Docker daemon 不可连接）、非法 JSON 或非对象 State 均抛错，状态未知按 fail closed 处理。
 - `Docker.ensure_stopped()`：容器不存在视为已停；否则仅当 `State.Running is False` 且 `State.Status ∈ {created, exited, dead}` 才视为已停；否则拒绝继续。`compose_stop()` 先 `docker compose stop suk`，失败回退 `docker stop suk`，随后必须 `ensure_stopped()`；无法证明停止则报错退出，不进入回滚安全闸、不启动目标、不更新状态。升级失败/重启失败/状态写入失败/无安全回滚目标/显式或默认回滚的所有停止点都走该路径。
 - 显式 tag 回滚要求固定 `EXPECTED_DIGEST`；默认 previous 使用已保存 digest（不重新解析 registry tag）；`compose_up` 固定为 `docker compose up -d --no-deps --force-recreate --no-build suk`。
-- 只读挂载核对显示只有 `suk` 挂载数据目录 `/opt/suk/data`，`suk-oneshot` 无数据挂载；停 `suk` 即停止项目对数据目录的写入，不需要停止 `suk-oneshot`。本阶段未执行停服、发布或生产操作；本地发布工具回归 **54 项**通过（`test_release_remote.py` + `test_rollback_gate.py`），**生产未使用**。
+- 升级或回退前核对数据卷的实际挂载和写入者。若只有 `suk` 写入该卷，停服仅针对 `suk`，保留独立运行的 `suk-oneshot`。
 
 ### 本地固定镜像
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, ApiError } from "../api";
 import type { Category, FilterOption, JavdbFacets, Source, SourceCoverageReport, SourcePreset, SmartResult, SmartSelected, Torrent } from "../types";
 import { TorrentCard } from "./TorrentCard";
@@ -16,12 +16,12 @@ import { feedQueryFrom, feedQuerySignature } from "../feedQuery";
 import { effectiveFeedSort } from "../feedSort";
 import { takeFeedNotice, type FeedState } from "../urlState";
 import { torrentListKey } from "../feedList";
-import { activeFilters } from "../feedFilters";
+import { activeFilters, categoryValidForSource, clearFiltersPatch, sourceCompatibilityPatch } from "../feedFilters";
 import { useFeedFilters } from "../hooks/useFeedFilters";
 import { useFeedPagination, FEED_TIMEOUT_MS, type FeedErrorKind } from "../hooks/useFeedPagination";
 import {
   getSmart, isSmartBusy, loadSmartRefs, newRequestId, rememberSmartRef,
-  setSmart, smartCodeKey, smartResultLine, smartStateFromOperation, smartTarget,
+  setSmart, smartCodeKey, smartFallbackRateLimitText, smartResultLine, smartStateFromOperation, smartTarget,
 } from "../smart";
 
 const AUTO_REFRESH_MS = 60_000;
@@ -73,6 +73,44 @@ function feedErrorSuffix(kind: FeedErrorKind | ""): string {
   // 超时/取消的文案本身已经说清楚了，不再叠一层括号标签
   if (!kind || kind === "timeout" || kind === "cancelled") return "";
   return `（${FEED_ERROR_LABEL[kind]}）`;
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  const editable = target.closest<HTMLElement>("[contenteditable]");
+  return Boolean(editable && editable.getAttribute("contenteditable")?.toLowerCase() !== "false");
+}
+
+function isVisibleDialog(dialog: HTMLElement): boolean {
+  // 隐藏/关闭但仍挂在 DOM 里的 dialog 不能把全局快捷键永久关掉。
+  if (dialog.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+  if (dialog.tagName === "DIALOG" && !dialog.hasAttribute("open")) return false;
+  const checkVisibility = (dialog as HTMLElement & {
+    checkVisibility?: (options?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
+  }).checkVisibility;
+  if (checkVisibility && !checkVisibility.call(dialog, { checkOpacity: false, checkVisibilityCSS: true })) {
+    return false;
+  }
+  for (let node: HTMLElement | null = dialog; node; node = node.parentElement) {
+    const style = window.getComputedStyle(node);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse" ||
+      style.getPropertyValue("content-visibility") === "hidden"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasOpenDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  return Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], dialog[open]'))
+    .some(isVisibleDialog);
 }
 
 /**
@@ -155,6 +193,7 @@ export function FeedPage({
   user,
   followedCodes,
   onToggleFollow,
+  onSourceChange,
 }: {
   blur: boolean;
   pageSize: number;
@@ -184,6 +223,8 @@ export function FeedPage({
   /** 已关注番号集合（作品级关注） */
   followedCodes?: Set<string>;
   onToggleFollow?: (codeKey: string) => void;
+  /** 真实来源切换通知（用于 App 顶栏计数/旧来源确认失效） */
+  onSourceChange?: (sourceId: number) => void;
 }) {
   const toast = useToast();
   // 旧 URL 参数迁移/冲突的一次性提示（v2026-12-23t 统一下载记录筛选）。
@@ -219,6 +260,11 @@ export function FeedPage({
   const restoreScrollRef = useRef<number | null>(null);
 
   const [sources, setSources] = useState<Source[]>([]);
+  // 来源元数据决定 cat 是 category 还是 JavDB scope；分类非空时必须等它落定。
+  const [metaStatus, setMetaStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [metaConfirmedKey, setMetaConfirmedKey] = useState("");
+  const [metaError, setMetaError] = useState("");
+  const [metaRetry, setMetaRetry] = useState(0);
   // JavDB 的「分类」：榜单 / 标签页各是一条源，这里只做切换，不重抓
   const [jdPresets, setJdPresets] = useState<SourcePreset[]>([]);
   const [cats, setCats] = useState<Category[]>([]);
@@ -226,15 +272,54 @@ export function FeedPage({
   // 标签 chip 默认只放 30 个，避免整条工具栏被标签淹掉
   const [tagsOpen, setTagsOpen] = useState(false);
   const [facets, setFacets] = useState<JavdbFacets | null>(null);
+  /** 当前 facets 所属来源；切源首帧不显示旧来源分面。 */
+  const [facetsSourceId, setFacetsSourceId] = useState(0);
   const [reloadKey, setReloadKey] = useState(0);
   const [versions, setVersions] = useState<Torrent | null>(null);
   // v2026-12-23r：按卡片选择来源（只影响该卡片的发送来源，不改全局 feed 来源筛选）
   const [pickedSource, setPickedSource] = useState<Record<string, number>>({});
   const [historyTarget, setHistoryTarget] = useState<{ codeKey?: string; infohash?: string; title?: string } | null>(null);
   const [relationsTarget, setRelationsTarget] = useState<Torrent | null>(null);
-  const [workbench, setWorkbench] = useState<{ sourceId: number; workKey?: string } | null>(null);
-  const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string } | null>(null);
+  const [workbench, setWorkbench] = useState<{ sourceId: number; workKey?: string; sourceName?: string; sourceKind?: string } | null>(null);
+  const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string; sourceEpoch?: number } | null>(null);
   const oversizeRetry = useRef<((token: string) => Promise<void>) | null>(null);
+  const facetsRequestRef = useRef(0);
+  const facetsSourceRef = useRef<number | null>(null);
+  // 来源代际：A→B→A 返回同一 sourceId 时，旧来源的异步结果仍必须失效。
+  const sourceEpochRef = useRef(0);
+  const lastEpochSourceRef = useRef(sourceId);
+  if (lastEpochSourceRef.current !== sourceId) {
+    lastEpochSourceRef.current = sourceId;
+    sourceEpochRef.current += 1;
+  }
+  const [versionsEpoch, setVersionsEpoch] = useState(-1);
+  const [relationsEpoch, setRelationsEpoch] = useState(-1);
+  const openVersions = useCallback((item: Torrent) => {
+    setVersions(item);
+    setVersionsEpoch(sourceEpochRef.current);
+  }, []);
+  const openRelations = useCallback((item: Torrent) => {
+    setRelationsTarget(item);
+    setRelationsEpoch(sourceEpochRef.current);
+  }, []);
+
+  // 真实切源：关闭绑定旧来源的版本/关系弹窗与超大确认，并清除旧重试回调。
+  const modalSourceRef = useRef(sourceId);
+  useEffect(() => {
+    if (modalSourceRef.current === sourceId) return;
+    modalSourceRef.current = sourceId;
+    setVersions(null);
+    setRelationsTarget(null);
+    setOversize(null);
+    oversizeRetry.current = null;
+  }, [sourceId]);
+
+  const notifiedSourceRef = useRef(sourceId);
+  useLayoutEffect(() => {
+    if (notifiedSourceRef.current === sourceId) return;
+    notifiedSourceRef.current = sourceId;
+    onSourceChange?.(sourceId);
+  }, [sourceId, onSourceChange]);
   const [showTop, setShowTop] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const initialHealthSource = (() => {
@@ -244,6 +329,8 @@ export function FeedPage({
   const [healthOpen, setHealthOpen] = useState(initialHealthSource != null);
   const [healthSourceId, setHealthSourceId] = useState<number | null>(initialHealthSource);
   const [sourceCov, setSourceCov] = useState<SourceCoverageReport | null>(null);
+  /** 当前 coverage 状态所属来源；切源首帧不把旧来源覆盖统计当当前显示。 */
+  const [covSourceId, setCovSourceId] = useState(0);
   const [covOpen, setCovOpen] = useState(false);
   const [covLoading, setCovLoading] = useState(false);
   const [covError, setCovError] = useState<string | null>(null);
@@ -267,12 +354,17 @@ export function FeedPage({
 
   useEffect(() => {
     // 桌面习惯：按 / 直接搜，Esc 清空并退出输入框。
+    // 弹窗/筛选工作台打开时让按键留给当前层；组合输入、修饰键和编辑控件也放行。
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const typing =
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
-      if (event.key === "/" && !typing) {
+      const modified = event.ctrlKey || event.metaKey || event.altKey;
+      const composing = event.isComposing || event.keyCode === 229;
+      if (
+        event.key === "/" &&
+        !isTypingTarget(event.target) &&
+        !modified &&
+        !composing &&
+        !hasOpenDialog()
+      ) {
         event.preventDefault();
         searchRef.current?.focus();
         return;
@@ -292,6 +384,16 @@ export function FeedPage({
   const isJavdb = activeSource?.kind === "javdb";
   // 只有「来源元数据已确认且未显式指定排序」才解析为 source_order；其它视图 date。
   const effectiveSort = effectiveFeedSort(feedFilters.sort, feedFilters.sortExplicit, isJavdb);
+  // 非空分类必须等来源资料确定它属于 category 还是 JavDB scope；无效分类先清掉再发列表请求。
+  const metaRequestKey = `${refreshToken}:${reloadKey}`;
+  const metaConfirmed = metaStatus === "ready" && metaConfirmedKey === metaRequestKey;
+  const categoryResolved =
+    !cat ||
+    (metaConfirmed &&
+      categoryValidForSource(sourceId, sources, cat, cats.map((item) => item.id)));
+  const waitingForCategory = Boolean(cat) && !categoryResolved;
+  const listReady = !waitingForCategory;
+  const categoryMetaError = waitingForCategory && metaStatus === "error";
   const discoverKey = discOpen ? `${discCat}:${discDays}:${discAnchor}` : "";
 
   const hideBeforeRef = useRef(Math.floor(Date.now() / 1000));
@@ -354,9 +456,20 @@ export function FeedPage({
   // 都 setSourceCov(null)，摘要条整块闪掉、布局跟着跳。只有换来源才清空（数字属于
   // 另一个来源），换筛选只做覆盖式更新。
   const covSourceRef = useRef(0);
+  const covRequestRef = useRef(0);
   useEffect(() => {
+    const requestId = ++covRequestRef.current;
+    if (waitingForCategory) {
+      covSourceRef.current = 0;
+      setCovSourceId(0);
+      setSourceCov(null);
+      setCovLoading(false);
+      setCovError(null);
+      return;
+    }
     if (!sourceId) {
       covSourceRef.current = 0;
+      setCovSourceId(0);
       setSourceCov(null);
       setCovLoading(false);
       setCovError(null);
@@ -366,19 +479,24 @@ export function FeedPage({
       covSourceRef.current = sourceId;
       setSourceCov(null);
     }
+    setCovSourceId(sourceId);
     let cancelled = false;
     setCovLoading(true);
     setCovError(null);
     api.sourceCoverage(sourceId, coverageFilters, { timeoutMs: FEED_TIMEOUT_MS })
       .then((cov) => {
-        if (!cancelled) { setSourceCov(cov); setCovError(null); }
+        if (!cancelled && requestId === covRequestRef.current) { setSourceCov(cov); setCovError(null); }
       })
       .catch((err) => {
-        if (!cancelled) setCovError((err as Error).message || "覆盖统计读取失败");
+        if (!cancelled && requestId === covRequestRef.current) {
+          setCovError((err as Error).message || "覆盖统计读取失败");
+        }
       })
-      .finally(() => { if (!cancelled) setCovLoading(false); });
+      .finally(() => {
+        if (!cancelled && requestId === covRequestRef.current) setCovLoading(false);
+      });
     return () => { cancelled = true; };
-  }, [sourceId, coverageFilters, covNonce]);
+  }, [sourceId, coverageFilters, covNonce, waitingForCategory]);
   // 恢复上一有效筛选：每个筛选签名留一份当时的 FeedState 快照（有界），
   // 新筛选加载失败时按 resultSig 找回最后一份成功的筛选并一键还原。
   const snapshotBySig = useRef<Map<string, FeedState>>(new Map());
@@ -415,7 +533,7 @@ export function FeedPage({
   const {
     items, itemsRef, pendingNew, total, pages, loaded,
     loading, loadKind, loadingMore, error, errorKind, moreError, moreErrorKind,
-    cursorNotice, canLoadMore,
+    cursorNotice, canLoadMore, loadMoreAvailable,
     resultSig, resultAllVersions, resultSort, resultDiscover, resultSourceView, stale, discoverInfo,
     loadFirst, loadMore, mergeTop, applyPending, cancel,
   } = useFeedPagination({
@@ -423,6 +541,8 @@ export function FeedPage({
     onStats,
     filterSig,
     activated,
+    ready: listReady,
+    sourceId,
     reloadKey,
     refreshToken,
     allVersions,
@@ -453,26 +573,33 @@ export function FeedPage({
   // 源列表 + 推荐源 + 分类档位：三份数据都跟筛选无关，合成一个请求拿
   // （/api/bootstrap/meta）。原来这里是三个 useEffect、三个往返。
   useEffect(() => {
+    const requestKey = `${refreshToken}:${reloadKey}`;
     let cancelled = false;
+    setMetaStatus("loading");
+    setMetaError("");
     api
-      .bootstrapMeta()
+      .bootstrapMeta({ timeoutMs: FEED_TIMEOUT_MS })
       .then(({ sources: rows, presets, categories: payload }) => {
         if (cancelled) return;
         setSources(rows.items);
         setJdPresets(presets.items.filter((item) => item.kind === "javdb"));
         setCats(payload.categories);
         setFilters(payload.filters);
+        setMetaConfirmedKey(requestKey);
+        setMetaStatus("ready");
       })
-      .catch(() => {
+      .catch((err) => {
         if (cancelled) return;
         setSources([]);
         setJdPresets([]);
         setCats([]);
+        setMetaError((err as Error)?.message || "来源资料加载失败");
+        setMetaStatus("error");
       });
     return () => {
       cancelled = true;
     };
-  }, [refreshToken, reloadKey]);
+  }, [refreshToken, reloadKey, metaRetry]);
 
   const pickFilter = (value: string) => {
     setCatFilter(value);
@@ -519,6 +646,7 @@ export function FeedPage({
   const handleSmart = useCallback(
     async (item: Torrent, mode: "work" | "exact") => {
       const target = smartTarget(item, allVersions);
+      const requestEpoch = sourceEpochRef.current;
       const pickedSid = pickedSource[item.infohash];
       const current = getSmart(target.key);
       if (isSmartBusy(current)) return;
@@ -561,13 +689,17 @@ export function FeedPage({
         });
         if (getSmart(target.key)?.requestId !== requestId) return;
         setSmart(target.key, { key: target.key, requestId, status: "verifying", startedAt });
+        // 明确选源时保留预检的原条目供提交时复核；work 仍可在同源内择优。
+        const submitTarget = {
+          mode,
+          ...(item.code_key ? { code_key: item.code_key } : {}),
+          ...(mode === "exact" || pickedSid ? { infohash: item.infohash } : {}),
+          ...(pickedSid ? { source_id: pickedSid } : {}),
+        };
         postAttempted = true;
         const result = await api.smartDownload({
           request_id: requestId,
-          mode,
-          ...(item.code_key ? { code_key: item.code_key } : {}),
-          ...(mode === "exact" ? { infohash: item.infohash } : {}),
-          ...(pickedSid ? { source_id: pickedSid } : {}),
+          ...submitTarget,
           scope_token: scope.scope_token,
         });
         if (getSmart(target.key)?.requestId !== requestId) return;
@@ -595,6 +727,7 @@ export function FeedPage({
           const sel = result.selected;
           const scopeToken = scope.scope_token;
           const retry = async (token: string) => {
+            if (sourceEpochRef.current !== requestEpoch) return;
             const retryId = newRequestId();
             const retryAt = Date.now();
             setOversize((prev) => (prev ? { ...prev, busy: true, error: "" } : prev));
@@ -602,10 +735,7 @@ export function FeedPage({
             try {
               const res2 = await api.smartDownload({
                 request_id: retryId,
-                mode,
-                ...(item.code_key ? { code_key: item.code_key } : {}),
-                ...(mode === "exact" ? { infohash: item.infohash } : {}),
-                ...(pickedSid ? { source_id: pickedSid } : {}),
+                ...submitTarget,
                 scope_token: scopeToken,
                 confirmation_token: token,
               });
@@ -615,6 +745,7 @@ export function FeedPage({
                 toast("ok", smartResultLine(res2));
                 setOversize(null);
               } else if (res2.status === "confirmation_required" && res2.confirmation_token && res2.selected) {
+                if (sourceEpochRef.current !== requestEpoch) return;
                 const s2 = res2.selected;
                 setOversize({
                   data: {
@@ -624,16 +755,21 @@ export function FeedPage({
                     expires_at: res2.expires_at, target: res2.target, checked_at: s2.checked_at,
                     seeders: s2.seeders,
                   },
+                  sourceEpoch: requestEpoch,
                 });
               } else {
-                setOversize((prev) => (prev ? { ...prev, busy: false, error: res2.error || smartResultLine(res2) } : prev));
-                toast("err", res2.error || smartResultLine(res2));
+                if (sourceEpochRef.current !== requestEpoch) return;
+                const errorText = smartFallbackRateLimitText(res2) || res2.error || smartResultLine(res2);
+                setOversize((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
+                toast("err", errorText);
               }
             } catch (err2) {
+              if (sourceEpochRef.current !== requestEpoch) return;
               const msg2 = err2 instanceof ApiError ? err2.message : (err2 as Error).message || "提交失败";
               setOversize((prev) => (prev ? { ...prev, busy: false, error: msg2 } : prev));
             }
           };
+          if (sourceEpochRef.current !== requestEpoch) return;
           oversizeRetry.current = retry;
           setOversize({
             data: {
@@ -643,12 +779,15 @@ export function FeedPage({
               expires_at: result.expires_at, target: result.target, checked_at: sel.checked_at,
               seeders: sel.seeders,
             },
+            sourceEpoch: requestEpoch,
           });
         } else if (result.status === "oversize_available") {
-          toast("err", result.error || "只有超过 10 GiB 的候选，请明确选择具体版本后再发送");
-          setVersions(item);
+          if (sourceEpochRef.current === requestEpoch) {
+            toast("err", result.error || "只有超过 10 GiB 的候选，请明确选择具体版本后再发送");
+            openVersions(item);
+          }
         } else {
-          toast("err", result.error || smartResultLine(result));
+          toast("err", smartFallbackRateLimitText(result) || result.error || smartResultLine(result));
         }
       } catch (err) {
         const message = err instanceof ApiError ? err.message : (err as Error).message || "提交失败";
@@ -670,7 +809,7 @@ export function FeedPage({
         toast("err", shown);
       }
     },
-    [allVersions, debounced, feedFilters, effectiveSort, isJavdb, onSmartDone, pageSize, pickedSource, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
+    [allVersions, debounced, feedFilters, effectiveSort, isJavdb, onSmartDone, openVersions, pageSize, pickedSource, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
   );
 
   // 刷新/重新登录后只读恢复最近请求的结果；不重发、不存 token。
@@ -775,8 +914,9 @@ export function FeedPage({
     () => ({
       source: sources.find((item) => item.id === sourceId)?.name,
       category: cats.find((item) => item.id === cat)?.name,
+      filter: filters.find((item) => item.id === catFilter)?.name?.split("（")[0],
     }),
-    [sources, sourceId, cats, cat],
+    [sources, sourceId, cats, cat, filters, catFilter],
   );
   const chips = useMemo(
     () => activeFilters(feedFilters, filterNames, effectiveSort),
@@ -789,25 +929,50 @@ export function FeedPage({
   // 同类的 JavDB 源（榜单 / 标签页）在同一条「分类」切换条里列出来
   const jdSources = sources.filter((item) => item.kind === "javdb");
   const jdMissing = jdPresets.filter((preset) => !sources.some((item) => item.name === preset.name));
+  const visibleFacets = isJavdb && facetsSourceId === sourceId ? facets : null;
   useEffect(() => {
+    const requestId = ++facetsRequestRef.current;
     if (!isJavdb) {
+      facetsSourceRef.current = null;
       setFacets(null);
+      setFacetsSourceId(0);
       return;
     }
-    // 分面按当前源统计：切到「JavDB · 有码」时就不该再显示另一条源的「無碼 27」
-    api.javdbFacets(sourceId).then(setFacets).catch(() => setFacets(null));
+    if (facetsSourceRef.current !== sourceId) {
+      facetsSourceRef.current = sourceId;
+      setFacets(null);
+    }
+    let alive = true;
+    // 分面按当前源统计：切到「JavDB · 有码」时就不该再显示另一条源的「無碼 27」。
+    // 请求序号 + 当前来源判断共同丢弃迟到旧响应/旧错误（含 A→B→A）。
+    api.javdbFacets(sourceId)
+      .then((data) => {
+        if (!alive || requestId !== facetsRequestRef.current) return;
+        setFacets(data);
+        setFacetsSourceId(sourceId);
+      })
+      .catch(() => {
+        if (!alive || requestId !== facetsRequestRef.current) return;
+        setFacets(null);
+        setFacetsSourceId(sourceId);
+      });
+    return () => { alive = false; };
   }, [isJavdb, sourceId, reloadKey]);
 
   const showCats =
     sources.length === 0
       ? true
       : sourceId
-        ? (sources.find((item) => item.id === sourceId)?.kind ?? "nyaa") === "nyaa"
+        ? (activeSource ? (activeSource.kind ?? "nyaa") === "nyaa" : false)
         : sources.filter((item) => item.enabled).every((item) => (item.kind ?? "nyaa") === "nyaa");
 
+  // 来源确定后按当前分类域规则校验：无效/未知/不支持分类的来源只清 cat，
+  // 保留用户选中的 src 与其他筛选；未解析/失败时不在加载期抢先清空。
   useEffect(() => {
-    if (!showCats && !isJavdb && cat) setCat("");
-  }, [showCats, cat]);
+    if (!metaConfirmed || !cat) return;
+    if (categoryValidForSource(sourceId, sources, cat, cats.map((item) => item.id))) return;
+    applyFilterPatch({ cat: "" });
+  }, [metaConfirmed, cat, sourceId, sources, cats, applyFilterPatch]);
 
   const leaves = cats.filter((item) => item.id !== "0_0");
   const allCount = cats
@@ -831,13 +996,12 @@ export function FeedPage({
 
   const pickSource = (next: number) => {
     if (next === sourceId) return;
-    const target = sources.find((item) => item.id === next);
-    // 分类只属于 Sukebei：切到别的源时把分类清掉，否则会拿着 2_2 去筛 Knaben
-    if (next && target && (target.kind ?? "nyaa") !== "nyaa") {
-      setCat("");
-    }
-    setTag("");
-    setSourceId(next);
+    // 与筛选工作台共用同一套字段兼容/分类域语义。
+    applyFilterPatch(sourceCompatibilityPatch(next, sources, {
+      currentSourceId: sourceId,
+      currentCat: cat,
+      categoryIds: cats.length ? cats.map((item) => item.id) : undefined,
+    }));
     window.scrollTo({ top: 0, behavior: "auto" });
   };
 
@@ -960,7 +1124,7 @@ export function FeedPage({
         sources={sources}
         jdSources={jdSources}
         jdMissing={jdMissing}
-        facets={facets}
+        facets={visibleFacets}
         tagsOpen={tagsOpen}
         setTagsOpen={setTagsOpen}
         filtersOpen={filtersOpen}
@@ -989,7 +1153,22 @@ export function FeedPage({
         onNotify={(message, kind) => toast(kind === "warn" ? "err" : "ok", message)}
       />
 
-      {sourceId && (sourceCov || covLoading || covError) ? (
+      {metaStatus === "error" ? (
+        <div className="feed-banner alert" role="alert">
+          <span>
+            {categoryMetaError
+              ? `来源资料加载失败，无法确认分类参数${metaError ? `：${metaError}` : ""}；列表请求已暂停，不会发送猜测分类。`
+              : `来源资料加载失败${metaError ? `：${metaError}` : ""}；当前列表仍可正常加载，可重试刷新来源资料。`}
+          </span>
+          <span className="feed-banner-actions">
+            <button type="button" className="ghost-btn" onClick={() => setMetaRetry((value) => value + 1)}>
+              重试加载来源
+            </button>
+          </span>
+        </div>
+      ) : null}
+
+      {sourceId && !waitingForCategory && covSourceId === sourceId && (sourceCov || covLoading || covError) ? (
         <div className="source-coverage-strip" role="status" aria-live="polite">
           {!sourceCov && covLoading ? (
             <div className="scs-main"><span className="muted">正在按当前来源与筛选读取覆盖统计…</span></div>
@@ -1078,7 +1257,7 @@ export function FeedPage({
       ) : null}
 
       {pendingNew > 0 ? (
-        <button type="button" className="new-items-banner" onClick={applyPending}>
+        <button type="button" className="new-items-banner" onClick={applyPending} disabled={!listReady}>
           有 {pendingNew} 条新增或更新 · 回顶查看
         </button>
       ) : null}
@@ -1102,7 +1281,7 @@ export function FeedPage({
             {stale ? " · 当前显示的是上一次筛选结果" : " · 下方仍是上一次成功的结果"}
           </span>
           <span className="feed-banner-actions">
-            <button type="button" className="ghost-btn" onClick={() => void loadFirst()}>重试</button>
+            <button type="button" className="ghost-btn" onClick={() => void loadFirst()} disabled={!listReady}>重试</button>
             {restoreFilters ? (
               <button type="button" className="ghost-btn" onClick={() => applyFilterPatch(restoreFilters)}>
                 恢复上一有效筛选
@@ -1124,6 +1303,7 @@ export function FeedPage({
                 type="button"
                 className="ghost-btn"
                 onClick={() => void loadFirst(true, { cursorRecovery: true, expectedSig: cursorNotice.sig })}
+                disabled={!listReady}
               >
                 重试加载第一页
               </button>
@@ -1133,7 +1313,7 @@ export function FeedPage({
       ) : null}
 
       <div className={`feed${loading && items.length === 0 ? " loading" : ""}`}>
-        {loading && items.length === 0 ? (
+        {loading && items.length === 0 && !categoryMetaError ? (
           <div className="grid skeleton-grid">
             {Array.from({ length: 12 }).map((_, index) => (
               <div className="card skeleton" key={index}>
@@ -1165,11 +1345,12 @@ export function FeedPage({
                   flash={justAdded === item.infohash}
                   onOpen={(picked) => onOpen(picked, items, resultSourceView, versionsSourceId)}
                   onDownload={onDownload}
-                  onCode={setVersions}
+                  onCode={openVersions}
                   onSmart={handleSmart}
                   onGoDownloads={onGoDownloads}
                   onGoSendHistory={onGoSendHistory}
                   onRefresh={() => void loadFirst(true)}
+                  refreshDisabled={!listReady}
                   lang={lang}
                   siteView={resultSourceView}
                   sort={resultSort}
@@ -1185,8 +1366,15 @@ export function FeedPage({
                   onOpenHistory={(picked) => {
                     setHistoryTarget({ codeKey: picked.code_key || picked.code || undefined, infohash: picked.infohash, title: picked.title });
                   }}
-                  onOpenRelations={(picked) => setRelationsTarget(picked)}
-                  onOpenWorkbench={(_picked, sourceId) => setWorkbench({ sourceId })}
+                  onOpenRelations={openRelations}
+                  onOpenWorkbench={(_picked, sourceId, clickedKind) => {
+                    const clickedSource = sources.find((item) => item.id === sourceId);
+                    setWorkbench({
+                      sourceId,
+                      sourceName: clickedSource?.name,
+                      sourceKind: clickedKind || clickedSource?.kind,
+                    });
+                  }}
                 />
               ))}
             </div>
@@ -1201,7 +1389,7 @@ export function FeedPage({
               <p className="muted small">你已取消本次加载，列表尚未更新。</p>
             ) : null}
             <div className="feed-error-actions">
-              <button className="primary-btn" onClick={() => void loadFirst()}>
+              <button className="primary-btn" onClick={() => void loadFirst()} disabled={!listReady}>
                 重试
               </button>
               {restoreFilters ? (
@@ -1232,11 +1420,7 @@ export function FeedPage({
                 </button>
               ) : null}
               {chips.length ? (
-                <button className="ghost-btn" onClick={() => applyFilterPatch({
-                  sort: "date", sortExplicit: false, seeders: 0, size: 0, days: 0, minYear: 0, minRating: 0,
-                  cover: false, src: 0, cat: "", tag: "", allVer: false, showDl: true, history: "", viewed: false,
-                  pref: "preferred",
-                })}>
+                <button className="ghost-btn" onClick={() => applyFilterPatch(clearFiltersPatch())}>
                   清空筛选
                 </button>
               ) : null}
@@ -1271,21 +1455,21 @@ export function FeedPage({
           {moreError && !loadingMore ? (
             <>
               <span className="error">下一页加载失败：{moreError}{feedErrorSuffix(moreErrorKind)}</span>
-              <button className="ghost-btn" onClick={() => void loadMore()}>
+              <button className="ghost-btn" onClick={() => void loadMore()} disabled={!listReady}>
                 重试下一页
               </button>
             </>
           ) : null}
           {reachedEnd ? <span>已经到底了 · 已加载 {items.length} / 共 {total} 条</span> : null}
-          {canLoadMore && !moreError ? (
-            <button className="ghost-btn" onClick={() => void loadMore()}>
+          {loadMoreAvailable && !moreError ? (
+            <button className="ghost-btn" onClick={() => void loadMore()} disabled={!listReady}>
               加载更多
             </button>
           ) : null}
         </div>
       ) : null}
 
-      {versions?.code ? (
+      {versions?.code && versionsEpoch === sourceEpochRef.current ? (
         <VersionsModal
           codeKey={versions.code_key ?? versions.code}
           current={versions.infohash}
@@ -1319,10 +1503,11 @@ export function FeedPage({
           }}
           onViewSource={(sid) => {
             setHealthOpen(false);
-            const target = sources.find((item) => item.id === sid);
-            if (target && (target.kind ?? "nyaa") !== "nyaa") setCat("");
-            setTag("");
-            setSourceId(sid);
+            applyFilterPatch(sourceCompatibilityPatch(sid, sources, {
+              currentSourceId: sourceId,
+              currentCat: cat,
+              categoryIds: cats.length ? cats.map((item) => item.id) : undefined,
+            }));
           }}
           onCoveragePreferred={(value) => applyFilterPatch({ pref: value })}
           onClose={() => {
@@ -1335,7 +1520,11 @@ export function FeedPage({
           }}
           onViewDiscover={(sid) => {
             setHealthOpen(false);
-            setSourceId(sid);
+            applyFilterPatch(sourceCompatibilityPatch(sid, sources, {
+              currentSourceId: sourceId,
+              currentCat: cat,
+              categoryIds: cats.length ? cats.map((item) => item.id) : undefined,
+            }));
             setDiscCat("all");
             setDiscDays(1);
             setDiscAnchor(Math.floor(Date.now() / 1000));
@@ -1344,7 +1533,7 @@ export function FeedPage({
         />
       ) : null}
 
-      {relationsTarget ? (
+      {relationsTarget && relationsEpoch === sourceEpochRef.current ? (
         <SourceRelationsModal
           infohash={relationsTarget.infohash}
           codeLabel={relationsTarget.code || relationsTarget.code_key || undefined}
@@ -1355,15 +1544,17 @@ export function FeedPage({
           onOpenVersions={() => {
             const picked = relationsTarget;
             setRelationsTarget(null);
-            setVersions(picked);
+            openVersions(picked);
           }}
         />
       ) : null}
 
       {workbench ? (
         <SourceWorkbenchModal
+          key={workbench.sourceId}
           sourceId={workbench.sourceId}
-          sourceName={sources.find((src) => src.id === workbench.sourceId)?.name}
+          sourceName={workbench.sourceName ?? sources.find((src) => src.id === workbench.sourceId)?.name}
+          sourceKind={workbench.sourceKind ?? sources.find((src) => src.id === workbench.sourceId)?.kind}
           initialWorkKey={workbench.workKey}
           onClose={() => setWorkbench(null)}
         />
@@ -1378,7 +1569,7 @@ export function FeedPage({
         />
       ) : null}
 
-      {oversize ? (
+      {oversize && oversize.sourceEpoch === sourceEpochRef.current ? (
         <OversizeConfirm
           data={oversize.data}
           busy={oversize.busy}

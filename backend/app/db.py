@@ -420,6 +420,298 @@ def _migrate_javbus_size_evidence(conn: sqlite3.Connection) -> int:
     return repaired
 
 
+_JD_SCOPES = ("ranking", "censored", "uncensored", "western", "fc2", "anime")
+
+
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _ensure_source_item_evidence_columns(conn: sqlite3.Connection) -> None:
+    """Add per-field observation/provenance columns to legacy source_items."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(source_items)")}
+    for name, ddl in (
+        ("tags", "ALTER TABLE source_items ADD COLUMN tags TEXT"),
+        ("maker", "ALTER TABLE source_items ADD COLUMN maker TEXT"),
+        ("category_id", "ALTER TABLE source_items ADD COLUMN category_id TEXT"),
+        ("category_name", "ALTER TABLE source_items ADD COLUMN category_name TEXT"),
+        ("source_scope", "ALTER TABLE source_items ADD COLUMN source_scope TEXT"),
+        ("tags_state", "ALTER TABLE source_items ADD COLUMN tags_state INTEGER"),
+        ("maker_state", "ALTER TABLE source_items ADD COLUMN maker_state INTEGER"),
+        ("category_evidence", "ALTER TABLE source_items ADD COLUMN category_evidence TEXT"),
+        ("source_code_state", "ALTER TABLE source_items ADD COLUMN source_code_state TEXT"),
+        ("meta_at", "ALTER TABLE source_items ADD COLUMN meta_at INTEGER"),
+    ):
+        if name not in cols:
+            conn.execute(ddl)
+
+
+def _source_site_category_map(conn: sqlite3.Connection) -> dict[tuple[int, str], dict[str, Any]]:
+    """Best source-scoped site_codes category row per (source_id, normalized code)."""
+    tables = _table_names(conn)
+    if "site_codes" not in tables:
+        return {}
+    sc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(site_codes)")}
+    if not {"source_id", "code_key", "category_id"} <= sc_cols:
+        return {}
+    name_sql = "category_name" if "category_name" in sc_cols else "NULL"
+    rank_sql = "site_rank" if "site_rank" in sc_cols else "NULL"
+    at_sql = "site_rank_at" if "site_rank_at" in sc_cols else "NULL"
+    cur_sql = "site_rank_current" if "site_rank_current" in sc_cols else "0"
+    rows = conn.execute(
+        f"""SELECT source_id, code_key, category_id, {name_sql} AS category_name,
+                   {rank_sql} AS site_rank, {at_sql} AS site_rank_at,
+                   {cur_sql} AS site_rank_current
+              FROM site_codes"""
+    ).fetchall()
+    out: dict[tuple[int, str], dict[str, Any]] = {}
+    scores: dict[tuple[int, str], tuple[Any, ...]] = {}
+    for row in rows:
+        sid = int(row["source_id"] or 0)
+        raw_key = str(row["code_key"] or "")
+        key = _sql_code_key(raw_key)
+        cat_id = str(row["category_id"] or "").strip() or None
+        cat_name = str(row["category_name"] or "").strip() or None
+        if not sid or not key or (not cat_id and not cat_name):
+            continue
+        rank = row["site_rank"]
+        rank_at = int(row["site_rank_at"] or 0)
+        current = bool(int(row["site_rank_current"] or 0)) and rank is not None and rank_at > 0
+        score = (
+            0 if current else 1,
+            0 if rank is not None else 1,
+            0 if raw_key == key else 1,
+            -rank_at,
+            raw_key,
+        )
+        k = (sid, key)
+        if k not in scores or score < scores[k]:
+            scores[k] = score
+            out[k] = {"category_id": cat_id, "category_name": cat_name}
+    return out
+
+
+def _repair_source_items_metadata(conn: sqlite3.Connection) -> int:
+    """Correct unproven per-source category/scope and classify observation states.
+
+    The global ``torrents`` row is never admissible evidence for a source relation:
+    the owner can have an empty category while a non-owner later writes its own
+    category into the global projection.  Only explicit source-scoped evidence
+    (a matching ``site_codes`` row for the same source) is backfilled.  Rows with
+    no evidence are cleared, including values copied by the previous erroneous
+    migration.  Tags/maker are never copied from the global row.
+    """
+    tables = _table_names(conn)
+    if "source_items" not in tables:
+        return 0
+    si_cols = {row["name"] for row in conn.execute("PRAGMA table_info(source_items)")}
+    if not {"source_id", "infohash"} <= si_cols:
+        return 0
+    _ensure_source_item_evidence_columns(conn)
+    si_cols = {row["name"] for row in conn.execute("PRAGMA table_info(source_items)")}
+    title_sql = "title" if "title" in si_cols else "''"
+    vtitle_sql = "version_title_raw" if "version_title_raw" in si_cols else "''"
+    key_sql = "source_code_key" if "source_code_key" in si_cols else "''"
+    src_cols = ({row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
+                if "sources" in tables else set())
+    kind_sql = "kind" if "kind" in src_cols else "''"
+    kinds = ({
+        int(r["id"]): str(r["kind"] or "")
+        for r in conn.execute(f"SELECT id, {kind_sql} AS kind FROM sources")
+    } if "sources" in tables else {})
+    site_best = _source_site_category_map(conn)
+    rows = conn.execute(
+        f"""SELECT source_id, infohash,
+                   {title_sql} AS title, {vtitle_sql} AS version_title_raw,
+                   {key_sql} AS source_code_key,
+                   category_id, category_name, source_scope, category_evidence,
+                   tags, tags_state, maker, maker_state
+             FROM source_items"""
+    ).fetchall()
+    updates: list[tuple[Any, ...]] = []
+    for row in rows:
+        sid = int(row["source_id"])
+        infohash = str(row["infohash"])
+        evidence = str(row["category_evidence"] or "").strip()
+        cat_id = row["category_id"]
+        cat_name = row["category_name"]
+        scope = row["source_scope"]
+        new_evidence = row["category_evidence"]
+        own = _sql_parse_code_key(row["version_title_raw"]) or _sql_parse_code_key(row["title"])
+        key = str(row["source_code_key"] or "").strip()
+        # ``category_evidence='source'`` is only written by the collector upsert;
+        # it is the durable marker that a title-less source_code_key came from
+        # this source itself rather than a legacy global backfill.  Legacy rows
+        # with no own title must fail closed even when a same-source site_codes
+        # row exists for the colliding key.
+        collector_source = bool(evidence == "source" and key)
+        trusted_key = bool(key and (own or collector_source))
+        if evidence == "source":
+            # Direct collector category observation: preserve its own values.
+            pass
+        else:
+            ident = own or (_sql_code_key(key) if trusted_key else "")
+            site = site_best.get((sid, ident)) if ident else None
+            if site:
+                cat_id = site["category_id"]
+                cat_name = site["category_name"]
+                scope = (cat_id if kinds.get(sid) == "javdb" and cat_id in _JD_SCOPES else None)
+                new_evidence = "site_codes"
+            else:
+                cat_id = cat_name = scope = None
+                new_evidence = None
+        tags_state = row["tags_state"]
+        if tags_state is None and str(row["tags"] or "").strip():
+            tags_state = 1
+        maker_state = row["maker_state"]
+        if maker_state is None and str(row["maker"] or "").strip():
+            maker_state = 1
+        if (cat_id != row["category_id"] or cat_name != row["category_name"]
+                or scope != row["source_scope"] or new_evidence != row["category_evidence"]
+                or tags_state != row["tags_state"] or maker_state != row["maker_state"]):
+            updates.append((cat_id, cat_name, scope, new_evidence, tags_state, maker_state,
+                            sid, infohash))
+    if updates:
+        conn.executemany(
+            """UPDATE source_items
+                  SET category_id=?, category_name=?, source_scope=?, category_evidence=?,
+                      tags_state=?, maker_state=?
+                WHERE source_id=? AND infohash=?""",
+            updates,
+        )
+    return len(updates)
+
+
+def _repair_source_code_states(conn: sqlite3.Connection) -> int:
+    """Classify source_code_key provenance without ever deleting stored values.
+
+    Own title/version evidence is authoritative; an owner relation keeps its
+    legacy key as source evidence; a non-owner key without own evidence is
+    classified as ``legacy_global`` when it equals the mutable global projection
+    and ``unverified`` otherwise.  Runtime identity lookups fail closed for both
+    unverified states until real own evidence arrives.
+    """
+    tables = _table_names(conn)
+    if "source_items" not in tables:
+        return 0
+    si_cols = {row["name"] for row in conn.execute("PRAGMA table_info(source_items)")}
+    if not {"source_id", "infohash", "title", "version_title_raw", "source_code_key"} <= si_cols:
+        return 0
+    _ensure_source_item_evidence_columns(conn)
+    t_cols = {row["name"] for row in conn.execute("PRAGMA table_info(torrents)")} if "torrents" in tables else set()
+    if {"source_id", "code_key"} <= t_cols:
+        sql = """SELECT si.source_id, si.infohash, si.title, si.version_title_raw,
+                        si.source_code_key, si.source_code_state, si.category_evidence,
+                        t.source_id AS global_source_id, t.code_key AS global_code_key
+                   FROM source_items si LEFT JOIN torrents t ON t.infohash = si.infohash"""
+    else:
+        sql = """SELECT si.source_id, si.infohash, si.title, si.version_title_raw,
+                        si.source_code_key, si.source_code_state, si.category_evidence,
+                        NULL AS global_source_id, NULL AS global_code_key
+                   FROM source_items si"""
+    rows = conn.execute(sql).fetchall()
+    updates: list[tuple[Any, ...]] = []
+    for row in rows:
+        own = _sql_parse_code_key(row["version_title_raw"]) or _sql_parse_code_key(row["title"])
+        key = str(row["source_code_key"] or "").strip()
+        collector = str(row["category_evidence"] or "").strip() == "source"
+        if own:
+            state: str | None = "own"
+        elif not key:
+            state = None
+        elif collector:
+            # A real collector upsert wrote both the source-local code and its
+            # own category observation (or an explicit category field set).
+            # Trust its title-less key even for non-owner relations; this also
+            # repairs rows downgraded by the previous guard.
+            state = "source"
+        else:
+            # Legacy/global-backfilled or otherwise unproven key: preserve the
+            # stored value but keep it fail-closed.
+            global_key = _sql_code_key(row["global_code_key"])
+            state = ("legacy_global"
+                     if global_key and _sql_code_key(key) == global_key
+                     else "unverified")
+        if state != row["source_code_state"]:
+            updates.append((state, int(row["source_id"]), str(row["infohash"])))
+    if updates:
+        conn.executemany(
+            "UPDATE source_items SET source_code_state=? WHERE source_id=? AND infohash=?",
+            updates,
+        )
+    return len(updates)
+
+
+def _migrate_source_items_metadata_v1(conn: sqlite3.Connection) -> None:
+    """Compatibility wrapper: run the safe, idempotent metadata repair."""
+    _repair_source_items_metadata(conn)
+
+
+def _migrate_source_items_metadata_v2(conn: sqlite3.Connection) -> None:
+    """One-time correction for v1's global category/scope backfill (idempotent)."""
+    tables = _table_names(conn)
+    if not {"settings", "source_items"} <= tables:
+        return
+    marker = conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.source_items_metadata_v2'"
+    ).fetchone()
+    if marker:
+        return
+    repaired = _repair_source_items_metadata(conn)
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+        ("migration.source_items_metadata_v2", str(repaired), int(time.time())),
+    )
+
+
+def _migrate_source_items_legacy_global_code_v1(conn: sqlite3.Connection) -> None:
+    """Compatibility wrapper: classify legacy source_code_key without deleting it."""
+    _repair_source_code_states(conn)
+
+
+def _migrate_source_items_source_code_v2(conn: sqlite3.Connection) -> None:
+    """One-time idempotent classification of legacy source_code_key provenance."""
+    tables = _table_names(conn)
+    if not {"settings", "source_items"} <= tables:
+        return
+    marker = conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.source_items_source_code_v2'"
+    ).fetchone()
+    if marker:
+        return
+    repaired = _repair_source_code_states(conn)
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+        ("migration.source_items_source_code_v2", str(repaired), int(time.time())),
+    )
+
+
+def _migrate_source_items_evidence_v3(conn: sqlite3.Connection) -> None:
+    """Correct v2 databases that trusted legacy colliding source_code_key values.
+
+    Rows created by a real collector carry ``category_evidence='source'`` and
+    keep their trusted ``source_code_state='source'``; legacy rows without own
+    title evidence are demoted and their derived ``site_codes`` category is
+    cleared.  Reliable collector fields and all stored keys are preserved.
+    """
+    tables = _table_names(conn)
+    if not {"settings", "source_items"} <= tables:
+        return
+    marker = conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.source_items_evidence_v3'"
+    ).fetchone()
+    if marker:
+        return
+    _ensure_source_item_evidence_columns(conn)
+    meta_repaired = _repair_source_items_metadata(conn)
+    state_repaired = _repair_source_code_states(conn)
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+        ("migration.source_items_evidence_v3",
+         json.dumps({"metadata": meta_repaired, "states": state_repaired}),
+         int(time.time())),
+    )
+
 
 @lru_cache(maxsize=65536)
 def _sql_code_key(value: Any) -> str:
@@ -447,24 +739,225 @@ def _sql_parse_code_key(value: Any) -> str:
     return parsed[1] if parsed else ""
 
 
+def _source_own_code_sql(si_alias: str) -> str:
+    """SQL expression for strict own title/version code extraction."""
+    return (
+        f"COALESCE(NULLIF(suk_parse_code_key({si_alias}.version_title_raw), ''),"
+        f" NULLIF(suk_parse_code_key({si_alias}.title), ''))"
+    )
+
+
+def _source_key_unproven_global_sql(si_alias: str, t_alias: str) -> str:
+    """A stored source_code_key is trusted only when it came from this source:
+    either own title/version evidence exists or the collector marked the
+    relation with source_code_state in ('own','source').  Legacy/global-copied
+    keys without that provenance stay fail-closed even for the owner relation."""
+    own = _source_own_code_sql(si_alias)
+    return (
+        f"(COALESCE({si_alias}.source_code_key,'')<>'' "
+        f"AND COALESCE({si_alias}.source_code_state,'') NOT IN ('own','source') "
+        f"AND {own} IS NULL)"
+    )
+
+
 def source_identity_sql(si_alias: str = "si", t_alias: str = "t") -> str:
     """SQL source-local normalized identity only (never global torrents.code_key).
 
     Own title/version evidence wins; an existing per-source source_code_key is
-    the only fallback.  Unproven relations stay NULL/unknown.
+    the only fallback when it is not an unproven non-owner global copy.
+    Unproven relations stay NULL/unknown.
     """
+    unproven = _source_key_unproven_global_sql(si_alias, t_alias)
     return (
+        f"CASE WHEN {unproven} THEN NULL ELSE "
         f"NULLIF(suk_source_code_key({si_alias}.source_code_key,"
-        f" {si_alias}.version_title_raw, {si_alias}.title), '')"
+        f" {si_alias}.version_title_raw, {si_alias}.title), '') END"
     )
 
 
 def source_display_sql(si_alias: str = "si", t_alias: str = "t") -> str:
     """SQL source-local display identity only (no global key inference)."""
+    unproven = _source_key_unproven_global_sql(si_alias, t_alias)
     return (
+        f"CASE WHEN {unproven} THEN NULL ELSE "
         f"NULLIF(suk_source_code_display({si_alias}.source_code_key,"
-        f" {si_alias}.version_title_raw, {si_alias}.title), '')"
+        f" {si_alias}.version_title_raw, {si_alias}.title), '') END"
     )
+
+
+def source_key_unproven(source_code_key: Any, version_title_raw: Any, title: Any,
+                        *, is_non_owner: bool = False,
+                        source_code_state: Any = None) -> bool:
+    """Python mirror of the runtime fail-closed source key guard."""
+    own = _sql_parse_code_key(version_title_raw) or _sql_parse_code_key(title)
+    if own:
+        return False
+    if not str(source_code_key or "").strip():
+        return False
+    return str(source_code_state or "").strip() not in ("own", "source")
+
+
+def source_identity_value(source_code_key: Any, version_title_raw: Any, title: Any,
+                          *, is_non_owner: bool = False,
+                          source_code_state: Any = None) -> str:
+    if source_key_unproven(source_code_key, version_title_raw, title,
+                           is_non_owner=is_non_owner,
+                           source_code_state=source_code_state):
+        return ""
+    return _sql_source_code_key(source_code_key, version_title_raw, title)
+
+
+def source_display_value(source_code_key: Any, version_title_raw: Any, title: Any,
+                         *, is_non_owner: bool = False,
+                         source_code_state: Any = None) -> str:
+    if source_key_unproven(source_code_key, version_title_raw, title,
+                           is_non_owner=is_non_owner,
+                           source_code_state=source_code_state):
+        return ""
+    return _sql_source_code_display(source_code_key, version_title_raw, title)
+
+
+def source_detail_url_value(
+    conn: sqlite3.Connection, *, url: Any, source_code_key: Any,
+    version_title_raw: Any, title: Any, source_code_state: Any = None,
+) -> str:
+    """Return a usable source-local detail URL only with verifiable evidence.
+
+    A stored URL is usable only when the relation has a verified source-local
+    identity and the URL is not known to be another work's rating/detail page.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    ident = source_identity_value(
+        source_code_key, version_title_raw, title,
+        source_code_state=source_code_state,
+    )
+    if not ident:
+        return ""
+    try:
+        own = conn.execute(
+            "SELECT 1 FROM code_ratings WHERE url=? "
+            "AND COALESCE(suk_code_key(code_key),'')=? LIMIT 1",
+            (raw, ident),
+        ).fetchone()
+        other = conn.execute(
+            "SELECT 1 FROM code_ratings WHERE url=? "
+            "AND COALESCE(suk_code_key(code_key),'')<>'' "
+            "AND suk_code_key(code_key)<>? LIMIT 1",
+            (raw, ident),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return raw
+    if other is not None and own is None:
+        return ""
+    return raw
+
+
+JD_SCOPES = _JD_SCOPES
+
+
+def canonical_source_category(
+    *,
+    javdb: bool,
+    site_category_id: Any = None,
+    site_category_name: Any = None,
+    si_category_id: Any = None,
+    si_category_name: Any = None,
+    si_source_scope: Any = None,
+    category_evidence: Any = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Single canonical category/name/scope rule shared by feed, facets, detail."""
+    reliable = bool(str(category_evidence or "").strip())
+    si_cat_id = str(si_category_id or "").strip() if reliable else ""
+    si_cat_name = str(si_category_name or "").strip() if reliable else ""
+    si_scope = str(si_source_scope or "").strip() if reliable else ""
+    site_cat_id = str(site_category_id or "").strip() if javdb else ""
+    site_cat_name = str(site_category_name or "").strip() if javdb else ""
+    if javdb:
+        cat_id = site_cat_id or si_cat_id
+        cat_name = site_cat_name or si_cat_name
+        if site_cat_id in _JD_SCOPES:
+            scope = site_cat_id
+        elif si_scope in _JD_SCOPES:
+            scope = si_scope
+        elif si_cat_id in _JD_SCOPES:
+            scope = si_cat_id
+        else:
+            scope = ""
+    else:
+        cat_id = si_cat_id
+        cat_name = si_cat_name
+        scope = si_scope
+    return cat_id or None, cat_name or None, scope or None
+
+
+def _category_evidence_trusted_sql(si_alias: str) -> str:
+    """Category evidence is usable only when its source relation is reliable.
+
+    ``category_evidence='source'`` is direct collector evidence.  Derived
+    ``site_codes`` evidence requires either own title evidence or a trusted
+    collector source_code_state so a legacy collision cannot borrow another
+    work's category.
+    """
+    own = _source_own_code_sql(si_alias)
+    return (
+        f"(COALESCE({si_alias}.category_evidence,'')<>'' AND ("
+        f"COALESCE({si_alias}.category_evidence,'')<>'site_codes' OR "
+        f"COALESCE({si_alias}.source_code_state,'') IN ('own','source') OR "
+        f"{own} IS NOT NULL))"
+    )
+
+
+def source_category_id_sql(si_alias: str = "si", sc_alias: str | None = None,
+                           *, javdb: bool = False) -> str:
+    trusted = _category_evidence_trusted_sql(si_alias)
+    si_cat = (
+        f"CASE WHEN {trusted} "
+        f"THEN NULLIF({si_alias}.category_id,'') ELSE NULL END"
+    )
+    if javdb and sc_alias:
+        return f"COALESCE(NULLIF({sc_alias}.category_id,''), {si_cat})"
+    return f"({si_cat})"
+
+
+def source_category_name_sql(si_alias: str = "si", sc_alias: str | None = None,
+                             *, javdb: bool = False) -> str:
+    trusted = _category_evidence_trusted_sql(si_alias)
+    si_name = (
+        f"CASE WHEN {trusted} "
+        f"THEN NULLIF({si_alias}.category_name,'') ELSE NULL END"
+    )
+    if javdb and sc_alias:
+        return f"COALESCE(NULLIF({sc_alias}.category_name,''), {si_name})"
+    return f"({si_name})"
+
+
+def source_scope_sql(si_alias: str = "si", sc_alias: str | None = None,
+                     *, javdb: bool = False) -> str:
+    scopes = "(" + ",".join("'" + s + "'" for s in _JD_SCOPES) + ")"
+    trusted = _category_evidence_trusted_sql(si_alias)
+    si_scope = (
+        f"CASE WHEN {trusted} "
+        f"THEN NULLIF({si_alias}.source_scope,'') ELSE NULL END"
+    )
+    si_cat = (
+        f"CASE WHEN {trusted} "
+        f"THEN NULLIF({si_alias}.category_id,'') ELSE NULL END"
+    )
+    if javdb and sc_alias:
+        site = f"NULLIF({sc_alias}.category_id,'')"
+        return (
+            f"(CASE WHEN {site} IN {scopes} THEN {site}"
+            f" WHEN {si_scope} IN {scopes} THEN {si_scope}"
+            f" WHEN {si_cat} IN {scopes} THEN {si_cat} ELSE NULL END)"
+        )
+    if javdb:
+        return (
+            f"(CASE WHEN {si_scope} IN {scopes} THEN {si_scope}"
+            f" WHEN {si_cat} IN {scopes} THEN {si_cat} ELSE NULL END)"
+        )
+    return f"({si_scope})"
 
 
 @lru_cache(maxsize=65536)
@@ -1016,6 +1509,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("magnet_id", "ALTER TABLE source_items ADD COLUMN magnet_id TEXT"),
         ("is_hd", "ALTER TABLE source_items ADD COLUMN is_hd INTEGER"),
         ("has_subtitle", "ALTER TABLE source_items ADD COLUMN has_subtitle INTEGER"),
+        ("tags", "ALTER TABLE source_items ADD COLUMN tags TEXT"),
+        ("maker", "ALTER TABLE source_items ADD COLUMN maker TEXT"),
+        ("category_id", "ALTER TABLE source_items ADD COLUMN category_id TEXT"),
+        ("category_name", "ALTER TABLE source_items ADD COLUMN category_name TEXT"),
+        ("source_scope", "ALTER TABLE source_items ADD COLUMN source_scope TEXT"),
+        # Per-field observation/provenance state: NULL = never observed/legacy
+        # unknown; 0 = explicitly observed empty/cleared; 1 = observed non-empty.
+        ("tags_state", "ALTER TABLE source_items ADD COLUMN tags_state INTEGER"),
+        ("maker_state", "ALTER TABLE source_items ADD COLUMN maker_state INTEGER"),
+        ("category_evidence", "ALTER TABLE source_items ADD COLUMN category_evidence TEXT"),
+        ("source_code_state", "ALTER TABLE source_items ADD COLUMN source_code_state TEXT"),
+        ("meta_at", "ALTER TABLE source_items ADD COLUMN meta_at INTEGER"),
     ):
         if name not in si_cols:
             conn.execute(ddl)
@@ -1179,6 +1684,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'nyaa'")
     if "params" not in scols:
         conn.execute("ALTER TABLE sources ADD COLUMN params TEXT NOT NULL DEFAULT '{}'")
+    _migrate_source_items_metadata_v2(conn)
+    _migrate_source_items_source_code_v2(conn)
+    _migrate_source_items_evidence_v3(conn)
     # 采集源健康面板：last_ok 是最近一次成功时间，last_new 是那次新增条数。
     # 旧库保持 NULL，面板显示「尚无记录」，不拿 last_run / last_count 假装成功。
     if "last_ok" not in scols:
@@ -1451,23 +1959,53 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE source_items ADD COLUMN title TEXT")
     if "url" not in cols:
         conn.execute("ALTER TABLE source_items ADD COLUMN url TEXT")
-    # 老映射没有本源详情页：能从评分表（JavDB 详情页 URL）补多少补多少，
-    # 剩下的列表序列化会回落到站点搜索页，至少不会再把人带回 nyaa。
+    # 老映射没有本源详情页：只能按本源自己的作品身份匹配评分页 URL 补齐，
+    # 不能用全局 torrents.code_key（可能是另一作品）去猜本源详情地址。
+    ident_expr = source_identity_sql("source_items", "t")
     if not conn.execute(
         "SELECT 1 FROM settings WHERE key='migration.source_items_url'"
     ).fetchone():
         conn.execute(
-            """UPDATE source_items SET url = (
+            f"""UPDATE source_items SET url = (
                    SELECT cr.url FROM code_ratings cr
-                     JOIN torrents t ON t.code_key = cr.code_key
-                    WHERE t.infohash = source_items.infohash AND cr.url IS NOT NULL
+                    WHERE cr.url IS NOT NULL
+                      AND COALESCE(suk_code_key(cr.code_key),'') <> ''
+                      AND suk_code_key(cr.code_key) = {ident_expr}
                     LIMIT 1)
                WHERE url IS NULL
-                 AND source_id IN (SELECT id FROM sources WHERE kind='javdb')"""
+                 AND source_id IN (SELECT id FROM sources WHERE kind='javdb')
+                 AND {ident_expr} IS NOT NULL
+                 AND {ident_expr} <> ''"""
         )
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
             ("migration.source_items_url", "1", int(time.time())),
+        )
+    # Correct already-backfilled databases: only clear a URL when the rating
+    # table proves it belongs to a different work and not to this source's
+    # verified identity. Ambiguous/unverifiable historical URLs stay stored.
+    if not conn.execute(
+        "SELECT 1 FROM settings WHERE key='migration.source_items_url_v2'"
+    ).fetchone():
+        conn.execute(
+            f"""UPDATE source_items SET url = NULL
+                 WHERE url IS NOT NULL
+                   AND source_id IN (SELECT id FROM sources WHERE kind='javdb')
+                   AND {ident_expr} IS NOT NULL
+                   AND {ident_expr} <> ''
+                   AND EXISTS (
+                       SELECT 1 FROM code_ratings cr
+                        WHERE cr.url = source_items.url
+                          AND COALESCE(suk_code_key(cr.code_key),'') <> ''
+                          AND suk_code_key(cr.code_key) <> {ident_expr})
+                   AND NOT EXISTS (
+                       SELECT 1 FROM code_ratings cr2
+                        WHERE cr2.url = source_items.url
+                          AND COALESCE(suk_code_key(cr2.code_key),'') = {ident_expr})"""
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+            ("migration.source_items_url_v2", "1", int(time.time())),
         )
 
     # 老库：torrents.source_id 只是「第一个见到它的源」，先按它回填一份多对多映射，
@@ -1746,6 +2284,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("selected_source_id", "INTEGER"),
         ("selected_rev", "TEXT"),
         ("preview_token", "TEXT"),
+        ("task_revision", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in dd_cols:
             conn.execute(f"ALTER TABLE deferred_downloads ADD COLUMN {name} {ddl}")

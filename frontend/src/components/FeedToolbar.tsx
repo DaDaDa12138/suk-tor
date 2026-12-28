@@ -3,7 +3,7 @@ import { bytes } from "../format";
 import { HISTORY_LABELS, feedShareUrl, type FeedState, type HistoryFilter } from "../urlState";
 import { SORT_OPTIONS, effectiveFeedSort } from "../feedSort";
 import { useToast } from "../ui";
-import type { ActiveFilter } from "../feedFilters";
+import { clearFiltersPatch, sourceCompatibilityPatch, type ActiveFilter } from "../feedFilters";
 import type { FeedFiltersApi } from "../hooks/useFeedFilters";
 import type { Category, FilterOption, JavdbFacets, Source, SourcePreset } from "../types";
 
@@ -204,7 +204,22 @@ export function FeedToolbar(props: FeedToolbarProps) {
 
   const cancel = () => setFiltersOpen(false);
   const apply = () => {
-    applyFilterPatchAtomic(draftPatch(draft));
+    const patch = draftPatch(draft);
+    const sourceChanged = draft.sourceId !== f.sourceId;
+    // 来源真的变化时复用 pickSource 的字段兼容/分类域语义；草稿切走再切回原来源
+    // 不产生 source 差异，也不清任何字段；取消/关闭不会调用这里。
+    if (sourceChanged) {
+      Object.assign(patch, sourceCompatibilityPatch(draft.sourceId, sources, {
+        currentSourceId: f.sourceId,
+        currentCat: f.cat,
+        categoryIds: leaves.length ? ["0_0", ...leaves.map((item) => item.id)] : undefined,
+      }));
+    } else if (!draftIsJavdb && draft.minRating === base.minRating) {
+      // 同源非 JavDB 应用其它草稿时，不改写旧链接里遗留的无效 minRating；
+      // 只有草稿显式改动评分（例如重置/清空）才随 patch 写回。
+      delete patch.minRating;
+    }
+    applyFilterPatchAtomic(patch);
     setFiltersOpen(false);
     window.scrollTo({ top: 0 });
   };
@@ -581,11 +596,11 @@ export function FeedToolbar(props: FeedToolbarProps) {
                       </select>
                     </label>
 
-                    <label title={isJavdb ? "按 JavDB 观众评分筛选" : "评分只来自 JavDB 来源；当前来源没有评分证据"}>
-                      <span>评分{isJavdb ? "" : "（不可用）"}</span>
+                    <label title={draftIsJavdb ? "按 JavDB 观众评分筛选" : "评分只来自 JavDB 来源；当前草稿来源没有评分证据"}>
+                      <span>评分{draftIsJavdb ? "" : "（不可用）"}</span>
                       <select
-                        value={draft.minRating}
-                        disabled={!isJavdb}
+                        value={draftIsJavdb ? draft.minRating : 0}
+                        disabled={!draftIsJavdb}
                         onChange={(event) => patchDraft({ minRating: Number(event.target.value) })}
                       >
                         <option value="0">全部</option>
@@ -596,7 +611,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
                       </select>
                     </label>
                   </div>
-                  {!isJavdb ? (
+                  {!draftIsJavdb ? (
                     <p className="filter-hint">评分筛选只对 JavDB 来源可用：其它来源没有评分证据，不显示不代表被隐藏。</p>
                   ) : null}
                   {f.workProps.length ? (
@@ -749,26 +764,7 @@ export function FeedToolbar(props: FeedToolbarProps) {
           <button
             type="button"
             className="filter-clear"
-            onClick={() =>
-              applyFilterPatch({
-                sort: "date",
-                sortExplicit: false,
-                seeders: 0,
-                size: 0,
-                days: 0,
-                minYear: 0,
-                minRating: 0,
-                cover: false,
-                src: 0,
-                cat: "",
-                tag: "",
-                allVer: false,
-                showDl: true,
-                history: "",
-                viewed: false,
-                pref: "preferred",
-              })
-            }
+            onClick={() => applyFilterPatch(clearFiltersPatch())}
           >
             清空筛选
           </button>

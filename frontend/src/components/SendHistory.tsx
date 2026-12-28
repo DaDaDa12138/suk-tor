@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { bytes, dateTime } from "../format";
+import { smartFallbackRateLimitText } from "../smart";
 import { useToast } from "../ui";
 import type { SmartOperation } from "../types";
 
@@ -343,6 +344,12 @@ export function SendHistory({
               : null;
           const open = expanded === item.request_id;
           const tone = STATUS_TONE[item.status] || "muted";
+          const rateLimitedText = smartFallbackRateLimitText({
+            status: item.status,
+            fallback_result: item.result?.fallback_result,
+            fallback_reason: item.result?.fallback_reason,
+          });
+          const errorText = rateLimitedText || item.error;
           return (
             <article
               id={`send-${item.request_id}`}
@@ -372,7 +379,7 @@ export function SendHistory({
                 <p className="muted small">这条记录没有保存选中版本（旧记录或未选出候选），不能使用列表代表 hash 操作。</p>
               )}
 
-              {item.error ? <p className="send-card-reason">{item.error}</p> : null}
+              {errorText ? <p className="send-card-reason">{errorText}</p> : null}
               <p className="muted small send-card-times">
                 最近检查 {timeText(item.check_at || item.updated_at)} · 创建 {timeText(item.created_at)}
                 {item.resolved_at ? ` · 结束 ${timeText(item.resolved_at)}` : ""}
@@ -440,7 +447,7 @@ export function SendHistory({
                           {Object.entries(summary.primary_reasons).map(([code, n]) => `${code} ×${n}`).join("；")}
                         </span>
                       ) : null}
-                      {summary.reason ? <span className="muted">{summary.reason}</span> : null}
+                      {summary.reason && !rateLimitedText ? <span className="muted">{summary.reason}</span> : null}
                     </div>
                   ) : <p className="muted small">这条记录没有候选统计。</p>}
                 </div>

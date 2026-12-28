@@ -608,4 +608,49 @@ describe("VersionsModal", () => {
     expect(screen.getAllByText(/有限比较：已核验 2 \/ 候选 3/).length).toBeGreaterThan(0);
     expect(onDownload).not.toHaveBeenCalled();
   });
+
+  it("智能决定遇到 no_eligible + fallback rate_limited 显示明确上游限流", async () => {
+    const generic = "原来源没有合格候选，JavBus 兜底暂时不可用；未发送";
+    codeVersions.mockResolvedValue(payload([version(HASH_A)]));
+    setSmart("c:ABC001", {
+      key: "c:ABC001", requestId: "req-rate-1", status: "no_eligible", startedAt: 1_800_000_000,
+      result: {
+        ok: false, request_id: "req-rate-1", status: "no_eligible", error: generic,
+        submit_disposition: "not_attempted",
+        fallback_attempted: true, fallback_result: "rate_limited", fallback_reason: "rate_limited",
+      },
+    });
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(document.querySelector(".smart-decision-err")).toBeTruthy());
+    const text = document.querySelector(".smart-decision-err")?.textContent ?? "";
+    expect(text).toMatch(/上游.*限流/);
+    expect(text).not.toContain(generic);
+  });
+
+  it("智能决定限流时展开详情不重复旧通用候选说明，保留候选漏斗与原因", async () => {
+    const generic = "原来源没有合格候选，JavBus 兜底暂时不可用；未发送";
+    codeVersions.mockResolvedValue(payload([version(HASH_A)]));
+    setSmart("c:ABC001", {
+      key: "c:ABC001", requestId: "req-rate-detail", status: "no_eligible", startedAt: 1_800_000_000,
+      result: {
+        ok: false, request_id: "req-rate-detail", status: "no_eligible", error: generic,
+        submit_disposition: "not_attempted",
+        fallback_attempted: true, fallback_result: "unavailable", fallback_reason: "rate_limited",
+        candidate_summary: {
+          unique_hashes: 1, included: 1, excluded: 2, probed: 1, verified: 1,
+          available: 0, below: 1, unknown: 0, truncated: false, unprobed: 0,
+          scope_total: 3, primary_reasons: { below: 1 }, reason: generic,
+        },
+      },
+    });
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(document.querySelector(".smart-decision")).toBeTruthy());
+    const decision = document.querySelector(".smart-decision") as HTMLElement;
+    expect(decision.textContent).toMatch(/上游.*限流/);
+    expect(decision.textContent).not.toContain(generic);
+    expect((decision.textContent?.match(/JavBus 上游限流/g) ?? []).length).toBe(1);
+    expect(decision.textContent).toContain("候选漏斗");
+    expect(decision.textContent).toContain("主要未入选原因");
+    expect(decision.textContent).toContain("below ×1");
+  });
 });

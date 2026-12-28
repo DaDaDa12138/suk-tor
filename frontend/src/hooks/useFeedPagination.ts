@@ -48,6 +48,10 @@ type Args = {
   onStats: (total: number) => void;
   filterSig: string;
   activated: boolean;
+  /** 分类/来源解析完成前禁止首屏/续页请求（含手动重试与游标恢复）。 */
+  ready?: boolean;
+  /** 当前列表来源：0=全局，>0=单个来源；结果提交后绑定来源，切换时不能复用旧来源状态。 */
+  sourceId?: number;
   reloadKey: number;
   refreshToken: number;
   /** 全版本模式按独立规范 hash 作为列表身份，折叠模式按 group_key。 */
@@ -73,6 +77,8 @@ export function useFeedPagination({
   onStats,
   filterSig,
   activated,
+  ready = true,
+  sourceId = 0,
   reloadKey,
   refreshToken,
   allVersions = false,
@@ -105,6 +111,8 @@ export function useFeedPagination({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
   const [errorKind, setErrorKind] = useState<FeedErrorKind | "">("");
+  /** 当前 error 所属来源；切换来源首帧不显示另一来源的错误。 */
+  const [errorSourceId, setErrorSourceId] = useState<number | null>(null);
   // 加载更多失败单独记：已经加载出来的内容不能被一条错误顶掉
   const [moreError, setMoreError] = useState("");
   const [moreErrorKind, setMoreErrorKind] = useState<FeedErrorKind | "">("");
@@ -117,6 +125,8 @@ export function useFeedPagination({
   const [discoverInfo, setDiscoverInfo] = useState<DiscoverInfo | null>(null);
   /** 当前 items 对应的筛选签名；和 filterSig 不同就说明屏幕上是上一次的结果。 */
   const [resultSig, setResultSig] = useState("");
+  /** 当前 items 已提交来源；null 表示当前来源尚无成功结果。 */
+  const [resultSourceId, setResultSourceId] = useState<number | null>(sourceId);
   /** 当前 items 对应的已提交模式；旧列表保留期间 UI/块 key 必须继续用它。 */
   const [resultAllVersions, setResultAllVersions] = useState(allVersions);
   /** 当前 items 对应的已提交排序/新发现口径；新请求未返回前卡片文案继续用旧值。 */
@@ -153,6 +163,8 @@ export function useFeedPagination({
   statsRef.current = onStats;
   const sigRef = useRef(filterSig);
   sigRef.current = filterSig;
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
   const resultSigRef = useRef(resultSig);
   resultSigRef.current = resultSig;
   const firstCtrl = useRef<AbortController | null>(null);
@@ -160,11 +172,59 @@ export function useFeedPagination({
   // 同一查询已自动因 cursor_invalid 重载过一次；再失效就停止自动重试，避免死循环。
   const cursorRecoveryRef = useRef<{ sig: string; active: boolean }>({ sig: "", active: false });
   const cursorBlockedSigRef = useRef<string | null>(null);
+  const sourceIdRef = useRef(sourceId);
+  sourceIdRef.current = sourceId;
+  const resultSourceIdRef = useRef<number | null>(resultSourceId);
+  resultSourceIdRef.current = resultSourceId;
+  const lastSourceRef = useRef(sourceId);
+
+  // 来源切换：清掉旧来源的已提交列表/错误/分页状态，避免首帧、在途或失败时
+  // 把另一来源的卡片、计数、版本合并或分页尾部当成当前来源显示。
+  useEffect(() => {
+    if (lastSourceRef.current === sourceId) return;
+    lastSourceRef.current = sourceId;
+    seq.current += 1;
+    firstCtrl.current?.abort();
+    firstCtrl.current = null;
+    moreCtrl.current?.abort();
+    moreCtrl.current = null;
+    loadingRef.current = false;
+    cursorRef.current = "";
+    pendingKeysRef.current.clear();
+    cursorBlockedSigRef.current = null;
+    cursorRecoveryRef.current = { sig: "", active: false };
+    resultSigRef.current = "";
+    resultModeRef.current = allVersionsRef.current;
+    resultSourceIdRef.current = null;
+    itemsRef.current = [];
+    setItems([]);
+    setPendingNew(0);
+    setTotal(0);
+    setPages(0);
+    setLoaded(0);
+    setDone(false);
+    setLoadingMore(false);
+    setMoreError("");
+    setMoreErrorKind("");
+    setCursorNotice(null);
+    setCursorBlockedSig(null);
+    setResultSig("");
+    setResultAllVersions(allVersionsRef.current);
+    setResultSort(sortRef.current);
+    setResultDiscover(discoverRef.current);
+    setResultSourceView(sourceViewRef.current);
+    setResultSourceId(null);
+    setFirstPending(false);
+    setError("");
+    setErrorKind("");
+    setErrorSourceId(null);
+  }, [sourceId]);
 
   const loadFirst = useCallback(async (
     silent = false,
     opts: { cursorRecovery?: boolean; expectedSig?: string } = {},
   ) => {
+    if (!readyRef.current) return;
     const recovery = Boolean(opts.cursorRecovery);
     const sig = sigRef.current;
     if (opts.expectedSig !== undefined && opts.expectedSig !== sig) return;
@@ -173,6 +233,7 @@ export function useFeedPagination({
     const sortValue = sortRef.current;
     const discoverValue = discoverRef.current;
     const sourceViewValue = sourceViewRef.current;
+    const sourceValue = sourceIdRef.current;
     const blockedSig = cursorBlockedSigRef.current;
     if (recovery) {
       setCursorNotice({ sig, tone: "info", text: "游标已失效，正在按当前筛选重新加载第一页…" });
@@ -186,7 +247,7 @@ export function useFeedPagination({
     }
     // 若旧列表 A 仍被阻断，切 B 的首屏请求不提前清除 A 的阻断与提示；
     // 只有匹配的首屏成功，或 B 成功替换旧列表时才在成功分支清理。
-    const hasItems = itemsRef.current.length > 0;
+    const hasItems = resultSourceIdRef.current === sourceValue && itemsRef.current.length > 0;
     const kind: FirstLoadKind =
       !hasItems ? "initial" : resultSigRef.current !== sig || resultModeRef.current !== mode ? "scope" : "refresh";
     // 上一个首屏/续页请求已经过时：直接中止，既省带宽也避免它晚到后抢写状态。
@@ -203,6 +264,7 @@ export function useFeedPagination({
       setLoadKind(kind);
       setError("");
       setErrorKind("");
+      setErrorSourceId(null);
       setMoreError("");
       setMoreErrorKind("");
       setLoadingMore(false);
@@ -218,11 +280,14 @@ export function useFeedPagination({
         || sortValue !== sortRef.current
         || discoverValue !== discoverRef.current
         || sourceViewValue !== sourceViewRef.current
+        || sourceValue !== sourceIdRef.current
       ) return;
       cursorRef.current = result.next_cursor || "";
       setDiscoverInfo(result.discover ?? null);
       resultSigRef.current = sig;
       resultModeRef.current = mode;
+      resultSourceIdRef.current = sourceValue;
+      setResultSourceId(sourceValue);
       setResultAllVersions(mode);
       setResultSort(sortValue);
       setResultDiscover(discoverValue);
@@ -236,6 +301,7 @@ export function useFeedPagination({
       setResultSig(sig);
       setError("");
       setErrorKind("");
+      setErrorSourceId(null);
       setMoreError("");
       setMoreErrorKind("");
       pendingKeysRef.current.clear();
@@ -264,6 +330,7 @@ export function useFeedPagination({
         || sortValue !== sortRef.current
         || discoverValue !== discoverRef.current
         || sourceViewValue !== sourceViewRef.current
+        || sourceValue !== sourceIdRef.current
       ) return;
       if (recovery || cursorBlockedSigRef.current === sig) {
         // 保留旧列表供查看，但继续阻断旧列表续页并给出明确失败提示，直到同查询首屏成功。
@@ -283,6 +350,7 @@ export function useFeedPagination({
       if (!silent) {
         setError((err as Error).message || "加载失败");
         setErrorKind(classifyFeedError(err));
+        setErrorSourceId(sourceValue);
       }
     } finally {
       if (id === seq.current) {
@@ -312,6 +380,7 @@ export function useFeedPagination({
       setLoadKind("");
       setError("已取消本次加载");
       setErrorKind("cancelled");
+      setErrorSourceId(sourceIdRef.current);
     }
     if (more) {
       setLoadingMore(false);
@@ -321,11 +390,13 @@ export function useFeedPagination({
   }, []);
 
   const loadMore = useCallback(async () => {
-    if (firstCtrl.current || loadingRef.current || loading || loaded === 0 || done) return;
+    if (!readyRef.current || firstCtrl.current || loadingRef.current || loading || loaded === 0 || done) return;
+    if (resultSourceIdRef.current !== sourceIdRef.current) return;
     const sig = sigRef.current;
     const mode = allVersionsRef.current;
     const sortValue = sortRef.current;
     const discoverValue = discoverRef.current;
+    const sourceValue = sourceIdRef.current;
     // 游标失效恢复/失败/手动重试期间阻断所有旧列表续页路径（触底/按钮/详情）；
     // 阻断与已提交列表及其签名同寿命，切到别的筛选请求未成功前也不能绕开。
     const blockedSig = cursorBlockedSigRef.current;
@@ -350,6 +421,7 @@ export function useFeedPagination({
         || mode !== allVersionsRef.current
         || sortValue !== sortRef.current
         || discoverValue !== discoverRef.current
+        || sourceValue !== sourceIdRef.current
       ) return;
       if (resultSigRef.current !== sig || resultModeRef.current !== mode) return;
       cursorRef.current = result.next_cursor || "";
@@ -371,6 +443,7 @@ export function useFeedPagination({
       statsRef.current(result.total);
       setError("");
       setErrorKind("");
+      setErrorSourceId(null);
       setMoreError("");
       setMoreErrorKind("");
       cursorRecoveryRef.current = { sig: "", active: false };
@@ -382,6 +455,7 @@ export function useFeedPagination({
         || mode !== allVersionsRef.current
         || sortValue !== sortRef.current
         || discoverValue !== discoverRef.current
+        || sourceValue !== sourceIdRef.current
       ) return;
       if (err instanceof ApiError && err.code === "cursor_invalid") {
         // 筛选/排序签名变了、旧版游标或 JavDB 位次采样更新：旧游标已作废，
@@ -424,11 +498,14 @@ export function useFeedPagination({
   // 插到最前；用户已经滚离顶部时先挂横幅，等人回顶或点横幅后由服务端
   // 权威第一页重建列表，避免正在看的卡片被顶走。
   const mergeTop = useCallback(async () => {
+    if (!readyRef.current) return;
+    if (resultSourceIdRef.current !== sourceIdRef.current) return;
     const id = seq.current;
     const sig = sigRef.current;
     const mode = allVersionsRef.current;
     const sortValue = sortRef.current;
     const discoverValue = discoverRef.current;
+    const sourceValue = sourceIdRef.current;
     // 旧结果仍显示、首屏/续页在途或游标恢复阻断期间不静默合并，避免覆盖重载结果。
     if (resultSigRef.current !== sig || resultModeRef.current !== mode) return;
     const blockedSig = cursorBlockedSigRef.current;
@@ -442,6 +519,7 @@ export function useFeedPagination({
         || mode !== allVersionsRef.current
         || sortValue !== sortRef.current
         || discoverValue !== discoverRef.current
+        || sourceValue !== sourceIdRef.current
       ) return;
       if (resultSigRef.current !== sig || resultModeRef.current !== mode) return;
       const blockedAfter = cursorBlockedSigRef.current;
@@ -466,6 +544,8 @@ export function useFeedPagination({
   }, []);
 
   const applyPending = useCallback(() => {
+    if (!readyRef.current) return;
+    if (resultSourceIdRef.current !== sourceIdRef.current) return;
     pendingKeysRef.current.clear();
     setPendingNew(0);
     window.scrollTo({ top: 0 });
@@ -497,7 +577,7 @@ export function useFeedPagination({
   // 旧代码之所以清空，是怕旧卡片被当成新筛选的结果——现在有了 stale 标记和
   // 请求序号，清空反而会让慢查询期间页面只剩骨架，还造成滚动/列数跳动。
   useEffect(() => {
-    if (!activated) return;
+    if (!activated || !ready) return;
     if (lastSig.current !== filterSig || lastMode.current !== allVersions) {
       lastSig.current = filterSig;
       lastMode.current = allVersions;
@@ -508,34 +588,55 @@ export function useFeedPagination({
       window.scrollTo({ top: 0 });
     }
     void loadFirst();
-  }, [activated, allVersions, loadFirst, reloadKey, refreshToken, filterSig]);
+  }, [activated, ready, allVersions, loadFirst, reloadKey, refreshToken, filterSig]);
 
-  const stale = items.length > 0 && (resultSig !== filterSig || resultAllVersions !== allVersions);
+  const sourceMatched = resultSourceId === sourceId;
+  const visibleError = errorSourceId === sourceId ? error : "";
+  const visibleErrorKind = visibleError ? errorKind : "";
+  const displayItems = sourceMatched ? items : [];
+  const displayPendingNew = sourceMatched ? pendingNew : 0;
+  const displayTotal = sourceMatched ? total : 0;
+  const displayPages = sourceMatched ? pages : 0;
+  const displayLoaded = sourceMatched ? loaded : 0;
+  const displayDone = sourceMatched ? done : false;
+  const displayLoadingMore = sourceMatched ? loadingMore : false;
+  const displayMoreError = sourceMatched ? moreError : "";
+  const displayMoreErrorKind = sourceMatched ? moreErrorKind : "";
+  const displayDiscoverInfo = sourceMatched ? discoverInfo : null;
+  // 来源不匹配时首帧即进入当前来源的加载态；当前来源失败则显示其错误而不是旧来源内容。
+  const displayLoading = sourceMatched ? loading : (visibleError ? false : true);
+  const stale = sourceMatched && items.length > 0 && (resultSig !== filterSig || resultAllVersions !== allVersions);
   // 阻断与已提交列表及其签名同寿命：旧列表还在屏幕上，就算当前筛选已切走也仍处于阻断。
-  const cursorBlocked = cursorBlockedSig !== null && cursorBlockedSig === resultSig;
+  const cursorBlocked = sourceMatched && cursorBlockedSig !== null && cursorBlockedSig === resultSig;
   // 提示绑定实际当前查询与已提交结果：B 首屏失败时不把 A 的提示/重试操作显示到 B。
-  const visibleCursorNotice = cursorNotice !== null
+  const visibleCursorNotice = sourceMatched
+    && cursorNotice !== null
     && cursorNotice.sig === filterSig
     && cursorNotice.sig === resultSig
     ? cursorNotice
     : null;
-  const canLoadMore = Boolean(cursorRef.current)
-    && loaded > 0
-    && loaded < pages
-    && !done
-    && !loading
-    && !loadingMore
+  const loadMoreAvailable = sourceMatched
+    && Boolean(cursorRef.current)
+    && displayLoaded > 0
+    && displayLoaded < displayPages
+    && !displayDone
+    && !displayLoading
+    && !displayLoadingMore
     && !firstPending
     && !cursorBlocked
     && resultSig === filterSig
     && resultAllVersions === allVersions;
+  const canLoadMore = loadMoreAvailable && ready;
 
   return {
-    items, setItems, itemsRef, pendingNew, total, pages, loaded,
-    loading, loadKind, loadingMore, error, errorKind, moreError, moreErrorKind, done,
-    cursorNotice: visibleCursorNotice, cursorBlocked, canLoadMore,
-    resultSig, resultAllVersions, resultSort, resultDiscover, resultSourceView, stale,
-    cursorRef, hideBeforeRef, discoverInfo,
+    items: displayItems, setItems, itemsRef, pendingNew: displayPendingNew,
+    total: displayTotal, pages: displayPages, loaded: displayLoaded,
+    loading: displayLoading, loadKind, loadingMore: displayLoadingMore,
+    error: visibleError, errorKind: visibleErrorKind,
+    moreError: displayMoreError, moreErrorKind: displayMoreErrorKind, done: displayDone,
+    cursorNotice: visibleCursorNotice, cursorBlocked, canLoadMore, loadMoreAvailable,
+    resultSig, resultSourceId, resultAllVersions, resultSort, resultDiscover, resultSourceView, stale,
+    cursorRef, hideBeforeRef, discoverInfo: displayDiscoverInfo,
     loadFirst, loadMore, mergeTop, applyPending, cancel,
   };
 }

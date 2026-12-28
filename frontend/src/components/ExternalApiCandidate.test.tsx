@@ -1,4 +1,5 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastHost } from "../ui";
@@ -29,7 +30,7 @@ vi.mock("../api", () => ({
   },
 }));
 
-import { ExternalApiCandidatePanel } from "./ExternalApiCandidate";
+import { ExternalApiCandidateBar, ExternalApiCandidatePanel } from "./ExternalApiCandidate";
 
 function candidate(over: Partial<ExternalApiCandidate> = {}): ExternalApiCandidate {
   return {
@@ -76,6 +77,193 @@ function candidate(over: Partial<ExternalApiCandidate> = {}): ExternalApiCandida
 function renderPanel() {
   return render(<ToastHost><ExternalApiCandidatePanel /></ToastHost>);
 }
+
+describe("ExternalApiCandidateBar", () => {
+  const empty = candidate({ configured: false, summary_line: "外部 API：未配置", credential_set: false });
+  const emptyHint = "未配置；不会发起任何外部请求";
+
+  function pendingRead() {
+    let resolve!: (value: ExternalApiCandidate) => void;
+    let reject!: (reason: Error) => void;
+    getCandidate.mockReturnValueOnce(new Promise<ExternalApiCandidate>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    }));
+    return { resolve, reject };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    getCandidate.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("首读期间不推断未配置，成功后展示已有候选", async () => {
+    const first = pendingRead();
+    render(<ExternalApiCandidateBar />);
+    expect(screen.getByText("外部 API：读取中…")).toBeInTheDocument();
+    expect.soft(screen.queryByText(/未配置/)).not.toBeInTheDocument();
+    await act(async () => first.resolve(candidate()));
+    expect(screen.getByText(candidate().summary_line)).toBeInTheDocument();
+    expect(screen.getByText("候选连接不参与采集，仅管理员可见")).toBeInTheDocument();
+    expect(screen.queryByText(/读取中|未配置/)).not.toBeInTheDocument();
+    expect(getCandidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("首读明确返回未配置时显示空态", async () => {
+    getCandidate.mockResolvedValueOnce(empty);
+    await act(async () => { render(<ExternalApiCandidateBar />); });
+    expect(screen.getByText(empty.summary_line)).toBeInTheDocument();
+    expect(screen.getByText(emptyHint)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看设置" })).toBeInTheDocument();
+  });
+
+  it("首读失败满 30 秒自动重试，重试中提示进度，成功后清除错误并显示空态", async () => {
+    getCandidate.mockRejectedValueOnce(new Error("首次读取异常"));
+    const retry = pendingRead();
+    await act(async () => { render(<ExternalApiCandidateBar />); });
+    expect(screen.getByText("外部 API：状态读取失败")).toBeInTheDocument();
+    expect(screen.getByText("首次读取异常")).toBeInTheDocument();
+    expect(screen.queryByText(/未配置|正在重试/)).not.toBeInTheDocument();
+    await act(async () => { vi.advanceTimersByTime(29_999); });
+    expect(getCandidate).toHaveBeenCalledTimes(1);
+    await act(async () => { vi.advanceTimersByTime(1); });
+    expect(getCandidate).toHaveBeenCalledTimes(2);
+    expect.soft(screen.queryByText(/正在重试/)).toBeInTheDocument();
+    expect.soft(screen.queryByText("首次读取异常")).not.toBeInTheDocument();
+    expect(screen.queryByText(/未配置/)).not.toBeInTheDocument();
+    await act(async () => retry.resolve(empty));
+    expect(screen.getByText(empty.summary_line)).toBeInTheDocument();
+    expect(screen.getByText(emptyHint)).toBeInTheDocument();
+    expect(screen.queryByText(/正在重试|失败|异常/)).not.toBeInTheDocument();
+  });
+
+  it("重试再次失败只显示本次错误，下一轮可恢复已有候选", async () => {
+    getCandidate.mockRejectedValueOnce(new Error("首次异常"))
+      .mockRejectedValueOnce(new Error("本次异常"))
+      .mockResolvedValueOnce(candidate());
+    await act(async () => { render(<ExternalApiCandidateBar />); });
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(screen.getByText("外部 API：状态读取失败")).toBeInTheDocument();
+    expect(screen.getByText("本次异常")).toBeInTheDocument();
+    expect(screen.queryByText(/首次异常|正在重试|未配置/)).not.toBeInTheDocument();
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(screen.getByText(candidate().summary_line)).toBeInTheDocument();
+    expect(screen.queryByText(/失败|异常|正在重试/)).not.toBeInTheDocument();
+    expect(getCandidate).toHaveBeenCalledTimes(3);
+  });
+
+  it("每次读取耗时 35 秒时仍发布每轮成功摘要，最多一条在途", async () => {
+    let active = 0;
+    let peak = 0;
+    let completed = 0;
+    getCandidate.mockImplementation(() => new Promise((resolve) => {
+      peak = Math.max(peak, ++active);
+      setTimeout(() => {
+        active--;
+        resolve(candidate({ summary_line: `慢响应 ${++completed}` }));
+      }, 35_000);
+    }));
+    await act(async () => { render(<ExternalApiCandidateBar />); });
+    for (let round = 1; round <= 3; round++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(35_000); });
+      expect(completed).toBe(round);
+      expect.soft(screen.queryByText(`慢响应 ${round}`)).toBeInTheDocument();
+      expect(getCandidate).toHaveBeenCalledTimes(round + 1);
+    }
+    expect(peak).toBe(1);
+  });
+
+  it("隐藏挂载、轮询及父刷新均不读，恢复时只补读一次，随后只响应变化的非零 key", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    getCandidate.mockResolvedValue(candidate());
+    const { rerender } = render(<ExternalApiCandidateBar refreshKey={1} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    rerender(<ExternalApiCandidateBar refreshKey={2} />);
+    expect(getCandidate).not.toHaveBeenCalled();
+    visibility.mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(getCandidate).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(candidate().summary_line)).toBeInTheDocument();
+    rerender(<ExternalApiCandidateBar refreshKey={2} />);
+    rerender(<ExternalApiCandidateBar refreshKey={0} />);
+    expect(getCandidate).toHaveBeenCalledTimes(1);
+    await act(async () => { rerender(<ExternalApiCandidateBar refreshKey={3} />); });
+    expect(getCandidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("在途有待刷新时隐藏，失败结算和隐藏期间不追加读取，恢复后重试成功", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const first = pendingRead();
+    const retry = pendingRead();
+    const { rerender } = render(<ExternalApiCandidateBar />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    rerender(<ExternalApiCandidateBar refreshKey={1} />);
+    await act(async () => first.reject(new Error("慢请求失败")));
+    await act(async () => { vi.advanceTimersByTime(60_000); });
+    expect(getCandidate).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("慢请求失败")).toBeInTheDocument();
+    visibility.mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(screen.getByText(/正在重试/)).toBeInTheDocument();
+    await act(async () => retry.resolve(empty));
+    expect(screen.getByText(emptyHint)).toBeInTheDocument();
+    expect(getCandidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("严格模式首读不重复，未完成时只留一次待刷新，卸载后旧响应不影响新实例", async () => {
+    const old = pendingRead();
+    const current = pendingRead();
+    const { unmount } = render(<StrictMode><ExternalApiCandidateBar refreshKey={1} /></StrictMode>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+    expect(getCandidate).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("外部 API：读取中…")).toBeInTheDocument();
+    unmount();
+    render(<StrictMode><ExternalApiCandidateBar refreshKey={2} /></StrictMode>);
+    await act(async () => current.resolve(candidate()));
+    await act(async () => old.resolve(empty));
+    expect(screen.getByText(candidate().summary_line)).toBeInTheDocument();
+    expect(getCandidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("刷新保留已有摘要，忽略迟到结果，卸载后停止轮询和可见性刷新", async () => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const first = pendingRead();
+    const poll = pendingRead();
+    const refresh = pendingRead();
+    const last = pendingRead();
+    const { rerender, unmount } = render(<ExternalApiCandidateBar />);
+    await act(async () => first.resolve(candidate()));
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(screen.getByText(candidate().summary_line)).toBeInTheDocument();
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    rerender(<ExternalApiCandidateBar refreshKey={1} />);
+    expect(getCandidate).toHaveBeenCalledTimes(2);
+    await act(async () => poll.resolve(candidate()));
+    expect(getCandidate).toHaveBeenCalledTimes(3);
+    await act(async () => refresh.reject(new Error("刷新异常")));
+    expect(screen.getByText(candidate().summary_line)).toBeInTheDocument();
+    expect(screen.getByText("刷新异常")).toBeInTheDocument();
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(getCandidate).toHaveBeenCalledTimes(4);
+    expect(screen.getByText(candidate().summary_line)).toBeInTheDocument();
+    expect(screen.getByText(/正在重试/)).toBeInTheDocument();
+    unmount();
+    await act(async () => {
+      last.resolve(empty);
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(getCandidate).toHaveBeenCalledTimes(4);
+  });
+});
 
 describe("ExternalApiCandidatePanel", () => {
   beforeEach(() => {

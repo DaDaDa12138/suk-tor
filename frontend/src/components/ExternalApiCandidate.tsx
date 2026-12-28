@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, appPath } from "../api";
 import { dateTime } from "../format";
 import type {
@@ -581,49 +581,96 @@ export function ExternalApiCandidatePanel({ initialOpen = false }: { initialOpen
 export function ExternalApiCandidateBar({ refreshKey = 0 }: { refreshKey?: number }) {
   const [data, setData] = useState<ExternalApiCandidate | null>(null);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const refresh = useRef<(() => void) | null>(null);
 
-  const load = useCallback(() => {
-    let alive = true;
-    api.externalApiCandidate()
-      .then((state) => { if (alive) { setData(state); setError(""); } })
-      .catch((err) => { if (alive) setError(err instanceof Error ? err.message : "读取失败"); });
-    return () => { alive = false; };
+  useEffect(() => {
+    let disposed = false;
+    let reading: AbortController | null = null;
+    let queued = false;
+
+    // 只读缓存。慢请求也要发布结果，期间的刷新合并为一次补读。
+    async function load() {
+      if (disposed || document.visibilityState !== "visible") return;
+      if (reading) {
+        queued = true;
+        return;
+      }
+      reading = new AbortController();
+      setLoading(true);
+      try {
+        // 允许读取跨过一次 30 秒轮询；长期无响应时中止并释放待刷新。
+        const state = await api.externalApiCandidate({ signal: reading.signal, timeoutMs: 60_000 });
+        if (disposed) return;
+        setData(state);
+        setError("");
+      } catch (err) {
+        if (disposed) return;
+        // 超时可能与定时轮询同刻到达，避免补读刚结束又触发一次。
+        if (err instanceof Error && "code" in err && err.code === "timeout") {
+          window.clearInterval(timer);
+          timer = window.setInterval(load, 30_000);
+        }
+        setError(err instanceof Error && err.message ? err.message : "读取失败");
+      } finally {
+        reading = null;
+        if (!disposed) {
+          setLoading(false);
+          if (queued) {
+            queued = false;
+            void load();
+          }
+        }
+      }
+    }
+
+    // 首读覆盖挂载时的 refreshKey，跳过严格模式立即清理的那次挂载。
+    void Promise.resolve().then(() => {
+      if (disposed) return;
+      refresh.current = load;
+      if (!reading) void load();
+    });
+    let timer = window.setInterval(load, 30_000);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      disposed = true;
+      reading?.abort();
+      refresh.current = null;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
+    };
   }, []);
 
   useEffect(() => {
-    // Read-only cached state: never triggers an upstream check.
-    const cancel = load();
-    const timer = window.setInterval(load, 30_000);
-    const onVisible = () => { if (document.visibilityState === "visible") load(); };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      cancel();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [load]);
-
-  useEffect(() => {
-    if (refreshKey) load();
-  }, [refreshKey, load]);
+    if (refreshKey) refresh.current?.();
+  }, [refreshKey]);
 
   const openSettings = () => {
     window.location.assign(appPath("?tab=settings&group=sources"));
   };
 
+  const retrying = loading && !!error;
+  const title = data ? data.summary_line
+    : retrying ? "外部 API：正在重试…"
+    : error ? "外部 API：状态读取失败" : "外部 API：读取中…";
+  let detail = "";
+  if (retrying) {
+    if (data) detail = "正在重试…";
+  } else if (error) {
+    detail = error;
+  } else if (data?.configured === false) {
+    detail = "未配置；不会发起任何外部请求";
+  } else if (data?.configured) {
+    detail = data.formal_sources?.length
+      ? `正式源 ${data.formal_sources.length} 个，已启用 ${data.formal_sources.filter((f) => f.enabled).length} 个；候选连接本身不参与采集`
+      : "候选连接不参与采集，仅管理员可见";
+  }
+
   return (
     <div className="ext-api-bar" aria-label="外部 API 候选连接">
       <div className="ext-api-bar-text">
-        <b>{data ? data.summary_line : error ? "外部 API：状态读取失败" : "外部 API：读取中…"}</b>
-        <span className="muted small">
-          {error
-            ? error
-            : data?.configured
-              ? data.formal_sources?.length
-                ? `正式源 ${data.formal_sources.length} 个，已启用 ${data.formal_sources.filter((f) => f.enabled).length} 个；候选连接本身不参与采集`
-                : "候选连接不参与采集，仅管理员可见"
-              : "未配置；不会发起任何外部请求"}
-        </span>
+        <b>{title}</b>
+        {detail ? <span className="muted small">{detail}</span> : null}
       </div>
       <button className="ghost-btn" onClick={openSettings}>{data?.formal_sources?.length ? "管理正式源" : "查看设置"}</button>
     </div>

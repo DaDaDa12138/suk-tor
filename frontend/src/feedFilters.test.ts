@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { activeFilterCount, activeFilters } from "./feedFilters";
+import { activeFilterCount, activeFilters, categoryValidForSource, clearFiltersPatch, sourceCompatibilityPatch } from "./feedFilters";
 import { FEED_DEFAULTS } from "./urlState";
 
 const base = { ...FEED_DEFAULTS };
@@ -88,5 +88,140 @@ describe("下载记录 chip (v2026-12-23t)", () => {
     const unknown = activeFilters({ ...base, history: "unknown" as const });
     expect(unknown.map((c) => c.label)).toContain("下载记录：未知 / 待核实");
     expect(activeFilters(base).some((c) => c.label.startsWith("下载记录："))).toBe(false);
+  });
+});
+
+describe("watch / flt chips 与完整清空 (v2026-12-27b follow-up)", () => {
+  it("只看关注与抓取过滤有可见 chip 且可单独移除", () => {
+    const chips = activeFilters(
+      { ...base, watch: true, flt: "1" },
+      { filter: "No remakes" },
+    );
+    expect(chips.map((c) => c.key)).toEqual(["flt", "watch"]);
+    expect(chips.find((c) => c.key === "flt")).toMatchObject({
+      label: "抓取过滤：No remakes",
+      patch: { flt: "" },
+    });
+    expect(chips.find((c) => c.key === "watch")).toMatchObject({
+      label: "只看关注",
+      patch: { watch: false },
+    });
+    expect(activeFilters({ ...base, flt: "0", watch: false })).toEqual([]);
+  });
+
+  it("完整清空包含 watch/flt/workProps/workPropMode，不触碰搜索词与显示偏好", () => {
+    const patch = clearFiltersPatch();
+    expect(patch).toMatchObject({
+      sort: "date",
+      sortExplicit: false,
+      seeders: 0,
+      size: 0,
+      days: 0,
+      minYear: 0,
+      minRating: 0,
+      cover: false,
+      src: 0,
+      cat: "",
+      flt: "",
+      tag: "",
+      allVer: false,
+      showDl: true,
+      history: "",
+      viewed: false,
+      pref: "preferred",
+      watch: false,
+      workProps: [],
+      workPropMode: "all",
+    });
+    expect(patch).not.toHaveProperty("q");
+    expect(patch).not.toHaveProperty("density");
+    expect(patch).not.toHaveProperty("cols");
+    expect(patch).not.toHaveProperty("lang");
+  });
+
+  it("换源兼容 patch 复用 pickSource 语义：tag 总清，非 JavDB 清评分", () => {
+    const sources = [
+      { id: 11, kind: "javdb", enabled: true },
+      { id: 21, kind: "javbus", enabled: true },
+      { id: 23, kind: "nyaa", enabled: true },
+    ];
+    expect(sourceCompatibilityPatch(21, sources)).toEqual({ src: 21, tag: "", cat: "", minRating: 0 });
+    expect(sourceCompatibilityPatch(11, sources)).toEqual({ src: 11, tag: "", cat: "" });
+    expect(sourceCompatibilityPatch(23, sources)).toEqual({ src: 23, tag: "", cat: "", minRating: 0 });
+    expect(sourceCompatibilityPatch(0, sources)).toEqual({ src: 0, tag: "", cat: "", minRating: 0 });
+  });
+
+  it("分类按原来源/目标来源分类域判定：JavDB ranking 切 Nyaa 清掉，Nyaa 有效分类兼容保留", () => {
+    const mixed = [
+      { id: 11, kind: "javdb", enabled: true },
+      { id: 12, kind: "javdb", enabled: true },
+      { id: 21, kind: "javbus", enabled: true },
+      { id: 23, kind: "nyaa", enabled: true },
+      { id: 24, kind: "nyaa", enabled: true },
+    ];
+    const ids = ["0_0", "1_1", "2_2"];
+    expect(sourceCompatibilityPatch(23, mixed, {
+      currentSourceId: 11, currentCat: "ranking", categoryIds: ids,
+    })).toMatchObject({ src: 23, cat: "", tag: "", minRating: 0 });
+
+    const nyaaKeep = sourceCompatibilityPatch(24, mixed, {
+      currentSourceId: 23, currentCat: "2_2", categoryIds: ids,
+    });
+    expect(nyaaKeep).not.toHaveProperty("cat");
+    expect(nyaaKeep).toMatchObject({ src: 24, tag: "", minRating: 0 });
+
+    expect(sourceCompatibilityPatch(24, mixed, {
+      currentSourceId: 23, currentCat: "ranking", categoryIds: ids,
+    }).cat).toBe("");
+
+    const nyaaOnly = [
+      { id: 23, kind: "nyaa", enabled: true },
+      { id: 24, kind: "nyaa", enabled: true },
+    ];
+    const globalToNyaa = sourceCompatibilityPatch(23, nyaaOnly, {
+      currentSourceId: 0, currentCat: "2_2", categoryIds: ids,
+    });
+    expect(globalToNyaa).not.toHaveProperty("cat");
+    expect(sourceCompatibilityPatch(23, mixed, {
+      currentSourceId: 0, currentCat: "2_2", categoryIds: ids,
+    }).cat).toBe("");
+    expect(sourceCompatibilityPatch(23, mixed, {
+      currentSourceId: 21, currentCat: "2_2", categoryIds: ids,
+    }).cat).toBe("");
+
+    const jdKeep = sourceCompatibilityPatch(12, mixed, {
+      currentSourceId: 11, currentCat: "ranking",
+    });
+    expect(jdKeep).not.toHaveProperty("cat");
+    expect(sourceCompatibilityPatch(12, mixed, {
+      currentSourceId: 11, currentCat: "2_2",
+    }).cat).toBe("");
+  });
+});
+
+describe("categoryValidForSource 当前分类域规则", () => {
+  const mixed = [
+    { id: 11, kind: "javdb", enabled: true },
+    { id: 21, kind: "javbus", enabled: true },
+    { id: 23, kind: "nyaa", enabled: true },
+  ];
+
+  it("JavDB 只接受 scope；Nyaa 只接受分类 id；未知/其它/全局混合清掉", () => {
+    expect(categoryValidForSource(11, mixed, "ranking")).toBe(true);
+    expect(categoryValidForSource(11, mixed, "2_2")).toBe(false);
+    expect(categoryValidForSource(23, mixed, "2_2", ["2_2"])).toBe(true);
+    expect(categoryValidForSource(23, mixed, "ranking")).toBe(false);
+    expect(categoryValidForSource(99, mixed, "ranking")).toBe(false);
+    expect(categoryValidForSource(21, mixed, "ranking")).toBe(false);
+    expect(categoryValidForSource(0, mixed, "2_2")).toBe(false);
+  });
+
+  it("全局全 Nyaa 可保留有效 Nyaa 分类，但无效词仍清掉", () => {
+    const nyaaOnly = [
+      { id: 23, kind: "nyaa", enabled: true },
+      { id: 24, kind: "nyaa", enabled: true },
+    ];
+    expect(categoryValidForSource(0, nyaaOnly, "2_2")).toBe(true);
+    expect(categoryValidForSource(0, nyaaOnly, "ranking")).toBe(false);
   });
 });

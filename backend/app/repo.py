@@ -76,6 +76,93 @@ def _samples_blob(value: Any) -> str | None:
         return None
 
 
+def source_detail_snapshot(infohash: str, source_id: int) -> dict[str, Any]:
+    """Resolve source-local detail inputs/fields without cross-source fallback.
+
+    Returns the source's own field map plus seen fields from any source, and
+    resolved desc/samples using the same legacy-owner fallback as source views.
+    """
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT source_id, field, value FROM source_detail_fields WHERE infohash=?",
+            (str(infohash),),
+        ).fetchall()
+        torrent = conn.execute(
+            "SELECT source_id, desc_text, samples FROM torrents WHERE infohash=?",
+            (str(infohash),),
+        ).fetchone()
+    local: dict[str, Any] = {}
+    seen: set[str] = set()
+    for r in rows:
+        field = str(r["field"] or "")
+        if not field:
+            continue
+        seen.add(field)
+        if int(r["source_id"] or 0) == int(source_id):
+            local[field] = r["value"]
+    owner = int(torrent["source_id"] or 0) if torrent else 0
+
+    def pick(field: str, default: Any) -> Any:
+        if field in local:
+            return local[field]
+        if field in seen:
+            return default
+        if owner == int(source_id) and torrent is not None:
+            if field == "desc_text":
+                return torrent["desc_text"]
+            if field == "samples":
+                return torrent["samples"]
+        return default
+
+    desc = str(pick("desc_text", "") or "")
+    raw_samples = pick("samples", None)
+    samples: list[str] = []
+    if raw_samples:
+        if isinstance(raw_samples, str):
+            try:
+                raw_samples = json.loads(raw_samples)
+            except (TypeError, ValueError):
+                raw_samples = []
+        if isinstance(raw_samples, list):
+            samples = [str(u) for u in raw_samples if str(u).startswith("http")]
+    return {
+        "local": local,
+        "seen": seen,
+        "desc_text": desc,
+        "samples": samples,
+        "owner_source_id": owner,
+    }
+
+
+def _record_source_detail_fields(
+    conn: Any, source_id: int | None, infohash: str,
+    fields: dict[str, Any], now: int | None = None,
+) -> None:
+    """Record source-local write evidence for detail-page fields.
+
+    Only the new provenance table is written; the shared torrents row and
+    numbering/source-identity columns are untouched by this helper.
+    """
+    if not source_id or not fields:
+        return
+    at = int(now if now is not None else time.time())
+    rows = [
+        (
+            int(source_id), str(infohash), str(field),
+            None if value is None else str(value), at,
+        )
+        for field, value in fields.items()
+    ]
+    conn.executemany(
+        """INSERT INTO source_detail_fields
+               (source_id, infohash, field, value, updated_at)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(source_id, infohash, field) DO UPDATE SET
+               value=excluded.value, updated_at=excluded.updated_at""",
+        rows,
+    )
+
+
 def _refresh_primary(conn, keys: Iterable[str]) -> None:
     """只重算这几个番号的「留哪一条」，供 upsert 后立刻生效。
 
@@ -109,7 +196,19 @@ def _sort_added(item: dict[str, Any], now: int) -> int:
     return int(rank_at or now or item.get("published_at") or 0)
 
 
+_JD_SCOPES = ("ranking", "censored", "uncensored", "western", "fc2", "anime")
 _TIME_RAW_LIMIT = 500
+_METADATA_GENERATION = 0
+
+
+def metadata_generation() -> int:
+    """In-process generation for metadata-derived caches (facets etc.)."""
+    return _METADATA_GENERATION
+
+
+def _bump_metadata_generation() -> None:
+    global _METADATA_GENERATION
+    _METADATA_GENERATION += 1
 
 
 def _combine_time_raw(*values: Any) -> str:
@@ -495,6 +594,19 @@ def upsert_items(
                         item["infohash"],
                     ),
                 )
+                # Explicit per-field observation semantics for the shared row too:
+                # absent/None preserves; []/"" clears; non-empty replaces.
+                if "tags" in item and item.get("tags") is not None:
+                    conn.execute(
+                        "UPDATE torrents SET tags=? WHERE infohash=?",
+                        (_tag_blob(item.get("tags")), item["infohash"]),
+                    )
+                if "maker" in item and item.get("maker") is not None:
+                    maker_val = str(item.get("maker") or "").strip() or None
+                    conn.execute(
+                        "UPDATE torrents SET maker=? WHERE infohash=?",
+                        (maker_val, item["infohash"]),
+                    )
                 # A source may only rewrite the shared title it owns (or a legacy row with
                 # no recorded owner). Another source's title/version tags never leak across.
                 owns_title = exists["source_id"] is None or source_id == exists["source_id"]
@@ -553,6 +665,7 @@ def upsert_items(
                     existing_time[str(row["infohash"])] = dict(row)
             relations_before = len(existing_time)
             rows = []
+            detail_rows: list[tuple[int, str, str, str | None, int]] = []
             for item in items:
                 code_key = item.get("code_key") or (parse_code(item.get("title") or "") or (None, None))[1]
                 t_post = item.get("torrent_posted_at")
@@ -594,6 +707,53 @@ def upsert_items(
                     existing_time.get(str(item["infohash"])),
                     posted, si_kind, si_prec, si_src, si_t_conflict, str(item.get("time_raw") or ""),
                 )
+                # Distinguish unobserved (key absent / None -> preserve) from an
+                # explicit clear ([] / "" -> clear) and a real non-empty update.
+                if "tags" in item and item.get("tags") is not None:
+                    source_tags_blob = _tag_blob(item.get("tags"))
+                    if source_tags_blob:
+                        si_source_tags, si_tags_state = source_tags_blob, 1
+                    else:
+                        si_source_tags, si_tags_state = None, 0
+                else:
+                    si_source_tags, si_tags_state = None, None
+                if "maker" in item and item.get("maker") is not None:
+                    maker_text = str(item.get("maker") or "").strip()
+                    if maker_text:
+                        si_maker, si_maker_state = maker_text, 1
+                    else:
+                        si_maker, si_maker_state = None, 0
+                else:
+                    si_maker, si_maker_state = None, None
+                cat_present = any(
+                    key in item and item.get(key) is not None
+                    for key in ("category_id", "category_name", "source_scope")
+                )
+                if cat_present:
+                    si_category_id = str(item.get("category_id") or "").strip() or None
+                    si_category_name = str(item.get("category_name") or "").strip() or None
+                    si_source_scope = str(item.get("source_scope") or "").strip() or (
+                        si_category_id if si_category_id in _JD_SCOPES else None
+                    )
+                    si_category_evidence = "source"
+                else:
+                    si_category_id = si_category_name = si_source_scope = None
+                    si_category_evidence = None
+                own_code = parse_code(si_vtitle) or parse_code(str(item.get("title") or ""))
+                si_code_state = ("own" if own_code
+                                 else ("source" if str(code_key or "").strip() else None))
+                detail_fields: dict[str, Any] = {}
+                if "samples" in item and item.get("samples") is not None:
+                    detail_fields["samples"] = _samples_blob(item.get("samples"))
+                if "desc_text" in item and item.get("desc_text") is not None:
+                    detail_fields["desc_text"] = str(item.get("desc_text"))
+                if "torrent_url" in item and item.get("torrent_url") is not None:
+                    detail_fields["torrent_url"] = str(item.get("torrent_url"))
+                for field, value in detail_fields.items():
+                    detail_rows.append((
+                        int(source_id), str(item["infohash"]), field,
+                        None if value is None else str(value), now,
+                    ))
                 rows.append((
                     source_id, item["infohash"], now, posted,
                     item.get("title"), item.get("view_url"),
@@ -605,6 +765,9 @@ def upsert_items(
                     si_size_conflict, code_key or "",
                     str(item.get("magnet_id") or "")[:80],
                     item.get("is_hd"), item.get("has_subtitle"),
+                    si_source_tags, si_tags_state, si_maker, si_maker_state,
+                    si_category_id, si_category_name, si_source_scope, si_category_evidence,
+                    si_code_state,
                 ))
             conn.executemany(
                 """INSERT INTO source_items(source_id, infohash, first_at, posted_at, title, url,
@@ -612,8 +775,11 @@ def upsert_items(
                                             size_bytes, magnet, version_tags, work_title,
                                             version_title_raw, quality_evidence, quality_conflict,
                                             time_conflict, size_raw, time_raw, size_conflict,
-                                            source_code_key, magnet_id, is_hd, has_subtitle)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                            source_code_key, magnet_id, is_hd, has_subtitle,
+                                            tags, tags_state, maker, maker_state,
+                                            category_id, category_name, source_scope,
+                                            category_evidence, source_code_state)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(source_id, infohash) DO UPDATE SET
                      title = COALESCE(excluded.title, source_items.title),
                      url   = COALESCE(excluded.url, source_items.url),
@@ -645,9 +811,25 @@ def upsert_items(
                      time_precision = excluded.time_precision,
                      time_source = excluded.time_source,
                      source_code_key = COALESCE(NULLIF(excluded.source_code_key,''), source_items.source_code_key),
+                     source_code_state = COALESCE(excluded.source_code_state, source_items.source_code_state),
                      magnet_id = COALESCE(NULLIF(excluded.magnet_id,''), source_items.magnet_id),
                      is_hd = COALESCE(excluded.is_hd, source_items.is_hd),
-                     has_subtitle = COALESCE(excluded.has_subtitle, source_items.has_subtitle)
+                     has_subtitle = COALESCE(excluded.has_subtitle, source_items.has_subtitle),
+                     tags = CASE WHEN excluded.tags_state IS NULL THEN source_items.tags
+                                 WHEN excluded.tags_state = 0 THEN NULL
+                                 ELSE excluded.tags END,
+                     tags_state = COALESCE(excluded.tags_state, source_items.tags_state),
+                     maker = CASE WHEN excluded.maker_state IS NULL THEN source_items.maker
+                                  WHEN excluded.maker_state = 0 THEN NULL
+                                  ELSE excluded.maker END,
+                     maker_state = COALESCE(excluded.maker_state, source_items.maker_state),
+                     category_id = CASE WHEN excluded.category_evidence IS NULL
+                                        THEN source_items.category_id ELSE excluded.category_id END,
+                     category_name = CASE WHEN excluded.category_evidence IS NULL
+                                          THEN source_items.category_name ELSE excluded.category_name END,
+                     source_scope = CASE WHEN excluded.category_evidence IS NULL
+                                         THEN source_items.source_scope ELSE excluded.source_scope END,
+                     category_evidence = COALESCE(excluded.category_evidence, source_items.category_evidence)
                    WHERE COALESCE(source_items.title, '') <> COALESCE(excluded.title, '')
                       OR COALESCE(source_items.url, '') <> COALESCE(excluded.url, '')
                       OR COALESCE(source_items.size_bytes, 0) <> COALESCE(excluded.size_bytes, source_items.size_bytes, 0)
@@ -665,11 +847,29 @@ def upsert_items(
                       OR COALESCE(source_items.time_conflict,0) <> COALESCE(excluded.time_conflict,0)
                       OR COALESCE(source_items.time_raw,'') <> COALESCE(excluded.time_raw,'')
                       OR COALESCE(source_items.source_code_key,'') <> COALESCE(excluded.source_code_key,'')
+                      OR COALESCE(source_items.source_code_state,'') <> COALESCE(excluded.source_code_state, source_items.source_code_state, '')
                       OR COALESCE(source_items.magnet_id,'') <> COALESCE(excluded.magnet_id, source_items.magnet_id, '')
                       OR COALESCE(source_items.is_hd,-1) <> COALESCE(excluded.is_hd, source_items.is_hd, -1)
-                      OR COALESCE(source_items.has_subtitle,-1) <> COALESCE(excluded.has_subtitle, source_items.has_subtitle, -1)""",
+                      OR COALESCE(source_items.has_subtitle,-1) <> COALESCE(excluded.has_subtitle, source_items.has_subtitle, -1)
+                      OR COALESCE(source_items.tags,'') <> COALESCE(excluded.tags, source_items.tags, '')
+                      OR COALESCE(source_items.tags_state,-1) <> COALESCE(excluded.tags_state, source_items.tags_state, -1)
+                      OR COALESCE(source_items.maker,'') <> COALESCE(excluded.maker, source_items.maker, '')
+                      OR COALESCE(source_items.maker_state,-1) <> COALESCE(excluded.maker_state, source_items.maker_state, -1)
+                      OR COALESCE(source_items.category_id,'') <> COALESCE(excluded.category_id, source_items.category_id, '')
+                      OR COALESCE(source_items.category_name,'') <> COALESCE(excluded.category_name, source_items.category_name, '')
+                      OR COALESCE(source_items.source_scope,'') <> COALESCE(excluded.source_scope, source_items.source_scope, '')
+                      OR COALESCE(source_items.category_evidence,'') <> COALESCE(excluded.category_evidence, source_items.category_evidence, '')""",
                 rows,
             )
+            if detail_rows:
+                conn.executemany(
+                    """INSERT INTO source_detail_fields
+                           (source_id, infohash, field, value, updated_at)
+                       VALUES (?,?,?,?,?)
+                       ON CONFLICT(source_id, infohash, field) DO UPDATE SET
+                           value=excluded.value, updated_at=excluded.updated_at""",
+                    detail_rows,
+                )
     if source_id:
         release_only = []
         for item in items:
@@ -702,6 +902,7 @@ def upsert_items(
             stats_out["ingest_existing_relations"] = max(0, min(relation_total, relations_before))
         stats_out["ingest_updated"] = updated_count
         stats_out["ingest_unchanged"] = max(0, len(items) - len(new_hashes) - updated_count)
+    _bump_metadata_generation()
     return new_hashes
 
 
@@ -1063,6 +1264,8 @@ def list_torrents(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]
             kwargs.get("page", 1), kwargs.get("limit", 48),
         )
     sid = int(kwargs.get("source_id") or kwargs.get("code_source_id") or 0)
+    if sid and rows:
+        rows = apply_source_evidence(rows, sid)
     pairs: list[tuple[int, str]] = []
     for r in rows:
         rid = sid or int(r.get("source_id") or 0)
@@ -1268,23 +1471,78 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
     hashes = [str(r.get("infohash") or "") for r in rows if r.get("infohash")]
     if not hashes:
         return rows
+    ev: dict[str, dict[str, Any]] = {}
+    computed: dict[str, tuple[str, str, bool]] = {}
+    site_by_norm: dict[str, dict[str, Any]] = {}
     with db.session() as conn:
         kind_row = conn.execute("SELECT kind, enabled FROM sources WHERE id=?", (int(source_id),)).fetchone()
         kind = str(kind_row["kind"] or "") if kind_row else ""
         source_enabled = bool(kind_row and int(kind_row["enabled"] or 0))
-        ev: dict[str, dict[str, Any]] = {}
         for start in range(0, len(hashes), 400):
             chunk = hashes[start:start + 400]
             marks = ",".join("?" for _ in chunk)
             for row in conn.execute(
-                f"""SELECT infohash, first_at, posted_at, title, url, time_kind, time_precision,
-                           time_source, size_bytes, magnet, version_tags, work_title, size_conflict,
-                           version_title_raw, quality_evidence, quality_conflict, time_conflict,
-                           size_raw, time_raw, source_code_key, magnet_id, is_hd, has_subtitle
-                    FROM source_items WHERE source_id=? AND infohash IN ({marks})""",
+                f"""SELECT si.infohash, si.first_at, si.posted_at, si.title, si.url,
+                           si.time_kind, si.time_precision, si.time_source, si.size_bytes,
+                           si.magnet, si.version_tags, si.work_title, si.size_conflict,
+                           si.version_title_raw, si.quality_evidence, si.quality_conflict,
+                           si.time_conflict, si.size_raw, si.time_raw, si.source_code_key,
+                           si.magnet_id, si.is_hd, si.has_subtitle,
+                           si.tags, si.tags_state, si.maker, si.maker_state,
+                           si.category_id, si.category_name, si.source_scope,
+                           si.category_evidence, si.source_code_state,
+                           t.source_id AS global_source_id
+                    FROM source_items si
+                    LEFT JOIN torrents t ON t.infohash = si.infohash
+                    WHERE si.source_id=? AND si.infohash IN ({marks})""",
                 tuple([int(source_id)] + chunk),
             ).fetchall():
                 ev[str(row["infohash"])] = dict(row)
+        for h, item in ev.items():
+            is_non_owner = int(item.get("global_source_id") or 0) != int(source_id)
+            ident = db.source_identity_value(
+                item.get("source_code_key"), item.get("version_title_raw"), item.get("title"),
+                is_non_owner=is_non_owner,
+                source_code_state=item.get("source_code_state"),
+            )
+            display = db.source_display_value(
+                item.get("source_code_key"), item.get("version_title_raw"), item.get("title"),
+                is_non_owner=is_non_owner,
+                source_code_state=item.get("source_code_state"),
+            )
+            computed[h] = (ident, display, is_non_owner)
+        if kind == "javdb":
+            identities = sorted({ident for ident, _d, _n in computed.values() if ident})
+            for start in range(0, len(identities), 400):
+                chunk = identities[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                for sc in conn.execute(
+                    f"""SELECT code_key, category_id, category_name, site_rank,
+                               site_rank_at, site_rank_current
+                          FROM site_codes
+                         WHERE source_id=? AND suk_code_key(code_key) IN ({marks})""",
+                    tuple([int(source_id)] + chunk),
+                ).fetchall():
+                    norm = db._sql_code_key(sc["code_key"])
+                    cat_id = str(sc["category_id"] or "").strip() or None
+                    cat_name = str(sc["category_name"] or "").strip() or None
+                    if not norm or (not cat_id and not cat_name):
+                        continue
+                    rank = sc["site_rank"]
+                    rank_at = int(sc["site_rank_at"] or 0)
+                    current = bool(int(sc["site_rank_current"] or 0)) and rank is not None and rank_at > 0
+                    score = (
+                        0 if current else 1,
+                        0 if rank is not None else 1,
+                        0 if str(sc["code_key"] or "") == norm else 1,
+                        -rank_at,
+                        str(sc["code_key"] or ""),
+                    )
+                    prev = site_by_norm.get(norm)
+                    if prev is None or score < prev["_score"]:
+                        site_by_norm[norm] = {
+                            "_score": score, "category_id": cat_id, "category_name": cat_name,
+                        }
     for row in rows:
         item = ev.get(str(row.get("infohash") or ""))
         row["source_id"] = int(source_id)
@@ -1296,6 +1554,16 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["source_kind"] = kind or None
             row["source_first_seen"] = None
             row["title"] = ""
+            row["title_original"] = ""
+            row["code"] = None
+            row["code_key"] = None
+            row["_source_identity"] = ""
+            row["_source_display"] = ""
+            row["tags"] = ""
+            row["maker"] = None
+            row["category_id"] = None
+            row["category_name"] = None
+            row["source_scope"] = None
             row["work_title"] = ""
             row["version_tags"] = ""
             row["version_title_raw"] = None
@@ -1307,11 +1575,16 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
             row["magnet"] = ""
             row["view_url"] = ""
             row["source_code_key"] = ""
+            row["site_source_code_key"] = ""
+            row["source_code_state"] = ""
             row["magnet_id"] = ""
             row["is_hd"] = None
             row["has_subtitle"] = None
             row["size_bytes"] = 0
             row["size_conflict"] = 0
+            row["payload_key"] = None
+            row["payload_count"] = 1
+            row["sibling_infohashes"] = []
             row["torrent_posted_at"] = None
             row["source_published_at"] = None
             row["time_kind"] = "unknown"
@@ -1322,7 +1595,46 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
         row["source_kind"] = kind or row.get("source_kind")
         row["size_bytes"] = int(item.get("size_bytes") or 0)
         row["size_conflict"] = int(item.get("size_conflict") or 0)
-        row["title"] = item.get("title") or ""
+        si_title = item.get("title") or ""
+        row["title"] = si_title
+        row["title_original"] = si_title
+        row["tags"] = item.get("tags") or ""
+        row["maker"] = item.get("maker") or None
+        ident, display, _is_non_owner = computed.get(
+            str(row.get("infohash") or ""), ("", "", False)
+        )
+        site = site_by_norm.get(ident) if (kind == "javdb" and ident) else None
+        cat_evidence = item.get("category_evidence")
+        if str(cat_evidence or "").strip() == "site_codes" and not ident:
+            cat_evidence = None
+        cat_id, cat_name, scope = db.canonical_source_category(
+            javdb=(kind == "javdb"),
+            site_category_id=(site or {}).get("category_id"),
+            site_category_name=(site or {}).get("category_name"),
+            si_category_id=item.get("category_id"),
+            si_category_name=item.get("category_name"),
+            si_source_scope=item.get("source_scope"),
+            category_evidence=cat_evidence,
+        )
+        row["category_id"] = cat_id
+        row["category_name"] = cat_name
+        row["source_scope"] = scope
+        row["_source_identity"] = ident
+        row["_source_display"] = display
+        # DTO code_key keeps the source's own stored/display form (legacy callers
+        # and exact-key send/deferred scopes expect it); normalized matching uses
+        # source_identity_expr separately. Unproven legacy keys stay visible as
+        # raw source_code_key evidence but never become code/code_key identity.
+        row["code_key"] = display or None
+        row["code"] = display or None
+        row["payload_key"] = make_payload_key(
+            display or None, str(row.get("infohash") or "").lower(),
+            int(item.get("size_bytes") or 0),
+        )
+        raw_key = item.get("source_code_key") or ""
+        row["source_code_key"] = raw_key
+        row["site_source_code_key"] = raw_key
+        row["source_code_state"] = item.get("source_code_state") or ""
         row["work_title"] = item.get("work_title") or ""
         row["version_tags"] = item.get("version_tags") or ""
         row["version_title_raw"] = item.get("version_title_raw")
@@ -1332,8 +1644,9 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
         row["size_raw"] = item.get("size_raw") or ""
         row["time_raw"] = item.get("time_raw") or ""
         row["magnet"] = item.get("magnet") or ""
-        row["view_url"] = item.get("url") or ""
-        row["source_code_key"] = item.get("source_code_key") or ""
+        # A source-local detail URL is usable only with verified source work
+        # identity evidence; otherwise keep no usable address for this source.
+        row["view_url"] = (item.get("url") or "") if ident else ""
         row["magnet_id"] = item.get("magnet_id") or ""
         row["is_hd"] = item.get("is_hd")
         row["has_subtitle"] = item.get("has_subtitle")
@@ -1500,6 +1813,14 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
             collected.extend(dict(row) for row in rows)
     apply_source_evidence(collected, source_id)
     apply_effective_titles(collected, source_id)
+    if source_id:
+        variant_counts: dict[str, int] = {}
+        for row in collected:
+            vkey = str(row.get("code_key") or f"h:{row.get('infohash')}")
+            variant_counts[vkey] = variant_counts.get(vkey, 0) + 1
+        for row in collected:
+            vkey = str(row.get("code_key") or f"h:{row.get('infohash')}")
+            row["variants"] = variant_counts[vkey]
     out: dict[str, list[dict[str, Any]]] = {k: [] for k in keys}
     if source_id:
         requested_norm = {
@@ -1509,9 +1830,12 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
         for row in collected:
             row_norm = str(row.pop("_source_code_norm", "") or "")
             if not row_norm:
-                row_norm = _normalize_code_key_list([row.get("source_code_key") or row.get("code_key") or ""])[0]
+                row_norm = str(row.get("_source_identity") or "")
+            if not row_norm and row.get("code_key"):
+                norms = _normalize_code_key_list([row.get("code_key")])
+                row_norm = norms[0] if norms else ""
             for requested, norms in requested_norm.items():
-                if row_norm in norms:
+                if row_norm and row_norm in norms:
                     out.setdefault(requested, []).append(row)
     else:
         for row in collected:
@@ -1559,7 +1883,10 @@ def versions(code_key: str, source_id: int | None = None, *, rel_start: int | No
             "  ) WHERE _rn = 1 GROUP BY _norm_key"
             " ) sc ON sc._norm_key = " + site_code_expr
         )
-        release_cols = ", sc._max_release AS site_release_at, sc._max_release AS work_release_at"
+        release_cols = (
+            ", sc._max_release AS site_release_at, sc._max_release AS work_release_at,"
+            " sc.category_id AS site_category_id, sc.category_name AS site_category_name"
+        )
         where_sql = f" WHERE {site_code_expr} IN ({marks_batch})"
         params: tuple[Any, ...] = (
             rel_start, rel_start, rel_anchor, rel_anchor,
@@ -1609,6 +1936,14 @@ def versions(code_key: str, source_id: int | None = None, *, rel_start: int | No
         ).fetchall()
     items = apply_source_evidence([dict(row) for row in rows], source_id)
     apply_effective_titles(items, source_id)
+    if source_id:
+        variant_counts: dict[str, int] = {}
+        for row in items:
+            vkey = str(row.get("code_key") or f"h:{row.get('infohash')}")
+            variant_counts[vkey] = variant_counts.get(vkey, 0) + 1
+        for row in items:
+            vkey = str(row.get("code_key") or f"h:{row.get('infohash')}")
+            row["variants"] = variant_counts[vkey]
     # 同一个 payload_key 的行其实是同一份文件（不同站/不同人重发），
     # 前端据此把「同尺寸 ×N」收成一组，别让人以为有 N 个不同版本。
     groups: dict[str, list[str]] = {}
@@ -1680,14 +2015,33 @@ def known_hashes(hashes: Iterable[str]) -> set[str]:
 
 
 def save_detail(infohash: str, *, desc_text: str, files: list[dict[str, str]],
-                magnet: str | None, submitter: str | None) -> None:
+                magnet: str | None, submitter: str | None,
+                source_id: int | None = None) -> None:
+    now = int(time.time())
+    files_json = json.dumps(files, ensure_ascii=False)
     with db.session() as conn:
-        conn.execute(
-            """UPDATE torrents SET desc_text=?, files_json=?, magnet=COALESCE(?, magnet),
-                   submitter=COALESCE(?, submitter), detail_at=? WHERE infohash=?""",
-            (desc_text, json.dumps(files, ensure_ascii=False), magnet, submitter,
-             int(time.time()), infohash),
-        )
+        owner_row = conn.execute(
+            "SELECT source_id FROM torrents WHERE infohash=?", (infohash,)
+        ).fetchone()
+        owner = int(owner_row["source_id"]) if owner_row and owner_row["source_id"] else None
+        update_global = source_id is None or (owner is not None and owner == int(source_id))
+        if update_global:
+            conn.execute(
+                """UPDATE torrents SET desc_text=?, files_json=?, magnet=COALESCE(?, magnet),
+                       submitter=COALESCE(?, submitter), detail_at=? WHERE infohash=?""",
+                (desc_text, files_json, magnet, submitter, now, infohash),
+            )
+        if source_id is not None:
+            _record_source_detail_fields(
+                conn, int(source_id), infohash,
+                {
+                    "desc_text": desc_text,
+                    "files_json": files_json,
+                    "submitter": submitter,
+                    "detail_at": now,
+                },
+                now,
+            )
 
 
 def set_cover(infohash: str, *, url: str | None, path: str | None, status: str,
@@ -1703,15 +2057,38 @@ def set_cover(infohash: str, *, url: str | None, path: str | None, status: str,
         )
 
 
-def set_gallery(infohash: str, images: list[dict[str, Any]], status: str) -> None:
+def set_gallery(
+    infohash: str, images: list[dict[str, Any]], status: str,
+    *, source_id: int | None = None, input_key: str | None = None,
+) -> None:
+    now = int(time.time())
+    if source_id is not None:
+        fields: dict[str, Any] = {
+            "gallery_json": json.dumps(images, ensure_ascii=False) if images else None,
+            "gallery_status": status,
+            "gallery_at": now,
+        }
+        if input_key is not None:
+            fields["gallery_input"] = input_key
+        with db.session() as conn:
+            _record_source_detail_fields(conn, int(source_id), infohash, fields, now)
+        return
     with db.session() as conn:
         conn.execute(
             "UPDATE torrents SET gallery_json=?, gallery_status=?, gallery_at=? WHERE infohash=?",
-            (json.dumps(images, ensure_ascii=False) if images else None, status, int(time.time()), infohash),
+            (json.dumps(images, ensure_ascii=False) if images else None, status, now, infohash),
         )
 
 
-def set_gallery_status(infohash: str, status: str) -> None:
+def set_gallery_status(
+    infohash: str, status: str, *, source_id: int | None = None,
+) -> None:
+    if source_id is not None:
+        with db.session() as conn:
+            _record_source_detail_fields(
+                conn, int(source_id), infohash, {"gallery_status": status},
+            )
+        return
     with db.session() as conn:
         conn.execute("UPDATE torrents SET gallery_status=? WHERE infohash=?", (status, infohash))
 
@@ -2465,7 +2842,7 @@ def apply_source_scope(scope: str, label: str, source_id: int) -> int:
 
     2026-11-24n 起写 `source_scope` 而不是 `category_id`：后者同时被 nyaa 的
     `2_2`/`1_1` 占着，两套语义挤在一列里，「只看有碼」和「只看 Real Life」会互相干扰。
-    `category_id` 保留旧值不动，出问题可以直接切回按它筛。
+    显式来源配置是本源证据：同步写入本源关系，且不覆盖已有来源证据。
     """
     with db.session() as conn:
         cur = conn.execute(
@@ -2473,55 +2850,182 @@ def apply_source_scope(scope: str, label: str, source_id: int) -> int:
                WHERE source_id = ? AND (source_scope IS NULL OR source_scope != ?)""",
             (scope, source_id, scope),
         )
+        conn.execute(
+            """UPDATE source_items
+                  SET category_id = CASE WHEN COALESCE(category_evidence,'')='' THEN ? ELSE category_id END,
+                      category_name = CASE WHEN COALESCE(category_evidence,'')='' THEN ? ELSE category_name END,
+                      source_scope = ?,
+                      category_evidence = CASE WHEN COALESCE(category_evidence,'')=''
+                                               THEN 'source' ELSE category_evidence END
+                WHERE source_id = ?
+                  AND (COALESCE(source_scope,'') <> ? OR COALESCE(category_evidence,'')='')""",
+            (scope, label, scope, int(source_id), scope),
+        )
+        _bump_metadata_generation()
         return cur.rowcount or 0
 
 
-def mark_meta_scanned(infohash: str) -> None:
+def mark_meta_scanned(infohash: str, *, source_id: int | None = None) -> None:
     """把「抓过但什么都没有」的条目打个标记，避免回填任务反复请求同一页。"""
+    now = int(time.time())
     with db.session() as conn:
-        conn.execute(
-            "UPDATE torrents SET tags=COALESCE(tags,''), samples=COALESCE(samples,'[]'), meta_at=? WHERE infohash=?",
-            (int(time.time()), infohash),
-        )
+        if source_id:
+            conn.execute(
+                "UPDATE source_items SET meta_at=? WHERE source_id=? AND infohash=?",
+                (now, int(source_id), infohash),
+            )
+            conn.execute(
+                """UPDATE torrents SET tags=COALESCE(tags,''), samples=COALESCE(samples,'[]'), meta_at=?
+                    WHERE infohash=? AND source_id=?""",
+                (now, infohash, int(source_id)),
+            )
+        else:
+            conn.execute(
+                "UPDATE torrents SET tags=COALESCE(tags,''), samples=COALESCE(samples,'[]'), meta_at=? WHERE infohash=?",
+                (now, infohash),
+            )
 
 
 def rows_missing_meta(kind: str = "javdb", limit: int = 60) -> list[dict[str, Any]]:
-    """还没解析出标签/片商的番号站条目（老数据补标签用）。"""
+    """旧番号站关系里还没解析过标签/片商的条目（按本源关系补录）。"""
+    display_expr = db.source_display_sql("si", "t")
     with db.session() as conn:
         rows = conn.execute(
-            """
-            SELECT t.infohash, t.code_key, t.view_url FROM torrents t JOIN sources s ON s.id = t.source_id
-            WHERE s.kind = ? AND t.view_url LIKE '%javdb%' AND t.meta_at IS NULL
-            ORDER BY t.published_at DESC LIMIT ?
+            f"""
+            SELECT si.source_id AS source_id, si.infohash AS infohash,
+                   {display_expr} AS code_key,
+                   COALESCE(
+                       NULLIF(si.url, ''),
+                       CASE WHEN t.source_id = si.source_id THEN t.view_url ELSE NULL END
+                   ) AS view_url
+              FROM source_items si
+              JOIN sources s ON s.id = si.source_id
+              LEFT JOIN torrents t ON t.infohash = si.infohash
+             WHERE s.kind = ? AND COALESCE(si.meta_at, 0) = 0
+               AND (si.tags_state IS NULL OR si.maker_state IS NULL)
+               AND {display_expr} IS NOT NULL
+               AND (
+                   COALESCE(si.url, '') LIKE '%javdb%'
+                   OR (t.source_id = si.source_id AND COALESCE(t.view_url, '') LIKE '%javdb%')
+               )
+             ORDER BY COALESCE(t.published_at, si.first_at, 0) DESC LIMIT ?
             """,
             (kind, limit),
         ).fetchall()
     return [dict(row) for row in rows]
 
 
+_UNSET = object()
+
+
 def set_meta(
     infohash: str,
     *,
-    tags: list[str] | None = None,
-    maker: str | None = None,
-    category_id: str | None = None,
-    category_name: str | None = None,
-    samples: list[str] | None = None,
+    tags: Any = _UNSET,
+    maker: Any = _UNSET,
+    category_id: Any = _UNSET,
+    category_name: Any = _UNSET,
+    samples: Any = _UNSET,
+    source_id: int | None = None,
 ) -> None:
-    blob = _tag_blob(tags) if tags else None
+    """Write metadata with explicit observation semantics.
+
+    ``None``/omitted means unobserved (preserve existing); ``[]`` / ``""`` means
+    explicitly observed empty (clear); non-empty values update.  With source_id
+    the per-source relation is updated, and the global row is only touched when
+    the selected source owns it (or no source_id is supplied).
+    """
+    tags_provided = tags is not _UNSET and tags is not None
+    tags_blob = _tag_blob(tags) if tags_provided else None
+    tags_state = (1 if tags_blob else 0) if tags_provided else None
+    maker_provided = maker is not _UNSET and maker is not None
+    maker_text = str(maker or "").strip() if maker_provided else ""
+    maker_val = maker_text or None
+    maker_state = (1 if maker_text else 0) if maker_provided else None
+    cat_provided = ((category_id is not _UNSET and category_id is not None)
+                    or (category_name is not _UNSET and category_name is not None))
+    cat_id_val = (str(category_id or "").strip() or None
+                  if category_id is not _UNSET and category_id is not None else None)
+    cat_name_val = (str(category_name or "").strip() or None
+                    if category_name is not _UNSET and category_name is not None else None)
+    scope_val = cat_id_val if cat_id_val in _JD_SCOPES else None
+    samples_provided = samples is not _UNSET
+    samples_blob = _samples_blob(samples) if samples_provided and samples else None
+    now = int(time.time())
     with db.session() as conn:
-        conn.execute(
-            """UPDATE torrents SET
-                 tags = COALESCE(?, tags),
-                 maker = COALESCE(?, maker),
-                 category_id = COALESCE(?, category_id),
-                 category_name = COALESCE(?, category_name),
-                 samples = COALESCE(?, samples),
-                 meta_at = ?
-               WHERE infohash = ?""",
-            (blob, maker or None, category_id or None, category_name or None,
-             _samples_blob(samples), int(time.time()), infohash),
-        )
+        owner = None
+        target_source: int | None = int(source_id) if source_id else None
+        if source_id:
+            rel = conn.execute(
+                "SELECT 1 FROM source_items WHERE source_id=? AND infohash=?",
+                (int(source_id), infohash),
+            ).fetchone()
+            if rel is None:
+                return
+        else:
+            owner_row = conn.execute(
+                """SELECT t.source_id AS source_id, s.kind AS kind FROM torrents t
+                     LEFT JOIN sources s ON s.id=t.source_id WHERE t.infohash=?""",
+                (infohash,),
+            ).fetchone()
+            if owner_row and owner_row["source_id"] and str(owner_row["kind"] or "") == "javdb":
+                rel = conn.execute(
+                    "SELECT 1 FROM source_items WHERE source_id=? AND infohash=?",
+                    (int(owner_row["source_id"]), infohash),
+                ).fetchone()
+                if rel is not None:
+                    target_source = int(owner_row["source_id"])
+        if target_source:
+            owner_row = conn.execute(
+                "SELECT source_id FROM torrents WHERE infohash=?", (infohash,)
+            ).fetchone()
+            owner = int(owner_row["source_id"]) if owner_row and owner_row["source_id"] else None
+            sets = ["meta_at=?"]
+            args: list[Any] = [now]
+            if tags_provided:
+                sets.append("tags=CASE WHEN ?=0 THEN NULL ELSE ? END")
+                sets.append("tags_state=?")
+                args += [tags_state, tags_blob, tags_state]
+            if maker_provided:
+                sets.append("maker=CASE WHEN ?=0 THEN NULL ELSE ? END")
+                sets.append("maker_state=?")
+                args += [maker_state, maker_val, maker_state]
+            if cat_provided:
+                sets += ["category_id=?", "category_name=?", "source_scope=?",
+                         "category_evidence='source'"]
+                args += [cat_id_val, cat_name_val, scope_val]
+            conn.execute(
+                f"UPDATE source_items SET {', '.join(sets)} WHERE source_id=? AND infohash=?",
+                [*args, target_source, infohash],
+            )
+            if samples_provided:
+                _record_source_detail_fields(
+                    conn, target_source, infohash, {"samples": samples_blob}, now,
+                )
+        update_global = (source_id is None
+                         or (target_source is not None and owner == target_source))
+        if update_global:
+            sets = []
+            args = []
+            if tags_provided:
+                sets.append("tags=CASE WHEN ?=0 THEN NULL ELSE ? END")
+                args += [tags_state, tags_blob]
+            if maker_provided:
+                sets.append("maker=CASE WHEN ?=0 THEN NULL ELSE ? END")
+                args += [maker_state, maker_val]
+            if cat_provided:
+                sets += ["category_id=?", "category_name=?"]
+                args += [cat_id_val, cat_name_val]
+            if samples_provided:
+                sets.append("samples=?")
+                args.append(samples_blob)
+            sets.append("meta_at=?")
+            args.append(now)
+            conn.execute(
+                f"UPDATE torrents SET {', '.join(sets)} WHERE infohash=?",
+                [*args, infohash],
+            )
+    _bump_metadata_generation()
 
 
 # ---------- 标题翻译 ----------
@@ -2623,9 +3127,13 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
     # 否则 chip 上写 754、点进去却有 805 条（差的正是别的源先收到的同番号条目）。
     # 注意这时不能用 `JOIN sources ON s.id = t.source_id`——那会把别人的条目按 nyaa 过滤掉。
     if source_id and kind == "javdb":
+        with db.session() as conn:
+            kind_row = conn.execute("SELECT kind FROM sources WHERE id=?", (int(source_id),)).fetchone()
+        is_javdb_source = bool(kind_row and str(kind_row["kind"] or "") == "javdb")
         source_keys_sql = (
             "SELECT DISTINCT " + db.source_identity_sql("si3", "t3")
-            + " FROM source_items si3 WHERE si3.source_id = ?"
+            + " FROM source_items si3 LEFT JOIN torrents t3 ON t3.infohash = si3.infohash"
+            + " WHERE si3.source_id = ?"
         )
         source_expr = db.source_identity_sql("si", "t")
         from_sql = (
@@ -2655,21 +3163,19 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
         where_sql = (
             # 跟列表同一个口径：默认隐藏已下载番号，否则 chip 写 40、点进去只有 34
             "NOT EXISTS(SELECT 1 FROM downloaded_codes dc"
-            " WHERE dc.blocked = 1 AND dc.code_key = t.code_key)"
+            f" WHERE dc.blocked = 1 AND dc.code_key = {source_expr})"
         )
         params0: list[Any] = [source_id, source_id, source_id, source_id]
-        cat_id = "COALESCE(sc.category_id, t.category_id)"
-        cat_name = "COALESCE(sc.category_name, t.category_name)"
+        cat_id = db.source_category_id_sql("si", "sc", javdb=is_javdb_source)
+        cat_name = db.source_category_name_sql("si", "sc", javdb=is_javdb_source)
         # 同番号只算一条，按本源自己的身份挑代表行，不借全局 code_key。
         source_group = (
-            "COALESCE(NULLIF(suk_source_code_display(si.source_code_key,"
-            " si.version_title_raw, si.title), ''), 'h:' || t.infohash)"
+            f"COALESCE({db.source_display_sql('si', 't')}, 'h:' || t.infohash)"
         )
         dedupe = f"""({source_group} = 'h:' || t.infohash OR t.infohash = (
                SELECT v.infohash FROM torrents v
                  JOIN source_items si2 ON si2.infohash = v.infohash AND si2.source_id = ?
-                WHERE COALESCE(NULLIF(suk_source_code_display(si2.source_code_key,
-                                 si2.version_title_raw, si2.title), ''),
+                WHERE COALESCE({db.source_display_sql('si2', 'v')},
                                'h:' || v.infohash) = {source_group}
                 ORDER BY v.seeders DESC, v.size_bytes DESC, v.infohash ASC LIMIT 1))"""
     else:
@@ -2683,6 +3189,8 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
         cat_id = "t.category_id"
         cat_name = "t.category_name"
         dedupe = "1"
+    tag_col = "si.tags" if (source_id and kind == "javdb") else "t.tags"
+    maker_col = "si.maker" if (source_id and kind == "javdb") else "t.maker"
     with db.session() as conn:
         cats = conn.execute(
             f"""
@@ -2695,16 +3203,16 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
         ).fetchall()
         rows = conn.execute(
             f"""
-            SELECT t.tags FROM {from_sql}
-            WHERE {where_sql} AND t.tags IS NOT NULL AND {dedupe}
+            SELECT {tag_col} AS tags FROM {from_sql}
+            WHERE {where_sql} AND {tag_col} IS NOT NULL AND {dedupe}
             """,
             params0,
         ).fetchall()
         makers = conn.execute(
             f"""
-            SELECT t.maker AS maker, COUNT(*) AS count
+            SELECT {maker_col} AS maker, COUNT(*) AS count
             FROM {from_sql}
-            WHERE {where_sql} AND t.maker IS NOT NULL AND t.maker != '' AND {dedupe}
+            WHERE {where_sql} AND {maker_col} IS NOT NULL AND {maker_col} != '' AND {dedupe}
             GROUP BY 1 ORDER BY count DESC LIMIT 40
             """,
             params0,

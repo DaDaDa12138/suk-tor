@@ -13,10 +13,95 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, time_evidence, watchlist, workmeta
+from .. import auth, covers, db, detail, discovery, feed, gallery, identity, repo, repo_list, settings_store, sources, time_evidence, watchlist, workmeta
 from .. import history as history_facts
 
 router = APIRouter()
+
+# Hash-level fields allowed to pass through from the global row in a source-scoped
+# detail response. Source-page metadata (description, submitter, torrent page URL,
+# gallery/samples) is NOT shared and is only returned for the owning source.
+SOURCE_DETAIL_SHARED_FIELDS = frozenset({
+    "infohash", "files", "files_json", "cover", "cover_url", "cover_path",
+    "cover_status", "cover_w", "cover_h", "cover_hash", "downloaded",
+    "download_status", "download_finished_at", "download_progress",
+    "download_state", "exact_downloaded", "viewed_at", "viewed",
+    "source_options", "source_relations", "source_relations_total",
+    "source_relations_truncated",
+})
+
+# Source-page fields kept in the shared torrents row but only exposed on a
+# source view when that source has write evidence for the field (or a legacy
+# owner fallback when no provenance row exists at all).
+SOURCE_DETAIL_SOURCE_FIELDS = {
+    "desc_text": "",
+    "submitter": None,
+    "torrent_url": None,
+    "gallery_json": None,
+    "samples": None,
+    "gallery_status": "idle",
+    "gallery_at": None,
+}
+SOURCE_DETAIL_GALLERY_FIELDS = frozenset({
+    "gallery_json", "gallery_status", "gallery_at",
+})
+
+
+def _apply_source_detail_fields(row: dict[str, Any], sid: int,
+                                global_source_id: int) -> dict[str, Any]:
+    """Overlay source-local detail fields without mutating the global row.
+
+    ``files_json`` remains an explicitly hash-shared field: a source-local
+    value wins when present, otherwise the shared global value passes through.
+    """
+    infohash = str(row.get("infohash") or "").lower()
+    local: dict[str, Any] = {}
+    seen: set[str] = set()
+    with db.session() as conn:
+        for r in conn.execute(
+            "SELECT source_id, field, value FROM source_detail_fields WHERE infohash=?",
+            (infohash,),
+        ).fetchall():
+            field = str(r["field"] or "")
+            if not field:
+                continue
+            seen.add(field)
+            if int(r["source_id"] or 0) == int(sid):
+                local[field] = r["value"]
+    for field, empty_value in SOURCE_DETAIL_SOURCE_FIELDS.items():
+        if field in local:
+            value = local[field]
+            if field == "gallery_at":
+                try:
+                    value = int(value) if value not in (None, "") else None
+                except (TypeError, ValueError):
+                    value = None
+            row[field] = value
+        elif field in SOURCE_DETAIL_GALLERY_FIELDS:
+            # Derived gallery images/status require recorded source generation
+            # evidence; never fall back to an unattributed global gallery.
+            row[field] = empty_value
+        elif field in seen:
+            row[field] = empty_value
+        elif global_source_id != int(sid):
+            row[field] = empty_value
+    gallery_input = local.get("gallery_input") if "gallery_input" in local else None
+    if row.get("gallery_status") in ("ok", "empty"):
+        urls = gallery.source_urls(row.get("desc_text"), row.get("samples"))
+        if gallery_input is None or gallery.input_key(urls) != gallery_input:
+            row["gallery_json"] = None
+            row["gallery_status"] = "idle" if urls else "empty"
+            row["gallery_at"] = None
+    if "files_json" in local:
+        row["files_json"] = local["files_json"]
+    if "detail_at" in local:
+        try:
+            row["detail_at"] = (
+                int(local["detail_at"]) if local["detail_at"] not in (None, "") else None
+            )
+        except (TypeError, ValueError):
+            row["detail_at"] = None
+    return row
 
 
 def _calendar_date(ts: Any, precision: Any, source: Any) -> tuple[str | None, str | None]:
@@ -602,10 +687,13 @@ async def get_feed(
                 tag=tag.strip()[:40], maker=maker.strip()[:80], min_rating=min_rating,
                 max_rating=max_rating, unrated=unrated, lang=lang if lang in ("zh", "src") else "",
                 hide_downloaded=hide_downloaded, hide_viewed=hide_viewed,
+                hide_exact_downloaded=hide_exact_downloaded,
+                hide_code_history=hide_code_history,
                 include_downloaded=include_downloaded, min_year=min_year,
                 hide_before=hide_before, preferred=preferred if preferred in ("preferred", "excluded") else "",
                 history=history, qb_hashes=qb_hashes, code_source_id=code_source_id,
                 watch_user=watch_user, watch_rev=watch_rev,
+                work_prop=work_prop, work_prop_mode=work_prop_mode,
             )
             payload["discover"] = {
                 "category": discover,
@@ -686,7 +774,6 @@ async def get_code(
     eff_sort = repo_list.normalize_sort(sort, code_source_id=code_source_id)
     if disc:
         eff_sort = "discovered"
-    eff_days = max(1, min(int(days or 0), 30)) if disc else max(0, min(int(days or 0), 365))
 
     qb_hashes: list[str] | None = None
     if history == "in_qb":
@@ -711,6 +798,9 @@ async def get_code(
         from .. import selector
 
         d_days, d_anchor, d_start = discovery.window(days or 7, window_anchor or int(time.time()))
+        # Discovery windows use the same normalized days as discovery.window
+        # (default 7 when omitted); non-discover mode keeps its existing range.
+        eff_days = d_days if disc else max(0, min(int(days or 0), 365))
         # Ordinary (non-discover) time windows share the exact feed semantics:
         # server anchor, normalized sort, same filters and watch membership.
         eff_anchor = d_anchor if disc else (int(window_anchor or 0) or int(time.time()) if eff_days > 0 else 0)
@@ -830,16 +920,65 @@ async def get_code(
 
 @router.get("/api/torrents/{infohash}")
 async def get_torrent(infohash: str, refresh: bool = False, source_id: int | None = None) -> dict[str, Any]:
-    row = await detail.fetch_detail(infohash.lower(), force=refresh)
+    infohash = infohash.lower()
+    validated_sid: int | None = None
+    if source_id is not None:
+        validated_sid = int(source_id)
+        if validated_sid <= 0 or not sources.get_source(validated_sid):
+            raise HTTPException(status_code=404, detail="source not found")
+        with db.session() as conn:
+            relation = conn.execute(
+                "SELECT 1 FROM source_items WHERE source_id=? AND infohash=?",
+                (validated_sid, infohash),
+            ).fetchone()
+        if relation is None:
+            raise HTTPException(status_code=404, detail="source relation not found")
+    row = await detail.fetch_detail(
+        infohash, force=refresh, source_id=validated_sid,
+    )
     if not row:
         raise HTTPException(status_code=404, detail="torrent not found")
     from .. import selector
-    rows = [row]
-    if source_id:
-        rows = repo.apply_source_evidence(rows, source_id)
+
+    global_source_id = int(row.get("source_id") or 0)
+    if validated_sid is not None:
+        sid = validated_sid
+        rows = repo.apply_source_evidence([dict(row)], sid)
         row = rows[0]
-    rows = repo.apply_effective_titles(rows, source_id=source_id or row.get("source_id"))
-    row = rows[0]
+        rows = repo.apply_effective_titles(rows, source_id=sid)
+        row = rows[0]
+        display = str(row.get("code_key") or "")
+        with db.session() as conn:
+            if display:
+                display_expr = db.source_display_sql("siv", "v")
+                variants = conn.execute(
+                    f"""SELECT COUNT(*) AS c FROM torrents v
+                          JOIN source_items siv ON siv.infohash=v.infohash AND siv.source_id=?
+                         WHERE COALESCE({display_expr}, 'h:' || v.infohash) = ?""",
+                    (sid, display),
+                ).fetchone()["c"]
+            else:
+                variants = 1
+            if display:
+                ledger = conn.execute(
+                    "SELECT status FROM downloaded_codes WHERE code_key=? ORDER BY last_at DESC LIMIT 1",
+                    (display,),
+                ).fetchone()
+            else:
+                ledger = None
+        row["variants"] = int(variants or 1)
+        row["payload_key"] = repo.make_payload_key(display or None, infohash.lower(),
+                                                   int(row.get("size_bytes") or 0))
+        row["payload_count"] = 1
+        row["sibling_infohashes"] = []
+        row["code_downloaded"] = ledger is not None
+        row["code_status"] = ledger["status"] if ledger else None
+        row = repo_list.attach_download_semantics([row])[0]
+        row = repo_list.attach_source_relations([row], source_id=sid)[0]
+        row = _apply_source_detail_fields(row, sid, global_source_id)
+    else:
+        rows = repo.apply_effective_titles([row], source_id=row.get("source_id"))
+        row = rows[0]
     data = serialize(row)
     data["source_options"] = selector.source_options([row]).get(str(row.get("infohash") or "").lower(), [])
     data.update(
@@ -886,18 +1025,45 @@ async def retry_covers() -> dict[str, Any]:
 
 
 @router.post("/api/torrents/{infohash}/gallery")
-async def build_gallery(infohash: str, refresh: bool = False) -> dict[str, Any]:
+async def build_gallery(infohash: str, refresh: bool = False,
+                        source_id: int | None = None) -> dict[str, Any]:
     """把描述里的图入队。前端点开详情后调用，抓完再轮询详情即可。"""
-    row = repo.get(infohash.lower())
+    infohash = infohash.lower()
+    validated_sid: int | None = None
+    if source_id is not None:
+        validated_sid = int(source_id)
+        if validated_sid <= 0 or not sources.get_source(validated_sid):
+            raise HTTPException(status_code=404, detail="source not found")
+        with db.session() as conn:
+            relation = conn.execute(
+                "SELECT 1 FROM source_items WHERE source_id=? AND infohash=?",
+                (validated_sid, infohash),
+            ).fetchone()
+        if relation is None:
+            raise HTTPException(status_code=404, detail="source relation not found")
+    row = repo.get(infohash)
     if not row:
         raise HTTPException(status_code=404, detail="torrent not found")
     if not settings_store.get("gallery.enabled"):
         return {"ok": False, "status": "disabled"}
+    if validated_sid is not None:
+        state = gallery.source_gallery_state(infohash, validated_sid)
+        if not refresh and state["status"] in ("ok", "empty"):
+            return {"ok": True, "status": state["status"]}
+        if (not state["snapshot"].get("desc_text")
+                and not state["snapshot"].get("samples")
+                and not row.get("detail_at")):
+            row = await detail.fetch_detail(infohash, force=False, source_id=validated_sid)
+            if not row:
+                raise HTTPException(status_code=404, detail="torrent not found")
+        repo.set_gallery_status(infohash, "pending", source_id=validated_sid)
+        queued = gallery.enqueue(infohash, validated_sid)
+        return {"ok": True, "status": "pending", "queued": queued}
     if not refresh and row.get("gallery_status") in ("ok", "empty"):
         return {"ok": True, "status": row["gallery_status"]}
     if not row.get("desc_text"):
         # 详情还没抓过，先抓一次再入队
-        row = await detail.fetch_detail(infohash.lower(), force=False)
+        row = await detail.fetch_detail(infohash, force=False)
         if not row:
             raise HTTPException(status_code=404, detail="torrent not found")
     repo.set_gallery_status(row["infohash"], "pending")

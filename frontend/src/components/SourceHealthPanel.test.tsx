@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastHost } from "../ui";
 import { dateTime } from "../format";
-import type { SourceHealthItem, SourceHealthSnapshot, SourceRound } from "../types";
+import type { SourceHealthItem, SourceHealthSnapshot, SourceRound, SourceRoundsResponse } from "../types";
 
 const sourceHealth = vi.fn();
 const retrySource = vi.fn();
@@ -187,6 +187,13 @@ const base = snapshot([
   }),
 ]);
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
 function renderPanel() {
   return render(
     <ToastHost>
@@ -200,7 +207,7 @@ describe("SourceHealthPanel workbench", () => {
     sourceHealth.mockReset().mockResolvedValue(base);
     retrySource.mockReset().mockResolvedValue({ ok: true });
     sourceRounds.mockReset().mockResolvedValue({ source_id: 2, total: 3, limit: 10, offset: 0, items: [ROUND_LATEST, ROUND_OLDER, ROUND_LEGACY] });
-    sourceRound.mockReset().mockRejectedValue(new Error("not found"));
+    sourceRound.mockReset().mockRejectedValue(Object.assign(new Error("not found"), { status: 404 }));
     externalApiCandidate.mockReset().mockResolvedValue({
       configured: false, summary_line: "外部 API：未配置", production_enabled: false, credential_set: false,
     });
@@ -219,6 +226,90 @@ describe("SourceHealthPanel workbench", () => {
     cleanup();
     vi.useRealTimers();
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+  });
+
+  it("首次读取和失败不报告零个源，重试成功返回空列表才显示真实零值", async () => {
+    const user = userEvent.setup();
+    const first = deferred<SourceHealthSnapshot>();
+    const retry = deferred<SourceHealthSnapshot>();
+    sourceHealth.mockReturnValueOnce(first.promise).mockReturnValueOnce(retry.promise);
+    renderPanel();
+    const zeroLabels = ["已启用 0 / 共 0 个源", "正常 0", "需关注 0", "有待复检 0", "仅元数据 0", "正在抓取 0"];
+    const shownZeros = () => zeroLabels.filter((label) => screen.queryByText(label));
+    expect(screen.getByText("正在读取采集源状态…")).toBeInTheDocument();
+    expect.soft(shownZeros()).toEqual([]);
+    expect(screen.queryByText("还没有配置订阅源。")).not.toBeInTheDocument();
+
+    await act(async () => { first.reject(new Error("首次读取失败")); });
+    expect(screen.getByRole("alert")).toHaveTextContent("首次读取失败");
+    expect.soft(screen.queryByText(/正在读取状态/)).not.toBeInTheDocument();
+    expect(screen.queryByText("正在读取采集源状态…")).not.toBeInTheDocument();
+    expect.soft(shownZeros()).toEqual([]);
+    expect(screen.queryByText("还没有配置订阅源。")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect.soft(screen.queryByText("正在读取采集源状态…")).toBeInTheDocument();
+    expect.soft(shownZeros()).toEqual([]);
+    await act(async () => { retry.resolve(snapshot([])); });
+    expect(screen.getByText("还没有配置订阅源。")).toBeInTheDocument();
+    expect(shownZeros()).toEqual(zeroLabels);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("正在读取采集源状态…")).not.toBeInTheDocument();
+    expect(sourceRounds).not.toHaveBeenCalled();
+  });
+
+  it("切源时忽略前一来源的迟到轮次，当前轮次读取失败后重试成功才显示空态", async () => {
+    const user = userEvent.setup();
+    const previous = deferred<SourceRoundsResponse>();
+    const current = deferred<SourceRoundsResponse>();
+    const retry = deferred<SourceRoundsResponse>();
+    sourceRounds.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise).mockReturnValueOnce(retry.promise);
+    renderPanel();
+    const list = await screen.findByRole("navigation", { name: "采集源列表" });
+    await waitFor(() => expect(sourceRounds).toHaveBeenCalledWith(2, 10, 0, expect.anything()));
+    await user.click(within(list).getByRole("button", { name: /Nyaa 主源/ }));
+    const detail = screen.getByRole("region", { name: "Nyaa 主源 采集状态" });
+    const rounds = within(detail).getByRole("group", { name: "最近抓取轮次" });
+    expect(rounds).toHaveTextContent("正在读取轮次…");
+    expect(rounds).not.toHaveTextContent("尚无轮次记录");
+    await act(async () => { current.reject(new Error("轮次超时")); });
+    expect(within(rounds).getByRole("alert")).toHaveTextContent("读取轮次失败：轮次超时");
+    expect(rounds).not.toHaveTextContent("正在读取轮次…");
+    expect.soft(rounds).not.toHaveTextContent("尚无轮次记录");
+
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(rounds).toHaveTextContent("正在读取轮次…");
+    expect(rounds).not.toHaveTextContent("尚无轮次记录");
+    await act(async () => { retry.resolve({ source_id: 1, total: 0, limit: 10, offset: 0, items: [] }); });
+    expect(rounds).toHaveTextContent("尚无轮次记录");
+    expect(within(rounds).queryByRole("alert")).not.toBeInTheDocument();
+    await act(async () => { previous.resolve({ source_id: 2, total: 1, limit: 10, offset: 0, items: [ROUND_LATEST] }); });
+    expect(sourceRounds.mock.calls.map(([id]) => id)).toEqual([2, 1, 1]);
+    expect(rounds).toHaveTextContent("尚无轮次记录");
+    expect(detail).not.toHaveTextContent(ROUND_LATEST.outcome_label!);
+  });
+
+  it("重读失败保留来源汇总、当前选择和已选历史轮次，并分别显示错误", async () => {
+    const user = userEvent.setup();
+    const refresh = deferred<SourceRoundsResponse>();
+    renderPanel();
+    const detail = await screen.findByRole("region", { name: "JavDB 有码 采集状态" });
+    const rounds = within(detail).getByRole("group", { name: "最近抓取轮次" });
+    await waitFor(() => expect(rounds).toHaveTextContent("计划 40"));
+    await user.click(within(rounds).getByRole("button", { name: /更早一轮/ }));
+    expect(rounds).toHaveTextContent("计划 12");
+    sourceHealth.mockRejectedValueOnce(new Error("汇总超时"));
+    sourceRounds.mockReturnValueOnce(refresh.promise);
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect.soft(rounds).toHaveTextContent("计划 12");
+    await act(async () => { refresh.reject(new Error("历史超时")); });
+    expect(screen.getByText(/汇总超时/)).toHaveTextContent("下方保留上次成功获取的数据");
+    expect(screen.getByLabelText("采集源状态汇总")).toHaveTextContent("已启用 3 / 共 4 个源");
+    expect(detail).toBeInTheDocument();
+    expect(within(rounds).getByRole("alert")).toHaveTextContent("历史超时");
+    expect(rounds).not.toHaveTextContent("尚无轮次记录");
+    expect(rounds).toHaveTextContent("查看历史轮次（非当前状态）");
+    expect(rounds).toHaveTextContent("计划 12");
   });
 
   it("异常源排在前面，详情回答当前结果、阶段、原因与建议", async () => {
@@ -369,6 +460,136 @@ describe("SourceHealthPanel workbench", () => {
     expect(screen.getByRole("region", { name: "JavDB 有码 采集状态" }).textContent).not.toContain("查看历史轮次（非当前状态）");
   });
 
+  describe("轮次分页", () => {
+    function page(sourceId: number, offset: number): SourceRoundsResponse {
+      const items = Array.from({ length: 12 }, (_, i) => {
+        const id = sourceId * 100 + 12 - i;
+        return { ...ROUND_OLDER, id, at: NOW - i * 60, outcome_label: `合成轮次 ${id}` };
+      });
+      return { source_id: sourceId, total: items.length, limit: 10, offset, items: items.slice(offset, offset + 10) };
+    }
+
+    beforeEach(() => {
+      sourceHealth.mockResolvedValue(snapshot([item({ name: "甲源" }), item({ id: 2, name: "乙源" })]));
+      sourceRounds.mockImplementation(async (sid: number, _limit: number, offset: number) => page(sid, offset));
+    });
+
+    async function selectSecondPage() {
+      const user = userEvent.setup();
+      renderPanel();
+      const rounds = await screen.findByRole("group", { name: "最近抓取轮次" });
+      await user.click(await within(rounds).findByRole("button", { name: /加载更早轮次/ }));
+      await user.click(within(rounds).getByRole("button", { name: /合成轮次 101/ }));
+      const detail = within(rounds).getByLabelText("所选轮次详情");
+      expect(detail).toHaveTextContent(/历史轮次：.*#101/);
+      return { user, rounds, detail, refresh: screen.getByRole("button", { name: "刷新状态" }) };
+    }
+
+    it("重读首页后独立核对第二页选择，仍从偏移 10 找回原轮次且不改变最新轮次", async () => {
+      const { user, rounds, detail, refresh } = await selectSecondPage();
+      const first = deferred<SourceRoundsResponse>();
+      const lookup = deferred<SourceRound & { source_id: number }>();
+      sourceRounds.mockReturnValueOnce(first.promise);
+      sourceRound.mockReturnValueOnce(lookup.promise);
+      await user.click(refresh);
+      expect(detail).toHaveTextContent(/历史轮次：.*#101/);
+      await act(async () => { first.resolve(page(1, 0)); });
+      expect.soft(rounds).not.toHaveTextContent("已过期");
+      expect.soft(detail).toHaveTextContent(/历史轮次：.*#101/);
+      expect(sourceRound).toHaveBeenCalledWith(101, 1, expect.anything());
+      await act(async () => { lookup.resolve({ ...page(1, 10).items[1], source_id: 1, outcome_label: "单轮核对成功" }); });
+      expect(detail).toHaveTextContent("单轮核对成功");
+      expect(rounds).not.toHaveTextContent("已过期");
+      expect(within(rounds).getAllByRole("button", { name: /合成轮次/ })).toHaveLength(10);
+      await user.click(within(rounds).getByRole("button", { name: /加载更早轮次.*10 \/ 12/ }));
+      expect(sourceRounds.mock.calls.map((args) => args[2])).toEqual([0, 10, 0, 10]);
+      expect(within(rounds).getAllByRole("button", { name: /合成轮次/ })).toHaveLength(12);
+      expect(within(rounds).getByRole("button", { name: /合成轮次 101/ })).toHaveAttribute("aria-pressed", "true");
+      await user.click(within(rounds).getByRole("button", { name: "返回最新" }));
+      expect(detail).toHaveTextContent(/最新轮次：.*#112/);
+    });
+
+    it("单轮暂不可用时保留历史选择，下次核对明确返回 404 才提示过期", async () => {
+      const { user, rounds, detail, refresh } = await selectSecondPage();
+      sourceRound.mockRejectedValueOnce(Object.assign(new Error("暂不可用"), { status: 503 }));
+      await user.click(refresh);
+      expect.soft(rounds).not.toHaveTextContent("已过期");
+      expect.soft(detail).toHaveTextContent(/历史轮次：.*#101/);
+      const lookup = deferred<SourceRound>();
+      sourceRound.mockReturnValueOnce(lookup.promise);
+      await user.click(refresh);
+      expect(sourceRound).toHaveBeenCalledTimes(2);
+      expect(rounds).not.toHaveTextContent("已过期");
+      await act(async () => { lookup.reject(Object.assign(new Error("已清理"), { status: 404 })); });
+      expect(rounds).toHaveTextContent("所选历史轮次已过期或被清理");
+      expect(detail).toHaveTextContent(/最新轮次：.*#112/);
+    });
+
+    it("第二页已找回选择后，过时的单轮 404 不能再清除选择", async () => {
+      const { user, rounds, detail, refresh } = await selectSecondPage();
+      const lookup = deferred<SourceRound>();
+      sourceRound.mockReturnValueOnce(lookup.promise);
+      await user.click(refresh);
+      expect(sourceRound).toHaveBeenCalledWith(101, 1, expect.anything());
+      await user.click(within(rounds).getByRole("button", { name: /加载更早轮次/ }));
+      await act(async () => { lookup.reject(Object.assign(new Error("旧核对"), { status: 404 })); });
+      expect(detail).toHaveTextContent(/历史轮次：.*#101/);
+      expect(rounds).not.toHaveTextContent("已过期");
+    });
+
+    it.each(["成功", "失败"])("甲源分页迟到%s不占用乙源分页，也不提前解除乙源的加载状态", async (result) => {
+      const user = userEvent.setup();
+      const a = deferred<SourceRoundsResponse>();
+      const b = deferred<SourceRoundsResponse>();
+      sourceRounds.mockImplementation(async (sid: number, _limit: number, offset: number) =>
+        offset === 0 ? page(sid, 0) : sid === 1 ? a.promise : b.promise);
+      renderPanel();
+      await user.click(await screen.findByRole("button", { name: /加载更早轮次/ }));
+      const list = screen.getByRole("navigation", { name: "采集源列表" });
+      await user.click(within(list).getByRole("button", { name: /乙源/ }));
+      const rounds = screen.getByRole("group", { name: "最近抓取轮次" });
+      await user.click(within(rounds).getByRole("button", { name: /合成轮次 208/ }));
+      const more = within(rounds).getByRole("button", { name: /加载更早轮次|加载中…/ });
+      expect(more).toBeEnabled();
+      await user.click(more);
+      expect(sourceRounds.mock.calls.map((args) => [args[0], args[2]])).toEqual([[1, 0], [1, 10], [2, 0], [2, 10]]);
+      await act(async () => {
+        if (result === "成功") a.resolve(page(1, 10));
+        else a.reject(new Error("甲源分页错误"));
+      });
+      expect(more).toBeDisabled();
+      expect(more).toHaveTextContent("加载中");
+      expect(screen.queryByText(/甲源分页错误/)).not.toBeInTheDocument();
+      expect(rounds).not.toHaveTextContent(/合成轮次 1\d\d/);
+      expect(within(rounds).getByLabelText("所选轮次详情")).toHaveTextContent(/历史轮次：.*#208/);
+      await act(async () => { b.resolve(page(2, 10)); });
+      expect(within(rounds).getAllByRole("button", { name: /合成轮次 2/ })).toHaveLength(12);
+      expect(within(rounds).getByRole("button", { name: /合成轮次 208/ })).toHaveAttribute("aria-pressed", "true");
+      expect(more).not.toBeInTheDocument();
+    });
+
+    it("同一来源重读首页时禁用分页，旧分页结束不能解除新分页的加载状态", async () => {
+      const user = userEvent.setup();
+      const oldPage = deferred<SourceRoundsResponse>();
+      const refresh = deferred<SourceRoundsResponse>();
+      const newPage = deferred<SourceRoundsResponse>();
+      renderPanel();
+      const more = await screen.findByRole("button", { name: /加载更早轮次/ });
+      sourceRounds.mockReturnValueOnce(oldPage.promise).mockReturnValueOnce(refresh.promise).mockReturnValueOnce(newPage.promise);
+      await user.click(more);
+      await user.click(screen.getByRole("button", { name: "刷新状态" }));
+      expect(more).toBeDisabled();
+      await act(async () => { refresh.resolve(page(1, 0)); });
+      expect(more).toBeEnabled();
+      await user.click(more);
+      await act(async () => { oldPage.resolve(page(1, 10)); });
+      expect(more).toBeDisabled();
+      expect(screen.queryByRole("button", { name: /合成轮次 101/ })).not.toBeInTheDocument();
+      await act(async () => { newPage.resolve(page(1, 10)); });
+      expect(screen.getByRole("button", { name: /合成轮次 101/ })).toBeInTheDocument();
+    });
+  });
+
   it("立即检查只提交一次，受冷却/禁用的来源按钮保持禁用", async () => {
     const user = userEvent.setup();
     let release: (() => void) | null = null;
@@ -431,11 +652,6 @@ describe("SourceHealthPanel workbench", () => {
   });
 
   it("覆盖统计的旧响应不会覆盖新筛选结果", async () => {
-    const deferred = <T,>() => {
-      let resolve!: (value: T) => void;
-      const promise = new Promise<T>((r) => { resolve = r; });
-      return { promise, resolve };
-    };
     const first = deferred<Record<string, unknown>>();
     const second = deferred<Record<string, unknown>>();
     const coverage = (relations: number) => ({
@@ -536,6 +752,96 @@ describe("SourceHealthPanel workbench", () => {
     await user.click(await within(detail).findByRole("button", { name: "打开作品资料工作台" }));
     expect(await screen.findByText("来源作品资料工作台")).toBeInTheDocument();
     expect(await screen.findByText(/本来源作品 1 条/)).toBeInTheDocument();
+  });
+
+  it("作品资料工作台使用被点击来源的 kind，切源后不沿用旧来源时间口径", async () => {
+    const user = userEvent.setup();
+    const ts = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    sourceHealth.mockResolvedValue(snapshot([
+      item({ id: 1, name: "Nyaa 合成源", kind: "nyaa", kind_label: "Nyaa" }),
+      item({ id: 2, name: "JavBus 合成源", kind: "javbus", kind_label: "JavBus" }),
+    ]));
+    sourceCoverage.mockResolvedValue({
+      source_id: 2, relations: 1, distinct_hashes: 1, groups: 1,
+      missing_torrents: 0, identity_issue: 0,
+      size: { conflict: 0, unknown: 0, out_of_range: 0, in_range: 1 },
+      time: { conflict: 0, trusted: 1, unknown: 0 },
+      availability: { unknown: 0, known: 1 },
+      metadata: {
+        works: 1, metadata_only: 0, with_versions: 1,
+        fields: { title: { valid: 1 } }, properties: {},
+        capabilities: [], field_labels: { title: "标题" },
+      },
+      views: { default: 1, total: 1, preferred: 1, excluded: 0, selected: 1 },
+      filters: {},
+    });
+    sourceWorks.mockResolvedValue({
+      source_id: 2, total: 1, limit: 20, offset: 0, status: "",
+      status_options: ["detail"], status_labels: { detail: "详情资料齐全" },
+      summary: { total: 1, by_status: { detail: 1 }, with_versions: 1, metadata_only: 0, filtered_total: 1 },
+      field_labels: { title: "标题" }, capabilities: [],
+      items: [{
+        source_id: 2, work_key: "WORK-001", work_id: "WORK-001", title: "合成作品",
+        title_source: "detail", release_date: "2026-10-01", release_precision: "day",
+        duration_min: 120, duration_status: "valid", cover_width: 800, cover_height: 538,
+        cover_status: "reference_only", metadata_status: "detail", metadata_revision: 1,
+        observed_at: NOW, properties: [], tags: [], similar: [], version_count: 1,
+        metadata_only: false, fields: {},
+      }],
+    });
+    sourceWork.mockResolvedValue({
+      source_id: 2,
+      work: {
+        source_id: 2, work_key: "WORK-001", work_id: "WORK-001", title: "合成作品",
+        title_source: "detail", release_date: "2026-10-01", release_precision: "day",
+        duration_min: 120, duration_status: "valid", cover_width: 800, cover_height: 538,
+        cover_status: "reference_only", metadata_status: "detail", metadata_revision: 1,
+        observed_at: NOW, properties: [], tags: [], similar: [], version_count: 1,
+        metadata_only: false, fields: {},
+      },
+      fields: {},
+      versions: [{
+        infohash: "a".repeat(40),
+        first_at: ts("2026-10-10T12:00:00+08:00"),
+        last_at: ts("2026-10-10T12:01:00+08:00"),
+        title: "可信时间版本",
+        version_title_raw: "v-trusted",
+        size_bytes: 4 * 1024 ** 3,
+        size_raw: "4GB",
+        magnet_id: "m1",
+        is_hd: 1,
+        has_subtitle: 0,
+        version_tags: "HD",
+        time_kind: "source_published",
+        posted_at: ts("2026-10-06T10:30:00+08:00"),
+        has_local_item: true,
+      }],
+      as_of: NOW, data_version: 1, capabilities: [],
+      field_labels: { title: "标题" }, status_labels: { detail: "详情资料齐全" },
+    });
+    render(<ToastHost><SourceHealthPanel onClose={() => undefined} /></ToastHost>);
+    const master = await screen.findByRole("navigation", { name: "采集源列表" });
+    await user.click(within(master).getByRole("button", { name: /JavBus 合成源/ }));
+    let detail = await screen.findByRole("region", { name: "JavBus 合成源 采集状态" });
+    await user.click(await within(detail).findByRole("button", { name: "打开作品资料工作台" }));
+    await user.click(await screen.findByRole("button", { name: /合成作品/ }));
+    await waitFor(() => expect(screen.getByText("可信时间版本")).toBeInTheDocument());
+    let section = screen.getByText("本地版本记录").closest(".wk-section") as HTMLElement;
+    let line = section.querySelector(".wk-version-meta")?.textContent ?? "";
+    expect(line).toContain("JavBus 分享时间 2026-10-06 10:30:00");
+    expect(line).not.toContain("来源发布时间");
+
+    const wbDialog = screen.getByRole("dialog", { name: "来源作品资料工作台" });
+    await user.click(within(wbDialog).getByRole("button", { name: "关闭" }));
+    await user.click(within(master).getByRole("button", { name: /Nyaa 合成源/ }));
+    detail = await screen.findByRole("region", { name: "Nyaa 合成源 采集状态" });
+    await user.click(await within(detail).findByRole("button", { name: "打开作品资料工作台" }));
+    await user.click(await screen.findByRole("button", { name: /合成作品/ }));
+    await waitFor(() => expect(screen.getByText("可信时间版本")).toBeInTheDocument());
+    section = screen.getByText("本地版本记录").closest(".wk-section") as HTMLElement;
+    line = section.querySelector(".wk-version-meta")?.textContent ?? "";
+    expect(line).toContain("来源发布时间 2026-10-06 10:30:00");
+    expect(line).not.toContain("JavBus 分享");
   });
 
   it("只读失败时保留上次成功数据和获取时间", async () => {

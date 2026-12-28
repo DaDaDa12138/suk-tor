@@ -21,7 +21,7 @@ function gb(value: number): string {
 
 export function activeFilters(
   state: FeedState,
-  names: { source?: string; category?: string } = {},
+  names: { source?: string; category?: string; filter?: string } = {},
   effectiveSort: string = state.sort,
 ): ActiveFilter[] {
   const out: ActiveFilter[] = [];
@@ -78,6 +78,13 @@ export function activeFilters(
   if (state.tag) {
     out.push({ key: "tag", label: `标签：${state.tag}`, patch: { tag: "" } });
   }
+  if (state.flt && state.flt !== "0") {
+    out.push({
+      key: "flt",
+      label: `抓取过滤：${names.filter ?? state.flt}`,
+      patch: { flt: "" },
+    });
+  }
   if (state.allVer) {
     out.push({ key: "allVer", label: "所有版本", patch: { allVer: false } });
   }
@@ -87,6 +94,9 @@ export function activeFilters(
       label: state.pref === "all" ? "全部种子（含未入选）" : "只看未入选",
       patch: { pref: "preferred" },
     });
+  }
+  if (state.watch) {
+    out.push({ key: "watch", label: "只看关注", patch: { watch: false } });
   }
   // showDl / viewed 是「反向开关」：默认展示、默认不隐藏，关闭/开启才算筛选
   if (state.history) {
@@ -122,7 +132,109 @@ export function activeFilters(
 
 export function activeFilterCount(
   state: FeedState,
-  names: { source?: string; category?: string } = {},
+  names: { source?: string; category?: string; filter?: string } = {},
 ): number {
   return activeFilters(state, names).length;
+}
+
+const JAVDB_SCOPES = new Set(["censored", "uncensored", "western", "fc2", "anime", "ranking"]);
+
+export type CategorySource = { id: number; kind?: string | null; enabled?: boolean };
+
+/** 分类域：nyaa 分类 id（1_1/2_2…）、JavDB scope（ranking…）或其它来源无分类。 */
+function sourceCategoryDomain(sourceId: number, sources: CategorySource[]): "nyaa" | "javdb" | "other" | "unknown" {
+  if (!sourceId) {
+    const enabled = sources.filter((item) => item.enabled !== false);
+    // 与 FeedPage.showCats 一致：全库/无源或所有启用来源都是 nyaa 时，分类属于 Nyaa 域。
+    return !sources.length || enabled.every((item) => (item.kind ?? "nyaa") === "nyaa")
+      ? "nyaa"
+      : "other";
+  }
+  const target = sources.find((item) => item.id === sourceId);
+  if (!target) return "unknown";
+  const kind = target.kind ?? "nyaa";
+  if (kind === "nyaa") return "nyaa";
+  if (kind === "javdb") return "javdb";
+  return "other";
+}
+
+function categoryValidForDomain(
+  domain: "nyaa" | "javdb" | "other" | "unknown",
+  category: string,
+  knownIds: Set<string> | null,
+): boolean {
+  if (!category) return true;
+  if (domain === "nyaa") {
+    if (category === "0_0") return true;
+    if (knownIds && knownIds.size) return knownIds.has(category);
+    // 旧/未加载分类表时按 Nyaa 分类 id 形态判定，避免把 JavDB 的 ranking 等词当分类。
+    return /^\d+_\d+$/.test(category);
+  }
+  if (domain === "javdb") return JAVDB_SCOPES.has(category);
+  return false;
+}
+
+/** 按当前来源/分类域规则判断分类值是否有效；全局全 Nyaa 与无源沿用同一口径。 */
+export function categoryValidForSource(
+  sourceId: number,
+  sources: CategorySource[],
+  category: string,
+  categoryIds?: Iterable<string>,
+): boolean {
+  const knownIds = categoryIds ? new Set(categoryIds) : null;
+  return categoryValidForDomain(sourceCategoryDomain(sourceId, sources), category, knownIds);
+}
+
+/**
+ * 换源时与 FeedPage.pickSource 共用的字段兼容语义：
+ * - 标签总是清空；
+ * - 分类按原来源/目标来源的分类域判定：只有两侧同域且分类值对目标域有效才保留，
+ *   例如 Nyaa→Nyaa 的 2_2 保留，JavDB→Nyaa 的 ranking 必须清掉，全局混合/其它来源过渡清掉；
+ * - 目标不是 JavDB 时清空评分（其它来源没有评分证据）。
+ * 不触碰搜索词 q 与显示偏好 density/cols/lang。
+ */
+export function sourceCompatibilityPatch(
+  next: number,
+  sources: CategorySource[],
+  opts: { currentSourceId?: number; currentCat?: string; categoryIds?: Iterable<string> } = {},
+): Partial<FeedState> {
+  const currentSourceId = opts.currentSourceId ?? 0;
+  const currentCat = opts.currentCat ?? "";
+  const target = next ? sources.find((item) => item.id === next) : undefined;
+  const patch: Partial<FeedState> = { src: next, tag: "" };
+  const knownIds = opts.categoryIds ? new Set(opts.categoryIds) : null;
+  const currentDomain = sourceCategoryDomain(currentSourceId, sources);
+  const targetDomain = sourceCategoryDomain(next, sources);
+  const keepCategory = Boolean(currentCat)
+    && currentDomain === targetDomain
+    && categoryValidForDomain(targetDomain, currentCat, knownIds);
+  if (!keepCategory) patch.cat = "";
+  if (!target || target.kind !== "javdb") patch.minRating = 0;
+  return patch;
+}
+
+/** 完整清空筛选：保留搜索词 q 与显示偏好 density/cols/lang。 */
+export function clearFiltersPatch(): Partial<FeedState> {
+  return {
+    sort: "date",
+    sortExplicit: false,
+    seeders: 0,
+    size: 0,
+    days: 0,
+    minYear: 0,
+    minRating: 0,
+    cover: false,
+    src: 0,
+    cat: "",
+    flt: "",
+    tag: "",
+    allVer: false,
+    showDl: true,
+    history: "",
+    viewed: false,
+    pref: "preferred",
+    watch: false,
+    workProps: [],
+    workPropMode: "all",
+  };
 }

@@ -285,9 +285,10 @@ export function SourceHealthPanel({
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(initialSourceId ?? null);
   const [mobileDetail, setMobileDetail] = useState(initialSourceId != null);
-  const [selectedRoundId, setSelectedRoundId] = useState<number | null>(null);
+  const [history, setHistory] = useState<{ sourceId: number; round: SourceRound } | null>(null);
+  const [historyUnverified, setHistoryUnverified] = useState(false);
   const [rounds, setRounds] = useState<Record<number, { items: SourceRound[]; total: number; loading: boolean; error: string | null }>>({});
-  const [roundsLoadingMore, setRoundsLoadingMore] = useState(false);
+  const [moreRequest, setMoreRequest] = useState<{ sourceId: number; req: number } | null>(null);
   const [coverage, setCoverage] = useState<SourceCoverageReport | null>(null);
   const [coverageLoading, setCoverageLoading] = useState(false);
   const [coverageError, setCoverageError] = useState<string | null>(null);
@@ -296,7 +297,7 @@ export function SourceHealthPanel({
   const [worksLoading, setWorksLoading] = useState(false);
   const [worksError, setWorksError] = useState<string | null>(null);
   const [showWorks, setShowWorks] = useState(false);
-  const [workbench, setWorkbench] = useState<{ sourceId: number; sourceName: string; workKey?: string } | null>(null);
+  const [workbench, setWorkbench] = useState<{ sourceId: number; sourceName: string; sourceKind?: string; workKey?: string } | null>(null);
   const [expiredNotice, setExpiredNotice] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [checking, setChecking] = useState<Record<number, number | null>>({});
@@ -307,10 +308,7 @@ export function SourceHealthPanel({
   const roundsAbortRef = useRef<AbortController | null>(null);
   const roundsReqRef = useRef(0);
   const selectedIdRef = useRef<number | null>(selectedId);
-  const selectedRoundRef = useRef<number | null>(selectedRoundId);
-  const roundDetailAbortRef = useRef<AbortController | null>(null);
   selectedIdRef.current = selectedId;
-  selectedRoundRef.current = selectedRoundId;
 
   useEffect(() => {
     checkingRef.current = checking;
@@ -340,6 +338,7 @@ export function SourceHealthPanel({
   const load = useCallback(async (manual = false) => {
     if (inflightRef.current) return;
     inflightRef.current = true;
+    setLoading(true);
     if (manual) setRefreshing(true);
     try {
       const snapshot = await api.sourceHealth(undefined, manual);
@@ -388,7 +387,6 @@ export function SourceHealthPanel({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
       roundsAbortRef.current?.abort();
-      roundDetailAbortRef.current?.abort();
     };
   }, [load]);
 
@@ -482,33 +480,29 @@ export function SourceHealthPanel({
     if (!append) roundsAbortRef.current?.abort();
     const req = ++roundsReqRef.current;
     if (!append) {
+      setMoreRequest(null);
       const controller = new AbortController();
       roundsAbortRef.current = controller;
       setRounds((prev) => ({
         ...prev,
-        [sourceId]: { items: append ? prev[sourceId]?.items ?? [] : [], total: prev[sourceId]?.total ?? 0, loading: true, error: null },
+        [sourceId]: { items: prev[sourceId]?.items ?? [], total: prev[sourceId]?.total ?? 0, loading: true, error: null },
       }));
       try {
         const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset, controller.signal);
         if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
         setRounds((prev) => ({ ...prev, [sourceId]: { items: res.items, total: res.total, loading: false, error: null } }));
-        const rid = selectedRoundRef.current;
-        if (rid != null && !res.items.some((r) => r.id === rid)) {
-          setSelectedRoundId(null);
-          setExpiredNotice(true);
-        }
       } catch (err) {
-        if ((err as Error).name === "AbortError" || req !== roundsReqRef.current) return;
+        if ((err as Error).name === "AbortError" || req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
         setRounds((prev) => ({
           ...prev,
           [sourceId]: { items: prev[sourceId]?.items ?? [], total: prev[sourceId]?.total ?? 0, loading: false, error: (err as Error).message || "读取轮次失败" },
         }));
       }
     } else {
-      setRoundsLoadingMore(true);
+      setMoreRequest({ sourceId, req });
       try {
         const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset);
-        if (selectedIdRef.current !== sourceId) return;
+        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
         setRounds((prev) => {
           const cur = prev[sourceId];
           const seen = new Set((cur?.items ?? []).map((r) => r.id));
@@ -516,46 +510,60 @@ export function SourceHealthPanel({
           return { ...prev, [sourceId]: { items: merged, total: res.total, loading: false, error: null } };
         });
       } catch (err) {
+        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
         toast("err", (err as Error).message || "读取更早轮次失败");
       } finally {
-        setRoundsLoadingMore(false);
+        setMoreRequest((current) => current?.req === req ? null : current);
       }
     }
   }, [toast]);
 
   useEffect(() => {
+    // 切到已有缓存的来源时也要使上一来源的分页请求失效。
+    ++roundsReqRef.current;
+    setMoreRequest(null);
+    setHistory(null);
     if (selectedId == null) return;
-    setSelectedRoundId(null);
     setExpiredNotice(false);
     const existing = rounds[selectedId];
-    if (!existing || existing.items.length === 0) void loadRounds(selectedId, 0, false);
+    if (!existing || existing.loading || existing.items.length === 0) void loadRounds(selectedId, 0, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId]);
 
-  // 选中的历史轮次不在已加载列表时，向后端核对；404/不匹配则明确提示过期并回到最新。
+  const roundState = selectedId != null ? rounds[selectedId] : undefined;
+  const roundsLoadingMore = moreRequest?.sourceId === selectedId;
+  const selectedRoundId = history?.sourceId === selectedId ? history.round.id ?? null : null;
+  const selectRound = (round: SourceRound | null) => {
+    setHistory(selectedId != null && round?.id != null ? { sourceId: selectedId, round } : null);
+    setExpiredNotice(false);
+  };
+
+  // 单轮详情独立于分页列表，避免改变最新轮次或下一页的偏移量。
   useEffect(() => {
-    if (selectedId == null || selectedRoundId == null) return;
-    const cur = rounds[selectedId];
-    if (cur?.items.some((r) => r.id === selectedRoundId)) return;
-    roundDetailAbortRef.current?.abort();
+    setHistoryUnverified(false);
+    if (selectedId == null || selectedRoundId == null || !roundState || roundState.loading || roundState.error) return;
+    if (roundState.items.some((r) => r.id === selectedRoundId)) return;
     const controller = new AbortController();
-    roundDetailAbortRef.current = controller;
     api.sourceRound(selectedRoundId, selectedId, controller.signal)
       .then((round) => {
         if (controller.signal.aborted) return;
-        setRounds((prev) => {
-          const row = prev[selectedId];
-          if (!row) return prev;
-          if (row.items.some((r) => r.id === round.id)) return prev;
-          return { ...prev, [selectedId]: { ...row, items: [round, ...row.items] } };
-        });
+        if (round.id !== selectedRoundId || round.source_id !== selectedId) {
+          setHistoryUnverified(true);
+          return;
+        }
+        setHistory({ sourceId: selectedId, round });
       })
-      .catch(() => {
+      .catch((err) => {
         if (controller.signal.aborted) return;
-        setSelectedRoundId(null);
+        if (err?.status !== 404) {
+          setHistoryUnverified(true);
+          return;
+        }
+        setHistory(null);
         setExpiredNotice(true);
       });
-  }, [selectedId, selectedRoundId, rounds]);
+    return () => controller.abort();
+  }, [selectedId, selectedRoundId, roundState]);
 
   const retry = async (item: SourceHealthItem) => {
     if (!item.retry_allowed || pending.includes(item.id) || item.status === "running") return;
@@ -579,9 +587,8 @@ export function SourceHealthPanel({
   const cov = data?.coverage;
   const currentPending = cov?.current;
   const plan = currentPending?.plan_known ? currentPending.plan ?? null : null;
-  const roundState = selectedId != null ? rounds[selectedId] : undefined;
   const roundList = roundState?.items ?? [];
-  const selectedRound = selectedRoundId != null ? roundList.find((r) => r.id === selectedRoundId) ?? null : null;
+  const selectedRound = selectedRoundId != null ? roundList.find((r) => r.id === selectedRoundId) ?? history?.round : null;
   const activeRound = selectedRound ?? roundList[0] ?? selected?.latest_round ?? null;
   const activeIndex = activeRound ? roundList.findIndex((r) => r.id === activeRound.id) : -1;
   const viewingHistory = selectedRoundId != null && selectedRound != null;
@@ -616,25 +623,27 @@ export function SourceHealthPanel({
     <Modal title="采集源状态" subtitle="每个来源当前结果、失败证据与最近轮次" onClose={onClose} wide fixed>
       <div className="src-health src-workbench">
         <div className="src-health-head">
-          <div className="src-health-stats" aria-label="采集源状态汇总">
-            <span className="chip">已启用 {data?.summary.enabled ?? 0} / 共 {data?.summary.total ?? 0} 个源</span>
-            <button type="button" className={`chip src-chip-ok src-chip-btn${filter === "ok" ? " is-active" : ""}`} aria-pressed={filter === "ok"} onClick={() => setFilter("ok")}>正常 {data?.summary.healthy ?? 0}</button>
-            <button type="button" className={`chip src-chip-warn src-chip-btn${filter === "attention" ? " is-active" : ""}`} aria-pressed={filter === "attention"} onClick={() => setFilter("attention")}>需关注 {data?.summary.attention ?? 0}</button>
-            <button type="button" className={`chip src-chip-btn${filter === "backlog" ? " is-active" : ""}`} aria-pressed={filter === "backlog"} onClick={() => setFilter("backlog")}>有待复检 {backlogCount}</button>
-            <button type="button" className={`chip src-chip-btn${filter === "metadata" ? " is-active" : ""}`} aria-pressed={filter === "metadata"} onClick={() => setFilter("metadata")}>仅元数据 {metadataCount}</button>
-            <span className="chip">正在抓取 {counts.running ?? 0}</span>
-            {counts.partial ? <button type="button" className={`chip src-chip-btn${filter === "attention" ? " is-active" : ""}`} onClick={() => setFilter("attention")}>部分失败 {counts.partial}</button> : null}
-            {counts.auth ? <span className="chip">认证异常 {counts.auth}</span> : null}
-            {counts.disabled ? <button type="button" className={`chip src-chip-btn${filter === "disabled" ? " is-active" : ""}`} aria-pressed={filter === "disabled"} onClick={() => setFilter("disabled")}>已禁用 {counts.disabled}</button> : null}
-            {counts.never ? <span className="chip">尚未运行 {counts.never}</span> : null}
-          </div>
+          {data ? (
+            <div className="src-health-stats" aria-label="采集源状态汇总">
+              <span className="chip">已启用 {data.summary.enabled} / 共 {data.summary.total} 个源</span>
+              <button type="button" className={`chip src-chip-ok src-chip-btn${filter === "ok" ? " is-active" : ""}`} aria-pressed={filter === "ok"} onClick={() => setFilter("ok")}>正常 {data.summary.healthy}</button>
+              <button type="button" className={`chip src-chip-warn src-chip-btn${filter === "attention" ? " is-active" : ""}`} aria-pressed={filter === "attention"} onClick={() => setFilter("attention")}>需关注 {data.summary.attention}</button>
+              <button type="button" className={`chip src-chip-btn${filter === "backlog" ? " is-active" : ""}`} aria-pressed={filter === "backlog"} onClick={() => setFilter("backlog")}>有待复检 {backlogCount}</button>
+              <button type="button" className={`chip src-chip-btn${filter === "metadata" ? " is-active" : ""}`} aria-pressed={filter === "metadata"} onClick={() => setFilter("metadata")}>仅元数据 {metadataCount}</button>
+              <span className="chip">正在抓取 {counts.running ?? 0}</span>
+              {counts.partial ? <button type="button" className={`chip src-chip-btn${filter === "attention" ? " is-active" : ""}`} onClick={() => setFilter("attention")}>部分失败 {counts.partial}</button> : null}
+              {counts.auth ? <span className="chip">认证异常 {counts.auth}</span> : null}
+              {counts.disabled ? <button type="button" className={`chip src-chip-btn${filter === "disabled" ? " is-active" : ""}`} aria-pressed={filter === "disabled"} onClick={() => setFilter("disabled")}>已禁用 {counts.disabled}</button> : null}
+              {counts.never ? <span className="chip">尚未运行 {counts.never}</span> : null}
+            </div>
+          ) : null}
           <button className="ghost-btn" onClick={() => { void load(true); if (selectedId != null) void loadRounds(selectedId, 0, false); }} disabled={refreshing || loading}>
             {refreshing ? "刷新中…" : "刷新状态"}
           </button>
         </div>
 
         <p className="muted small src-health-meta">
-          {lastGoodAt ? `状态获取于 ${dateTime(Math.floor(lastGoodAt / 1000))}` : "正在读取状态"}
+          {lastGoodAt != null ? `状态获取于 ${dateTime(Math.floor(lastGoodAt / 1000))}` : loading ? "正在读取状态" : "尚未获取状态"}
           {data?.cache ? ` · 缓存 ${data.cache.age_sec} 秒（TTL ${data.cache.ttl_sec} 秒，版本 ${data.cache.version}）` : ""}
           {data?.data_as_of ? ` · 聚合于 ${dateTime(data.data_as_of)}` : ""}
           {" · "}调度字段实时重算 · 每 30 秒自动刷新（仅页面可见时）
@@ -670,9 +679,9 @@ export function SourceHealthPanel({
         {data?.summary.quality ? <QualitySummary quality={data.summary.quality} cache={data.cache} /> : null}
 
         {worker?.error ? <div className="src-health-banner" role="status">最近一轮错误：{worker.error}</div> : null}
-        {error ? (
+        {error && (data || !loading) ? (
           <div className="src-health-banner is-error" role="alert">
-            <span>刷新失败：{error}{data ? "（下方保留上次成功获取的数据）" : ""}</span>
+            <span>{data ? "刷新失败" : "读取失败"}：{error}{data ? "（下方保留上次成功获取的数据）" : ""}</span>
             <button className="ghost-btn" onClick={() => void load(true)} disabled={refreshing}>重试</button>
           </div>
         ) : null}
@@ -933,7 +942,11 @@ export function SourceHealthPanel({
                           <button
                             type="button"
                             className="ghost-btn"
-                            onClick={() => setWorkbench({ sourceId: selected.id, sourceName: selected.name })}
+                            onClick={() => setWorkbench({
+                              sourceId: selected.id,
+                              sourceName: selected.name,
+                              sourceKind: selected.kind,
+                            })}
                           >
                             打开作品资料工作台
                           </button>
@@ -957,6 +970,7 @@ export function SourceHealthPanel({
                                     onClick={() => setWorkbench({
                                       sourceId: selected.id,
                                       sourceName: selected.name,
+                                      sourceKind: selected.kind,
                                       workKey: work.work_key,
                                     })}
                                   >
@@ -979,23 +993,26 @@ export function SourceHealthPanel({
                       <div className="src-round-nav">
                         <button type="button" className="ghost-btn" disabled={activeIndex < 0 || activeIndex + 1 >= roundList.length} onClick={() => {
                           const next = roundList[activeIndex + 1];
-                          if (next?.id != null) { setSelectedRoundId(next.id); setExpiredNotice(false); }
+                          if (next?.id != null) selectRound(next);
                         }}>← 更早一轮</button>
                         <button type="button" className="ghost-btn" disabled={activeIndex <= 0} onClick={() => {
                           const prev = roundList[activeIndex - 1];
-                          if (prev?.id != null) setSelectedRoundId(prev.id);
+                          if (prev?.id != null) selectRound(prev);
                         }}>更新一轮 →</button>
                         {selectedRoundId != null ? (
-                          <button type="button" className="ghost-btn" onClick={() => { setSelectedRoundId(null); setExpiredNotice(false); }}>返回最新</button>
+                          <button type="button" className="ghost-btn" onClick={() => selectRound(null)}>返回最新</button>
                         ) : null}
                       </div>
                     </div>
                     {expiredNotice ? (
                       <div className="src-health-banner" role="status">所选历史轮次已过期或被清理，已切换回最新轮次。</div>
                     ) : null}
+                    {viewingHistory && historyUnverified ? (
+                      <div className="src-health-banner" role="status">暂时无法核对所选历史轮次，保留上次读取的详情。</div>
+                    ) : null}
                     {roundState?.error ? <div className="src-health-banner is-error" role="alert">读取轮次失败：{roundState.error}</div> : null}
-                    {roundState?.loading && roundList.length === 0 ? <Spinner label="正在读取轮次…" /> : null}
-                    {roundList.length === 0 && !roundState?.loading ? (
+                    {!roundState || roundState.loading ? <Spinner label="正在读取轮次…" /> : null}
+                    {roundState && !roundState.loading && !roundState.error && !viewingHistory && roundList.length === 0 ? (
                       <p className="muted small">尚无轮次记录（旧版本可能未写入轮次，或该来源尚未运行）。</p>
                     ) : null}
                     {roundList.length > 1 ? (
@@ -1020,7 +1037,7 @@ export function SourceHealthPanel({
                               type="button"
                               className={`src-round-item${active ? " is-active" : ""}`}
                               aria-pressed={active}
-                              onClick={() => { if (round.id != null) { setSelectedRoundId(round.id); setExpiredNotice(false); } }}
+                              onClick={() => { if (round.id != null) selectRound(round); }}
                             >
                               <span>{dateTime(round.at)}</span>
                               <span className={round.ok ? "src-round-ok" : "src-round-fail"}>{outcomeText(round)}</span>
@@ -1037,7 +1054,7 @@ export function SourceHealthPanel({
                       })}
                     </ul>
                     {roundState && roundList.length < roundState.total ? (
-                      <button type="button" className="ghost-btn" disabled={roundsLoadingMore} onClick={() => void loadRounds(selected.id, roundList.length, true)}>
+                      <button type="button" className="ghost-btn" disabled={roundState.loading || roundsLoadingMore} onClick={() => void loadRounds(selected.id, roundList.length, true)}>
                         {roundsLoadingMore ? "加载中…" : `加载更早轮次（已显示 ${roundList.length} / ${roundState.total}）`}
                       </button>
                     ) : null}
@@ -1276,8 +1293,10 @@ export function SourceHealthPanel({
     </Modal>
     {workbench ? (
       <SourceWorkbenchModal
+        key={workbench.sourceId}
         sourceId={workbench.sourceId}
         sourceName={workbench.sourceName}
+        sourceKind={workbench.sourceKind}
         initialWorkKey={workbench.workKey}
         onClose={() => setWorkbench(null)}
       />

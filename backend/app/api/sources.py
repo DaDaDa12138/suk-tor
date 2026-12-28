@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -59,7 +60,10 @@ async def get_source_rounds(source_id: int, limit: int = 20, offset: int = 0) ->
 
 @router.get("/api/sources/health/rounds/{round_id}")
 async def get_source_round(round_id: int, source_id: int | None = None) -> dict[str, Any]:
-    row = source_health.round_detail(round_id)
+    try:
+        row = source_health.round_detail(round_id)
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="round temporarily unavailable") from exc
     if row is None or (source_id is not None and row.get("source_id") != int(source_id)):
         raise HTTPException(status_code=404, detail="round not found")
     return row

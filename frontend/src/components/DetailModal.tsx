@@ -42,7 +42,10 @@ export function DetailModal({
   sourceId?: number;
 }) {
   const toast = useToast();
+  const scopedSourceId = sourceId && sourceId > 0 ? sourceId : undefined;
+  const contextKey = `${item.infohash}|${scopedSourceId ?? "global"}`;
   const [detail, setDetail] = useState<TorrentDetail | null>(null);
+  const [detailContext, setDetailContext] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [showCover, setShowCover] = useState(!blur);
@@ -55,6 +58,8 @@ export function DetailModal({
   const [outcome, setOutcome] = useState<SendOutcome | null>(null);
   const sendSeq = useRef(0);
   const detailReq = useRef(0);
+  const contextKeyRef = useRef(contextKey);
+  contextKeyRef.current = contextKey;
   const [sourceChoice, setSourceChoice] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
   // 评分：列表里可能还没抓到，这里允许现取一次，取到后本地立刻显示
@@ -90,19 +95,27 @@ export function DetailModal({
     setSent(false);
   }, [item.infohash, sourceId]);
 
-  const galleryKicked = useRef(false);
+  const galleryKicked = useRef<Set<string>>(new Set());
+  const galleryActionSeq = useRef(0);
   const viewedCb = useRef(onViewed);
   viewedCb.current = onViewed;
 
-  const detailItem: Torrent = detail
+  // 详情与图集状态都必须属于当前 (infohash, sourceId) 上下文；切源首帧旧内容立即隐藏。
+  const activeDetail = detailContext === contextKey ? detail : null;
+  const galleryContextReady = detailContext === contextKey;
+  const visibleImages = galleryContextReady ? images : [];
+  const visibleGalleryStatus = galleryContextReady ? galleryStatus : "idle";
+  const visibleGalleryTries = galleryContextReady ? galleryTries : 0;
+
+  const detailItem: Torrent = activeDetail
     ? {
         ...item,
-        ...detail,
+        ...activeDetail,
         // 详情接口当前不附 work/release 证据时，沿用同一已提交列表来源上下文里的作品资料；
         // 时间/标题/首次发现等详情已返回的来源字段优先覆盖。
-        work: detail.work ?? item.work,
-        site_release_at: detail.site_release_at ?? item.site_release_at,
-        release_date: detail.release_date || item.release_date,
+        work: activeDetail.work ?? item.work,
+        site_release_at: activeDetail.site_release_at ?? item.site_release_at,
+        release_date: activeDetail.release_date || item.release_date,
       }
     : item;
   const work = detailItem.work ?? null;
@@ -134,7 +147,7 @@ export function DetailModal({
     });
     // 只在切换条目/详情来源列表变化时重选；探测结果不重置用户选择。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [detail?.infohash, item.infohash, sourceOpts.length, enabledSourceOpts.length]);
+  }, [activeDetail?.infohash, item.infohash, sourceOpts.length, enabledSourceOpts.length]);
 
   const translateTitle = async () => {
     setTranslating(true);
@@ -167,8 +180,13 @@ export function DetailModal({
   useEffect(() => {
     let alive = true;
     const requestId = ++detailReq.current;
-    const scopedSourceId = sourceId && sourceId > 0 ? sourceId : undefined;
+    galleryActionSeq.current += 1;
     setDetail(null);
+    setDetailContext("");
+    setImages([]);
+    setGalleryStatus("idle");
+    setGalleryTries(0);
+    setZoom(null);
     setError("");
     setSourceChoice(null);
     setLoading(true);
@@ -179,6 +197,7 @@ export function DetailModal({
       .then((data) => {
         if (!alive || requestId !== detailReq.current) return;
         setDetail(data);
+        setDetailContext(contextKey);
         setImages(data.images ?? []);
         setGalleryStatus(data.gallery_status ?? "idle");
       })
@@ -191,52 +210,63 @@ export function DetailModal({
     return () => {
       alive = false;
     };
-  }, [item.infohash, sourceId]);
+  }, [item.infohash, sourceId, scopedSourceId, contextKey]);
 
-  // 详情到齐后把图集入队；worker 抓完靠下面的轮询拿结果
+  // 详情到齐后把图集入队；worker 抓完靠下面的轮询拿结果。
+  // 只给实际发过请求的来源去重；切回时原有图集可能因本源样片变化而失效。
   useEffect(() => {
-    if (!detail || galleryKicked.current) return;
-    galleryKicked.current = true;
-    if ((detail.images?.length ?? 0) > 0) return;
-    api.buildGallery(item.infohash).catch(() => undefined);
-  }, [detail, item.infohash]);
+    if (!activeDetail || galleryKicked.current.has(contextKey)) return;
+    if ((activeDetail.images?.length ?? 0) > 0) return;
+    galleryKicked.current.add(contextKey);
+    const request = scopedSourceId
+      ? api.buildGallery(item.infohash, false, scopedSourceId)
+      : api.buildGallery(item.infohash);
+    request.catch(() => undefined);
+  }, [activeDetail, contextKey, item.infohash, scopedSourceId]);
 
   useEffect(() => {
-    if (images.length > 0) return;
+    if (detailContext !== contextKey) return;
     if (!["idle", "pending"].includes(galleryStatus)) return;
+    if (galleryStatus === "idle" && images.length > 0) return;
     if (galleryTries >= 24) return;
     let alive = true;
-    const scopedSourceId = sourceId && sourceId > 0 ? sourceId : undefined;
+    const requestId = detailReq.current;
     const timer = window.setTimeout(() => {
       const request = scopedSourceId
         ? api.torrent(item.infohash, false, scopedSourceId)
         : api.torrent(item.infohash);
       request
         .then((data) => {
-          if (!alive) return;
+          if (!alive || requestId !== detailReq.current) return;
           setImages(data.images ?? []);
           setGalleryStatus(data.gallery_status ?? "idle");
           setGalleryTries((n) => n + 1);
         })
         .catch(() => {
-          if (alive) setGalleryTries((n) => n + 1);
+          if (alive && requestId === detailReq.current) setGalleryTries((n) => n + 1);
         });
     }, 2500);
     return () => {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [galleryStatus, galleryTries, images.length, item.infohash, sourceId]);
+  }, [galleryStatus, galleryTries, images.length, item.infohash, sourceId, detailContext, contextKey, scopedSourceId]);
 
   const rebuild = useCallback(async () => {
+    const seq = ++galleryActionSeq.current;
+    const key = contextKey;
+    galleryKicked.current.add(key);
     setGalleryTries(0);
     setGalleryStatus("pending");
     try {
-      await api.buildGallery(item.infohash, true);
+      if (scopedSourceId) await api.buildGallery(item.infohash, true, scopedSourceId);
+      else await api.buildGallery(item.infohash, true);
     } catch {
-      setGalleryStatus("error");
+      if (seq === galleryActionSeq.current && contextKeyRef.current === key) {
+        setGalleryStatus("error");
+      }
     }
-  }, [item.infohash]);
+  }, [item.infohash, scopedSourceId, contextKey]);
 
   // 弹窗里左右键切换上一条/下一条（灯箱打开时由上面那段接管）
   useEffect(() => {
@@ -292,16 +322,16 @@ export function DetailModal({
         event.stopPropagation();
         setZoom(null);
       } else if (event.key === "ArrowRight") {
-        setZoom((i) => (i === null ? i : (i + 1) % images.length));
+        setZoom((i) => (i === null ? i : (i + 1) % visibleImages.length));
       } else if (event.key === "ArrowLeft") {
-        setZoom((i) => (i === null ? i : (i - 1 + images.length) % images.length));
+        setZoom((i) => (i === null ? i : (i - 1 + visibleImages.length) % visibleImages.length));
       }
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [zoom, images.length]);
+  }, [zoom, visibleImages.length]);
 
-  const magnet = detail?.magnet ?? null;
+  const magnet = activeDetail?.magnet ?? null;
 
   const copy = async () => {
     if (!magnet) return;
@@ -579,7 +609,7 @@ export function DetailModal({
             ) : null}
             <div>
               <dt>发布者</dt>
-              <dd>{detail?.submitter ?? "—"}</dd>
+              <dd>{activeDetail?.submitter ?? "—"}</dd>
             </div>
             <div>
               <dt>分类</dt>
@@ -702,11 +732,11 @@ export function DetailModal({
           {loading ? <Spinner label="读取详情…" /> : null}
           {error ? <p className="error">{error}</p> : null}
 
-          {detail?.files?.length ? (
+          {activeDetail?.files?.length ? (
             <section>
-              <h4>文件列表 · {detail.files.length}</h4>
+              <h4>文件列表 · {activeDetail.files.length}</h4>
               <ul className="file-list">
-                {detail.files.map((file, index) => (
+                {activeDetail.files.map((file, index) => (
                   <li key={`${file.name}-${index}`}>
                     <span className="file-name">{file.name}</span>
                     <span className="muted small">{file.size}</span>
@@ -719,14 +749,14 @@ export function DetailModal({
           <section>
             <h4>
               图集
-              {images.length ? <span className="muted small"> · {images.length} 张</span> : null}
-              <button className="link-btn" onClick={rebuild} disabled={galleryStatus === "pending"}>
-                {galleryStatus === "pending" ? "抓取中…" : "重新抓取"}
+              {visibleImages.length ? <span className="muted small"> · {visibleImages.length} 张</span> : null}
+              <button className="link-btn" onClick={rebuild} disabled={!galleryContextReady || visibleGalleryStatus === "pending"}>
+                {visibleGalleryStatus === "pending" ? "抓取中…" : "重新抓取"}
               </button>
             </h4>
-            {images.length ? (
+            {visibleImages.length ? (
               <div className="gallery">
-                {images.map((img, index) => (
+                {visibleImages.map((img, index) => (
                   <button
                     key={img.path}
                     className="gallery-item"
@@ -737,10 +767,10 @@ export function DetailModal({
                   </button>
                 ))}
               </div>
-            ) : detail?.samples?.length ? (
+            ) : activeDetail?.samples?.length ? (
               <>
                 <div className="gallery">
-                  {detail.samples.map((src) => (
+                  {activeDetail.samples.map((src) => (
                     <a
                       key={src}
                       className="gallery-item"
@@ -757,47 +787,47 @@ export function DetailModal({
               </>
             ) : (
               <p className="muted small gallery-empty">
-                {galleryTries >= 24 && (galleryStatus === "pending" || galleryStatus === "idle")
+                {visibleGalleryTries >= 24 && (visibleGalleryStatus === "pending" || visibleGalleryStatus === "idle")
                   ? "抓取超时了，可点「重新抓取」再试一次"
-                  : galleryStatus === "pending" || galleryStatus === "idle"
+                  : visibleGalleryStatus === "pending" || visibleGalleryStatus === "idle"
                     ? "正在从描述里抓图…（每张图都要先解一次看图页，稍等几秒）"
-                    : galleryStatus === "disabled"
+                    : visibleGalleryStatus === "disabled"
                     ? "图集已在设置里关闭"
-                    : galleryStatus === "empty"
+                    : visibleGalleryStatus === "empty"
                       ? "这个种子描述里没有图片"
-                      : galleryStatus === "error"
+                      : visibleGalleryStatus === "error"
                         ? "抓取失败，可点「重新抓取」"
                         : "暂无图片"}
               </p>
             )}
           </section>
 
-          {detail?.desc_text ? (
+          {activeDetail?.desc_text ? (
             <section>
               <h4>简介</h4>
-              <pre className="desc">{detail.desc_text}</pre>
+              <pre className="desc">{activeDetail.desc_text}</pre>
             </section>
           ) : null}
         </div>
       </div>
 
-      {zoom !== null && images[zoom] ? (
+      {zoom !== null && visibleImages[zoom] ? (
         <div className="lightbox" onMouseDown={() => setZoom(null)}>
           <img
-            src={asset(images[zoom].path)}
+            src={asset(visibleImages[zoom].path)}
             alt=""
             onMouseDown={(event) => event.stopPropagation()}
           />
           <button className="lightbox-close" onClick={() => setZoom(null)} aria-label="关闭">
             ✕
           </button>
-          {images.length > 1 ? (
+          {visibleImages.length > 1 ? (
             <>
               <button
                 className="lightbox-nav prev"
                 onClick={(event) => {
                   event.stopPropagation();
-                  setZoom((i) => (i === null ? i : (i - 1 + images.length) % images.length));
+                  setZoom((i) => (i === null ? i : (i - 1 + visibleImages.length) % visibleImages.length));
                 }}
                 aria-label="上一张"
               >
@@ -807,14 +837,14 @@ export function DetailModal({
                 className="lightbox-nav next"
                 onClick={(event) => {
                   event.stopPropagation();
-                  setZoom((i) => (i === null ? i : (i + 1) % images.length));
+                  setZoom((i) => (i === null ? i : (i + 1) % visibleImages.length));
                 }}
                 aria-label="下一张"
               >
                 ›
               </button>
               <span className="lightbox-count">
-                {zoom + 1} / {images.length}
+                {zoom + 1} / {visibleImages.length}
               </span>
             </>
           ) : null}

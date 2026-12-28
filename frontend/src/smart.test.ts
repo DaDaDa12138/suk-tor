@@ -9,6 +9,8 @@ import {
   smartBadgeText,
   smartCanRetry,
   smartCompactLine,
+  smartError,
+  smartFallbackRateLimitText,
   smartLimited,
   smartMaxLabel,
   smartMayHaveSubmitted,
@@ -104,5 +106,30 @@ describe("smart download state", () => {
     expect(smartLimited({ ...summary, maximum_confirmed: false, limited_comparison: true })).toBe(true);
     expect(smartMaxLabel({ ...summary, all_below_threshold: true, limited_comparison: false })).toBe("已核验全部候选，实测均低于阈值");
     expect(smartLimited({ ...summary, truncated: true })).toBe(true);
+  });
+
+  it("仅 no_eligible + fallback rate_limited 覆盖通用错误，覆盖早期与磁力阶段且保留其它语义", () => {
+    const generic = "原来源没有合格候选，JavBus 兜底暂时不可用；未发送";
+    const magnet: SmartResult = {
+      ok: false, request_id: "r1", status: "no_eligible", error: generic,
+      fallback_attempted: true, fallback_result: "rate_limited", fallback_reason: "rate_limited",
+    };
+    const early: SmartResult = {
+      ...magnet, request_id: "r2", fallback_result: "unavailable", fallback_reason: "rate_limited",
+    };
+    expect(smartFallbackRateLimitText(magnet)).toMatch(/上游.*限流/);
+    expect(smartFallbackRateLimitText(early)).toMatch(/上游.*限流/);
+    expect(smartError(magnet)).toMatch(/上游.*限流/);
+    expect(smartResultLine(magnet)).toMatch(/上游.*限流/);
+    expect(smartCompactLine(magnet)).toMatch(/上游.*限流/);
+    expect(smartError(early)).toMatch(/上游.*限流/);
+
+    expect(smartFallbackRateLimitText({ status: "sent", fallback_result: "rate_limited", fallback_reason: "rate_limited" })).toBeNull();
+    expect(smartFallbackRateLimitText({ status: "no_eligible", fallback_result: "no_magnet", fallback_reason: "no_magnet" })).toBeNull();
+    expect(smartFallbackRateLimitText({ status: "no_eligible", fallback_result: "unavailable" })).toBeNull();
+    expect(smartError({ ok: false, request_id: "r3", status: "no_eligible", error: generic, fallback_result: "no_magnet", fallback_reason: "no_magnet" })).toBe(generic);
+    expect(smartError({ ok: false, request_id: "r4", status: "scope_changed", error: "筛选范围已失效", fallback_result: "rate_limited", fallback_reason: "rate_limited" })).toBe("筛选范围已失效");
+    expect(smartError({ ok: false, request_id: "r5", status: "no_eligible", error: generic })).toBe(generic);
+    expect(smartResultLine({ ok: true, request_id: "ok", status: "sent", fallback_result: "rate_limited", fallback_reason: "rate_limited" })).toBe("已送入 qB");
   });
 });

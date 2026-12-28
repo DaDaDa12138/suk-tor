@@ -476,9 +476,13 @@ export const api = {
     return req<{ ok: boolean; requeued: number }>("/api/covers/retry", { method: "POST" });
   },
 
-  buildGallery(infohash: string, refresh = false) {
+  buildGallery(infohash: string, refresh = false, sourceId?: number) {
+    const params = new URLSearchParams();
+    if (refresh) params.set("refresh", "true");
+    if (sourceId && sourceId > 0) params.set("source_id", String(sourceId));
+    const q = params.toString();
     return req<{ ok: boolean; status: string }>(
-      `/api/torrents/${infohash}/gallery${refresh ? "?refresh=true" : ""}`,
+      `/api/torrents/${infohash}/gallery${q ? `?${q}` : ""}`,
       { method: "POST" },
     );
   },
@@ -668,12 +672,16 @@ export const api = {
     return req<{ auth: AuthStatus; health: Health; settings: SettingsMap }>("/api/bootstrap");
   },
   // 种子库页面挂载时只要这一份：源列表 + 推荐源 + 分类/档位
-  bootstrapMeta() {
+  bootstrapMeta(opts: { timeoutMs?: number } = {}) {
     return req<{
       sources: { items: Source[]; count: number };
       presets: SourcePresets;
       categories: CategoryList;
-    }>("/api/bootstrap/meta");
+    }>(
+      "/api/bootstrap/meta",
+      undefined,
+      opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined,
+    );
   },
   saveSettings(patch: SettingsMap) {
     return req<{ ok: boolean; settings: SettingsMap }>("/api/settings", {
@@ -796,8 +804,12 @@ export const api = {
       body: JSON.stringify({}),
     });
   },
-  externalApiCandidate() {
-    return req<ExternalApiCandidate>("/api/external-api/candidate");
+  externalApiCandidate(opts: { signal?: AbortSignal; timeoutMs?: number } = {}) {
+    return req<ExternalApiCandidate>(
+      "/api/external-api/candidate",
+      opts.signal ? { signal: opts.signal } : undefined,
+      opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined,
+    );
   },
   saveExternalApiCandidate(payload: ExternalApiCandidateInput) {
     return req<ExternalApiCandidate>("/api/external-api/candidate", {

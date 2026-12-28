@@ -176,10 +176,16 @@ def test_settings_clamps_out_of_range_values() -> None:
 
 
 def test_settings_validates_qbit_url() -> None:
-    bad = call("PUT", "/api/settings", json={"qbit.url": "not-a-url"})
-    assert bad.status_code == 400
-    good = call("PUT", "/api/settings", json={"qbit.url": "https://qb.example.com/sub/"}).json()
-    assert good["settings"]["qbit.url"] == "https://qb.example.com/sub"
+    from app import settings_store
+
+    old_url = settings_store.get("qbit.url")
+    try:
+        bad = call("PUT", "/api/settings", json={"qbit.url": "not-a-url"})
+        assert bad.status_code == 400
+        good = call("PUT", "/api/settings", json={"qbit.url": "https://qb.example.com/sub/"}).json()
+        assert good["settings"]["qbit.url"] == "https://qb.example.com/sub"
+    finally:
+        settings_store.set_many({"qbit.url": old_url or ""})
 
 
 def test_download_unknown_hash_is_404() -> None:

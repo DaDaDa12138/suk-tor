@@ -107,4 +107,110 @@ describe("SendHistory", () => {
     await waitFor(() => expect(verifySmartOperation).toHaveBeenCalledWith("req-00000004"));
     await waitFor(() => expect(screen.getAllByText(/qB 中已确认该精确版本/).length).toBeGreaterThan(0));
   });
+
+  it("持久化记录 result.fallback rate_limited 显示明确上游限流，不覆盖 no_magnet/直接错误/旧记录", async () => {
+    const generic = "原来源没有合格候选，JavBus 兜底暂时不可用；未发送";
+    smartOperations.mockResolvedValue({
+      ok: true, total: 4, limit: 20, offset: 0,
+      items: [
+        op({
+          request_id: "req-rate-magnet", code_key: "RATE001", status: "no_eligible",
+          selected: undefined, error: generic,
+          result: {
+            ok: false, request_id: "req-rate-magnet", status: "no_eligible", error: generic,
+            submit_disposition: "not_attempted",
+            fallback_attempted: true, fallback_result: "rate_limited", fallback_reason: "rate_limited",
+          },
+        }),
+        op({
+          request_id: "req-rate-early", code_key: "RATE002", status: "no_eligible",
+          selected: undefined, error: generic,
+          result: {
+            ok: false, request_id: "req-rate-early", status: "no_eligible", error: generic,
+            submit_disposition: "not_attempted",
+            fallback_attempted: true, fallback_result: "unavailable", fallback_reason: "rate_limited",
+          },
+        }),
+        op({
+          request_id: "req-no-magnet", code_key: "NOMAG001", status: "no_eligible",
+          selected: undefined, error: "找到页面信息，但没有可核验的磁链/Hash；未发送",
+          result: {
+            ok: false, request_id: "req-no-magnet", status: "no_eligible",
+            error: "找到页面信息，但没有可核验的磁链/Hash；未发送",
+            fallback_result: "no_magnet", fallback_reason: "no_magnet",
+          },
+        }),
+        op({
+          request_id: "req-legacy", code_key: "LEGACY01", status: "no_eligible",
+          selected: undefined, error: generic, result: null,
+        }),
+      ],
+    });
+    render(<ToastHost><SendHistory active /></ToastHost>);
+    await waitFor(() => expect(document.querySelectorAll(".send-card")).toHaveLength(4));
+    const cards = [...document.querySelectorAll(".send-card")];
+    const card = (key: string) => cards.find((el) => el.getAttribute("aria-label")?.includes(key)) as HTMLElement;
+    expect(card("RATE001").querySelector(".send-card-reason")?.textContent).toMatch(/上游.*限流/);
+    expect(card("RATE002").querySelector(".send-card-reason")?.textContent).toMatch(/上游.*限流/);
+    expect(card("NOMAG001").textContent).toContain("没有可核验的磁链");
+    expect(card("NOMAG001").textContent).not.toMatch(/限流/);
+    expect(card("LEGACY01").querySelector(".send-card-reason")?.textContent).toBe(generic);
+  });
+
+  it("展开详情在限流记录中隐藏旧通用候选说明，普通/无字段旧记录保留", async () => {
+    const generic = "原来源没有合格候选，JavBus 兜底暂时不可用；未发送";
+    const normalReason = "有限比较：已核验 2 / 候选 3";
+    const candidateSummary = {
+      unique_hashes: 1, included: 1, excluded: 2, probed: 1, verified: 1,
+      available: 0, below: 1, unknown: 0, truncated: false, unprobed: 0,
+      scope_total: 3, primary_reasons: { below: 1 },
+    };
+    smartOperations.mockResolvedValue({
+      ok: true, total: 3, limit: 20, offset: 0,
+      items: [
+        op({
+          request_id: "req-detail-rate", code_key: "RATED01", status: "no_eligible",
+          selected: undefined, error: generic, summary: undefined,
+          result: {
+            ok: false, request_id: "req-detail-rate", status: "no_eligible", error: generic,
+            submit_disposition: "not_attempted",
+            fallback_attempted: true, fallback_result: "rate_limited", fallback_reason: "rate_limited",
+            candidate_summary: { ...candidateSummary, reason: generic },
+          },
+        }),
+        op({
+          request_id: "req-detail-normal", code_key: "NORM01", status: "no_eligible",
+          selected: undefined, error: "没有符合大小和来源要求的候选", summary: undefined,
+          result: {
+            ok: false, request_id: "req-detail-normal", status: "no_eligible",
+            error: "没有符合大小和来源要求的候选",
+            candidate_summary: { ...candidateSummary, reason: normalReason },
+          },
+        }),
+        op({
+          request_id: "req-detail-legacy", code_key: "LEG01", status: "no_eligible",
+          selected: undefined, error: generic, result: null,
+          summary: { ...candidateSummary, reason: "旧记录普通候选说明" },
+        }),
+      ],
+    });
+    render(<ToastHost><SendHistory active /></ToastHost>);
+    await waitFor(() => expect(document.querySelectorAll(".send-card")).toHaveLength(3));
+    const cards = [...document.querySelectorAll(".send-card")];
+    const card = (key: string) => cards.find((el) => el.getAttribute("aria-label")?.includes(key)) as HTMLElement;
+    const openDetail = async (key: string) => {
+      await userEvent.click(card(key).querySelector("button[aria-expanded]") as HTMLElement);
+      return card(key).querySelector(".send-summary") as HTMLElement;
+    };
+
+    expect(card("RATED01").querySelector(".send-card-reason")?.textContent).toMatch(/上游.*限流/);
+    const rateSummary = await openDetail("RATED01");
+    expect(rateSummary.textContent).not.toContain(generic);
+    expect((card("RATED01").textContent?.match(/JavBus 上游限流/g) ?? []).length).toBe(1);
+    expect(rateSummary.textContent).toContain("候选 1 个");
+    expect(rateSummary.textContent).toContain("主要未入选原因");
+    expect(rateSummary.textContent).toContain("below ×1");
+    expect((await openDetail("NORM01")).textContent).toContain(normalReason);
+    expect((await openDetail("LEG01")).textContent).toContain("旧记录普通候选说明");
+  });
 });

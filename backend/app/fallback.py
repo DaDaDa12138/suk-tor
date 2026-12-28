@@ -121,7 +121,13 @@ async def javbus_fallback(source_id: int, code_key: str) -> dict[str, Any]:
         info.update(fallback_result="authorization_revoked", fallback_reason="authorization_revoked")
         return _finish(info, started)
     if metadata_only or not good:
-        stage_reason = reason if reason in metadata_reasons else "no_magnet"
+        # Rate limiting is a real magnet-stage result, not an empty magnet list;
+        # keep parsed work metadata metadata-only but do not rewrite the reason.
+        stage_reason = (
+            "rate_limited"
+            if reason == "rate_limited"
+            else reason if reason in metadata_reasons else "no_magnet"
+        )
         info.update(fallback_result=stage_reason, fallback_reason=stage_reason)
         info["fallback_metadata_only"] = 1
         return _finish(info, started)

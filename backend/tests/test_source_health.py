@@ -346,6 +346,44 @@ def test_schedulable_pending_rows_skips_cooldown_and_unknown_prefix(clean) -> No
     assert [r["detail_key"] for r in rows] == ["action"]
 
 
+def test_round_detail_distinguishes_read_failure_from_missing(clean) -> None:
+    from app import source_health
+
+    sid = sources.save_source({"name": "A", "url": "https://a.example/rss"})["id"]
+    other = sources.save_source({"name": "B", "url": "https://b.example/rss"})["id"]
+    with db.session() as conn:
+        rid = conn.execute(
+            "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
+            (sid, 1700000000, 1, json.dumps({"outcome": "ok_no_new", "private": "hidden"})),
+        ).lastrowid
+    path = f"/api/sources/health/rounds/{rid}?source_id={sid}"
+    original = call("GET", path)
+    assert original.status_code == 200
+    row = original.json()
+    assert (row["id"], row["source_id"], row["stats"]) == (rid, sid, {"outcome": "ok_no_new"})
+    for round_id, source_id in ((rid + 1, sid), (1 << 63, sid), (rid, other)):
+        missing = call("GET", f"/api/sources/health/rounds/{round_id}?source_id={source_id}")
+        assert missing.status_code == 404
+        assert missing.json() == {"detail": "round not found"}
+
+    # Only fail reads of source_rounds on this connection; leave the record intact.
+    def deny_round_read(action, table, *_):
+        if action == sqlite3.SQLITE_READ and table == "source_rounds":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with db.atomic() as conn:
+        conn.set_authorizer(deny_round_read)
+        failed = call("GET", path)
+        assert failed.status_code == 503
+        assert failed.json() == {"detail": "round temporarily unavailable"}
+        with pytest.raises(sqlite3.DatabaseError):
+            source_health.round_detail(rid)
+
+    recovered = call("GET", path)
+    assert recovered.status_code == 200 and recovered.json() == row
+
+
 def test_recent_actual_attempt_survives_gate_blocked_rounds(clean) -> None:
     """连续闸门拦截的轮次不能遮住更早的真实尝试。"""
     from app import source_health
@@ -459,5 +497,139 @@ def test_snapshot_cache_returns_stale_on_refresh_failure(clean, monkeypatch) -> 
         assert "token" not in stale["stale_error"]
         assert "secret" not in stale["stale_error"]
         assert "http" not in stale["stale_error"]
+    finally:
+        source_health.clear_cache()
+
+
+def test_snapshot_uses_light_source_read_without_source_counts(clean, monkeypatch) -> None:
+    from app import repo, source_health
+
+    source_health.clear_cache()
+    s1 = sources.save_source({
+        "name": "轻量读取 A", "url": "https://a.example/rss",
+        "params": {"title_language": "original"},
+    })
+    s2 = sources.save_source({
+        "name": "轻量读取 B", "kind": "rss", "url": "https://b.example/rss",
+        "enabled": False,
+    })
+    now_i = int(time.time())
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO torrents(infohash,title,view_url,published_at,first_seen,last_seen,source_id)"
+            " VALUES(?,?,?,?,?,?,?)",
+            ("c" * 40, "LIGHT-001", "https://example.invalid/v/c",
+             now_i, now_i, now_i, s1["id"]),
+        )
+        conn.execute(
+            "INSERT INTO source_items(source_id,infohash,first_at,title,size_bytes,magnet)"
+            " VALUES(?,?,?,?,?,?)",
+            (s1["id"], "c" * 40, now_i, "LIGHT-001", 1,
+             "magnet:?xt=urn:btih:" + "c" * 40),
+        )
+        # Invalid stored params must fall back to {} just like sources._row.
+        conn.execute("UPDATE sources SET params='not-json' WHERE id=?", (s2["id"],))
+
+    count_calls: list[int] = []
+    original_counts = repo.source_counts
+
+    def counted_source_counts():
+        count_calls.append(1)
+        return original_counts()
+
+    monkeypatch.setattr(repo, "source_counts", counted_source_counts)
+    snapshot_calls: list[float | None] = []
+    original_snapshot = source_health.snapshot
+
+    def wrapped_snapshot(now=None):
+        snapshot_calls.append(now)
+        return original_snapshot(now)
+
+    monkeypatch.setattr(source_health, "snapshot", wrapped_snapshot)
+    t = 1_800_000_000.0
+    try:
+        # Cold refresh: snapshot recomputes but never calls repo.source_counts.
+        cold = source_health.snapshot_cached(t)
+        assert cold["cache"]["hit"] is False
+        assert len(snapshot_calls) == 1 and count_calls == []
+        assert [item["id"] for item in cold["items"]] == [s1["id"], s2["id"]]
+        by_id = {item["id"]: item for item in cold["items"]}
+        assert by_id[s1["id"]]["enabled"] is True
+        assert by_id[s1["id"]]["translation"]["preference"] == "original"
+        assert by_id[s2["id"]]["enabled"] is False
+        assert by_id[s2["id"]]["translation"]["preference"] == "zh"
+
+        # Hot cache: no snapshot and no source_counts.
+        hot = source_health.snapshot_cached(t + 1)
+        assert hot["cache"]["hit"] is True and hot["cache"]["age_sec"] == 1
+        assert len(snapshot_calls) == 1 and count_calls == []
+
+        # Source fingerprint change: recompute without full-table counts.
+        with db.session() as conn:
+            conn.execute(
+                "UPDATE sources SET last_run=?, last_ok=?, last_new=? WHERE id=?",
+                (int(t), int(t), 2, s1["id"]),
+            )
+        changed = source_health.snapshot_cached(t + 2)
+        assert changed["cache"]["hit"] is False
+        assert len(snapshot_calls) == 2 and count_calls == []
+        changed_item = next(item for item in changed["items"] if item["id"] == s1["id"])
+        assert changed_item["last_new"] == 2
+
+        # TTL expiry refresh: still no source_counts.
+        expired = source_health.snapshot_cached(t + source_health.CACHE_TTL_SEC + 5)
+        assert expired["cache"]["hit"] is False
+        assert len(snapshot_calls) == 3 and count_calls == []
+
+        # Source management list still returns count via the existing path.
+        listed = sources.list_sources()
+        assert count_calls == [1]
+        assert [row["id"] for row in listed] == [s1["id"], s2["id"]]
+        assert {row["id"]: row["count"] for row in listed} == {s1["id"]: 1, s2["id"]: 0}
+        # Common light reader preserves fields, order and parsing minus count.
+        direct = source_health._read_source_rows()
+        assert direct == [
+            {key: value for key, value in row.items() if key != "count"} for row in listed
+        ]
+    finally:
+        source_health.clear_cache()
+
+
+def test_snapshot_read_failure_keeps_stale_and_fails_without_cache(clean, monkeypatch) -> None:
+    from app import source_health
+
+    source_health.clear_cache()
+    src = sources.save_source({"name": "读取失败来源", "url": "https://fail.example/rss"})
+    t = 1_800_000_000.0
+    try:
+        first = source_health.snapshot_cached(t)
+        assert first["cache"]["hit"] is False
+        assert [item["id"] for item in first["items"]] == [src["id"]]
+
+        def fail_read():
+            raise RuntimeError(
+                "db read failed https://user:pass@example.invalid/?token=abc123 Cookie: sid=secret"
+            )
+
+        monkeypatch.setattr(source_health, "_read_source_rows", fail_read)
+
+        # Direct snapshot must propagate the read failure, never look like an
+        # empty healthy snapshot.
+        with pytest.raises(RuntimeError):
+            source_health.snapshot(t + 1)
+
+        # Expired refresh failure returns the last good snapshot marked stale.
+        stale = source_health.snapshot_cached(t + source_health.CACHE_TTL_SEC + 5)
+        assert stale["stale"] is True and stale["cache"]["stale"] is True
+        assert stale["cache"]["hit"] is True
+        assert [item["id"] for item in stale["items"]] == [src["id"]]
+        assert "token" not in (stale.get("stale_error") or "")
+        assert "secret" not in (stale.get("stale_error") or "")
+        assert "http" not in (stale.get("stale_error") or "")
+
+        # With no usable cache, refresh failure propagates (no empty fallback).
+        source_health.clear_cache()
+        with pytest.raises(RuntimeError):
+            source_health.snapshot_cached(t + source_health.CACHE_TTL_SEC + 10)
     finally:
         source_health.clear_cache()

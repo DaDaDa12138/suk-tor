@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { feedStateToInputs } from "../feedQuery";
 import { readFeedState, writeFeedState, type FeedState } from "../urlState";
 
@@ -152,11 +152,33 @@ export function useFeedFilters(
     ],
   );
 
+  const writeTimerRef = useRef<number | null>(null);
+  const clearWriteTimer = useCallback(() => {
+    if (writeTimerRef.current !== null) {
+      window.clearTimeout(writeTimerRef.current);
+      writeTimerRef.current = null;
+    }
+  }, []);
+
+  // 来源选择是离散动作：立即同步 URL + localStorage，避免 250ms 防抖窗口内刷新/重挂
+  // 仍按旧来源加载；同时清掉旧的防抖回写。搜索输入本身仍走 320ms 防抖。
+  const lastPersistedSource = useRef(initial.src);
+  useLayoutEffect(() => {
+    if (lastPersistedSource.current === sourceId) return;
+    lastPersistedSource.current = sourceId;
+    clearWriteTimer();
+    writeFeedState(feedFilters);
+  }, [sourceId, feedFilters, clearWriteTimer]);
+
   // 筛选 → URL + localStorage（输入时防抖，避免每个字符都改历史记录）
   useEffect(() => {
-    const timer = window.setTimeout(() => writeFeedState(feedFilters), 250);
-    return () => window.clearTimeout(timer);
-  }, [feedFilters]);
+    clearWriteTimer();
+    writeTimerRef.current = window.setTimeout(() => {
+      writeTimerRef.current = null;
+      writeFeedState(feedFilters);
+    }, 250);
+    return clearWriteTimer;
+  }, [feedFilters, clearWriteTimer]);
 
   // 浏览器前进/后退时把筛选同步回来
   useEffect(() => {

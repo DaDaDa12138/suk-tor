@@ -35,27 +35,31 @@ def _sources_fp(rows: list[dict[str, Any]]) -> str:
     return json.dumps(slim, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _read_source_rows() -> list[dict[str, Any]]:
+    """Read source rows without the unused full-table source count.
+
+    Fields, id ordering and enabled/kind/params parsing match sources._row so
+    the snapshot sees the same source rows as the management list, minus count.
+    """
+    with db.session() as conn:
+        rows = conn.execute("SELECT * FROM sources ORDER BY id").fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        data = dict(row)
+        data["enabled"] = bool(data.get("enabled"))
+        data["kind"] = data.get("kind") or "nyaa"
+        try:
+            data["params"] = json.loads(data.get("params") or "{}")
+        except (TypeError, ValueError):
+            data["params"] = {}
+        out.append(data)
+    return out
+
+
 def _load_sources_for_cache() -> list[dict[str, Any]] | None:
     """Cheap source-row read for cache validation (never counts torrents)."""
     try:
-        with db.session() as conn:
-            rows = conn.execute(
-                "SELECT id, name, kind, url, enabled, params, last_run, last_ok, last_new, "
-                "last_count, last_error, last_stats, external_api, external_origin, external_contract, "
-                "external_auth_status, external_credential_revision, external_connection_result, "
-                "external_connection_credential_revision FROM sources ORDER BY id"
-            ).fetchall()
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            data = dict(row)
-            data["enabled"] = bool(data.get("enabled"))
-            data["kind"] = data.get("kind") or "nyaa"
-            try:
-                data["params"] = json.loads(data.get("params") or "{}")
-            except (TypeError, ValueError):
-                data["params"] = {}
-            out.append(data)
-        return out
+        return _read_source_rows()
     except Exception:  # noqa: BLE001
         return None
 
@@ -826,15 +830,14 @@ def rounds_for_source(source_id: int, limit: int = 20, offset: int = 0) -> dict[
 
 
 def round_detail(round_id: int) -> dict[str, Any] | None:
-    """Read-only detail for a single recorded round."""
-    try:
-        with db.session() as conn:
-            row = conn.execute(
-                "SELECT id, source_id, at, ok, stats FROM source_rounds WHERE id=?",
-                (int(round_id),),
-            ).fetchone()
-    except Exception:  # noqa: BLE001
+    """Return None only for an absent round; propagate database read errors."""
+    if not -(1 << 63) <= round_id < (1 << 63):  # SQLite INTEGER PRIMARY KEY range
         return None
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT id, source_id, at, ok, stats FROM source_rounds WHERE id=?",
+            (round_id,),
+        ).fetchone()
     if row is None:
         return None
     out = _round_public(row)
@@ -858,7 +861,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
     counts = {key: 0 for key in STATUS_LABELS}
     result_counts = {key: 0 for key in RESULT_KIND_LABELS}
     pending_by_source, pending_known = _pending_by_source()
-    source_rows = sources.list_sources()
+    source_rows = _read_source_rows()
     try:
         tr_stats_by_source = repo.source_translation_stats_many(
             int(source["id"]) for source in source_rows

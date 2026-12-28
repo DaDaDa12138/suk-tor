@@ -1113,4 +1113,132 @@ describe("useFeedPagination", () => {
     await waitFor(() => expect(result.current.items).toHaveLength(1));
     expect(result.current.loading).toBe(false);
   });
+
+  it("ready=false 时阻止首屏/重试/续页/静默刷新，ready=true 后只发一次首屏且翻页正常", async () => {
+    const fetchPage = vi
+      .fn<(page: number, cursor?: string, signal?: AbortSignal) => Promise<FeedResponse>>()
+      .mockResolvedValueOnce(page([item("a")], "c1"))
+      .mockResolvedValueOnce(page([item("a"), item("b")], ""));
+    const { result, rerender } = renderHook(
+      ({ ready }: { ready: boolean }) =>
+        useFeedPagination({
+          fetchPage,
+          onStats: () => undefined,
+          filterSig: "x",
+          activated: true,
+          ready,
+          reloadKey: 0,
+          refreshToken: 0,
+        }),
+      { initialProps: { ready: false } },
+    );
+    await act(async () => { await Promise.resolve(); });
+    expect(fetchPage).not.toHaveBeenCalled();
+    await act(async () => {
+      await result.current.loadFirst();
+      await result.current.loadMore();
+      await result.current.mergeTop();
+    });
+    expect(fetchPage).not.toHaveBeenCalled();
+
+    rerender({ ready: true });
+    await waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(1));
+    expect(fetchPage).toHaveBeenLastCalledWith(1, undefined, expect.anything());
+    await waitFor(() => expect(result.current.loaded).toBe(1));
+    await act(async () => { await result.current.loadMore(); });
+    expect(fetchPage).toHaveBeenLastCalledWith(2, "c1", expect.anything());
+  });
+
+  it("ready=false 时已有游标的 canLoadMore 关闭，但保留结构性 loadMoreAvailable 供禁用态渲染", async () => {
+    const fetchPage = vi
+      .fn<(page: number, cursor?: string, signal?: AbortSignal) => Promise<FeedResponse>>()
+      .mockResolvedValueOnce(page([item("a")], "c1"));
+    const { result, rerender } = renderHook(
+      ({ ready }: { ready: boolean }) =>
+        useFeedPagination({
+          fetchPage,
+          onStats: () => undefined,
+          filterSig: "x",
+          activated: true,
+          ready,
+          reloadKey: 0,
+          refreshToken: 0,
+        }),
+      { initialProps: { ready: true } },
+    );
+    await waitFor(() => expect(result.current.loaded).toBe(1));
+    expect(result.current.canLoadMore).toBe(true);
+    expect(result.current.loadMoreAvailable).toBe(true);
+
+    rerender({ ready: false });
+    await waitFor(() => expect(result.current.canLoadMore).toBe(false));
+    expect(result.current.loadMoreAvailable).toBe(true);
+    await act(async () => { await result.current.loadMore(); });
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+  });
+
+  it("切源立即隐藏旧源状态并显示当前源错误/重试恢复；同源筛选保留 stale", async () => {
+    const fetchPage = vi.fn<(page: number, cursor?: string, signal?: AbortSignal) => Promise<FeedResponse>>();
+    const first = deferred<FeedResponse>();
+    const second = deferred<FeedResponse>();
+    const retry = deferred<FeedResponse>();
+    fetchPage
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+      .mockImplementationOnce(() => retry.promise);
+    const { result, rerender } = renderHook(
+      ({ sourceId, filterSig }: { sourceId: number; filterSig: string }) =>
+        useFeedPagination({
+          fetchPage,
+          onStats: () => undefined,
+          filterSig,
+          activated: true,
+          sourceId,
+          reloadKey: 0,
+          refreshToken: 0,
+        }),
+      { initialProps: { sourceId: 12, filterSig: "s12" } },
+    );
+    await act(async () => {
+      first.resolve(page([item("suk")], "c1", 2));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.items).toHaveLength(1));
+    expect(result.current.resultSourceId).toBe(12);
+    expect(result.current.canLoadMore).toBe(true);
+
+    rerender({ sourceId: 11, filterSig: "s11" });
+    expect(result.current.items).toEqual([]);
+    expect(result.current.total).toBe(0);
+    expect(result.current.loaded).toBe(0);
+    expect(result.current.canLoadMore).toBe(false);
+    expect(result.current.loading).toBe(true);
+    await waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      second.reject(new ApiError("源 11 失败", 0, "network"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.error).toBe("源 11 失败"));
+    expect(result.current.items).toEqual([]);
+    expect(result.current.loading).toBe(false);
+
+    act(() => { void result.current.loadFirst(); });
+    await waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      retry.resolve(page([item("jd")], "c1", 2));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.items.map((row) => row.infohash)).toEqual(["jd"]));
+    expect(result.current.resultSourceId).toBe(11);
+
+    const filterPending = deferred<FeedResponse>();
+    fetchPage.mockImplementationOnce(() => filterPending.promise);
+    rerender({ sourceId: 11, filterSig: "s11f" });
+    await waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(4));
+    expect(result.current.items.map((row) => row.infohash)).toEqual(["jd"]);
+    expect(result.current.stale).toBe(true);
+    expect(result.current.total).toBe(2);
+    void filterPending;
+  });
 });

@@ -1,10 +1,79 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { SourceWork, SourceWorkDetailResponse, SourceWorksResponse } from "../types";
+import type { SourceWork, SourceWorkDetailResponse, SourceWorksResponse, SourceWorkVersion } from "../types";
 import { Modal, Spinner } from "../ui";
 import { bytes, dateTime } from "../format";
 
 const PAGE = 20;
+
+const KNOWN_PUBLISH_SOURCE_KINDS = new Set(["nyaa", "knaben", "apibay", "javdb", "rss"]);
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+function positiveFiniteTimestamp(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  // 秒转毫秒后必须仍在 JS Date 可表示范围内，否则 dateTime/Intl 会抛 RangeError。
+  const ms = value * 1000;
+  if (!Number.isFinite(ms) || ms > MAX_DATE_MS) return null;
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? value : null;
+}
+
+type VersionTimeDisplay = {
+  firstText: string;
+  firstTitle: string;
+  sourceText: string;
+  sourceTitle: string;
+};
+
+/**
+ * 版本时间拆成两个独立语义：
+ * - first_at 只是本来源第一次记录该版本的本地时间，不是上游发布时间或分享时间；
+ * - posted_at 只有在 time_kind=source_published 且为有限正数时才是可信来源时间；
+ *   JavBus 是分享时间，已知其它来源是来源发布时间，来源类型未知时保持中性，
+ *   缺失/回退/非法值一律显示未确认，不拿 first_at 或回退值冒充。
+ */
+function versionTimeDisplay(
+  version: Pick<SourceWorkVersion, "first_at" | "posted_at" | "time_kind">,
+  sourceKind?: string | null,
+): VersionTimeDisplay {
+  const firstAt = positiveFiniteTimestamp(version.first_at);
+  const postedAt = positiveFiniteTimestamp(version.posted_at);
+  const kind = String(sourceKind ?? "").trim().toLowerCase();
+  const firstText = firstAt
+    ? `本来源首次收录 ${dateTime(firstAt)}`
+    : "本来源首次收录未记录";
+  const firstTitle = "本来源第一次记录该版本的时间，不是上游发布时间或分享时间";
+  if (String(version.time_kind ?? "").trim() !== "source_published" || postedAt === null) {
+    return {
+      firstText,
+      firstTitle,
+      sourceText: "来源时间未确认",
+      sourceTitle: "来源未提供可信来源时间（需要 time_kind=source_published 且 posted_at 为有限正数）；不回退到首次收录或缺失时的替代时间",
+    };
+  }
+  if (kind === "javbus") {
+    return {
+      firstText,
+      firstTitle,
+      sourceText: `JavBus 分享时间 ${dateTime(postedAt)}`,
+      sourceTitle: "JavBus shareDate 分享时间，不是种子发布时间或本来源首次收录时间",
+    };
+  }
+  if (KNOWN_PUBLISH_SOURCE_KINDS.has(kind)) {
+    return {
+      firstText,
+      firstTitle,
+      sourceText: `来源发布时间 ${dateTime(postedAt)}`,
+      sourceTitle: "来源提供并标记为可信来源时间（source_published），不是本来源首次收录时间",
+    };
+  }
+  return {
+    firstText,
+    firstTitle,
+    sourceText: `来源时间 ${dateTime(postedAt)}`,
+    sourceTitle: "来源类型未知，仅显示来源提供的可信时间，不推断是发布时间还是分享时间",
+  };
+}
 
 const FALLBACK_STATUS_LABELS: Record<string, string> = {
   detail: "详情资料齐全",
@@ -55,23 +124,30 @@ function shorten(value: string | null | undefined, max = 80): string {
 export function SourceWorkbenchModal({
   sourceId,
   sourceName,
+  sourceKind,
   initialWorkKey,
   onClose,
 }: {
   sourceId: number;
   sourceName?: string;
+  sourceKind?: string | null;
   initialWorkKey?: string;
   onClose: () => void;
 }) {
   const [q, setQ] = useState("");
-  const [debounced, setDebounced] = useState("");
-  const [status, setStatus] = useState("");
-  const [offset, setOffset] = useState(0);
-  const [data, setData] = useState<SourceWorksResponse | null>(null);
-  const [listLoading, setListLoading] = useState(false);
-  const [listError, setListError] = useState("");
-  const [listCancelled, setListCancelled] = useState(false);
-  const [listNonce, setListNonce] = useState(0);
+  const [query, setQuery] = useState({ q: "", status: "", offset: 0 });
+  const { status, offset } = query;
+  // 切回同一来源或重试相同参数时，也要区分前后两次请求。
+  const request = useMemo(() => ({ sourceId, query }), [sourceId, query]);
+  const [result, setResult] = useState<{
+    request: typeof request;
+    data: SourceWorksResponse;
+  } | null>(null);
+  const [failure, setFailure] = useState<{
+    request: typeof request;
+    message: string;
+    cancelled: boolean;
+  } | null>(null);
 
   const [selectedKey, setSelectedKey] = useState(initialWorkKey ?? "");
   const [mobileDetail, setMobileDetail] = useState(Boolean(initialWorkKey));
@@ -85,49 +161,51 @@ export function SourceWorkbenchModal({
   const detailCtrl = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebounced(q.trim()), 250);
+    const search = q.trim();
+    if (search === query.q) return;
+    const timer = window.setTimeout(() => {
+      setQuery((prev) => ({ ...prev, q: search, offset: 0 }));
+    }, 250);
     return () => window.clearTimeout(timer);
-  }, [q]);
+  }, [q, query.q]);
 
-  // Changing the filter resets paging to the first page.
-  useEffect(() => {
-    setOffset(0);
-  }, [debounced, status]);
+  function changeStatus(next: string) {
+    if (next !== status) setQuery({ ...query, status: next, offset: 0 });
+  }
+
+  function clearFilters() {
+    setQ("");
+    setQuery({ q: "", status: "", offset: 0 });
+  }
 
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     listCtrl.current = controller;
-    setListLoading(true);
-    setListError("");
-    setListCancelled(false);
+    const { sourceId, query } = request;
     api
       .sourceWorks(
         sourceId,
-        { q: debounced, status: status || undefined, limit: PAGE, offset },
+        { q: query.q, status: query.status || undefined, limit: PAGE, offset: query.offset },
         { signal: controller.signal },
       )
-      .then((res) => {
-        if (active) setData(res);
+      .then((data) => {
+        if (active) setResult({ request, data });
       })
       .catch((err: unknown) => {
         if (!active) return;
         const e = err as { code?: string; message?: string };
-        if (e.code === "cancelled") {
-          setListCancelled(true);
-          setListError("已取消本次读取");
-        } else {
-          setListError(e.message || "读取作品资料失败");
-        }
-      })
-      .finally(() => {
-        if (active) setListLoading(false);
+        const cancelled = e?.code === "cancelled";
+        setFailure({
+          request, cancelled,
+          message: cancelled ? "已取消本次读取" : e?.message || "读取作品资料失败",
+        });
       });
     return () => {
       active = false;
       controller.abort();
     };
-  }, [sourceId, debounced, status, offset, listNonce]);
+  }, [request]);
 
   useEffect(() => {
     if (!selectedKey) {
@@ -180,17 +258,22 @@ export function SourceWorkbenchModal({
     setMobileDetail(false);
   }, []);
 
-  const labels = data?.status_labels ?? {};
-  const statusOptions = data?.status_options ?? [];
-  const summary = data?.summary;
+  // 同一来源可沿用状态选项和来源总数；列表、筛选条数和页码只显示本次请求的结果。
+  const sourceData = result?.request.sourceId === sourceId ? result.data : null;
+  const data = result?.request === request ? result.data : null;
+  const listError = failure?.request === request ? failure : null;
+  const listLoading = !data && !listError;
+  const labels = sourceData?.status_labels ?? {};
+  const statusOptions = sourceData?.status_options ?? [];
+  const summary = sourceData?.summary;
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
-  const filtered = Boolean(debounced || status);
+  const filtered = Boolean(query.q || status);
   const pageStart = total === 0 ? 0 : Math.min(offset + 1, total);
   const pageEnd = Math.min(offset + items.length, total);
   const work = detail?.work ?? null;
   const fields = detail?.fields ?? work?.fields ?? {};
-  const fieldLabels = detail?.field_labels ?? data?.field_labels ?? {};
+  const fieldLabels = detail?.field_labels ?? sourceData?.field_labels ?? {};
   const detailStatusLabels = detail?.status_labels ?? labels;
 
   return (
@@ -217,7 +300,7 @@ export function SourceWorkbenchModal({
               type="button"
               className={`ghost-btn${status === "" ? " is-active" : ""}`}
               aria-pressed={status === ""}
-              onClick={() => setStatus("")}
+              onClick={() => changeStatus("")}
             >
               全部 {summary ? summary.total : "—"}
             </button>
@@ -227,7 +310,7 @@ export function SourceWorkbenchModal({
                 type="button"
                 className={`ghost-btn${status === key ? " is-active" : ""}`}
                 aria-pressed={status === key}
-                onClick={() => setStatus(key)}
+                onClick={() => changeStatus(key)}
               >
                 {statusLabel(labels, key)} {summary?.by_status?.[key] ?? 0}
               </button>
@@ -238,66 +321,46 @@ export function SourceWorkbenchModal({
         {summary ? (
           <p className="muted small wk-summary">
             本来源作品 {summary.total} 条 · 有版本 {summary.with_versions} · 仅资料 {summary.metadata_only}
-            {summary.total > 0 ? ` · 当前筛选 ${total} 条` : ""}
+            {data && summary.total > 0 ? ` · 当前筛选 ${total} 条` : ""}
             {" · "}资料来自已完成的 JavBus 详情观测；没有观测到的字段显示「缺失」，不会伪造。
           </p>
         ) : null}
 
         <div className={`wk-grid${mobileDetail ? " is-detail" : ""}`}>
           <nav className="wk-list" aria-label="作品资料列表">
-            {listLoading && !data ? <Spinner label="读取作品资料…" /> : null}
+            {listLoading && !sourceData ? <Spinner label="读取作品资料…" /> : null}
             {listError ? (
               <div className="wk-error" role="alert">
-                <p className="error">{listError}</p>
+                <p className="error">{listError.message}</p>
                 <div className="wk-error-actions">
                   <button
                     type="button"
                     className="ghost-btn"
-                    onClick={() => setListNonce((n) => n + 1)}
-                    disabled={listLoading}
+                    onClick={() => setQuery({ ...listError.request.query })}
                   >
                     重试
                   </button>
-                  {listLoading ? (
-                    <button type="button" className="ghost-btn" onClick={cancelList}>
-                      取消
-                    </button>
-                  ) : null}
-                  {listCancelled && filtered ? (
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      onClick={() => {
-                        setQ("");
-                        setStatus("");
-                      }}
-                    >
+                  {listError.cancelled && filtered ? (
+                    <button type="button" className="ghost-btn" onClick={clearFilters}>
                       清空筛选
                     </button>
                   ) : null}
                 </div>
               </div>
             ) : null}
-            {listLoading && data ? (
+            {listLoading && sourceData ? (
               <p className="muted small wk-updating">
-                正在按新筛选更新…{" "}
+                正在读取作品资料…{" "}
                 <button type="button" className="ghost-btn" onClick={cancelList}>
                   取消
                 </button>
               </p>
             ) : null}
-            {!listLoading && !listError && data && items.length === 0 ? (
+            {data && items.length === 0 ? (
               <div className="wk-empty">
                 <p>{filtered ? "没有符合条件的作品资料。" : "该来源暂无作品资料。"}</p>
                 {filtered ? (
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    onClick={() => {
-                      setQ("");
-                      setStatus("");
-                    }}
-                  >
+                  <button type="button" className="ghost-btn" onClick={clearFilters}>
                     清空筛选
                   </button>
                 ) : (
@@ -336,8 +399,8 @@ export function SourceWorkbenchModal({
                 <button
                   type="button"
                   className="ghost-btn"
-                  disabled={offset === 0 || listLoading}
-                  onClick={() => setOffset(Math.max(0, offset - PAGE))}
+                  disabled={offset === 0}
+                  onClick={() => setQuery({ ...query, offset: Math.max(0, offset - PAGE) })}
                 >
                   上一页
                 </button>
@@ -347,8 +410,8 @@ export function SourceWorkbenchModal({
                 <button
                   type="button"
                   className="ghost-btn"
-                  disabled={offset + PAGE >= total || listLoading}
-                  onClick={() => setOffset(offset + PAGE)}
+                  disabled={offset + PAGE >= total}
+                  onClick={() => setQuery({ ...query, offset: offset + PAGE })}
                 >
                   下一页
                 </button>
@@ -535,22 +598,31 @@ export function SourceWorkbenchModal({
 
                 <div className="wk-section">
                   <h4>本地版本记录</h4>
+                  <p className="muted small">
+                    首次收录仅表示本来源第一次记录该版本；来源时间按来源类型与可信时间字段单独展示，缺失、回退或非法值不冒充来源时间。
+                  </p>
                   {detail?.versions.length ? (
                     <ul className="wk-versions">
-                      {detail.versions.map((v) => (
-                        <li key={v.infohash}>
-                          <div className="wk-version-top">
-                            <b>{v.title || v.version_title_raw || "未命名版本"}</b>
-                            <span className="muted small">{v.infohash.slice(0, 12)}…</span>
-                          </div>
-                          <div className="muted small wk-version-meta">
-                            {bytes(v.size_bytes)} · {v.magnet_id ? `磁力 ID ${v.magnet_id}` : "无磁力 ID"} ·{" "}
-                            {triState(v.is_hd, "HD", "非 HD")} ·{" "}
-                            {triState(v.has_subtitle, "有字幕", "无字幕")}
-                            {v.first_at ? ` · 首次 ${dateTime(v.first_at)}` : ""}
-                          </div>
-                        </li>
-                      ))}
+                      {detail.versions.map((v) => {
+                        const times = versionTimeDisplay(v, sourceKind);
+                        return (
+                          <li key={v.infohash}>
+                            <div className="wk-version-top">
+                              <b>{v.title || v.version_title_raw || "未命名版本"}</b>
+                              <span className="muted small">{v.infohash.slice(0, 12)}…</span>
+                            </div>
+                            <div className="muted small wk-version-meta">
+                              {bytes(v.size_bytes)} · {v.magnet_id ? `磁力 ID ${v.magnet_id}` : "无磁力 ID"} ·{" "}
+                              {triState(v.is_hd, "HD", "非 HD")} ·{" "}
+                              {triState(v.has_subtitle, "有字幕", "无字幕")}
+                              {" · "}
+                              <span title={times.firstTitle}>{times.firstText}</span>
+                              {" · "}
+                              <span title={times.sourceTitle}>{times.sourceText}</span>
+                            </div>
+                          </li>
+                        );
+                      })}
                     </ul>
                   ) : (
                     <p className="muted small">暂无本地版本记录；该作品只有资料，不伪造版本行。</p>

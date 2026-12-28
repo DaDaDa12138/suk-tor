@@ -223,7 +223,22 @@ export function smartSuccess(result: SmartResult | undefined): boolean {
   return !!result && (result.status === "sent" || result.status === "already_present");
 }
 
+const SMART_FALLBACK_RATE_LIMITED_TEXT = "JavBus 上游限流，暂时无法获取候选；未发送，请稍后重试";
+
+type SmartFallbackStatusFields = Pick<SmartResult, "status" | "fallback_result" | "fallback_reason">;
+
+/** 仅结构化字段明确限流且确为无合格候选时，覆盖通用兜底文案；不根据 error 文本推断。 */
+export function smartFallbackRateLimitText(
+  result?: Partial<SmartFallbackStatusFields> | null,
+): string | null {
+  if (!result || result.status !== "no_eligible") return null;
+  if (result.fallback_result !== "rate_limited" && result.fallback_reason !== "rate_limited") return null;
+  return SMART_FALLBACK_RATE_LIMITED_TEXT;
+}
+
 export function smartResultLine(result: SmartResult): string {
+  const rateLimited = smartFallbackRateLimitText(result);
+  if (rateLimited) return rateLimited;
   const s = result.selected;
   if (!s) return result.error || SMART_STATUS_TEXT[result.status] || "未提交";
   const head = result.status === "sent" ? "已送入 qB" : result.status === "already_present" ? "qB 中已有该版本" : SMART_STATUS_TEXT[result.status];
@@ -239,7 +254,7 @@ export function smartResultLine(result: SmartResult): string {
 
 export function smartError(result: SmartResult | undefined, fallback?: string): string {
   if (!result) return fallback || "提交失败";
-  return result.error || result.detail || SMART_STATUS_TEXT[result.status] || fallback || "提交失败";
+  return smartFallbackRateLimitText(result) || result.error || result.detail || SMART_STATUS_TEXT[result.status] || fallback || "提交失败";
 }
 
 const DISPOSITIONS: SmartDisposition[] = ["not_attempted", "confirmed_not_sent", "may_have_submitted", "confirmed_present"];
@@ -284,6 +299,8 @@ export function smartRetryLabel(result?: SmartResult): string {
 
 /** 紧凑结果行：状态 + 体积 + 实测做种（最多两行），完整说明放可展开详情 */
 export function smartCompactLine(result: SmartResult, withHead = true): string {
+  const rateLimited = smartFallbackRateLimitText(result);
+  if (rateLimited) return rateLimited;
   const head = result.status === "sent" ? "已发送"
     : result.status === "already_present" ? "已有"
       : smartProvenNotSent(result) ? "未提交"

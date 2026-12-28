@@ -96,4 +96,26 @@ describe("useFeedFilters", () => {
     rerender({ jump: { tag: "无码", n: 2 } });
     expect(result.current.tag).toBe("无码");
   });
+
+  it("来源切换立即写 URL/localStorage 并清掉旧防抖，搜索输入仍防抖", () => {
+    const { result } = renderHook(() => useFeedFilters({ ...FEED_DEFAULTS, src: 12 }));
+    act(() => result.current.setSort("seeders"));
+    act(() => vi.advanceTimersByTime(100));
+    act(() => result.current.applyFilterPatch({ src: 11, cat: "" }));
+    expect(window.location.search).toContain("src=11");
+    expect(JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}").src).toBe(11);
+
+    // 旧来源的 250ms 防抖计时器不能把 src 写回 12。
+    act(() => vi.advanceTimersByTime(150));
+    expect(window.location.search).toContain("src=11");
+    expect(JSON.parse(window.localStorage.getItem("suk.feed.filters.v3") ?? "{}").src).toBe(11);
+
+    // 搜索输入仍按 320ms 防抖更新 debounced，不因来源同步持久化而提前。
+    act(() => result.current.setQuery("ssis"));
+    expect(result.current.debounced).toBe("");
+    act(() => vi.advanceTimersByTime(319));
+    expect(result.current.debounced).toBe("");
+    act(() => vi.advanceTimersByTime(1));
+    expect(result.current.debounced).toBe("ssis");
+  });
 });

@@ -126,6 +126,261 @@ def test_discover_facets_respect_filters_and_keep_category_counts() -> None:
     assert disc["filtered"]["categories"]["new_version"] == 0
 
 
+def test_discover_facets_respect_work_prop_all_any_and_keep_other_categories() -> None:
+    _reset()
+    hashes = {
+        "a1": "a1" * 20, "a2": "a2" * 20,  # same work/code NEW-201
+        "b1": "b1" * 20,                    # NEW-202 (g1 only)
+        "c1": "c1" * 20,                    # OLD-201 new version (g2 only)
+        "c0": "c0" * 20,                    # OLD-201 prior hash (outside window)
+    }
+    work_rows = (
+        ("NEW201", "NEW-201", ("a1", "a2"), (("g1", "Action"), ("g2", "Drama"))),
+        ("NEW202", "NEW-202", ("b1",), (("g1", "Action"),)),
+        ("OLD201", "OLD-201", ("c1",), (("g2", "Drama"),)),
+    )
+    with db.session() as conn:
+        for table in ("source_work_properties", "source_work_versions", "source_works"):
+            conn.execute(f"DELETE FROM {table} WHERE source_id=1")
+        conn.execute(
+            "DELETE FROM download_log WHERE infohash IN (" + ",".join("?" for _ in hashes.values()) + ")",
+            tuple(hashes.values()),
+        )
+    try:
+        _seed(hashes["a1"], "NEW-201 fresh", NOW - 60)
+        _seed(hashes["a2"], "NEW-201 fresh copy", NOW - 60)
+        _seed(hashes["b1"], "NEW-202 fresh", NOW - 60)
+        _seed(hashes["c0"], "OLD-201 old", NOW - 86400 * 10)
+        _seed(hashes["c1"], "OLD-201 new version", NOW - 60)
+        with db.session() as conn:
+            for work_key, work_id, hash_keys, props in work_rows:
+                conn.execute(
+                    "INSERT INTO source_works(source_id,work_key,work_id,title,metadata_status,observed_at)"
+                    " VALUES(1,?,?,?, 'detail', ?)",
+                    (work_key, work_id, work_id + " fresh", NOW - 60),
+                )
+                for hk in hash_keys:
+                    conn.execute(
+                        "INSERT INTO source_work_versions(source_id,work_key,infohash,first_at,last_at)"
+                        " VALUES(1,?,?,?,?)",
+                        (work_key, hashes[hk], NOW - 60, NOW - 60),
+                    )
+                for pid, name in props:
+                    conn.execute(
+                        "INSERT INTO source_work_properties(source_id,work_key,role,property_id,"
+                        "name,name_key,legacy,observed_at,revision)"
+                        " VALUES(1,?, 'genre', ?, ?, ?, 0, ?, 1)",
+                        (work_key, pid, name, name.lower(), NOW - 60),
+                    )
+        anchor = int(time.time()) + 10
+        common = (
+            f"/api/feed?days=1&window_anchor={anchor}&source_id=1"
+            "&work_prop=genre:g1,genre:g2"
+        )
+        base = common + "&discover=all&limit=50"
+
+        # all: only NEW201 (two hashes, one folded group).
+        body_all = call("GET", base + "&work_prop_mode=all").json()
+        assert body_all["total"] == 1
+        assert body_all["items"][0]["infohash"] in (hashes["a1"], hashes["a2"])
+        disc_all = body_all["discover"]["counts"]
+        assert disc_all["filtered"]["hashes"] == 2
+        assert disc_all["filtered"]["groups"] == 1
+        assert disc_all["filtered"]["categories"]["new_work"] == 2
+        assert disc_all["filtered"]["categories"]["new_version"] == 0
+        raw_all = call(
+            "GET",
+            common + "&discover=all&work_prop_mode=all&all_versions=1&limit=1",
+        ).json()
+        assert raw_all["total"] == disc_all["filtered"]["hashes"] == 2
+        assert raw_all["discover"]["counts"]["filtered"]["groups"] == 1
+
+        # any: NEW201 + NEW202 + OLD201; raw hashes 4, folded groups 3.
+        body_any = call("GET", base + "&work_prop_mode=any").json()
+        assert body_any["total"] == 3
+        disc_any = body_any["discover"]["counts"]
+        assert disc_any["filtered"]["hashes"] == 4
+        assert disc_any["filtered"]["groups"] == 3
+        assert disc_any["filtered"]["categories"]["new_work"] == 3
+        assert disc_any["filtered"]["categories"]["new_version"] == 1
+        raw_any = call(
+            "GET",
+            common + "&discover=all&work_prop_mode=any&all_versions=1&limit=1",
+        ).json()
+        assert raw_any["total"] == disc_any["filtered"]["hashes"] == 4
+        assert raw_any["discover"]["counts"]["filtered"]["groups"] == 3
+
+        # Current category=new_work must not zero/remove the other category counts.
+        body_cur = call(
+            "GET",
+            common + "&discover=new_work&work_prop_mode=any&all_versions=1&limit=1",
+        ).json()
+        assert body_cur["total"] == 3
+        cur = body_cur["discover"]["counts"]
+        assert cur["filtered"]["hashes"] == cur["filtered"]["categories"]["new_work"] == 3
+        assert cur["filtered"]["categories"]["new_version"] == 1
+        assert cur["filtered"]["groups"] == 2
+    finally:
+        with db.session() as conn:
+            for table in ("source_work_properties", "source_work_versions", "source_works"):
+                conn.execute(f"DELETE FROM {table} WHERE source_id=1")
+            conn.execute(
+                "DELETE FROM download_log WHERE infohash IN (" + ",".join("?" for _ in hashes.values()) + ")",
+                tuple(hashes.values()),
+            )
+
+
+def test_discover_facets_respect_both_history_hide_filters() -> None:
+    _reset()
+    hashes = {
+        "a1": "d1" * 20, "a2": "d2" * 20,  # HIS-301: a1 downloaded
+        "b1": "d3" * 20, "b2": "d4" * 20,  # HIS-302: no history
+        "c0": "d5" * 20, "c1": "d6" * 20,  # HIS-303: c0 old, c1 new version
+    }
+    with db.session() as conn:
+        conn.execute(
+            "DELETE FROM download_log WHERE infohash IN (" + ",".join("?" for _ in hashes.values()) + ")",
+            tuple(hashes.values()),
+        )
+        conn.execute("DELETE FROM downloaded_codes WHERE code_key IN ('HIS301','HIS302','HIS303')")
+    try:
+        _seed(hashes["a1"], "HIS-301 first", NOW - 60)
+        _seed(hashes["a2"], "HIS-301 second", NOW - 60)
+        _seed(hashes["b1"], "HIS-302 first", NOW - 60)
+        _seed(hashes["b2"], "HIS-302 second", NOW - 60)
+        _seed(hashes["c0"], "HIS-303 old", NOW - 86400 * 10)
+        _seed(hashes["c1"], "HIS-303 new version", NOW - 60)
+        with db.session() as conn:
+            conn.execute(
+                "INSERT INTO download_log(infohash,status,added_at,finished_at,progress)"
+                " VALUES(?,?,?,?,?)",
+                (hashes["a1"], "completed", NOW - 30, NOW - 20, 1.0),
+            )
+        anchor = int(time.time()) + 10
+        common = f"/api/feed?days=1&window_anchor={anchor}&include_downloaded=1"
+        base = common + "&discover=all&limit=50"
+
+        # hide_exact_downloaded removes only a1; a2/HIS-301 remains.
+        body_exact = call("GET", base + "&hide_exact_downloaded=1").json()
+        disc_exact = body_exact["discover"]["counts"]
+        assert body_exact["total"] == 3
+        assert disc_exact["filtered"]["hashes"] == 4
+        assert disc_exact["filtered"]["groups"] == 3
+        assert disc_exact["filtered"]["categories"]["new_work"] == 3
+        assert disc_exact["filtered"]["categories"]["new_version"] == 1
+        raw_exact = call(
+            "GET",
+            common + "&discover=all&hide_exact_downloaded=1&all_versions=1&limit=1&page=1",
+        ).json()
+        assert raw_exact["total"] == disc_exact["filtered"]["hashes"] == 4
+        assert raw_exact["discover"]["counts"]["filtered"]["groups"] == 3
+        page2 = call(
+            "GET",
+            common + "&discover=all&hide_exact_downloaded=1&all_versions=1&limit=1&page=2",
+        ).json()
+        assert page2["total"] == 4
+        folded_page2 = call(
+            "GET",
+            common + "&discover=all&hide_exact_downloaded=1&limit=1&page=2",
+        ).json()
+        assert folded_page2["total"] == disc_exact["filtered"]["groups"] == 3
+        assert len(folded_page2["items"]) == 1
+
+        # hide_code_history removes all HIS-301 hashes (a1 and a2).
+        body_hist = call("GET", base + "&hide_code_history=1").json()
+        disc_hist = body_hist["discover"]["counts"]
+        assert body_hist["total"] == 2
+        assert disc_hist["filtered"]["hashes"] == 3
+        assert disc_hist["filtered"]["groups"] == 2
+        assert disc_hist["filtered"]["categories"]["new_work"] == 2
+        assert disc_hist["filtered"]["categories"]["new_version"] == 1
+        raw_hist = call(
+            "GET",
+            common + "&discover=all&hide_code_history=1&all_versions=1&limit=1",
+        ).json()
+        assert raw_hist["total"] == disc_hist["filtered"]["hashes"] == 3
+        assert raw_hist["discover"]["counts"]["filtered"]["groups"] == 2
+
+        # Current category=new_version still exposes other category counts.
+        body_cur = call(
+            "GET",
+            common + "&discover=new_version&hide_code_history=1&all_versions=1&limit=1",
+        ).json()
+        assert body_cur["total"] == 1
+        cur = body_cur["discover"]["counts"]
+        assert cur["filtered"]["hashes"] == cur["filtered"]["categories"]["new_version"] == 1
+        assert cur["filtered"]["categories"]["new_work"] == 2
+        assert cur["filtered"]["groups"] == 1
+    finally:
+        with db.session() as conn:
+            conn.execute(
+                "DELETE FROM download_log WHERE infohash IN (" + ",".join("?" for _ in hashes.values()) + ")",
+                tuple(hashes.values()),
+            )
+            conn.execute("DELETE FROM downloaded_codes WHERE code_key IN ('HIS301','HIS302','HIS303')")
+
+
+def test_discover_counts_source_window_isolates_sources_and_keeps_mixed_window() -> None:
+    _reset()
+    hashes = {
+        "s1_new": "e1" * 20,
+        "s2_new": "e2" * 20,
+        "s1_old_miss": "e3" * 20,
+        "s2_new_relation": "e4" * 20,
+        "s1_new_version": "e5" * 20,
+        "s1_prior": "e6" * 20,
+    }
+    _seed(hashes["s1_new"], "SRC1-001 fresh", NOW - 60, source=1)
+    _seed(hashes["s2_new"], "SRC2-001 fresh", NOW - 60, source=2)
+    _seed(hashes["s1_old_miss"], "SRC1-003 old", NOW - 86400 * 10, source=1)
+    _seed(hashes["s2_new_relation"], "REL-002 old", NOW - 86400 * 10, source=1)
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO source_items(source_id,infohash,first_at,title,size_bytes,magnet)"
+            " VALUES(2,?,?,?,?,?)",
+            (hashes["s2_new_relation"], NOW - 60, "REL-002 old", 4 * 1024 ** 3,
+             f"magnet:?xt=urn:btih:{hashes['s2_new_relation']}"),
+        )
+    _seed(hashes["s1_prior"], "VER-001 old", NOW - 86400 * 10, source=1)
+    _seed(hashes["s1_new_version"], "VER-001 new version", NOW - 60, source=1)
+    anchor = int(time.time()) + 10
+
+    # Source 1 window: own new work + own new version only; source 2's new work
+    # and new relation must not leak in; old miss stays out of the window.
+    body_s1 = call(
+        "GET",
+        f"/api/feed?discover=all&days=1&window_anchor={anchor}&source_id=1&limit=1",
+    ).json()
+    window_s1 = body_s1["discover"]["counts"]["window"]
+    assert window_s1["hashes"] == 2
+    assert window_s1["categories"] == {
+        "new_work": 1, "new_version": 1, "new_relation": 0, "downloaded_new": 0,
+    }
+
+    # Source 2 window: own new work + own new relation only.
+    body_s2 = call(
+        "GET",
+        f"/api/feed?discover=all&days=1&window_anchor={anchor}&source_id=2&limit=1",
+    ).json()
+    window_s2 = body_s2["discover"]["counts"]["window"]
+    assert window_s2["hashes"] == 2
+    assert window_s2["categories"] == {
+        "new_work": 1, "new_version": 0, "new_relation": 1, "downloaded_new": 0,
+    }
+
+    # Mixed/global window counts all sources once each and still excludes the
+    # out-of-window old hash without a new enabled relation.
+    body_all = call(
+        "GET",
+        f"/api/feed?discover=all&days=1&window_anchor={anchor}&limit=1",
+    ).json()
+    window_all = body_all["discover"]["counts"]["window"]
+    assert window_all["hashes"] == 4
+    assert window_all["categories"] == {
+        "new_work": 2, "new_version": 1, "new_relation": 1, "downloaded_new": 0,
+    }
+
+
 def test_get_code_discover_scope_and_invalid_rejected() -> None:
     _reset()
     h = "c" * 40

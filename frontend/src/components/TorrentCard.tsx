@@ -190,6 +190,7 @@ export function TorrentCard({
   onGoDownloads,
   onGoSendHistory,
   onRefresh,
+  refreshDisabled = false,
   followed = false,
   onToggleFollow,
   onPickSource,
@@ -222,6 +223,8 @@ export function TorrentCard({
   onGoSendHistory?: (requestId?: string) => void;
   /** 筛选范围失效时让列表按当前条件重新加载 */
   onRefresh?: () => void;
+  /** 列表来源尚未确认或加载失败时，禁用会触发列表刷新的入口 */
+  refreshDisabled?: boolean;
   /** 已关注这个番号（关注是作品级，不是种子收藏） */
   followed?: boolean;
   onToggleFollow?: (codeKey: string) => void;
@@ -231,7 +234,7 @@ export function TorrentCard({
   onOpenHistory?: (item: Torrent) => void;
   onOpenRelations?: (item: Torrent) => void;
   /** v2026-12-23aa：打开该来源的作品资料工作台（只读本地库） */
-  onOpenWorkbench?: (item: Torrent, sourceId: number) => void;
+  onOpenWorkbench?: (item: Torrent, sourceId: number, sourceKind?: string) => void;
 }) {
   const [revealed, setRevealed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -688,7 +691,7 @@ export function TorrentCard({
                     onClick={(event) => {
                       event.stopPropagation();
                       setSrcOpen(false);
-                      onOpenWorkbench(item, pickedRel.source_id);
+                      onOpenWorkbench(item, pickedRel.source_id, pickedRel.kind);
                     }}
                   >
                     查看该来源作品资料
@@ -869,9 +872,11 @@ export function TorrentCard({
                                   ? "一键发送"
                                   : "发送此版本";
               const label = smartLabel;
+              const refreshCta = smartLabel === "刷新后重试";
               const disabled =
                 busy ||
                 (smartBusy && !smartInProgress) ||
+                (refreshCta && refreshDisabled) ||
                 (smartOk && (smartSelectedHash ? !onGoDownloads : !onGoSendHistory)) ||
                 (smartMaySubmitted && !onGoSendHistory) ||
                 (smartConflict && !onGoSendHistory) ||
@@ -1059,7 +1064,7 @@ export function TorrentCard({
                       </button>
                     ) : null}
                     {status === "scope_changed" && onRefresh ? (
-                      <button className="link-btn" onClick={onRefresh}>刷新列表</button>
+                      <button className="link-btn" disabled={refreshDisabled} onClick={onRefresh}>刷新列表</button>
                     ) : null}
                   </div>
                 </>
