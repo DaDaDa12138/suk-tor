@@ -15,7 +15,7 @@
 
 ## 0. 不可变 digest 发布与回滚
 
-- 本轮候选：[v2026-12-29a 发布说明](RELEASE-NOTES-v2026-12-29a.md)，基线为 [v2026-12-28a](RELEASE-NOTES-v2026-12-28a.md)。本轮无新增数据库结构迁移，升级及回退仍须落实 §13 的维护措施。镜像 digest、CI 结果、previous 与部署状态按实际结果记录。
+- 本轮候选：[v2026-12-30a 发布说明](RELEASE-NOTES-v2026-12-30a.md)，基线为 [v2026-12-29a](RELEASE-NOTES-v2026-12-29a.md)。本轮仅补齐刷新响应的 `outcome`，无新增数据库结构迁移，升级及回退仍须落实 §13 的维护措施。镜像 digest、CI 结果、previous 与部署状态按实际结果记录。
 - 正式镜像只由 GitHub Actions `Release image` 在完整 CI（backend / frontend / rust）通过后构建；workflow 拒绝移动已存在的 git tag 或镜像 tag，Release 记录 `nick404/suk@sha256:...`。本地 `scripts/release.sh` 只构建/推送 `candidate-<tag>-<epoch>` 候选，不覆盖正式 tag 或 `latest`。
 - `scripts/upgrade.sh TAG EXPECTED_DIGEST` 必须提供 CI 发布 digest。远端 `release_remote.py` 校验 registry digest 与运行镜像 ID，使用 `SUK_IMAGE=image@digest docker compose up -d --no-deps --force-recreate --no-build suk` 部署（只重建 `suk` 服务、不启动依赖，避免带动同项目 `oneshot`），不使用可变 tag。
 - 状态文件 `/opt/suk/.suk-release.json`（schema 1）保存 `current`/`previous` 的 `{tag,digest,image_id}`，并同步 `.suk-image`、`.suk-image-digest`、`.suk-previous`、`.suk-previous-digest`。同 tag 同 digest 视为重启，不推进 previous；同 tag 不同 digest 拒绝；新 tag 新 digest 在健康检查通过后才把 current 设为 previous。
@@ -523,9 +523,9 @@ ssh root@HOST "docker pull nick404/suk@sha256:92eed27d37f7… && \
 
 ### 升级前置条件与候补保护
 
-以下要求需由运维执行。`upgrade.sh` 不会自动备份、阻断写入口或禁用后台任务。v2026-12-29a 优先核验已发布基线 v2026-12-28a 是否为可用回退目标；依据部署时的状态、固定摘要和实测兼容性确认。在默认最低安全版本下，回退闸门允许符合条件的 v2026-12-28a 启动，但不会自动阻断已授权候补。历史上从 v2026-12-28a 回退到 v2026-12-27b 时，旧版还缺少 `task_revision` 检查。须在任何自动回退可能发生前关闭后台任务。
+以下要求需由运维执行。`upgrade.sh` 不会自动备份、阻断写入口或禁用后台任务。v2026-12-30a 优先核验基线 v2026-12-29a 是否为可用回退目标；依据部署时的状态、固定摘要和实测兼容性确认。在默认最低安全版本下，回退闸门允许符合条件的 v2026-12-29a 启动，但不会自动阻断已授权候补。历史上从 v2026-12-28a 回退到 v2026-12-27b 时，旧版还缺少 `task_revision` 检查。须在任何自动回退可能发生前关闭后台任务。
 
-1. **冻结和核对版本。** 确认 `main` 目标提交的 CI 和手动 `Release image` 均成功，Git 标签、Release 和工作流对应同一提交，版本镜像与 `latest` 的顶层摘要均等于 Release 记录。CI 包含后端测试和迁移矩阵、前端测试/类型检查/构建、Rust 格式检查/Clippy/测试。`scripts/ci.sh` 只覆盖其中一部分；默认迁移矩阵未含本轮基线 `v2026-12-28a`，需单独用合成库验证基线升级、重复初始化及回退兼容性。按隔离演练耗时设置 `HEALTH_TIMEOUT`，默认 90 秒。
+1. **冻结和核对版本。** 确认 `main` 目标提交的 CI 和手动 `Release image` 均成功，Git 标签、Release 和工作流对应同一提交，版本镜像与 `latest` 的顶层摘要均等于 Release 记录。CI 包含后端测试和迁移矩阵、前端测试/类型检查/构建、Rust 格式检查/Clippy/测试。`scripts/ci.sh` 只覆盖其中一部分；默认迁移矩阵未含本轮基线 `v2026-12-29a`，需单独用合成库验证基线升级、重复初始化及回退兼容性。按隔离演练耗时设置 `HEALTH_TIMEOUT`，默认 90 秒。
 2. **进入维护窗口。** 隔离业务写入口，等待在途提交结束，确认没有其他写入者。核对当前运行镜像 ID、状态文件和回退镜像，停 `suk` 并确认已停。按 §12.3 保留最新一致恢复点，保存数据库、配套密钥、原 Compose 与发布配置；恢复点目录（含备份程序创建的子目录）用 `0700`、文件用 `0600`，采用独立保留策略避开自动清理。验证归档可恢复、密钥配套，以及 SQLite 完整性和外键。停服后不能使用依赖运行中容器的 `backup.sh`，可用已核验的旧版固定摘要以 `--network none`、独立入口仅运行备份程序。迁移演练只用副本，禁止把测试服务接到生产数据目录。
 3. **让升级和自动回退都关闭后台任务。** 在远端为 `suk` 设置临时 Compose 覆盖 `SUK_WORKERS: "0"`，保持镜像变量和挂载不变。须确认发布脚本所在目录的默认 `docker compose` 会加载该覆盖，分别用目标和回退摘要校验生效配置，仅查看必要字段。仅在本地导出变量无效。若无法保证两条路径均生效，停止升级。关闭后台任务仍会执行启动迁移，也允许 API 请求，写入口应继续隔离。
 4. **分两次启动。** 先按固定摘要升级，检查健康、实际镜像 ID、`current`/`previous` 和后台任务确已关闭。若发生回退，保持维护和暂停状态，核对数据库兼容性、候补授权与在途操作，未确认前不得恢复旧版后台任务。镜像回退不还原数据库；需要恢复时先停服并核对切换后的写入和外部提交，避免重复发送。

@@ -6,7 +6,8 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
-- **JavBus 轮次分享日与 JavDB 解析修正（v2026-12-29a 候选）**：来源健康和设置页显示本轮已提交版本的最新有效上海分享日；修正 ISO 时间精度、过期轮次显示，以及 JavDB 列表结构分类和磁力行证据归属。本轮统计只覆盖本次返回且已提交的版本，见[发布说明](docs/RELEASE-NOTES-v2026-12-29a.md)。
+- **刷新结果补齐轮次状态（v2026-12-30a 候选）**：`POST /api/refresh` 的单个来源结果在部分失败分支补回已落库的 `outcome`。部分成功为 `partial`，`ok` 仍为 `false`；JavBus 零结果失败为 `failed`。见[发布说明](docs/RELEASE-NOTES-v2026-12-30a.md)。
+- **JavBus 轮次分享日与 JavDB 解析修正（v2026-12-29a）**：来源健康和设置页显示本轮已提交版本的最新有效上海分享日；修正 ISO 时间精度、过期轮次显示，以及 JavDB 列表结构分类和磁力行证据归属。本轮统计只覆盖本次返回且已提交的版本，见[发布说明](docs/RELEASE-NOTES-v2026-12-29a.md)。
 - **来源隔离与候补修订（v2026-12-28a）**：列表、筛选、详情和图集按所选来源取证；切源时隐藏旧结果，重试沿用已确认的目标。候补引入任务修订号，探测后重新核验再提交。同步修复作品资料搜索、来源轮次与发送历史、候选连接超时、限流和时间显示。含数据库迁移，见[发布说明](docs/RELEASE-NOTES-v2026-12-28a.md)。
 - **JavBus API v2.1.6/main 数据覆盖补修（v2026-12-27b）**：JavBus 磁力显式 `sortBy=date&sortOrder=desc` 后逐行验证、按 infohash 去重并按可证 `shareDate` 本地排序；响应上限 200 行/256 KiB，取消前 20 条预截断；新增磁力检查点、`history`/`head`/`recheck` 调度与有界头部短扫/旧作品复查；补充磁力重复/重对齐/缺锚点/超限/超时等诊断；`/api/movies/search` 仅发送兜底按需调用；前端统一展示分享日期、发售日与时间精度证据。不承诺全站最新或完整覆盖。
 - **三源时间/排序/分页契约与诊断加固（v2026-12-27a）**：JavDB HTML、JavBus API 正式源与 Sukebei RSS 统一来源时区与时间证据；JavDB 空首屏提交 0 条快照并升采样版本，骨架/未知结构保留原快照，榜位区分 current/historical/none，`source_order` 与单源 `added` 游标绑定 `rank_sample_version`；JavBus 游标按同页稳定作品 ID 重对齐，写读统一规范番号并兼容旧横线键，同源证据回填不借全局番号；Sukebei 按小写 infohash 去重，`feed_cross_page_overlap` 单独统计跨页重叠；健康接口与工作台接入新诊断，旧缺值显示「未知」且真实 0 保留，游标失效同查询首屏恢复；并补修 JavDB 无效列表盒识别、单源来源身份隔离、单源分页查询重复扫描与健康面板分页/通用 RSS 区分。
@@ -124,17 +125,17 @@ scripts/ci.sh
 
 生产部署、HTTPS 反代、备份与故障处理见 [docs/DEPLOY-REMOTE.md](docs/DEPLOY-REMOTE.md)。
 
-本轮候选 **v2026-12-29a**，基线 **v2026-12-28a**。已发布版本及镜像摘要以 [GitHub Releases](https://github.com/DaDaDa12138/suk-tor/releases) 为准。升级前按[部署文档 §13](docs/DEPLOY-REMOTE.md)准备恢复点并暂停后台任务，确保自动回退到旧版时也不会自动处理候补。
+本轮候选 **v2026-12-30a**，基线 **v2026-12-29a**。已发布版本及镜像摘要以 [GitHub Releases](https://github.com/DaDaDa12138/suk-tor/releases) 为准。升级前按[部署文档 §13](docs/DEPLOY-REMOTE.md#13-发布脚本不可变-digest-流程)准备恢复点并暂停后台任务，确保自动回退到旧版时也不会自动处理候补。
 
 ```bash
-# 示例：main 的目标提交通过 CI 后，手动触发 Release image，输入 tag=2026-12-29a。
+# 示例：main 的目标提交通过 CI 后，手动触发 Release image，输入 tag=2026-12-30a。
 # 发布成功并核对版本镜像后，将 EXPECTED_DIGEST 设为 Release 中的完整 sha256:…。
 scripts/verify.sh "nick404/suk@${EXPECTED_DIGEST:?}"
 # 仅在完成 §13 的维护和备份前置检查后执行；HOST、SSH_PORT 由部署环境提供。
-scripts/upgrade.sh 2026-12-29a "${EXPECTED_DIGEST:?}"
+scripts/upgrade.sh 2026-12-30a "${EXPECTED_DIGEST:?}"
 ```
 
-镜像 tag 与源码 tag 使用同一个版本号（`2026-12-29a` / `v2026-12-29a`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
+镜像 tag 与源码 tag 使用同一个版本号（`2026-12-30a` / `v2026-12-30a`）。正式镜像只由 GitHub Actions `Release image` 在完整 CI 通过后构建并推送（需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）；生产按 registry digest 部署。`scripts/release.sh` 只生成本地/候选镜像，不推送正式 tag 或 `latest`。
 
 ## 目录
 
@@ -153,7 +154,8 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
-- [v2026-12-29a 候选发布说明](docs/RELEASE-NOTES-v2026-12-29a.md)：JavBus 轮次分享日和 JavDB 解析修正，含升级和回退要求。
+- [v2026-12-30a 候选发布说明](docs/RELEASE-NOTES-v2026-12-30a.md)：刷新响应与已记录的轮次状态一致，含升级和回退要求。
+- [v2026-12-29a 发布说明](docs/RELEASE-NOTES-v2026-12-29a.md)：JavBus 轮次分享日和 JavDB 解析修正，含升级和回退要求。
 - [v2026-12-28a 发布说明](docs/RELEASE-NOTES-v2026-12-28a.md)：来源隔离、候补修订、工作台、历史与显示修复，含升级和回退要求。
 - [v2026-12-27b 发布说明](docs/RELEASE-NOTES-v2026-12-27b.md)：JavBus API v2.1.6/main 数据覆盖补修。
 - [v2026-12-27a 发布说明](docs/RELEASE-NOTES-v2026-12-27a.md)：三源时间/排序/分页契约与诊断加固。

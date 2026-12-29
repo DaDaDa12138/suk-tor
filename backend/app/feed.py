@@ -697,7 +697,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             logger.warning("feed %s partial failure: %s", name, partial_error)
             return {"source": name, "ok": False, "error": partial_error,
                     "items": len(items), "new": len(new_hashes), "skipped": skipped,
-                    "hashes": new_hashes, "stats": stats}
+                    "hashes": new_hashes, "stats": stats, "outcome": round_outcome}
         if not stop_reason:
             cr.clear_gate(kind)
         outcome = _round_outcome(kind, stats, len(new_hashes))

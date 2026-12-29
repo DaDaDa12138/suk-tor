@@ -147,6 +147,7 @@ def test_partial_then_zero_output_failure_and_gate(monkeypatch, source):
     assert not result['ok']
     partial = _health(source)['latest_round']
     assert partial['outcome'] == 'partial' and partial['stats']['partial_error'] == 1
+    assert result.get('outcome') == partial['outcome']
     _check(partial['stats'], 1, 1, 20200304)
     failed = _run(monkeypatch, source, [], javbus_details_failed=1)
     assert not failed['ok'] and VALID not in failed['stats']
@@ -158,6 +159,7 @@ def test_partial_then_zero_output_failure_and_gate(monkeypatch, source):
     health = _health(source)
     assert VALID not in health['last_stats']
     assert [r['outcome'] for r in health['rounds'][:3]] == ['blocked', 'failed', 'partial']
+    assert failed.get('outcome') == health['rounds'][1]['outcome']
     for r in health['rounds'][:2]:
         assert {VALID, LATEST}.isdisjoint(r['stats'])
 
