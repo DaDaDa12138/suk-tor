@@ -974,7 +974,9 @@ describe("SourceHealthPanel workbench", () => {
       sourceHealth.mockResolvedValue(initial);
       sourceRounds.mockResolvedValueOnce(page([latest, older]));
       renderPanel();
-      await user.click(await screen.findByRole("button", { name: /更早一轮/ }));
+      const earlier = await screen.findByRole("button", { name: /更早一轮/ });
+      await waitFor(() => expect(earlier).toBeEnabled());
+      await user.click(earlier);
       const detail = screen.getByLabelText("所选轮次详情");
       expect(detail).toHaveTextContent(/历史轮次：.*#27/);
 
@@ -984,7 +986,7 @@ describe("SourceHealthPanel workbench", () => {
       sourceRound.mockReturnValueOnce(lookup.promise).mockResolvedValue({ ...older, source_id: 1 });
       const refresh = screen.getByRole("button", { name: "刷新状态" });
       await user.click(refresh);
-      expect(sourceRound).toHaveBeenCalledExactlyOnceWith(27, 1, expect.any(AbortSignal));
+      await waitFor(() => expect(sourceRound).toHaveBeenCalledExactlyOnceWith(27, 1, expect.any(AbortSignal)));
       await act(async () => { lookup.resolve({ ...older, source_id: 1, outcome_label: "合成页外核对成功" }); });
       expect(detail).toHaveTextContent("合成页外核对成功");
 
@@ -996,9 +998,14 @@ describe("SourceHealthPanel workbench", () => {
       expect(detail).toHaveTextContent("2024-02-29 · 有效日期 2/3");
       expect.soft(sourceRound).toHaveBeenCalledTimes(1);
 
+      const expiredLookup = deferred<SourceRound>();
       sourceRounds.mockResolvedValueOnce(page([failure, ...newer.slice(0, 9)]));
-      sourceRound.mockRejectedValueOnce(Object.assign(new Error("合成已清理"), { status: 404 }));
+      sourceRound.mockReturnValueOnce(expiredLookup.promise);
       await user.click(refresh);
+      await waitFor(() => expect(sourceRound).toHaveBeenCalledTimes(2));
+      expect(detail).toHaveTextContent(/历史轮次：.*#27/);
+      // 请求发出后，交付 404 并等待 React 提交回退状态。
+      await act(async () => { expiredLookup.reject(Object.assign(new Error("合成已清理"), { status: 404 })); });
       expect(sourceRound.mock.calls.map(([id, sourceId]) => [id, sourceId])).toEqual([[27, 1], [27, 1]]);
       expect(screen.getByText(/所选历史轮次已过期或被清理/)).toBeInTheDocument();
       expect(detail).toHaveTextContent(/最新轮次：.*#39/);
