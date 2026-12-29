@@ -912,7 +912,9 @@ describe("SourceHealthPanel workbench", () => {
       sourceHealth.mockResolvedValueOnce(snapshot([javbus])).mockResolvedValue(snapshot([{ ...javbus, latest_round: failure }]));
       sourceRounds.mockResolvedValue({ source_id: 1, total: 2, items: [latest, older] });
       renderPanel();
-      await user.click(await screen.findByRole("button", { name: /更早一轮/ }));
+      const earlier = await screen.findByRole("button", { name: /更早一轮/ });
+      await waitFor(() => expect(earlier).toBeEnabled());
+      await user.click(earlier);
       await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
       const detail = screen.getByLabelText("所选轮次详情");
       expect(detail).toHaveTextContent(/历史轮次：.*#27/);
@@ -930,21 +932,39 @@ describe("SourceHealthPanel workbench", () => {
       const initial = snapshot([javbus]);
       const page = (round: SourceRound) => ({ source_id: 1, total: 1, limit: 10, offset: 0, items: [round] });
       sourceHealth.mockResolvedValue(initial);
-      sourceRounds.mockResolvedValue(page(latest));
+      const initialPage = deferred<SourceRoundsResponse>();
+      sourceRounds.mockReturnValueOnce(initialPage.promise);
       renderPanel();
       const summary = await screen.findByLabelText("本轮摘要");
       const detail = screen.getByLabelText("所选轮次详情");
       const refresh = screen.getByRole("button", { name: "刷新状态" });
       const share = "本轮最新分享日（上海）";
+      expect(screen.getByText("正在读取轮次…")).toBeInTheDocument();
+      await act(async () => { initialPage.resolve(page(latest)); });
       for (const region of [summary, detail]) expect(region).toHaveTextContent(`${share} 2026-10-04 · 有效日期 5/7`);
       const unavailable = (message: string) => Object.assign(new Error(message), { status: 503 });
-      if (failure === "快照过期") {
-        sourceHealth.mockResolvedValueOnce({ ...initial, stale: true, cache: { stale: true } });
-      } else {
-        sourceHealth.mockRejectedValueOnce(unavailable("合成健康 503"));
-      }
-      sourceRounds.mockRejectedValueOnce(unavailable("合成首页 503"));
+      const failedHealth = deferred<SourceHealthSnapshot>();
+      const failedPage = deferred<SourceRoundsResponse>();
+      sourceHealth.mockReturnValueOnce(failedHealth.promise);
+      sourceRounds.mockReturnValueOnce(failedPage.promise);
       await user.click(refresh);
+      expect(sourceHealth).toHaveBeenCalledTimes(2);
+      expect(sourceRounds).toHaveBeenCalledTimes(2);
+      const stale = failure === "快照过期";
+      const finishHealth = async () => {
+        if (stale) {
+          failedHealth.resolve({
+            ...initial, stale: true,
+            cache: { ttl_sec: 30, age_sec: 60, ttl_remaining_sec: 0, hit: true, stale: true,
+              refresh_requested: true, refresh_blocked: false, version: 1, data_as_of: NOW },
+          });
+        } else {
+          failedHealth.reject(unavailable("合成健康 503"));
+        }
+      };
+      const failPage = async () => { failedPage.reject(unavailable("合成首页 503")); };
+      // 两条分支以相反顺序完成。两边都提交后才核对显示状态。
+      for (const finish of stale ? [finishHealth, failPage] : [failPage, finishHealth]) await act(finish);
       expect(screen.getByText(/读取轮次失败：合成首页 503/)).toBeInTheDocument();
       for (const region of [summary, detail]) {
         expect.soft(region).not.toHaveTextContent(/2026-10-04|有效日期 5\/7/);
@@ -952,12 +972,15 @@ describe("SourceHealthPanel workbench", () => {
         expect.soft(region).toHaveTextContent(/缓存轮次.*#28/);
       }
       const recovered = { ...latest, id: 29, stats: { items_returned: 2, javbus_share_valid: 1, javbus_latest_share_ymd: 20261103 } };
-      const recovery = deferred<SourceRoundsResponse>();
-      sourceHealth.mockResolvedValueOnce({ ...initial, stale: true });
-      sourceRounds.mockReturnValueOnce(recovery.promise);
+      const recoveryHealth = deferred<SourceHealthSnapshot>();
+      const recoveryPage = deferred<SourceRoundsResponse>();
+      sourceHealth.mockReturnValueOnce(recoveryHealth.promise);
+      sourceRounds.mockReturnValueOnce(recoveryPage.promise);
       await user.click(refresh);
       for (const region of [summary, detail]) expect(region).not.toHaveTextContent(/2026-10-04|有效日期 5\/7/);
-      await act(async () => { recovery.resolve(page(recovered)); });
+      const settleHealth = async () => { recoveryHealth.resolve({ ...initial, stale: true }); };
+      const settlePage = async () => { recoveryPage.resolve(page(recovered)); };
+      for (const finish of stale ? [settlePage, settleHealth] : [settleHealth, settlePage]) await act(finish);
       for (const region of [summary, detail]) {
         expect(region).toHaveTextContent(/最新轮次.*#29/);
         expect(region).toHaveTextContent(`${share} 2026-11-03 · 有效日期 1/2`);
@@ -982,6 +1005,8 @@ describe("SourceHealthPanel workbench", () => {
 
       const newer = Array.from({ length: 10 }, (_, index) => ({ ...latest, id: 38 - index }));
       const lookup = deferred<SourceRound & { source_id: number }>();
+      const manualHealth = deferred<SourceHealthSnapshot>();
+      sourceHealth.mockReturnValueOnce(manualHealth.promise);
       sourceRounds.mockResolvedValue(page(newer));
       sourceRound.mockReturnValueOnce(lookup.promise).mockResolvedValue({ ...older, source_id: 1 });
       const refresh = screen.getByRole("button", { name: "刷新状态" });
@@ -991,8 +1016,15 @@ describe("SourceHealthPanel workbench", () => {
       expect(detail).toHaveTextContent("合成页外核对成功");
 
       const failure = { ...latest, id: 39, ok: false, outcome: "failed", stats: {} };
-      sourceHealth.mockResolvedValue(snapshot([{ ...javbus, latest_round: failure }]));
+      const updated = snapshot([{ ...javbus, latest_round: failure }]);
+      const polledHealth = deferred<SourceHealthSnapshot>();
+      // 列表和详情可先完成；手动健康读取结束后才能发起轮询。
+      expect(sourceHealth).toHaveBeenCalledTimes(2);
+      await act(async () => { manualHealth.resolve(initial); });
+      sourceHealth.mockReturnValueOnce(polledHealth.promise).mockResolvedValue(updated);
       await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(sourceHealth).toHaveBeenCalledTimes(3);
+      await act(async () => { polledHealth.resolve(updated); });
       expect(detail).toHaveTextContent(/历史轮次：.*#27/);
       expect.soft(detail).toHaveTextContent("合成页外核对成功");
       expect(detail).toHaveTextContent("2024-02-29 · 有效日期 2/3");
