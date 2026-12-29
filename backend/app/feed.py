@@ -549,9 +549,15 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         pending_success = list(success_entries or [])
         javbus_cursor = stats.pop("_javbus_cursor", None) if kind == "javbus" else None
         javbus_works = stats.pop("_javbus_works", []) if kind == "javbus" else []
+        # Staged separately: neither a rolled-back checkpoint nor a failed
+        # round may advertise dates. This covers returned versions only.
+        javbus_share: dict[str, int] = {}
         try:
           with db.atomic():
-            new_hashes = repo.upsert_items(items, source_id=source.get("id"), stats_out=stats)
+            new_hashes = repo.upsert_items(
+                items, source_id=source.get("id"), stats_out=stats,
+                javbus_share_out=javbus_share if kind == "javbus" else None,
+            )
             if javbus_works:
                 repo.upsert_javbus_works(source.get("id"), javbus_works, stats_out=stats)
             stats["versions_new"] = len(new_hashes)
@@ -676,6 +682,8 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         if not partial_error and int(stats.get("feed_partial") or 0):
             partial_error = ("订阅解析不完整（部分条目缺少身份/字段，或列表被截断），"
                              "已保留可验证条目；请检查来源输出与解析证据")
+        if javbus_share and not jb_zero_failure:
+            stats.update(javbus_share)
         if partial_error:
             if stop_reason in cr.BLOCKING_REASONS:
                 cr.set_gate(kind, stop_reason,
@@ -701,6 +709,8 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
                 "skipped": skipped, "hashes": new_hashes, "stats": stats, "outcome": outcome}
     except Exception as exc:  # noqa: BLE001 - reported through feed_state
+        stats.pop("javbus_share_valid", None)
+        stats.pop("javbus_latest_share_ymd", None)
         # httpx 的超时/连接类异常 str() 是空的，日志会变成「failed: 」查不出是哪一步，
         # 所以没有消息时退回类名。
         detail = str(exc) or type(exc).__name__

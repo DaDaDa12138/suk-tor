@@ -753,8 +753,29 @@ def _schedulable_pending_rows(conn: Any, source_id: int, now: int, limit: int = 
         (source_id, now, now, int(limit)),
     ).fetchall()
 
-class JavDBListError(RuntimeError):
+class JavDBListError(cr.CollectorStop):
     """List page produced no parseable boxes; classified, never force-relogin."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("list_layout", stage="list", message=message)
+
+
+# CSS 'i' folds ASCII only. Use the same scheme boundary for discovery and
+# row isolation, or a mixed-case sibling can lend its size to another hash.
+_JD_MAGNET_ANCHOR = 'a[href^="magnet:?" i]'
+
+
+def _anchor_hash(node: Any) -> tuple[str | None, str]:
+    # Lexbor has already decoded HTML entities. Preserve the query verbatim.
+    href = node.attributes.get("href") or ""
+    if re.search(r"[\x00-\x20\x7f]|%(?![0-9a-fA-F]{2})", href):
+        return None, href
+    # The optional URI fragment is neither hash evidence nor part of the magnet query.
+    query = href[len("magnet:?"):].partition("#")[0]
+    values = re.findall(r"(?:^|&)xt=urn:btih:([^&]*)", query, re.ASCII | re.I)
+    if len(values) != 1 or not re.fullmatch(r"[0-9a-fA-F]{40}|[a-zA-Z2-7]{32}", values[0]):
+        return None, href
+    return _hex_from_btih(values[0]), "magnet:?" + query
 
 
 async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, cookie: str = "",
@@ -1386,7 +1407,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 reason = "network_error"
             return [], reason, {"fail": 1, "_retry_after": retry_after}
         detail = HTMLParser(detail_raw.decode("utf-8", errors="replace"))
-        anchors = detail.css("div.magnet-name a[href^=magnet]")
+        anchors = detail.css(f"div.magnet-name {_JD_MAGNET_ANCHOR}")
         has_page = detail.css_first("h2.title") is not None or detail.css_first("div.panel-block") is not None
         permission_hint = _detail_permission_hint(detail)
         if not has_page:
@@ -1413,6 +1434,16 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         if structure == "unknown":
             return [], "detail_structure_unknown", {
                 "empty": 0, "fail": 1, "detail_structure_unknown": 1, **ident_counts}
+        checked = [(a, *_anchor_hash(a)) for a in anchors[:_JD_MAX_ANCHORS]]
+        if checked and not any(h for _, h, _ in checked):
+            # Malformed links alone cannot confirm a detail or authorize a rating.
+            invalid = {"fail": 1, "anchors_total": len(anchors), "invalid_hash": len(checked),
+                       "truncated": len(anchors) - len(checked), **ident_counts}
+            if permission_hint:
+                return [], "detail_permission_denied", {**invalid, "detail_permission_denied": 1}
+            if invalid["truncated"]:
+                return [], "detail_partial", invalid
+            return [], "detail_structure_unknown", {**invalid, "detail_structure_unknown": 1}
         rating_info = _parse_rating_info(detail)
         rating_probe, rating_votes = rating_info.get("score"), rating_info.get("votes")
         rating_counts = {
@@ -1462,20 +1493,10 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         items: list[dict[str, Any]] = []
         by_hash: dict[str, int] = {}
 
-        def _anchor_hash(node: Any) -> tuple[str | None, str]:
-            raw_href = html.unescape(node.attributes.get("href") or "")
-            mm = re.search(r"urn:btih:([0-9a-zA-Z]{32,40})", raw_href, re.I)
-            if not mm:
-                return None, raw_href
-            hh = _hex_from_btih(mm.group(1))
-            if not hh or not re.fullmatch(r"[0-9a-f]{40}", hh):
-                return None, raw_href
-            return hh, raw_href
-
         def _node_hashes(node: Any) -> set[str]:
             found: set[str] = set()
             try:
-                anchors_in = node.css("a[href^=magnet]")
+                anchors_in = node.css(_JD_MAGNET_ANCHOR)
             except Exception:  # noqa: BLE001
                 anchors_in = []
             for a in anchors_in:
@@ -1486,8 +1507,7 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
 
         # Enumerate a bounded metadata window (200 anchors), then keep at most 40
         # submissions prioritized so bad/out-of-range rows cannot hide a valid 41st.
-        for anchor in anchors[:_JD_MAX_ANCHORS]:
-            infohash, href = _anchor_hash(anchor)
+        for anchor, infohash, href in checked:
             if not infohash:
                 counts["invalid_hash"] += 1
                 continue

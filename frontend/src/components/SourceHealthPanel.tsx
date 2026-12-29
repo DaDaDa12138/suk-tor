@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, appPath } from "../api";
 import { dateTime } from "../format";
+import { javbusRoundShare } from "../javbusRoundShare";
 import { Modal, Spinner, useToast } from "../ui";
 import { ExternalApiCandidateBar } from "./ExternalApiCandidate";
 import { SourceWorkbenchModal } from "./SourceWorkbenchModal";
@@ -9,6 +10,14 @@ import type { SourceCoverageReport, SourceEvidenceCounters, SourceHealthItem, So
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
 const ROUND_PAGE = 10;
+
+type RoundPage = { items: SourceRound[]; total: number; loading: boolean; error: string | null; firstPageRequest: number };
+
+// 快照和分页可能乱序到达。按接口的 id 降序保留同一来源的新轮次，不改变历史选择。
+function includeLatest(page: RoundPage, latest?: SourceRound | null): RoundPage {
+  if (latest?.id == null || latest.id <= (page.items[0]?.id ?? 0)) return page;
+  return { ...page, items: [latest, ...page.items], total: page.total + 1 };
+}
 
 const QUALITY_STATUS_LABELS: Record<string, string> = {
   ok: "正常", ok_empty: "正常但无新结果", failed: "失败", rate_limited: "被限流或退避",
@@ -287,7 +296,7 @@ export function SourceHealthPanel({
   const [mobileDetail, setMobileDetail] = useState(initialSourceId != null);
   const [history, setHistory] = useState<{ sourceId: number; round: SourceRound } | null>(null);
   const [historyUnverified, setHistoryUnverified] = useState(false);
-  const [rounds, setRounds] = useState<Record<number, { items: SourceRound[]; total: number; loading: boolean; error: string | null }>>({});
+  const [rounds, setRounds] = useState<Record<number, RoundPage>>({});
   const [moreRequest, setMoreRequest] = useState<{ sourceId: number; req: number } | null>(null);
   const [coverage, setCoverage] = useState<SourceCoverageReport | null>(null);
   const [coverageLoading, setCoverageLoading] = useState(false);
@@ -343,29 +352,26 @@ export function SourceHealthPanel({
     try {
       const snapshot = await api.sourceHealth(undefined, manual);
       if (!aliveRef.current) return;
+      const stale = snapshot.stale || snapshot.cache?.stale;
       setData(snapshot);
       setLastGoodAt(snapshot.generated_at * 1000);
       setError(null);
       if (manual) {
         setCacheNotice(snapshot.cache?.refresh_blocked
           ? `缓存仍在 ${Math.round(snapshot.cache.ttl_remaining_sec)} 秒有效期内，未重新聚合；调度、退避与闸门字段已实时更新。`
-          : snapshot.stale
+          : stale
             ? "刷新失败，当前显示上次成功数据。"
             : "已重新聚合最新状态（未触发采集）。");
       }
       settleChecking(snapshot);
-      // 新轮次到了：只把最新一轮并入已加载历史，不重置当前选择。
-      const sid = selectedIdRef.current;
-      if (sid && snapshot.latest_round) {
-        const latest = snapshot.latest_round;
-        const latestId = latest.id ?? snapshot.items.find((x) => x.id === sid)?.latest_round_id;
-        if (latestId != null) {
-          setRounds((prev) => {
-            const cur = prev[sid];
-            if (!cur || cur.items.some((x) => x.id === latestId)) return prev;
-            return { ...prev, [sid]: { ...cur, items: [latest, ...cur.items] } };
-          });
-        }
+      if (!stale) {
+        setRounds((prev) => {
+          const next = { ...prev };
+          for (const { id, latest_round: latest } of snapshot.items) {
+            if (prev[id]) next[id] = includeLatest(prev[id], latest);
+          }
+          return next;
+        });
       }
     } catch (err) {
       if (!aliveRef.current) return;
@@ -485,17 +491,18 @@ export function SourceHealthPanel({
       roundsAbortRef.current = controller;
       setRounds((prev) => ({
         ...prev,
-        [sourceId]: { items: prev[sourceId]?.items ?? [], total: prev[sourceId]?.total ?? 0, loading: true, error: null },
+        [sourceId]: { items: prev[sourceId]?.items ?? [], total: prev[sourceId]?.total ?? 0, loading: true, error: null, firstPageRequest: req },
       }));
       try {
         const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset, controller.signal);
         if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
-        setRounds((prev) => ({ ...prev, [sourceId]: { items: res.items, total: res.total, loading: false, error: null } }));
+        const page = { items: res.items, total: res.total, loading: false, error: null, firstPageRequest: req };
+        setRounds((prev) => ({ ...prev, [sourceId]: res.items.length ? includeLatest(page, prev[sourceId]?.items[0]) : page }));
       } catch (err) {
         if ((err as Error).name === "AbortError" || req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
         setRounds((prev) => ({
           ...prev,
-          [sourceId]: { items: prev[sourceId]?.items ?? [], total: prev[sourceId]?.total ?? 0, loading: false, error: (err as Error).message || "读取轮次失败" },
+          [sourceId]: { ...prev[sourceId], loading: false, error: (err as Error).message || "读取轮次失败" },
         }));
       }
     } else {
@@ -507,7 +514,7 @@ export function SourceHealthPanel({
           const cur = prev[sourceId];
           const seen = new Set((cur?.items ?? []).map((r) => r.id));
           const merged = [...(cur?.items ?? []), ...res.items.filter((r) => r.id == null || !seen.has(r.id))];
-          return { ...prev, [sourceId]: { items: merged, total: res.total, loading: false, error: null } };
+          return { ...prev, [sourceId]: { ...cur, items: merged, total: res.total, loading: false, error: null } };
         });
       } catch (err) {
         if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
@@ -538,11 +545,13 @@ export function SourceHealthPanel({
     setExpiredNotice(false);
   };
 
-  // 单轮详情独立于分页列表，避免改变最新轮次或下一页的偏移量。
+  // 独立核对只跟随首页重读和所选轮次是否在列表中。健康快照合入其他轮次时无需重查。
+  const firstPageRequest = roundState?.firstPageRequest;
+  const needsHistoryLookup = selectedRoundId != null && roundState != null && !roundState.loading && !roundState.error
+    && !roundState.items.some((r) => r.id === selectedRoundId);
   useEffect(() => {
     setHistoryUnverified(false);
-    if (selectedId == null || selectedRoundId == null || !roundState || roundState.loading || roundState.error) return;
-    if (roundState.items.some((r) => r.id === selectedRoundId)) return;
+    if (selectedId == null || selectedRoundId == null || !needsHistoryLookup) return;
     const controller = new AbortController();
     api.sourceRound(selectedRoundId, selectedId, controller.signal)
       .then((round) => {
@@ -563,7 +572,7 @@ export function SourceHealthPanel({
         setExpiredNotice(true);
       });
     return () => controller.abort();
-  }, [selectedId, selectedRoundId, roundState]);
+  }, [selectedId, selectedRoundId, firstPageRequest, needsHistoryLookup]);
 
   const retry = async (item: SourceHealthItem) => {
     if (!item.retry_allowed || pending.includes(item.id) || item.status === "running") return;
@@ -592,6 +601,13 @@ export function SourceHealthPanel({
   const activeRound = selectedRound ?? roundList[0] ?? selected?.latest_round ?? null;
   const activeIndex = activeRound ? roundList.findIndex((r) => r.id === activeRound.id) : -1;
   const viewingHistory = selectedRoundId != null && selectedRound != null;
+  const snapshotStale = data?.stale || data?.cache?.stale;
+  const latestShareUnavailable = sourceKind === "javbus" && !viewingHistory
+    && (error || snapshotStale) && (!roundState || roundState.loading || roundState.error);
+  const roundLabel = viewingHistory ? "历史轮次" : latestShareUnavailable ? "缓存轮次" : "最新轮次";
+  const share = sourceKind === "javbus" && activeRound
+    ? latestShareUnavailable ? "最新轮次暂不可用" : javbusRoundShare(activeRound)
+    : null;
   const summary = stageSummary(activeRound);
   const identity = identitySummary(activeRound);
   const activeReasons = activeRound ? (activeRound.reasons ?? []) : (selected?.reasons ?? []);
@@ -655,7 +671,7 @@ export function SourceHealthPanel({
             <button className="ghost-btn" onClick={() => setCacheNotice(null)}>知道了</button>
           </div>
         ) : null}
-        {data?.stale ? (
+        {snapshotStale ? (
           <div className="src-health-banner is-error" role="alert">
             当前显示上次成功聚合的数据（版本 {data.cache?.version ?? "—"}，聚合于 {data.data_as_of ? dateTime(data.data_as_of) : "未知"}）。
             {data.stale_error ? ` 上次刷新失败：${data.stale_error}` : ""}
@@ -787,6 +803,9 @@ export function SourceHealthPanel({
                       <span>下次计划 <b>{!selected.enabled ? "已禁用" : selected.next_run_at ? dateTime(selected.next_run_at) : selected.next_allowed_at ? `最早可尝试 ${dateTime(selected.next_allowed_at)}，计划待调度` : "计划待调度"}</b></span>
                       <span>当前阻塞 <b>{selected.retry_reason ?? "无"}</b></span>
                       <span>本轮证据质量 <b>{roundEvidenceText(activeRound)}</b></span>
+                      {share && activeRound ? (
+                        <span>{roundLabel}{activeRound.id != null ? ` #${activeRound.id}` : ""} · 本轮最新分享日（上海） <b>{share}</b></span>
+                      ) : null}
                     </div>
                     <dl className="src-health-facts">
                       <div><dt>当前状态</dt><dd>{selected.status_label}</dd></div>
@@ -1062,9 +1081,10 @@ export function SourceHealthPanel({
                     {activeRound ? (
                       <div className="src-round-detail" aria-label="所选轮次详情">
                         <p className="muted small">
-                          {viewingHistory ? "历史轮次" : "最新轮次"}：{dateTime(activeRound.at)} · {outcomeText(activeRound)}
+                          {roundLabel}：{dateTime(activeRound.at)} · {outcomeText(activeRound)}
                           {activeRound.id != null ? ` · #${activeRound.id}` : ""}
                         </p>
+                        {share ? <p>本轮最新分享日（上海） <b>{share}</b></p> : null}
                         {activeRound.stop_stage_label || activeRound.stop_reason_label ? (
                           <p><b>停止阶段：</b>{activeRound.stop_stage_label ?? "未记录"}　<b>原因：</b>{activeRound.stop_reason_label ?? "未记录"}</p>
                         ) : null}

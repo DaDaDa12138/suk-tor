@@ -52,6 +52,11 @@ CURSOR_VERSION = 2
 _TZ = ZoneInfo("Asia/Shanghai")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
 _MAGNET_RE = re.compile(r"^magnet:\?xt=urn:btih:([0-9A-Za-z]{32,40})(?:&|$)", re.I)
+_ISO_SHARE_CLOCK_RE = re.compile(
+    r"^[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|[0-9]{4}|-W[0-9]{2}(?:-[0-9])?|W[0-9]{2}[0-9]?)"
+    r".(?P<clock>[0-9]{2}(?::?[0-9]{2}){0,2})(?=$|[.,+-]|[0-9][+-])",
+    re.DOTALL,
+)
 _SIZE_TEXT_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB|B)$", re.I)
 _SIZE_UNITS = {
     "b": 1,
@@ -378,11 +383,12 @@ def _parse_share_time(text: Any, stats: dict[str, Any] | None = None) -> tuple[i
     ):
         try:
             dt = datetime.strptime(value, fmt).replace(tzinfo=_TZ)
-            _bump(stats, "javbus_time_ok")
-            _bump(stats, f"javbus_time_{prec}")
-            return int(dt.timestamp()), prec, "ok"
-        except ValueError:
+            ts = int(dt.timestamp())
+        except (ValueError, OverflowError):
             continue
+        _bump(stats, "javbus_time_ok")
+        _bump(stats, f"javbus_time_{prec}")
+        return ts, prec, "ok"
     iso = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
     try:
         dt = datetime.fromisoformat(iso)
@@ -390,16 +396,17 @@ def _parse_share_time(text: Any, stats: dict[str, Any] | None = None) -> tuple[i
             dt = dt.replace(tzinfo=_TZ)
         else:
             dt = dt.astimezone(_TZ)
-        if re.search(r":\d{2}:\d{2}", value):
-            prec = "second"
-        elif ":" in value:
-            prec = "minute"
-        else:
-            prec = "day"
+        ts = int(dt.timestamp())
+        # fromisoformat decides acceptance. The original clock fields carry
+        # precision even when the seconds are zero or the offset has colons.
+        match = _ISO_SHARE_CLOCK_RE.match(iso)
+        prec = "day"
+        if match:
+            prec = "second" if len(match["clock"].replace(":", "")) == 6 else "minute"
         _bump(stats, "javbus_time_ok")
         _bump(stats, f"javbus_time_{prec}")
-        return int(dt.timestamp()), prec, "ok"
-    except ValueError:
+        return ts, prec, "ok"
+    except (ValueError, OverflowError):
         pass
     _bump(stats, "javbus_time_invalid")
     return None, "unknown", "invalid"

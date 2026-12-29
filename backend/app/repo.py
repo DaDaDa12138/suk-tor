@@ -352,9 +352,23 @@ def _posted_at(item: dict[str, Any], now: int, kind: str) -> int:
     return int(item.get("published_at") or now)
 
 
+def _javbus_share_day(item: dict[str, Any], source_id: int, now: int) -> int | None:
+    """Shanghai calendar day observed on this returned version, before storage fallbacks."""
+    ts = item.get("source_published_at")
+    if (item.get("source_id", source_id) != source_id or item.get("torrent_posted_at")
+            or item.get("_share_status") != "ok" or item.get("time_source") != "javbus_share_date"
+            or item.get("time_kind") != "source_published" or item.get("time_is_proxy")
+            or item.get("time_precision") not in ("day", "minute", "second")
+            or type(ts) is not int or not 0 < ts <= now):
+        return None
+    # Day/minute observations are already anchored at the start of their unit.
+    return int(time_evidence.calendar_date(ts, "javbus_share_date").replace("-", ""))
+
+
 def upsert_items(
     items: Iterable[dict[str, Any]], source_id: int | None = None,
     stats_out: dict[str, Any] | None = None,
+    *, javbus_share_out: dict[str, int] | None = None,
 ) -> list[str]:
     """Insert new torrents, refresh volatile fields. Returns newly added hashes.
 
@@ -368,6 +382,7 @@ def upsert_items(
     new_hashes: list[str] = []
     updated_count = 0
     relations_before = 0
+    share_days: dict[str, int] = {}
     with db.session() as conn:
         kind = ""
         if source_id:
@@ -707,6 +722,12 @@ def upsert_items(
                     existing_time.get(str(item["infohash"])),
                     posted, si_kind, si_prec, si_src, si_t_conflict, str(item.get("time_raw") or ""),
                 )
+                # Reconciliation can retain an older day. Use it only to veto
+                # conflicts, never to supply a date missing from this round.
+                if kind == "javbus" and javbus_share_out is not None and not si_t_conflict:
+                    day = _javbus_share_day(item, source_id, now)
+                    if day is not None:
+                        share_days[item["infohash"]] = day
                 # Distinguish unobserved (key absent / None -> preserve) from an
                 # explicit clear ([] / "" -> clear) and a real non-empty update.
                 if "tags" in item and item.get("tags") is not None:
@@ -892,6 +913,10 @@ def upsert_items(
                            release_at=COALESCE(excluded.release_at, site_codes.release_at)""",
                     [(key, source_id, at, rel) for key, rel, at in release_only],
                 )
+    if kind == "javbus" and javbus_share_out is not None:
+        javbus_share_out["javbus_share_valid"] = len(share_days)
+        if share_days:
+            javbus_share_out["javbus_latest_share_ymd"] = max(share_days.values())
     if stats_out is not None:
         stats_out["versions_updated"] = updated_count
         stats_out["versions_unchanged"] = max(0, len(items) - len(new_hashes) - updated_count)

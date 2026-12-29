@@ -223,6 +223,7 @@ _STAT_KEYS = {
     "javbus_size_text_only", "javbus_size_number_only", "javbus_size_unknown",
     "javbus_time_ok", "javbus_time_unknown", "javbus_time_invalid",
     "javbus_time_day", "javbus_time_minute", "javbus_time_second",
+    "javbus_share_valid", "javbus_latest_share_ymd",
     "javbus_date_ok", "javbus_date_unknown", "javbus_date_invalid",
     "javbus_meta_ok", "javbus_meta_invalid", "javbus_meta_missing", "javbus_meta_legacy",
     "javbus_seeders_unknown",

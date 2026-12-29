@@ -860,6 +860,154 @@ describe("SourceHealthPanel workbench", () => {
     expect(document.querySelector(".src-health-meta")?.textContent).toContain(`状态获取于 ${dateTime(NOW)}`);
   });
 
+  describe("JavBus 本轮最新分享日", () => {
+    const latest = { ...ROUND_OLDER, id: 28, stats: { items_returned: 7, javbus_share_valid: 5, javbus_latest_share_ymd: 20261004 } };
+    const older = { ...ROUND_OLDER, id: 27, at: NOW - 1800, ok: false, outcome: "partial", outcome_label: "部分成功",
+      stats: { items_returned: 3, javbus_share_valid: 2, javbus_latest_share_ymd: 20240229 } };
+    const javbus = item({ name: "合成甲", kind: "javbus", kind_label: "JavBus", latest_round: latest, last_stats: latest.stats });
+
+    it("切换历史、最新及来源只展示所选轮已提交版本，区分未记录、零、失败和拦截", async () => {
+      const user = userEvent.setup();
+      const history = [latest, older,
+        { ...ROUND_OLDER, id: 26, stats: { items_returned: 7, javbus_time_ok: 7 } },
+        { ...ROUND_OLDER, id: 25, stats: { items_returned: 0, javbus_share_valid: 0 } },
+        { ...ROUND_OLDER, id: 24, stats: { items_returned: 9, javbus_share_valid: 0 } },
+        { ...latest, id: 23, ok: false, outcome: "failed" },
+        { ...latest, id: 22, ok: false, outcome: "blocked" },
+        { ...latest, id: 21, gate_blocked: true },
+      ];
+      sourceHealth.mockResolvedValue(snapshot([javbus, item({ id: 2, name: "合成乙", latest_round: latest })]));
+      sourceRounds.mockImplementation(async (id: number) => ({ source_id: id, total: history.length, items: history }));
+      renderPanel();
+      const summary = await screen.findByLabelText("本轮摘要");
+      const earlier = await screen.findByRole("button", { name: /更早一轮/ });
+      await waitFor(() => expect(earlier).toBeEnabled());
+      expect(summary).toHaveTextContent("本轮最新分享日（上海） 2026-10-04 · 有效日期 5/7");
+      expect(summary).not.toHaveTextContent(/2026-10-04 \d\d:|上游最新|全站同步/);
+      await user.click(earlier);
+      expect(summary).toHaveTextContent(/历史轮次 #27.*2024-02-29 · 有效日期 2\/3.*部分成功.*已提交/);
+      expect(summary).not.toHaveTextContent("2026-10-04");
+      for (const text of ["未记录", "无版本 · 有效日期 0/0", "无有效日期 · 有效日期 0/9", "失败，无结果", "被阻止，无结果", "被阻止，无结果"]) {
+        await user.click(earlier);
+        expect(summary).toHaveTextContent(`本轮最新分享日（上海） ${text}`);
+        expect(summary).not.toHaveTextContent(/2024-02-29|2026-10-04/);
+        if (!text.includes("/")) expect(summary).not.toHaveTextContent(/有效日期 \d/);
+      }
+      await user.click(screen.getByRole("button", { name: "返回最新" }));
+      expect(summary).toHaveTextContent("2026-10-04 · 有效日期 5/7");
+      await user.click(earlier);
+      const nav = within(screen.getByRole("navigation", { name: "采集源列表" }));
+      await user.click(nav.getByRole("button", { name: /合成乙/ }));
+      expect(screen.getByLabelText("本轮摘要")).not.toHaveTextContent(/分享日|有效日期|2024-02-29|2026-10-04/);
+      await user.click(nav.getByRole("button", { name: /合成甲/ }));
+      expect(screen.getByLabelText("本轮摘要")).toHaveTextContent("2026-10-04 · 有效日期 5/7");
+      expect(sourceRounds).toHaveBeenCalledTimes(2);
+      expect(sourceHealth).toHaveBeenCalledTimes(1);
+      expect(sourceRound).not.toHaveBeenCalled();
+    });
+
+    it("轮询收到更新的同源失败轮，保留历史选择，返回最新不沿用缓存首页日期", async () => {
+      const user = userEvent.setup();
+      const failure = { ...latest, id: 29, ok: false, outcome: "failed", stats: {} };
+      sourceHealth.mockResolvedValueOnce(snapshot([javbus])).mockResolvedValue(snapshot([{ ...javbus, latest_round: failure }]));
+      sourceRounds.mockResolvedValue({ source_id: 1, total: 2, items: [latest, older] });
+      renderPanel();
+      await user.click(await screen.findByRole("button", { name: /更早一轮/ }));
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      const detail = screen.getByLabelText("所选轮次详情");
+      expect(detail).toHaveTextContent(/历史轮次：.*#27/);
+      expect(detail).toHaveTextContent("2024-02-29 · 有效日期 2/3");
+      await user.click(screen.getByRole("button", { name: "返回最新" }));
+      expect(detail).toHaveTextContent(/最新轮次：.*#29/);
+      expect(detail).toHaveTextContent("失败，无结果");
+      expect(screen.getByLabelText("本轮摘要")).not.toHaveTextContent(/2024-02-29|2026-10-04|有效日期 \d/);
+      expect(sourceRounds).toHaveBeenCalledTimes(1);
+      expect(sourceRound).not.toHaveBeenCalled();
+    });
+
+    it.each(["快照过期", "健康读取失败"])("分享日复验：%s且分页 503 时，两处均撤下旧日期，恢复后使用新轮次", async (failure) => {
+      const user = userEvent.setup();
+      const initial = snapshot([javbus]);
+      const page = (round: SourceRound) => ({ source_id: 1, total: 1, limit: 10, offset: 0, items: [round] });
+      sourceHealth.mockResolvedValue(initial);
+      sourceRounds.mockResolvedValue(page(latest));
+      renderPanel();
+      const summary = await screen.findByLabelText("本轮摘要");
+      const detail = screen.getByLabelText("所选轮次详情");
+      const refresh = screen.getByRole("button", { name: "刷新状态" });
+      const share = "本轮最新分享日（上海）";
+      for (const region of [summary, detail]) expect(region).toHaveTextContent(`${share} 2026-10-04 · 有效日期 5/7`);
+      const unavailable = (message: string) => Object.assign(new Error(message), { status: 503 });
+      if (failure === "快照过期") {
+        sourceHealth.mockResolvedValueOnce({ ...initial, stale: true, cache: { stale: true } });
+      } else {
+        sourceHealth.mockRejectedValueOnce(unavailable("合成健康 503"));
+      }
+      sourceRounds.mockRejectedValueOnce(unavailable("合成首页 503"));
+      await user.click(refresh);
+      expect(screen.getByText(/读取轮次失败：合成首页 503/)).toBeInTheDocument();
+      for (const region of [summary, detail]) {
+        expect.soft(region).not.toHaveTextContent(/2026-10-04|有效日期 5\/7/);
+        expect.soft(region).toHaveTextContent(`${share} 最新轮次暂不可用`);
+        expect.soft(region).toHaveTextContent(/缓存轮次.*#28/);
+      }
+      const recovered = { ...latest, id: 29, stats: { items_returned: 2, javbus_share_valid: 1, javbus_latest_share_ymd: 20261103 } };
+      const recovery = deferred<SourceRoundsResponse>();
+      sourceHealth.mockResolvedValueOnce({ ...initial, stale: true });
+      sourceRounds.mockReturnValueOnce(recovery.promise);
+      await user.click(refresh);
+      for (const region of [summary, detail]) expect(region).not.toHaveTextContent(/2026-10-04|有效日期 5\/7/);
+      await act(async () => { recovery.resolve(page(recovered)); });
+      for (const region of [summary, detail]) {
+        expect(region).toHaveTextContent(/最新轮次.*#29/);
+        expect(region).toHaveTextContent(`${share} 2026-11-03 · 有效日期 1/2`);
+      }
+      expect(sourceHealth).toHaveBeenCalledTimes(3);
+      expect(sourceRounds.mock.calls.map(([id, limit, offset]) => [id, limit, offset])).toEqual(Array.from({ length: 3 }, () => [1, 10, 0]));
+      expect(sourceRound).not.toHaveBeenCalled();
+    });
+
+    it("分享日复验：页外历史核对成功后新快照不再读取详情，手动刷新仍可核对已清理轮次", async () => {
+      const user = userEvent.setup();
+      const initial = snapshot([javbus]);
+      const page = (items: SourceRound[]): SourceRoundsResponse => ({ source_id: 1, total: items.length, limit: 10, offset: 0, items });
+      sourceHealth.mockResolvedValue(initial);
+      sourceRounds.mockResolvedValueOnce(page([latest, older]));
+      renderPanel();
+      await user.click(await screen.findByRole("button", { name: /更早一轮/ }));
+      const detail = screen.getByLabelText("所选轮次详情");
+      expect(detail).toHaveTextContent(/历史轮次：.*#27/);
+
+      const newer = Array.from({ length: 10 }, (_, index) => ({ ...latest, id: 38 - index }));
+      const lookup = deferred<SourceRound & { source_id: number }>();
+      sourceRounds.mockResolvedValue(page(newer));
+      sourceRound.mockReturnValueOnce(lookup.promise).mockResolvedValue({ ...older, source_id: 1 });
+      const refresh = screen.getByRole("button", { name: "刷新状态" });
+      await user.click(refresh);
+      expect(sourceRound).toHaveBeenCalledExactlyOnceWith(27, 1, expect.any(AbortSignal));
+      await act(async () => { lookup.resolve({ ...older, source_id: 1, outcome_label: "合成页外核对成功" }); });
+      expect(detail).toHaveTextContent("合成页外核对成功");
+
+      const failure = { ...latest, id: 39, ok: false, outcome: "failed", stats: {} };
+      sourceHealth.mockResolvedValue(snapshot([{ ...javbus, latest_round: failure }]));
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(detail).toHaveTextContent(/历史轮次：.*#27/);
+      expect.soft(detail).toHaveTextContent("合成页外核对成功");
+      expect(detail).toHaveTextContent("2024-02-29 · 有效日期 2/3");
+      expect.soft(sourceRound).toHaveBeenCalledTimes(1);
+
+      sourceRounds.mockResolvedValueOnce(page([failure, ...newer.slice(0, 9)]));
+      sourceRound.mockRejectedValueOnce(Object.assign(new Error("合成已清理"), { status: 404 }));
+      await user.click(refresh);
+      expect(sourceRound.mock.calls.map(([id, sourceId]) => [id, sourceId])).toEqual([[27, 1], [27, 1]]);
+      expect(screen.getByText(/所选历史轮次已过期或被清理/)).toBeInTheDocument();
+      expect(detail).toHaveTextContent(/最新轮次：.*#39/);
+      expect(detail).toHaveTextContent("失败，无结果");
+      expect(sourceHealth).toHaveBeenCalledTimes(4);
+      expect(sourceRounds.mock.calls.map(([id, limit, offset]) => [id, limit, offset])).toEqual(Array.from({ length: 3 }, () => [1, 10, 0]));
+    });
+  });
+
   it("JavBus 健康覆盖展示游标重对齐/缺锚点并与轮次技术统计对照", async () => {
     const user = userEvent.setup();
     const coverage = (external: Record<string, unknown>) => ({

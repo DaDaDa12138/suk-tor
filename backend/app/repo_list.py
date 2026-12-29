@@ -823,6 +823,21 @@ def list_torrents(
         if ambiguous_identity:
             key_like = "\u0000"
         stripped = query.strip()
+        if source_view:
+            source_match = "si.title LIKE ?"
+            params.append(like)
+            if code_key and not ambiguous_identity and stripped.upper() == code_key:
+                # A date-like suffix can be the parsed identity of EX877885-123.
+                # A matching suffix alone cannot vouch for a legacy key's prefix.
+                # Parsed displays are already covered by the identity branch.
+                # Only a retained source key can add a match: cheaply reject
+                # rows missing its first or last character before computing the
+                # trusted display. Allow separators anywhere in the stored key.
+                source_match += (
+                    " OR (si.source_code_key LIKE ? AND si.source_code_state IN ('own', 'source')"
+                    f" AND UPPER(REPLACE({source_display_expr}, '-', '')) = ?)"
+                )
+                params += [f"%{code_key[0]}%{code_key[-1]}%", code_key]
         if db.FTS_ENABLED and len(stripped) >= 3:
             # 走 trigram 索引做子串匹配。注意不能写成
             #   rowid IN (...) OR infohash LIKE '%x%' OR code_key LIKE '%x%'
@@ -833,8 +848,7 @@ def list_torrents(
                 # Source view searches the source's own title (or its effective
                 # translation), never another source's global title that happens
                 # to share the infohash.
-                branches = ["si.title LIKE ?"]
-                params.append(like)
+                branches = [source_match]
             else:
                 branches = ["t.rowid IN (SELECT rowid FROM torrents_fts WHERE torrents_fts MATCH ?)"]
                 params.append(phrase)
@@ -880,13 +894,13 @@ def list_torrents(
                     alias_sql = f" OR t.code_key IN ({marks})"
             raw_key = stripped.upper()
             if source_view:
-                where.append("(si.title LIKE ? OR t.infohash LIKE ? OR "
+                where.append("(" + source_match + " OR t.infohash LIKE ? OR "
                              + source_identity_expr + " LIKE ?"
                              + alias_sql + " OR ("
                              + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                              " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
                              " AND st2.source_id = si.source_id)))")
-                params += [like, like, key_like]
+                params += [like, key_like]
                 if alias_keys:
                     params += alias_keys
                 params.append(like)

@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, appPath } from "../../api";
 import { dateTime, relative } from "../../format";
+import { javbusRoundShare } from "../../javbusRoundShare";
 import type {
   CategoryList,
   Source,
@@ -151,6 +152,8 @@ export function SourcesPanel({
   const [items, setItems] = useState<Source[]>([]);
   const [drafts, setDrafts] = useState<Record<number, Draft>>(() => ({ ...draftCache.drafts }));
   const [health, setHealth] = useState<Record<number, SourceHealthItem>>({});
+  const [healthFresh, setHealthFresh] = useState(false);
+  const loadRequest = useRef(0);
   const [busy, setBusy] = useState<number | null>(null);
   const [activeId, setActiveId] = useState<number | null>(draftCache.activeId);
   const [filter, setFilter] = useState(draftCache.filter);
@@ -187,19 +190,23 @@ export function SourcesPanel({
     draftCache.filter = filter;
   }, [activeId, filter]);
 
-  const loadHealth = async () => {
+  const loadHealth = async (request: number) => {
     try {
       const snap = await api.sourceHealth();
-      const list = (snap as unknown as { items?: SourceHealthItem[] }).items ?? [];
-      setHealth(Object.fromEntries(list.map((h) => [h.id, h])));
+      if (request !== loadRequest.current) return;
+      setHealth(Object.fromEntries(snap.items.map((h) => [h.id, h])));
+      setHealthFresh(!snap.stale && !snap.cache?.stale);
     } catch {
-      /* 状态接口失败时保留已有状态，不伪造健康 */
+      /* 保留已有状态；刷新开始时已撤下旧轮次的分享日。 */
     }
   };
 
   const load = async () => {
+    const request = ++loadRequest.current;
+    setHealthFresh(false);
     try {
       const { items: list } = await api.sources();
+      if (request !== loadRequest.current) return;
       setItems(list);
       if (!deepLinkRef.current) {
         deepLinkRef.current = true;
@@ -211,7 +218,7 @@ export function SourcesPanel({
         for (const s of list) next[s.id] = prev[s.id] ?? draftFrom(s);
         return next;
       });
-      void loadHealth();
+      void loadHealth(request);
     } catch (err) {
       toast("err", (err as Error).message);
     }
@@ -506,6 +513,7 @@ export function SourcesPanel({
           const active = activeId === source.id;
           const draft = drafts[source.id];
           const isFormal = source.kind === "javbus";
+          const latest = healthFresh && h?.kind === "javbus" ? h.latest_round : null;
           return (
             <div className={`source source-row ${source.enabled ? "" : "off"}${active ? " active" : ""}`} key={source.id}>
               <div className="source-head">
@@ -528,6 +536,12 @@ export function SourcesPanel({
                     {h?.backoff_remaining ? ` · 全局退避 ${h.backoff_remaining}s` : ""}
                     {isFormal ? " · 正式源请在外部 API 管理中检查、启停或撤销" : ""}
                   </span>
+                  {isFormal ? (
+                    <span className="muted small source-meta">
+                      {latest ? `最新轮次${latest.id != null ? ` #${latest.id}` : ""} · 本轮最新分享日（上海） ${javbusRoundShare(latest)}`
+                        : healthFresh && h ? "尚无轮次记录" : "最新轮次暂不可用"}
+                    </span>
+                  ) : null}
                 </button>
                 <div className="source-actions">
                   <button className="ghost-btn" onClick={() => window.location.assign(appPath(`?source_health=${source.id}`))} title="查看这个来源的当前结果、失败证据与最近轮次">
