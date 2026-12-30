@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -99,6 +100,19 @@ async def fetch_category(payload: FetchRequest) -> dict[str, Any]:
 # 所以按 (source_id, 台账版本) 缓存 30 秒，台账一动立刻失效。
 _FACET_TTL = 30.0
 _facet_cache: dict[tuple, tuple[float, dict[str, object]]] = {}
+_facet_cache_lock = threading.Lock()
+_facet_inflight: dict[tuple, "_FacetInflight"] = {}
+
+
+class _FacetInflight:
+    """One in-flight facet computation for a cache key (same-key single-flight)."""
+
+    __slots__ = ("event", "data", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.data: dict[str, object] | None = None
+        self.error: BaseException | None = None
 
 
 def _codes_stamp() -> tuple[int, int, int]:
@@ -115,11 +129,41 @@ def _codes_stamp() -> tuple[int, int, int]:
 def javdb_facets(source_id: int = 0) -> dict[str, object]:
     """JavDB 条目的本地分面：有码/无码、标签（高清、字幕、巨乳…）、片商。"""
     key = (source_id, _codes_stamp(), repo.metadata_generation())
-    now = time.monotonic()
-    hit = _facet_cache.get(key)
-    if hit and now - hit[0] < _FACET_TTL:
-        return hit[1]
-    data = repo.facet_counts("javdb", source_id)
-    _facet_cache.clear()  # 只留最新一份，别让旧 key 越攒越多
-    _facet_cache[key] = (now, data)
-    return data
+    while True:
+        started = time.monotonic()
+        with _facet_cache_lock:
+            hit = _facet_cache.get(key)
+            if hit and started - hit[0] < _FACET_TTL:
+                return hit[1]
+            flight = _facet_inflight.get(key)
+            if flight is None:
+                flight = _FacetInflight()
+                _facet_inflight[key] = flight
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            flight.event.wait()
+            if flight.error is not None:
+                # The owner failed: drop its result and let this request retry
+                # (it may become the next owner), so failures are never cached.
+                continue
+            assert flight.data is not None
+            return flight.data
+        try:
+            data = repo.facet_counts("javdb", source_id)
+        except BaseException as exc:
+            with _facet_cache_lock:
+                if _facet_inflight.get(key) is flight:
+                    _facet_inflight.pop(key, None)
+                flight.error = exc
+                flight.event.set()
+            raise
+        with _facet_cache_lock:
+            _facet_cache.clear()  # 只留最新一份，别让旧 key 越攒越多
+            _facet_cache[key] = (started, data)
+            if _facet_inflight.get(key) is flight:
+                _facet_inflight.pop(key, None)
+            flight.data = data
+            flight.event.set()
+        return data

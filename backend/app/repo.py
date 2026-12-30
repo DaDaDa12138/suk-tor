@@ -3171,49 +3171,78 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
             + " WHERE si3.source_id = ?"
         )
         source_expr = db.source_identity_sql("si", "t")
+        source_group = (
+            f"COALESCE({db.source_display_sql('si', 't')}, 'h:' || t.infohash)"
+        )
+        sc_sql = (
+            "SELECT * FROM ("
+            " SELECT sc.*, suk_code_key(sc.code_key) AS _norm_key,"
+            "        ROW_NUMBER() OVER ("
+            "          PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
+            "          ORDER BY"
+            "            CASE WHEN COALESCE(sc.site_rank_current,0)=1"
+            "                      AND sc.site_rank IS NOT NULL"
+            "                      AND sc.site_rank_at IS NOT NULL"
+            "                      AND sc.site_rank_at > 0 THEN 0 ELSE 1 END,"
+            "            CASE WHEN sc.site_rank IS NOT NULL THEN 0 ELSE 1 END,"
+            "            CASE WHEN sc.code_key = suk_code_key(sc.code_key) THEN 0 ELSE 1 END,"
+            "            COALESCE(sc.site_rank_at,0) DESC,"
+            "            sc.code_key ASC"
+            "        ) AS _rn"
+            " FROM site_codes sc"
+            " WHERE sc.source_id = ?"
+            "   AND suk_code_key(sc.code_key) IN (" + source_keys_sql + ")"
+            ") WHERE _rn = 1 GROUP BY _norm_key"
+        )
+        # Precompute source-group/identity and one representative hash per group
+        # instead of running the correlated dedupe subquery once per outer row
+        # (that rescanned all source_items of the source for every row).
+        facet_cte = f"""
+        WITH src_rows AS (
+            SELECT t.rowid AS _t_rid, t.infohash AS _infohash,
+                   {source_expr} AS _src_identity,
+                   {source_group} AS _src_group,
+                   t.seeders AS _seeders, t.size_bytes AS _size_bytes
+              FROM torrents t
+              JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?
+        ),
+        ranked AS (
+            SELECT _t_rid, _infohash, _src_identity, _src_group,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY _src_group
+                       ORDER BY _seeders DESC, _size_bytes DESC, _infohash ASC
+                   ) AS _rn
+              FROM src_rows
+        ),
+        reps AS (
+            SELECT _src_group, _infohash AS _rep_infohash
+              FROM ranked WHERE _rn = 1
+        ),
+        sc AS ({sc_sql})
+        """
         from_sql = (
-            "torrents t JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?"
-            " LEFT JOIN ("
-            " SELECT * FROM ("
-            "  SELECT sc.*, suk_code_key(sc.code_key) AS _norm_key,"
-            "         ROW_NUMBER() OVER ("
-            "           PARTITION BY sc.source_id, suk_code_key(sc.code_key)"
-            "           ORDER BY"
-            "             CASE WHEN COALESCE(sc.site_rank_current,0)=1"
-            "                       AND sc.site_rank IS NOT NULL"
-            "                       AND sc.site_rank_at IS NOT NULL"
-            "                       AND sc.site_rank_at > 0 THEN 0 ELSE 1 END,"
-            "             CASE WHEN sc.site_rank IS NOT NULL THEN 0 ELSE 1 END,"
-            "             CASE WHEN sc.code_key = suk_code_key(sc.code_key) THEN 0 ELSE 1 END,"
-            "             COALESCE(sc.site_rank_at,0) DESC,"
-            "             sc.code_key ASC"
-            "         ) AS _rn"
-            "  FROM site_codes sc"
-            "  WHERE sc.source_id = ?"
-            "    AND suk_code_key(sc.code_key) IN (" + source_keys_sql + ")"
-            " ) WHERE _rn = 1 GROUP BY _norm_key"
-            ") sc ON sc._norm_key = " + source_expr
+            "torrents t"
+            " JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?"
+            " JOIN ranked r ON r._t_rid = t.rowid"
+            " JOIN reps rp ON rp._src_group = r._src_group"
+            " LEFT JOIN sc ON sc._norm_key = r._src_identity"
         )
         # 口径必须和列表一致：只算「本源真的抓到过」的种子；JOIN si 已保证。
         where_sql = (
             # 跟列表同一个口径：默认隐藏已下载番号，否则 chip 写 40、点进去只有 34
             "NOT EXISTS(SELECT 1 FROM downloaded_codes dc"
-            f" WHERE dc.blocked = 1 AND dc.code_key = {source_expr})"
+            " WHERE dc.blocked = 1 AND dc.code_key = r._src_identity)"
         )
         params0: list[Any] = [source_id, source_id, source_id, source_id]
         cat_id = db.source_category_id_sql("si", "sc", javdb=is_javdb_source)
         cat_name = db.source_category_name_sql("si", "sc", javdb=is_javdb_source)
         # 同番号只算一条，按本源自己的身份挑代表行，不借全局 code_key。
-        source_group = (
-            f"COALESCE({db.source_display_sql('si', 't')}, 'h:' || t.infohash)"
+        dedupe = (
+            "(r._src_group = 'h:' || t.infohash"
+            " OR t.infohash = rp._rep_infohash)"
         )
-        dedupe = f"""({source_group} = 'h:' || t.infohash OR t.infohash = (
-               SELECT v.infohash FROM torrents v
-                 JOIN source_items si2 ON si2.infohash = v.infohash AND si2.source_id = ?
-                WHERE COALESCE({db.source_display_sql('si2', 'v')},
-                               'h:' || v.infohash) = {source_group}
-                ORDER BY v.seeders DESC, v.size_bytes DESC, v.infohash ASC LIMIT 1))"""
     else:
+        facet_cte = ""
         from_sql = "torrents t JOIN sources s ON s.id = t.source_id"
         where_sql = (
             "s.kind = ?" + (" AND t.source_id = ?" if source_id else "")
@@ -3229,6 +3258,7 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
     with db.session() as conn:
         cats = conn.execute(
             f"""
+            {facet_cte}
             SELECT {cat_id} AS key, {cat_name} AS label, COUNT(*) AS count
             FROM {from_sql}
             WHERE {where_sql} AND {cat_id} IS NOT NULL AND {dedupe}
@@ -3238,6 +3268,7 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
         ).fetchall()
         rows = conn.execute(
             f"""
+            {facet_cte}
             SELECT {tag_col} AS tags FROM {from_sql}
             WHERE {where_sql} AND {tag_col} IS NOT NULL AND {dedupe}
             """,
@@ -3245,6 +3276,7 @@ def facet_counts(kind: str = "javdb", source_id: int = 0) -> dict[str, Any]:
         ).fetchall()
         makers = conn.execute(
             f"""
+            {facet_cte}
             SELECT {maker_col} AS maker, COUNT(*) AS count
             FROM {from_sql}
             WHERE {where_sql} AND {maker_col} IS NOT NULL AND {maker_col} != '' AND {dedupe}
