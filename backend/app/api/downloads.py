@@ -6,6 +6,7 @@ import hmac
 import json
 import re
 import time
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -175,10 +176,123 @@ async def _find_duplicate(client: qbit.QbitClient, row: dict[str, Any]) -> str:
     } else "absent"
 
 
-def _err(status: int, code: str, error: str, **extra: Any) -> JSONResponse:
+def _err(http_status: int, code: str, error: str, **extra: Any) -> JSONResponse:
     content: dict[str, Any] = {"ok": False, "code": code, "error": error, "detail": error}
     content.update(extra)
-    return JSONResponse(status_code=status, content=content)
+    return JSONResponse(status_code=http_status, content=content)
+
+
+def _manual_uncertain(infohash: str, savepath: str, category: str, safe: str,
+                      message: str, ctx: dict[str, Any]) -> JSONResponse:
+    """Persist a manual post-submit uncertainty and return a complete 504 record."""
+    request = ctx["request"]
+    row = ctx["row"]
+    user = auth.current_user(request) or "anonymous"
+    code_key = str(row.get("code_key") or "").strip().upper()
+    request_id = f"manual-{uuid.uuid4().hex[:20]}"
+    selected = {
+        "infohash": infohash,
+        "source_id": row.get("source_id"),
+        "evidence_rev": row.get("evidence_rev"),
+        "title": row.get("title"),
+        "code_key": code_key,
+    }
+    error_text = f"{smart.MANUAL_UNCERTAIN_PREFIX}：{safe}"
+    try:
+        record_id = repo.log_download(
+            infohash, qbit_hash=None, savepath=savepath, category=category,
+            status="uncertain", error=error_text,
+        )
+    except Exception:  # noqa: BLE001 - still fail closed even if ledger write fails
+        record_id = None
+    log_persisted = (
+        isinstance(record_id, int) and not isinstance(record_id, bool) and record_id > 0
+    )
+    try:
+        op_persisted = bool(smart.record_manual_uncertain(
+            request_id, user, code_key, infohash, selected, safe,
+            target=ctx.get("target") or {},
+            config_fp=str(ctx.get("config_fp") or ""),
+            target_fp=str(ctx.get("target_fp") or ""),
+            auth_fp=str(ctx.get("auth_fp") or ""),
+        ))
+    except Exception:  # noqa: BLE001 - fallback to download_log/reconcile contract
+        op_persisted = False
+    if op_persisted:
+        persistence_state = "operation_ledger"
+        out_request_id: str | None = request_id
+        verify_endpoint = f"/api/downloads/smart/operations/{request_id}/verify"
+        verify_mode = "operation"
+        history_available = True
+        persistence_warning = None
+    elif log_persisted:
+        persistence_state = "download_log_fallback"
+        out_request_id = None
+        verify_endpoint = "/api/downloads/reconcile"
+        verify_mode = "reconcile"
+        history_available = False
+        persistence_warning = "发送历史未写入；请使用既有下载对账核对 qBittorrent 任务列表"
+    else:
+        persistence_state = "insufficient"
+        out_request_id = None
+        verify_endpoint = "/api/downloads/reconcile"
+        verify_mode = "reconcile"
+        history_available = False
+        persistence_warning = "本地发送记录写入不完整；重启后无法自动恢复该未确认保护，请先在 qBittorrent 核对"
+        smart.remember_local_uncertain(infohash, code_key, safe)
+    persisted = op_persisted or log_persisted
+    record = {
+        "request_id": out_request_id,
+        "record_id": record_id,
+        "infohash": infohash,
+        "status": "uncertain",
+        "error": safe,
+        "savepath": savepath,
+        "category": category,
+        "reconcile_required": True,
+        "retryable": False,
+        "verify_endpoint": verify_endpoint,
+        "verify_mode": verify_mode,
+        "persistence_state": persistence_state,
+        "persisted": persisted,
+        "download_log_persisted": log_persisted,
+        "operation_ledger_persisted": op_persisted,
+        "history_available": history_available,
+        "persistence_warning": persistence_warning,
+    }
+    return _err(
+        504, "submit_uncertain", message,
+        request_id=out_request_id, infohash=infohash, status="uncertain",
+        reconcile_required=True, retryable=False, verify_endpoint=verify_endpoint,
+        verify_mode=verify_mode, persistence_state=persistence_state,
+        persisted=persisted, download_log_persisted=log_persisted,
+        operation_ledger_persisted=op_persisted, history_available=history_available,
+        persistence_warning=persistence_warning, uncertain=record,
+    )
+
+
+def _manual_confirm_exists(infohash: str, savepath: str, category: str,
+                           row: dict[str, Any], reason: str,
+                           ctx: dict[str, Any]) -> JSONResponse | dict[str, Any]:
+    """Settle a manual send confirmed present via the existing read-only path."""
+    try:
+        repo.log_download(
+            infohash, qbit_hash=infohash, savepath=savepath, category=category,
+            status="exists", error=reason,
+        )
+        repo.record_code_for(infohash, status="exists")
+        deferred.mark(infohash, "sent", error=reason)
+    except Exception as exc:  # noqa: BLE001 - never downgrade confirmed presence to failed
+        safe = _safe_detail(str(exc))
+        return _manual_uncertain(
+            infohash, savepath, category, safe,
+            f"qBittorrent 中已确认该任务存在，但本地发送账本写入失败：{safe}。请先在 qBittorrent 核对，勿重复提交",
+            ctx,
+        )
+    _recent[infohash] = time.time()
+    invalidate_cache()
+    return {"ok": True, "infohash": infohash, "name": row.get("title"),
+            "already": True, "reason": reason}
 
 
 def _policy_error(item: dict[str, Any]) -> JSONResponse:
@@ -277,9 +391,7 @@ async def add_download(body: DownloadRequest, request: Request) -> Any:
             return _policy_error(prescreen["evaluated"])
         conflict = smart.unresolved_conflict(str(row.get("code_key") or ""), infohash)
         if conflict:
-            return _err(409, "unresolved_operation",
-                        f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），"
-                        "请先在发送历史中核对，未提交种子")
+            return _err(409, "unresolved_operation", smart.conflict_message(conflict))
         duplicate = await _find_duplicate(client, row)
         if duplicate == "unknown":
             return _err(503, "duplicate_check_unavailable",
@@ -320,10 +432,18 @@ async def add_download(body: DownloadRequest, request: Request) -> Any:
             return _err(409, "availability_insufficient",
                         f"{reason}；未提交种子，也未自动登记候补。可明确选择等待此版本并发送")
         magnet = _magnet_for(row, infohash)
+        manual_ctx = {
+            "request": request, "row": row, "target": _mtarget,
+            "config_fp": _mfp, "target_fp": _mtf, "auth_fp": _maf,
+        }
 
         try:
             if category:
                 await client.ensure_category_exists(category)
+        except Exception as exc:  # noqa: BLE001 - read-only check precedes torrents/add
+            safe = _safe_detail(str(exc))
+            return _err(409, "pre_submit_failed", f"发送前检查失败，未提交种子：{safe}")
+        try:
             # Final target gate immediately before the single add call: the
             # destination, credentials and settings must still be the snapshot
             # the duplicate check and probe were bound to.
@@ -332,42 +452,68 @@ async def add_download(body: DownloadRequest, request: Request) -> Any:
                 return _err(409, "target_changed",
                             "qBittorrent 目标配置在提交前发生变化，未提交种子；请刷新后重试")
             added = await client.add(magnet, savepath=savepath, category=category)
+        except qbit.QbitPreSubmitError as exc:
+            safe = _safe_detail(str(exc))
+            return _err(409, "pre_submit_failed", f"发送前检查失败，未提交种子：{safe}")
         except Exception as exc:  # noqa: BLE001 - timeout may already have delivered; verify read-only
             safe = _safe_detail(str(exc))
             try:
                 current = await client.info()
                 present = {str(x.get("hash") or "").lower() for x in current}
             except Exception:  # noqa: BLE001 - cannot tell whether the submit landed
-                repo.log_download(
-                    infohash, qbit_hash=None, savepath=savepath, category=category,
-                    status="uncertain", error=safe,
+                return _manual_uncertain(
+                    infohash, savepath, category, safe,
+                    f"发送结果未确认，且无法读取 qB 任务列表复核：{safe}。请先在 qB 中检查，勿盲目重复提交",
+                    manual_ctx,
                 )
-                return _err(504, "submit_uncertain",
-                            f"发送结果未确认，且无法读取 qB 任务列表复核：{safe}。请先在 qB 中检查，勿盲目重复提交")
             if infohash in present:
                 reason = "发送异常后确认 qB 中已存在"
-                repo.log_download(
-                    infohash, qbit_hash=infohash, savepath=savepath, category=category,
-                    status="exists", error=reason,
-                )
-                repo.record_code_for(infohash, status="exists")
-                deferred.mark(infohash, "sent", error=reason)
-                _recent[infohash] = time.time()
-                invalidate_cache()
-                return {"ok": True, "infohash": infohash, "name": row.get("title"),
-                        "already": True, "reason": reason}
-            repo.log_download(
-                infohash, qbit_hash=None, savepath=savepath, category=category,
-                status="failed", error=safe,
+                return _manual_confirm_exists(infohash, savepath, category, row, reason, manual_ctx)
+            # A missing hash immediately after a post-submit exception does not
+            # prove the request was not accepted. Keep the durable uncertain row.
+            return _manual_uncertain(
+                infohash, savepath, category, safe,
+                f"发送结果未确认，且 qB 任务列表暂未看到该版本：{safe}。请先在 qB 中检查，勿重复提交",
+                manual_ctx,
             )
-            return _err(502, "add_failed", f"qBittorrent 未接受该种子：{safe}")
 
-        repo.log_download(
-            infohash, qbit_hash=infohash, savepath=savepath,
-            category=category, status="added",
-        )
-        repo.record_code_for(infohash, status="added")
-        deferred.mark(infohash, "sent", error="手动发送成功")
+        if added is False:
+            # qBittorrent explicitly answered already-present (409). Verify the
+            # exact hash read-only before settling; never report it as added.
+            safe = "qBittorrent 表示任务已存在"
+            try:
+                current = await client.info()
+                present = {str(x.get("hash") or "").lower() for x in current}
+            except Exception as exc:  # noqa: BLE001
+                detail = _safe_detail(str(exc))
+                return _manual_uncertain(
+                    infohash, savepath, category, detail,
+                    f"qBittorrent 表示任务已存在，但无法读取任务列表确认：{detail}。请先在 qB 中核对，勿重复提交",
+                    manual_ctx,
+                )
+            if infohash in present:
+                reason = "qBittorrent 表示已存在，任务列表复核确认"
+                return _manual_confirm_exists(infohash, savepath, category, row, reason, manual_ctx)
+            return _manual_uncertain(
+                infohash, savepath, category, safe,
+                "qBittorrent 表示任务已存在，但任务列表里暂未确认该版本；请先在 qB 中核对，勿重复提交",
+                manual_ctx,
+            )
+
+        try:
+            repo.log_download(
+                infohash, qbit_hash=infohash, savepath=savepath,
+                category=category, status="added",
+            )
+            repo.record_code_for(infohash, status="added")
+            deferred.mark(infohash, "sent", error="手动发送成功")
+        except Exception as exc:  # noqa: BLE001 - external add succeeded; never call it failed
+            safe = _safe_detail(str(exc))
+            return _manual_uncertain(
+                infohash, savepath, category, safe,
+                f"任务已提交，但本地发送账本写入失败：{safe}。请先在 qBittorrent 确认，勿重复提交",
+                manual_ctx,
+            )
         _recent[infohash] = time.time()
         invalidate_cache()
         possible = _possible_duplicates(row)
@@ -488,13 +634,14 @@ async def wait_deferred(body: WaitRequest) -> JSONResponse:
 
 @router.delete("/api/deferred/{infohash}")
 async def cancel_deferred(infohash: str) -> dict[str, Any]:
-    result = await deferred.cancel(infohash.lower())
+    key = deferred.canonical_key(infohash)
+    result = await deferred.cancel(key)
     if not result.get("ok"):
         raise HTTPException(status_code=int(result.get("http") or 400),
                             detail=result.get("error") or "取消失败")
     return {
         "ok": True,
-        "infohash": infohash.lower(),
+        "infohash": key,
         "item": result.get("item"),
         "already": bool(result.get("already")),
     }
@@ -504,8 +651,9 @@ async def cancel_deferred(infohash: str) -> dict[str, Any]:
 async def retry_deferred(infohash: str,
                          body: RetryRequest | None = None) -> JSONResponse:
     action = (body.action if body is not None else "retry") or "retry"
+    key = deferred.canonical_key(infohash)
     result = await deferred.retry(
-        infohash.lower(), action=action,
+        key, action=action,
         source_id=(body.source_id if body is not None else None),
         evidence_rev=(body.evidence_rev if body is not None else None),
     )
@@ -514,7 +662,7 @@ async def retry_deferred(infohash: str,
                             detail=result.get("error") or "重试失败")
     return JSONResponse(status_code=202, content={
         "ok": True,
-        "infohash": infohash.lower(),
+        "infohash": key,
         "started": bool(result.get("started")),
         "action": result.get("action"),
         "item": result.get("item"),
@@ -549,7 +697,9 @@ async def confirm_work(body: WorkConfirmRequest, request: Request) -> JSONRespon
 
 @router.post("/api/deferred/archive")
 async def archive_deferred(body: DeferredBatchRequest) -> dict[str, Any]:
-    result = await deferred.archive_rows(body.infohashes, reason=body.reason or "manual_archive")
+    result = await deferred.archive_rows(
+        [deferred.canonical_key(k) for k in body.infohashes], reason=body.reason or "manual_archive"
+    )
     if not result.get("ok") and result.get("http"):
         raise HTTPException(status_code=int(result["http"]), detail=result.get("error"))
     return result
@@ -557,7 +707,9 @@ async def archive_deferred(body: DeferredBatchRequest) -> dict[str, Any]:
 
 @router.post("/api/deferred/restore")
 async def restore_deferred(body: DeferredBatchRequest) -> dict[str, Any]:
-    result = await deferred.restore_archived(body.infohashes)
+    result = await deferred.restore_archived(
+        [deferred.canonical_key(k) for k in body.infohashes]
+    )
     if not result.get("ok") and result.get("http"):
         raise HTTPException(status_code=int(result["http"]), detail=result.get("error"))
     return result
@@ -800,7 +952,14 @@ async def reconcile() -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": _safe_detail(str(exc))}
     present = {(row.get("hash") or "").lower() for row in rows}
+    now = int(time.time())
+    for infohash in present:
+        smart.clear_local_uncertain(infohash)
+        smart.settle_manual_uncertain_present(infohash, now=now)
     stats = repo.reconcile_downloads(present)
+    confirmed_uncertain = stats.pop("confirmed_uncertain", [])
+    for infohash in confirmed_uncertain:
+        deferred.mark(infohash, "sent", error="qBittorrent 对账确认已存在")
     _cache.update({"rows": None, "key": None, "at": 0})
     return {"ok": True, "in_qbit": len(present), **stats}
 

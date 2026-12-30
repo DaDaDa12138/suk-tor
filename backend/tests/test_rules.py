@@ -79,6 +79,19 @@ def fresh_db() -> None:
         conn.execute("DELETE FROM rules")
         conn.execute("DELETE FROM rule_hits")
         conn.execute("DELETE FROM download_log")
+        conn.execute("DELETE FROM downloaded_codes")
+        conn.execute("DELETE FROM source_items")
+        conn.execute("DELETE FROM torrents")
+        conn.execute("DELETE FROM sources")
+    yield
+    with db.session() as conn:
+        conn.execute("DELETE FROM rules")
+        conn.execute("DELETE FROM rule_hits")
+        conn.execute("DELETE FROM download_log")
+        conn.execute("DELETE FROM downloaded_codes")
+        conn.execute("DELETE FROM source_items")
+        conn.execute("DELETE FROM torrents")
+        conn.execute("DELETE FROM sources")
 
 
 def _seed(infohash: str, title: str, size: int = 3 * 1024**3) -> None:
@@ -239,3 +252,32 @@ def test_save_rule_persists_the_five_new_columns():
         assert again is not None and again["want_tags"] == "高清,中出"
     finally:
         rules.delete_rule(saved["id"])
+
+
+@pytest.mark.asyncio
+async def test_scan_history_single_rule_only_evaluates_and_writes_that_rule(fresh_db) -> None:
+    _seed("7" * 40, "+++ AAA-111 synthetic")
+    _seed("8" * 40, "+++ BBB-222 synthetic")
+    r1 = rules.save_rule({"name": "only AAA", "pattern": "AAA-111"})
+    r2 = rules.save_rule({"name": "only BBB", "pattern": "BBB-222"})
+    with db.session() as conn:
+        conn.execute("DELETE FROM rule_hits")
+
+    single = await rules.scan_history(10, rule_id=int(r1["id"]))
+    assert single["ok"] is True and single["scanned"] >= 2
+    assert {item["rule"] for item in single["results"]} == {"only AAA"}
+    hits = rules.recent_hits(20)
+    assert hits and {hit["rule_id"] for hit in hits} == {int(r1["id"])}
+
+    with db.session() as conn:
+        conn.execute("DELETE FROM rule_hits")
+    every = await rules.scan_history(10)
+    assert every["ok"] is True
+    assert {item["rule"] for item in every["results"]} == {"only AAA", "only BBB"}
+    assert {hit["rule_id"] for hit in rules.recent_hits(20)} == {int(r1["id"]), int(r2["id"])}
+
+    missing = await rules.scan_history(10, rule_id=999999)
+    assert missing["ok"] is False and "不存在" in missing["error"]
+    rules.save_rule({"name": "disabled", "pattern": "AAA", "enabled": False}, int(r2["id"]))
+    disabled = await rules.scan_history(10, rule_id=int(r2["id"]))
+    assert disabled["ok"] is False and "禁用" in disabled["error"]

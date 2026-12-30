@@ -29,6 +29,12 @@ export type SmartRef = {
   code_key: string;
   infohash: string;
   created_at: number;
+  /** false 仅表示本次发送在本地/合同上确定未进入 POST；旧引用缺省视为已尝试。 */
+  submit_attempted?: boolean;
+  /** 明确选源时记录来源，恢复时只接受同来源结果。 */
+  source_id?: number | null;
+  /** 预提交未提交的本地说明，仅用于恢复时展示。 */
+  error?: string;
 };
 
 export function smartUserScope(user?: string | null): string {
@@ -79,7 +85,10 @@ function writeRefs(refs: SmartRef[]): void {
 /** 只存 request_id 与展示所需的键，不存 scope token、口令或任何配置。 */
 export function rememberSmartRef(input: Omit<SmartRef, "user"> & { user?: string | null }): void {
   const ref: SmartRef = { ...input, user: smartUserScope(input.user) };
-  const refs = readRefs().filter((item) => item.request_id !== ref.request_id && item.key !== ref.key);
+  // 同一账号同一列表范围只保留最新引用；其它账号/范围的历史引用继续保留供各自恢复。
+  const refs = readRefs().filter(
+    (item) => item.request_id !== ref.request_id && !(item.user === ref.user && item.key === ref.key),
+  );
   refs.unshift(ref);
   writeRefs(refs);
 }
@@ -92,6 +101,83 @@ export function loadSmartRefs(user?: string | null): SmartRef[] {
 export function forgetSmartRefs(user?: string | null): void {
   const scope = smartUserScope(user);
   writeRefs(readRefs().filter((item) => item.user !== scope));
+}
+
+/** 只清理同一账号、同一范围键下明确的单个请求引用；其它账号、范围和历史引用保持不变。 */
+export function forgetSmartRef(user: string | null | undefined, key: string, requestId: string): void {
+  const scope = smartUserScope(user);
+  writeRefs(readRefs().filter(
+    (item) => !(item.user === scope && item.key === key && item.request_id === requestId),
+  ));
+}
+
+/** 与后端 _norm_code 对齐的普通展示编号归一；无法按番号识别的值保守回退为原值大写。 */
+export function smartNormalizeCodeKey(value?: string | null): string {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (/^[A-Za-z0-9 _-]{4,24}$/.test(raw)) {
+    let key = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (key.startsWith("FC2PPV") && /^\d+$/.test(key.slice(6))) key = `FC2${key.slice(6)}`;
+    if (key.length >= 5 && /[A-Z]/.test(key) && /\d/.test(key)) return key;
+  }
+  return raw.toUpperCase();
+}
+
+function smartOperationIdentityMatches(ref: SmartRef, op: SmartOperation, requireKnownSource: boolean): boolean {
+  if (!op || !op.request_id) return false;
+  // 手动发送不确定记录也进入共享账本（mode="manual"）；只允许本端 work/exact 引用匹配同模式操作。
+  if (op.mode !== "work" && op.mode !== "exact") return false;
+  if (op.mode !== ref.mode) return false;
+  const runtime = op as SmartOperation & { user?: string; source_id?: number | null };
+  // 账号隔离由当前账号引用读取、按账号的只读端点与回复前的账号代际守卫保证；
+  // 公共 operation 响应本身不承诺 user 字段，不能用测试替身里的附带字段误拒合法结果。
+  if (ref.mode === "work") {
+    const refCode = smartNormalizeCodeKey(ref.code_key);
+    const opCode = smartNormalizeCodeKey(op.code_key || op.selected?.code_key || "");
+    if (!refCode || !opCode || refCode !== opCode) return false;
+  } else {
+    const refHash = String(ref.infohash || "").toLowerCase();
+    const opHash = String(op.infohash || op.selected?.infohash || "").toLowerCase();
+    if (!refHash || !opHash || refHash !== opHash) return false;
+  }
+  if (ref.source_id != null && Number(ref.source_id) > 0) {
+    const opSource = op.selected?.source_id ?? runtime.source_id ?? null;
+    if (opSource != null) {
+      if (Number(opSource) !== Number(ref.source_id)) return false;
+    } else if (requireKnownSource) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 为一条本机引用选择服务器回查结果：精确 request_id 优先；仅当缺少精确项时，
+ * 才接受后端 legacy_lowercase_fallback 唯一返回的小写规范编号，且必须同账号、
+ * 同模式/番号或 hash、同来源。重复或歧义结果一律不写入。
+ */
+export function smartMatchOperation(
+  ref: SmartRef,
+  items: SmartOperation[],
+  allRefs: SmartRef[] = [ref],
+): SmartOperation | null {
+  const exact = items.filter((item) => item.request_id === ref.request_id);
+  if (exact.length > 1) return null;
+  let candidate: SmartOperation | null = null;
+  let alias = false;
+  if (exact.length === 1) {
+    candidate = exact[0];
+  } else {
+    const lower = ref.request_id.toLowerCase();
+    if (!lower || lower === ref.request_id) return null;
+    if (allRefs.some((other) => other.request_id === lower && other !== ref)) return null;
+    const lowerMatches = items.filter((item) => item.request_id === lower);
+    if (lowerMatches.length !== 1) return null;
+    candidate = lowerMatches[0];
+    alias = true;
+  }
+  if (!smartOperationIdentityMatches(ref, candidate, alias)) return null;
+  return candidate;
 }
 
 export function smartStateFromOperation(op: SmartOperation, _user?: string | null): SmartState | null {
@@ -153,12 +239,24 @@ export function resetSmartStore(): void {
   emit();
 }
 
+function resolveSmartStateKey(key: string): string | null {
+  if (states.has(key)) return key;
+  if (!key.startsWith("c:")) return null;
+  const norm = smartNormalizeCodeKey(key.slice(2));
+  if (!norm) return null;
+  const matches: string[] = [];
+  states.forEach((_state, candidate) => {
+    if (candidate.startsWith("c:") && smartNormalizeCodeKey(candidate.slice(2)) === norm) matches.push(candidate);
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export function useSmart(key: string): SmartState | undefined {
-  return useSyncExternalStore(
-    subscribe,
-    () => states.get(key),
-    () => states.get(key),
-  );
+  const read = () => {
+    const resolved = resolveSmartStateKey(key);
+    return resolved ? states.get(resolved) : undefined;
+  };
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /** 工作模式以番号分组为键；按版本模式以具体 infohash 为键。 */

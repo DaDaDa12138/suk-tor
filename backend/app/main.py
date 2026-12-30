@@ -86,7 +86,13 @@ async def _supervise(
 async def lifespan(app: FastAPI):
     config.ensure_dirs()
     setup_logging()
+    # 必须在任何 SQLite 迁移/默认写入或会话/范围令牌签发之前完成：
+    # 已有密钥校验权限/格式及既有密文可用性；全新实例原子生成 0600 随机密钥；
+    # 旧密文/凭据但缺钥或密钥错配时直接拒绝启动，数据库保持原样。
+    settings_store.preflight_startup()
     db.init_db()
+    # db.init_db() 之后才写初始化 marker；这里同时再次校验密钥并保留合法旧钥。
+    settings_store.ensure_secret_key()
     # 启动时全表校一次 is_primary：正常写路径已经增量维护，这一步只兜住
     # 历史遗留/异常退出造成的个别漂移，不放在每分钟的抓取轮询里。
     try:
@@ -165,6 +171,12 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(settings_store.SecretKeyError)
+async def _secret_key_error_handler(request: Request, exc: settings_store.SecretKeyError) -> JSONResponse:
+    # 不返回路径、格式细节或任何密钥材料；拒绝所有依赖密钥的操作。
+    return JSONResponse(status_code=503, content={"detail": "服务密钥不可用，已拒绝操作"})
+
+
 @app.middleware("http")
 async def _timing_middleware(request, call_next):
     # 最后注册的中间件在最外层：这里能统计到包含鉴权失败在内的所有请求
@@ -217,8 +229,32 @@ def _task_done(task: asyncio.Task) -> None:
         logger.error("background task %s died: %r", task.get_name(), exc)
 
 
+@app.get("/api/health/live")
+async def health_live() -> dict[str, Any]:
+    """Process liveness only: cheap and independent of key/DB readiness."""
+    return {"ok": True, "live": True}
+
+
+@app.get("/api/health/ready")
+async def health_ready() -> JSONResponse:
+    """Readiness: service key must exist, be private and have valid format."""
+    ready = settings_store.secret_key_available()
+    content: dict[str, Any] = {"ok": ready, "ready": ready}
+    if not ready:
+        content["detail"] = "服务密钥不可用，未就绪"
+    return JSONResponse(status_code=200 if ready else 503, content=content)
+
+
 @app.get("/api/health")
-async def health(probe_qbit: bool = False) -> dict[str, Any]:
+async def health(probe_qbit: bool = False) -> Any:
+    # /api/health 继续提供完整状态快照；密钥不可用时明确按就绪失败返回 503，
+    # 纯进程 liveness 由 /api/health/live 单独提供，避免把二者混为一谈。
+    if not settings_store.secret_key_available():
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "live": True, "ready": False,
+                     "detail": "服务密钥不可用，未就绪"},
+        )
     return await health_mod.snapshot(probe_qbit=probe_qbit)
 
 

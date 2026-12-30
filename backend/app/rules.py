@@ -346,12 +346,12 @@ async def _apply_javdb(
     return results
 
 
-async def apply_new(hashes: list[str]) -> list[dict[str, Any]]:
+async def apply_new(hashes: list[str], *, rule_filter: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """对新入库的种子跑一遍规则。返回每条的处理结果，异常不外抛。"""
     if not hashes:
         return []
-    rules = list_rules()
-    if not any(r.get("enabled") for r in rules):
+    active_rules = list_rules() if rule_filter is None else list(rule_filter)
+    if not any(r.get("enabled") for r in active_rules):
         return []
 
     already = set(repo.downloaded_hashes())
@@ -380,11 +380,11 @@ async def apply_new(hashes: list[str]) -> list[dict[str, Any]]:
         else:
             plain.append(item)
     if groups:
-        results.extend(await _apply_javdb(groups, rules, already, budget))
+        results.extend(await _apply_javdb(groups, active_rules, already, budget))
 
     for item in plain:
         infohash = str(item["infohash"])
-        rule = match_rule(item, rules)
+        rule = match_rule(item, active_rules)
         if not rule:
             continue
         limit = int(rule.get("max_per_run") or 0)
@@ -411,9 +411,18 @@ async def apply_new(hashes: list[str]) -> list[dict[str, Any]]:
 
 async def scan_history(limit: int = 30, rule_id: int | None = None) -> dict[str, Any]:
     """按规则扫一遍最近的种子（显式触发，只补没下过的）。"""
-    rules = [r for r in list_rules() if r.get("enabled") and (rule_id is None or r["id"] == rule_id)]
-    if not rules:
-        return {"ok": False, "error": "没有启用的规则", "results": []}
+    all_rules = list_rules()
+    if rule_id is not None:
+        target = next((r for r in all_rules if int(r["id"]) == int(rule_id)), None)
+        if target is None:
+            return {"ok": False, "error": "规则不存在", "results": []}
+        if not target.get("enabled"):
+            return {"ok": False, "error": "规则已禁用", "results": []}
+        selected_rules = [target]
+    else:
+        selected_rules = [r for r in all_rules if r.get("enabled")]
+        if not selected_rules:
+            return {"ok": False, "error": "没有启用的规则", "results": []}
 
     with db.session() as conn:
         rows = conn.execute(
@@ -421,7 +430,7 @@ async def scan_history(limit: int = 30, rule_id: int | None = None) -> dict[str,
             (max(1, min(limit, 500)),),
         ).fetchall()
     hashes = [r["infohash"] for r in rows]
-    results = await apply_new(hashes)
+    results = await apply_new(hashes, rule_filter=selected_rules if rule_id is not None else None)
     return {"ok": True, "scanned": len(hashes), "results": results}
 
 

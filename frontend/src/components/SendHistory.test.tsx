@@ -108,6 +108,36 @@ describe("SendHistory", () => {
     await waitFor(() => expect(screen.getAllByText(/qB 中已确认该精确版本/).length).toBeGreaterThan(0));
   });
 
+  it("发送历史按 manual 请求编号精确传 request_ids，保留旧智能编号与番号搜索，并显示手动发送", async () => {
+    const manualId = "manual-abc1234567890";
+    smartOperations.mockResolvedValue({
+      ok: true, total: 1, limit: 20, offset: 0,
+      items: [op({ request_id: manualId, mode: "manual", status: "uncertain", selected: { ...op({}).selected!, infohash: HASH } })],
+    });
+    render(<ToastHost><SendHistory active /></ToastHost>);
+    expect(await screen.findByText("手动发送")).toBeInTheDocument();
+    const search = screen.getByLabelText("按番号或请求编号搜索发送记录");
+    await userEvent.type(search, manualId);
+    await waitFor(() => expect(smartOperations.mock.calls.some((c) => {
+      const p = c[0] as { request_ids?: string };
+      return p.request_ids === manualId;
+    })).toBe(true), { timeout: 1500 });
+    smartOperations.mockClear();
+    await userEvent.clear(search);
+    await userEvent.type(search, "sabcdef12345678");
+    await waitFor(() => expect(smartOperations.mock.calls.some((c) => {
+      const p = c[0] as { request_ids?: string };
+      return p.request_ids === "sabcdef12345678";
+    })).toBe(true), { timeout: 1500 });
+    smartOperations.mockClear();
+    await userEvent.clear(search);
+    await userEvent.type(search, "abc-001");
+    await waitFor(() => expect(smartOperations.mock.calls.some((c) => {
+      const p = c[0] as { code_key?: string; request_ids?: string };
+      return p.code_key === "ABC-001" && !p.request_ids;
+    })).toBe(true), { timeout: 1500 });
+  });
+
   it("持久化记录 result.fallback rate_limited 显示明确上游限流，不覆盖 no_magnet/直接错误/旧记录", async () => {
     const generic = "原来源没有合格候选，JavBus 兜底暂时不可用；未发送";
     smartOperations.mockResolvedValue({

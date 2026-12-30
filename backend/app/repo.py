@@ -2294,15 +2294,16 @@ def reset_filters() -> int:
 
 
 def log_download(infohash: str, *, qbit_hash: str | None, savepath: str, category: str,
-                 status: str, error: str | None = None, only_video: bool = False) -> None:
+                 status: str, error: str | None = None, only_video: bool = False) -> int:
     with db.session() as conn:
-        conn.execute(
+        cur = conn.execute(
             """INSERT INTO download_log(
                    infohash, qbit_hash, savepath, category, added_at, status, error, only_video)
                VALUES(?,?,?,?,?,?,?,?)""",
             (infohash, qbit_hash, savepath, category, int(time.time()), status, error,
              1 if only_video else 0),
         )
+        return int(cur.lastrowid or 0)
 
 
 def _clean_hashes(hashes: Iterable[str]) -> list[str]:
@@ -2477,11 +2478,13 @@ def reconcile_downloads(present: set[str]) -> dict:
     """
     present = {str(h or "").lower() for h in present if h}
     now = int(time.time())
-    stats = {"checked": 0, "restored": 0, "removed": 0, "restored_keys": 0}
+    stats: dict[str, Any] = {"checked": 0, "restored": 0, "removed": 0,
+                             "restored_keys": 0, "uncertain_confirmed": 0}
+    confirmed_uncertain: list[str] = []
     with db.session() as conn:
         rows = conn.execute(
             "SELECT infohash, status FROM download_log "
-            "WHERE status IN ('added','completed','removed')"
+            "WHERE status IN ('added','completed','removed','uncertain')"
         ).fetchall()
         stats["checked"] = len(rows)
         to_remove: list[str] = []
@@ -2489,6 +2492,12 @@ def reconcile_downloads(present: set[str]) -> dict:
         for row in rows:
             infohash = str(row["infohash"] or "").lower()
             status = str(row["status"] or "")
+            if status == "uncertain":
+                # A missing hash never proves that a post-submit attempt failed;
+                # only a present exact hash may settle this row.
+                if infohash in present and infohash not in confirmed_uncertain:
+                    confirmed_uncertain.append(infohash)
+                continue
             if status == "removed" and infohash in present:
                 to_restore.append(infohash)
             elif status in ("added", "completed") and infohash not in present:
@@ -2525,8 +2534,42 @@ def reconcile_downloads(present: set[str]) -> dict:
                 (status, now, infohash, infohash),
             )
             stats["restored_keys"] += cur.rowcount or 0
+        for infohash in confirmed_uncertain:
+            cur = conn.execute(
+                """UPDATE download_log
+                      SET status='exists', qbit_hash=?,
+                          error='qBittorrent 对账确认已存在'
+                    WHERE infohash=? AND status='uncertain'""",
+                (infohash, infohash),
+            )
+            if not cur.rowcount:
+                continue
+            stats["uncertain_confirmed"] += 1
+            trow = conn.execute(
+                "SELECT code, code_key, title FROM torrents WHERE infohash=?", (infohash,)
+            ).fetchone()
+            if trow:
+                key = trow["code_key"] or normalize_query(trow["code"] or "")
+                if key:
+                    conn.execute(
+                        """INSERT INTO downloaded_codes(
+                               code_key, code, infohash, title, status, blocked, times,
+                               first_at, last_at, finished_at)
+                           VALUES(?,?,?,?,?,1,1,?,?,NULL)
+                           ON CONFLICT(code_key) DO UPDATE SET
+                               code        = COALESCE(NULLIF(excluded.code, ''), code),
+                               infohash    = COALESCE(excluded.infohash, infohash),
+                               title       = COALESCE(excluded.title, title),
+                               status      = excluded.status,
+                               blocked     = 1,
+                               times       = times + 1,
+                               last_at     = excluded.last_at""",
+                        (str(key), str(trow["code"] or key), infohash,
+                         str(trow["title"] or ""), "exists", now, now),
+                    )
         stats["removed"] = len(to_remove)
         stats["restored"] = len(to_restore)
+        stats["confirmed_uncertain"] = confirmed_uncertain
     return stats
 
 

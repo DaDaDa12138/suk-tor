@@ -25,6 +25,10 @@ class QbitAuthError(QbitError):
     """qBittorrent rejected the credentials."""
 
 
+class QbitPreSubmitError(QbitError):
+    """Validation/read-only failure that provably happened before torrents/add."""
+
+
 # Single source of truth for every outbound qBittorrent WebUI request.
 # Reads + login + one business write (torrents/add). Everything else fails closed.
 ALLOWED_REQUESTS: frozenset[tuple[str, str]] = frozenset({
@@ -194,7 +198,7 @@ class QbitClient:
             return
         existing = await self.categories()
         if name not in existing:
-            raise QbitError(
+            raise QbitPreSubmitError(
                 f"所选分类「{name}」在 qBittorrent 中不存在；请在 qBittorrent 中自行创建，"
                 "或把投递分类留空使用远端默认"
             )
@@ -209,7 +213,14 @@ class QbitClient:
         if savepath:
             data["savepath"] = savepath
         if category:
-            await self.ensure_category_exists(category)
+            # Any category read/validation failure occurs BEFORE the single add
+            # POST and is therefore a proven pre-submit failure.
+            try:
+                await self.ensure_category_exists(category)
+            except QbitPreSubmitError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise QbitPreSubmitError(str(exc) or "分类检查失败") from exc
             data["category"] = category
         try:
             resp = await self._request("POST", "/api/v2/torrents/add", data=data)

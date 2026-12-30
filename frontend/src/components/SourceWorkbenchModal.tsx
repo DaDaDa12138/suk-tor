@@ -152,6 +152,7 @@ export function SourceWorkbenchModal({
   const [selectedKey, setSelectedKey] = useState(initialWorkKey ?? "");
   const [mobileDetail, setMobileDetail] = useState(Boolean(initialWorkKey));
   const [detail, setDetail] = useState<SourceWorkDetailResponse | null>(null);
+  const [detailKey, setDetailKey] = useState("");
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [detailNonce, setDetailNonce] = useState(0);
@@ -207,17 +208,22 @@ export function SourceWorkbenchModal({
     };
   }, [request]);
 
+  const detailContext = `${sourceId}|${selectedKey}`;
   useEffect(() => {
     if (!selectedKey) {
       setDetail(null);
+      setDetailKey("");
+      setDetailLoading(false);
       setDetailError("");
       return;
     }
     let active = true;
     const controller = new AbortController();
     detailCtrl.current = controller;
-    setDetailLoading(true);
+    setDetailKey(detailContext);
+    setDetail(null);
     setDetailError("");
+    setDetailLoading(true);
     api
       .sourceWork(sourceId, selectedKey, { signal: controller.signal })
       .then((res) => {
@@ -239,7 +245,7 @@ export function SourceWorkbenchModal({
       active = false;
       controller.abort();
     };
-  }, [sourceId, selectedKey, detailNonce]);
+  }, [sourceId, selectedKey, detailContext, detailNonce]);
 
   const cancelList = useCallback(() => {
     listCtrl.current?.abort();
@@ -271,10 +277,13 @@ export function SourceWorkbenchModal({
   const filtered = Boolean(query.q || status);
   const pageStart = total === 0 ? 0 : Math.min(offset + 1, total);
   const pageEnd = Math.min(offset + items.length, total);
-  const work = detail?.work ?? null;
-  const fields = detail?.fields ?? work?.fields ?? {};
-  const fieldLabels = detail?.field_labels ?? sourceData?.field_labels ?? {};
-  const detailStatusLabels = detail?.status_labels ?? labels;
+  const activeDetail = detailKey === detailContext ? detail : null;
+  const activeDetailError = detailKey === detailContext ? detailError : "";
+  const detailWaiting = Boolean(selectedKey) && (detailKey !== detailContext || detailLoading);
+  const work = activeDetail?.work ?? null;
+  const fields = activeDetail?.fields ?? work?.fields ?? {};
+  const fieldLabels = activeDetail?.field_labels ?? sourceData?.field_labels ?? {};
+  const detailStatusLabels = activeDetail?.status_labels ?? labels;
 
   return (
     <Modal
@@ -430,11 +439,11 @@ export function SourceWorkbenchModal({
                   「查看资料为何不完整」会列出每个字段的状态、原因、最近观测与最近一次尝试。
                 </p>
               </div>
-            ) : detailLoading && !detail ? (
+            ) : detailWaiting ? (
               <Spinner label="读取作品详情…" />
-            ) : detailError ? (
+            ) : activeDetailError ? (
               <div className="wk-error" role="alert">
-                <p className="error">{detailError}</p>
+                <p className="error">{activeDetailError}</p>
                 <div className="wk-error-actions">
                   <button
                     type="button"
@@ -601,9 +610,9 @@ export function SourceWorkbenchModal({
                   <p className="muted small">
                     首次收录仅表示本来源第一次记录该版本；来源时间按来源类型与可信时间字段单独展示，缺失、回退或非法值不冒充来源时间。
                   </p>
-                  {detail?.versions.length ? (
+                  {activeDetail?.versions.length ? (
                     <ul className="wk-versions">
-                      {detail.versions.map((v) => {
+                      {activeDetail.versions.map((v) => {
                         const times = versionTimeDisplay(v, sourceKind);
                         return (
                           <li key={v.infohash}>

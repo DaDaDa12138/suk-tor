@@ -143,6 +143,14 @@ function Shell() {
     [go],
   );
 
+  const openDeferred = useCallback(
+    (infohash: string) => {
+      setDownloadFocus((prev) => ({ hash: infohash || "", tab: "deferred", n: (prev?.n ?? 0) + 1 }));
+      go("downloads");
+    },
+    [go],
+  );
+
   const openSendHistory = useCallback(
     (requestId?: string) => {
       setDownloadFocus((prev) => ({ hash: "", request_id: requestId || "", tab: "history", n: (prev?.n ?? 0) + 1 }));
@@ -588,6 +596,7 @@ function Shell() {
             onDownload={download}
             onSmartDone={smartDone}
             onGoDownloads={openDownloads}
+            onGoDeferred={openDeferred}
             busy={busy}
             refreshToken={refreshToken}
             onStats={setTotal}
@@ -671,6 +680,11 @@ function Shell() {
           sourceId={selectedSourceId}
           onClose={() => { setSelected(null); setSelectedSourceId(undefined); }}
           onDownload={download}
+          onGoSendHistory={(requestId) => {
+            setSelected(null);
+            setSelectedSourceId(undefined);
+            openSendHistory(requestId);
+          }}
           onTagClick={(tag) => {
             setSelected(null);
             setTagJump((prev) => ({ tag, n: (prev?.n ?? 0) + 1 }));

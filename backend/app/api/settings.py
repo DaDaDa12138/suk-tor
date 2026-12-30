@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -96,9 +97,24 @@ def _coerce(key: str, value: Any) -> Any:
             return value.lower() in ("1", "true", "yes", "on")
         return bool(value)
     if want is int:
-        return int(value)
+        if isinstance(value, bool):
+            raise HTTPException(status_code=400, detail=f"设置项 {key} 必须是整数")
+        try:
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("non-finite")
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            raise HTTPException(status_code=400, detail=f"设置项 {key} 必须是整数") from None
     if want is float:
-        return float(value)
+        if isinstance(value, bool):
+            raise HTTPException(status_code=400, detail=f"设置项 {key} 必须是数字")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise HTTPException(status_code=400, detail=f"设置项 {key} 必须是数字") from None
+        if not math.isfinite(parsed):
+            raise HTTPException(status_code=400, detail=f"设置项 {key} 必须是有限数字")
+        return parsed
     return str(value)
 
 
@@ -372,7 +388,7 @@ async def get_settings() -> dict[str, Any]:
 async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
     updates: dict[str, Any] = {}
     for key, value in body.items():
-        if key == "qbit.password":
+        if key in ("qbit.password", "qbit.api_key"):
             continue
         if key in settings_store.OBSOLETE_QBIT_KEYS:
             # 旧客户端可能仍带这些字段：不再管理远端 qB 配置，静默忽略。
@@ -381,14 +397,19 @@ async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"未知设置项: {key}")
         updates[key] = _validate(key, _coerce(key, value))
 
-    password = body.get("qbit.password")
-    if isinstance(password, str) and password.strip():
-        updates["qbit.password_enc"] = settings_store.encrypt(password.strip())
-        updates["qbit.password_set"] = "1"
+    if "qbit.password" in body:
+        password = body.get("qbit.password")
+        if not isinstance(password, str):
+            raise HTTPException(status_code=400, detail="设置项 qbit.password 必须是字符串")
+        if password.strip():
+            updates["qbit.password_enc"] = settings_store.encrypt(password.strip())
+            updates["qbit.password_set"] = "1"
 
-    api_key = body.get("qbit.api_key")
-    if isinstance(api_key, str):
-        # 空字符串 = 清掉密钥，回到用户名密码模式
+    if "qbit.api_key" in body:
+        api_key = body.get("qbit.api_key")
+        if not isinstance(api_key, str):
+            raise HTTPException(status_code=400, detail="设置项 qbit.api_key 必须是字符串")
+        # 空字符串 = 清掉密钥，回到用户名密码模式；未提交该键 = 保持原值。
         updates["qbit.api_key_enc"] = settings_store.encrypt(api_key.strip()) if api_key.strip() else ""
 
     if updates:
@@ -401,7 +422,7 @@ async def put_settings(body: dict[str, Any]) -> dict[str, Any]:
         if "feed.url" in updates or "feed.interval_sec" in updates:
             feed.wake()
         if any(key.startswith("translate.") for key in updates):
-            translator.reset_pause()
+            translate_worker.reset_pause()
             if settings_store.get("translate.enabled") and translator.settings()["provider"] != "off":
                 translate_worker.enqueue_sources(5000)
     return {"ok": True, "settings": settings_store.public_settings(), "limits": None}
@@ -419,20 +440,28 @@ async def test_qbit(body: dict[str, Any] | None = None) -> dict[str, Any]:
             url = security.normalize_base_url(str(url))
         except ValueError as exc:
             return {"ok": False, "error": f"地址无效: {exc}"}
+    settings = settings_store.get_all()
+    stored_username = str(settings.get("qbit.username") or "")
+    stored_password = settings_store.decrypt(str(settings.get("qbit.password_enc") or ""))
+    stored_api_key = settings_store.qbit_api_key()
+    requested_password = password.strip() if isinstance(password, str) else ""
+    requested_api_key = api_key.strip() if isinstance(api_key, str) else ""
+    # 与设置表单一致：本次填写的非空值优先，留空/未提供则沿用已存值。
+    effective_password = requested_password or stored_password
+    effective_api_key = requested_api_key or stored_api_key
+    effective_username = username or stored_username
     result = await qbit.probe(
         url=url,
         username=username,
-        password=password if isinstance(password, str) and password else None,
-        api_key=api_key if isinstance(api_key, str) else None,
+        password=effective_password,
+        api_key=effective_api_key,
     )
     if result.get("ok"):
-        settings = settings_store.get_all()
         client = qbit.QbitClient(
             result["url"],
-            username or str(settings.get("qbit.username") or ""),
-            password if isinstance(password, str) and password else settings_store.decrypt(
-                str(settings.get("qbit.password_enc") or "")
-            ),
+            effective_username,
+            effective_password,
+            effective_api_key,
         )
         try:
             cats = await client.categories()

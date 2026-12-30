@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import binascii
+import errno
 import hashlib
 import hmac
 import json
+import logging
 import os
+import sqlite3
+import stat
+import tempfile
 import threading
 import time
 from typing import Any
@@ -12,13 +18,349 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from . import config, db
 
+logger = logging.getLogger(__name__)
+
 # 设置读得非常频繁：health.snapshot() 一次要读 16 次，auth 每个请求还要读 1–2 次。
 # 全表 SELECT + 逐行 json.loads 约 0.5ms，放大后能占满一次健康检查的 80%。
 # 缓存由 set_many() 主动失效；直接改库（迁移/测试）请调用 invalidate()。
 _cache_lock = threading.Lock()
 _cache: dict[str, Any] | None = None
 _fernet_lock = threading.Lock()
-_fernet_cached: tuple[tuple[int, int], Fernet] | None = None
+_fernet_cached: tuple[bytes, Fernet] | None = None
+_secret_key_lock = threading.Lock()
+_secret_key_marker_done: set[str] = set()
+_SECRET_KEY_MARKER = "security.secret_key_initialized"
+_SECRET_KEY_MAX_BYTES = 4096
+
+# These are the only settings the application stores as Fernet tokens.  Other
+# ``*_enc``-looking keys are not managed by settings_store.encrypt()/decrypt()
+# and must not be treated as ciphertext during startup validation.
+FERNET_SETTING_KEYS = (
+    "qbit.password_enc",
+    "qbit.api_key_enc",
+    "javdb.password_enc",
+    "javdb.cookie_enc",
+    "external_api.token_enc",
+)
+_LEGACY_CREDENTIAL_MARKERS = (
+    "qbit.password_set",
+    "qbit.api_key_set",
+    "javdb.password_set",
+    "javdb.cookie_set",
+)
+
+
+class SecretKeyError(RuntimeError):
+    """The service signing/encryption key is unavailable or unsafe to use.
+
+    Messages deliberately contain no key material or filesystem paths.
+    """
+
+
+def _validate_secret_key(raw: bytes) -> bytes:
+    if not raw or len(raw) > _SECRET_KEY_MAX_BYTES:
+        raise SecretKeyError("服务密钥格式无效")
+    try:
+        Fernet(raw.strip())
+    except (ValueError, TypeError, binascii.Error):
+        raise SecretKeyError("服务密钥格式无效") from None
+    return raw
+
+
+def _read_existing_secret_key(*, allow_missing: bool = False) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(config.SECRET_PATH, flags)
+    except FileNotFoundError:
+        if allow_missing:
+            return None
+        raise SecretKeyError("服务密钥缺失") from None
+    except OSError:
+        raise SecretKeyError("服务密钥不可读取") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SecretKeyError("服务密钥不是普通文件")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise SecretKeyError("服务密钥权限过宽")
+        if st.st_size <= 0 or st.st_size > _SECRET_KEY_MAX_BYTES:
+            raise SecretKeyError("服务密钥格式无效")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _SECRET_KEY_MAX_BYTES:
+                raise SecretKeyError("服务密钥格式无效")
+            chunks.append(chunk)
+    except SecretKeyError:
+        raise
+    except OSError:
+        raise SecretKeyError("服务密钥不可读取") from None
+    finally:
+        os.close(fd)
+    return _validate_secret_key(b"".join(chunks))
+
+
+def _setting_value(row: Any) -> Any:
+    try:
+        return json.loads(row["value"])
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return row["value"]
+
+
+def _read_existing_settings_readonly() -> dict[str, Any] | None:
+    """Read the existing settings table in a short, independent read-only txn.
+
+    This runs before db.init_db()/migrations, so it must never use db.connect()
+    (which sets WAL pragmas and can create a database) and must never write.
+    Returns None only when the database file does not exist yet.
+    """
+    path = config.DB_PATH
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise SecretKeyError("无法确认密钥状态")
+    uri = path.resolve().as_uri() + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except sqlite3.Error:
+        raise SecretKeyError("无法确认密钥状态") from None
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        has_settings = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings' LIMIT 1"
+        ).fetchone()
+        if not has_settings:
+            conn.rollback()
+            return {}
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        conn.rollback()
+    except sqlite3.Error:
+        raise SecretKeyError("无法确认密钥状态") from None
+    finally:
+        conn.close()
+    out: dict[str, Any] = {}
+    for row in rows:
+        out[str(row["key"] or "")] = _setting_value(row)
+    return out
+
+
+def _has_ciphertext(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value not in (None, "", False, 0, "0")
+
+
+def _classify_existing_state(settings: dict[str, Any]) -> tuple[bool, bool, list[tuple[str, Any]]]:
+    """Return (initialized_marker, has_existing_state, Fernet ciphertexts).
+
+    Only the explicit Fernet-managed keys are considered ciphertext.  The
+    remaining checks identify existing credential/initialization state for the
+    missing-key fail-closed path without trying to decrypt unrelated markers.
+    """
+    marker = False
+    existing = False
+    ciphertexts: list[tuple[str, Any]] = []
+    for key, value in settings.items():
+        if key == _SECRET_KEY_MARKER:
+            marker = marker or bool(value)
+        elif key in FERNET_SETTING_KEYS:
+            if _has_ciphertext(value):
+                existing = True
+                ciphertexts.append((key, value))
+        elif key in ("auth.password_hash", "auth.token"):
+            existing = existing or bool(str(value or "").strip())
+        elif key == "auth.session_epoch":
+            try:
+                existing = existing or int(value or 0) != 0
+            except (TypeError, ValueError):
+                existing = True
+        elif key == "auth.username":
+            existing = existing or str(value or "").strip() not in ("", "admin")
+        elif key in _LEGACY_CREDENTIAL_MARKERS:
+            existing = existing or value not in (None, "", False, 0, "0")
+    return marker, existing, ciphertexts
+
+
+def _validate_existing_ciphertexts(raw: bytes, settings: dict[str, Any]) -> None:
+    """Verify every non-empty Fernet-managed setting decrypts with ``raw``."""
+    _, _, ciphertexts = _classify_existing_state(settings)
+    if not ciphertexts:
+        return
+    try:
+        fernet = Fernet(raw.strip())
+    except (ValueError, TypeError, binascii.Error):
+        raise SecretKeyError("服务密钥格式无效") from None
+    for _key, value in ciphertexts:
+        if not isinstance(value, str):
+            raise SecretKeyError("既有密文格式无效")
+        try:
+            plain = fernet.decrypt(value.strip().encode("ascii"))
+            plain.decode("utf-8")
+        except (InvalidToken, ValueError, TypeError, UnicodeError, binascii.Error):
+            raise SecretKeyError("服务密钥与既有密文不匹配") from None
+
+
+def _existing_secret_state() -> tuple[bool, bool]:
+    """Return (initialized_marker, has_existing_credentials_or_ciphertext).
+
+    Called only while the key file is absent. If the database cannot be read
+    we fail closed instead of guessing that this is a fresh installation.
+    """
+    settings = _read_existing_settings_readonly()
+    if settings is None:
+        raise SecretKeyError("无法确认密钥状态")
+    marker, existing, _ciphertexts = _classify_existing_state(settings)
+    return marker, existing
+
+
+def secret_key_available() -> bool:
+    """Cheap readiness check: key file exists, is private and has valid format.
+
+    Does not decrypt settings or probe external services.  Startup preflight
+    performs the one-time ciphertext/credential verification.
+    """
+    try:
+        _read_existing_secret_key(allow_missing=False)
+        return True
+    except SecretKeyError:
+        return False
+
+
+def preflight_startup() -> bytes:
+    """Validate/initialize the service key before any SQLite migration/write.
+
+    Existing keys are checked for permissions/format and, when known Fernet
+    ciphertext exists, verified against that ciphertext in a read-only
+    transaction.  A missing key is created only when no existing credential,
+    marker or ciphertext state is present.  The marker write is deferred until
+    after db.init_db() so a failing startup leaves the database untouched.
+    """
+    with _secret_key_lock:
+        raw = _read_existing_secret_key(allow_missing=True)
+        settings = _read_existing_settings_readonly()
+        if raw is None:
+            # Another process may have published the key between the two reads;
+            # re-check before treating credential/marker state as an orphan.
+            raw = _read_existing_secret_key(allow_missing=True)
+        if raw is not None:
+            if settings is not None:
+                _validate_existing_ciphertexts(raw, settings)
+            return raw
+        if settings is not None:
+            marker, existing, _ciphertexts = _classify_existing_state(settings)
+            if marker or existing:
+                raise SecretKeyError("检测到已有加密或凭据状态，但服务密钥缺失")
+        return _create_secret_key_atomic()
+
+
+def _mark_secret_key_initialized(*, force: bool = False) -> None:
+    marker_key = str(config.DB_PATH)
+    if not force and marker_key in _secret_key_marker_done:
+        return
+    try:
+        with db.session() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES(?,?,?)",
+                (_SECRET_KEY_MARKER, json.dumps(1), int(time.time())),
+            )
+    except Exception as exc:  # noqa: BLE001 - valid key remains usable; credentials still guard loss
+        logger.warning("secret key initialization marker could not be persisted: %s", type(exc).__name__)
+        return
+    _secret_key_marker_done.add(marker_key)
+
+
+def _create_secret_key_atomic() -> bytes:
+    """Publish a fresh key atomically without ever replacing an existing file."""
+    key = Fernet.generate_key()
+    parent = config.SECRET_PATH.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd = -1
+    tmp_name = ""
+    try:
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".secret.key.", suffix=".tmp", dir=str(parent))
+        os.fchmod(tmp_fd, 0o600)
+        view = memoryview(key)
+        while view:
+            written = os.write(tmp_fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = -1
+        try:
+            os.link(tmp_name, config.SECRET_PATH)
+        except FileExistsError:
+            # A concurrent initializer won the race. Read and validate its key.
+            existing = _read_existing_secret_key()
+            if existing is None:
+                raise SecretKeyError("服务密钥缺失")
+            return existing
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                raise SecretKeyError("无法创建服务密钥") from None
+            raise SecretKeyError("无法原子创建服务密钥") from None
+        try:
+            dir_fd = os.open(str(parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+        return key
+    except SecretKeyError:
+        raise
+    except OSError:
+        raise SecretKeyError("无法创建服务密钥") from None
+    finally:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
+def ensure_secret_key() -> bytes:
+    """Return the validated service key, initializing it only for a fresh install.
+
+    Existing valid keys are never rewritten. A missing key is only created when
+    there is no marker, credential or encrypted setting that could be orphaned;
+    otherwise this raises SecretKeyError and callers fail closed.
+    """
+    with _secret_key_lock:
+        raw = _read_existing_secret_key(allow_missing=True)
+        if raw is not None:
+            _mark_secret_key_initialized()
+            return raw
+        marker, existing = _existing_secret_state()
+        if marker or existing:
+            raw = _read_existing_secret_key(allow_missing=True)
+            if raw is not None:
+                _mark_secret_key_initialized()
+                return raw
+            raise SecretKeyError("检测到已有加密或凭据状态，但服务密钥缺失")
+        raw = _create_secret_key_atomic()
+        _mark_secret_key_initialized(force=True)
+        return raw
+
+
+def signing_key() -> bytes:
+    """Raw key bytes for HMAC callers; never falls back to a fixed value."""
+    return ensure_secret_key()
 
 
 def _load_all() -> dict[str, Any]:
@@ -42,18 +384,15 @@ def invalidate() -> None:
 
 def _fernet() -> Fernet:
     global _fernet_cached
-    path = config.SECRET_PATH
+    raw = ensure_secret_key()
     with _fernet_lock:
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(Fernet.generate_key())
-            os.chmod(path, 0o600)
-        stat = path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        if _fernet_cached is not None and _fernet_cached[0] == stamp:
+        if _fernet_cached is not None and _fernet_cached[0] == raw:
             return _fernet_cached[1]
-        key = Fernet(path.read_bytes().strip())
-        _fernet_cached = (stamp, key)
+        try:
+            key = Fernet(raw.strip())
+        except (ValueError, TypeError, binascii.Error):
+            raise SecretKeyError("服务密钥格式无效") from None
+        _fernet_cached = (raw, key)
         return key
 
 
@@ -155,6 +494,7 @@ def public_settings() -> dict[str, Any]:
     data.pop("external_api.candidate", None)
     ext_token = str(data.pop("external_api.token_enc", "") or "")
     data["external_api.token_set"] = bool(ext_token)
+    data.pop(_SECRET_KEY_MARKER, None)
     return data
 
 
@@ -194,12 +534,9 @@ def normalize_qbit_url(url: str) -> str:
 
 
 def _config_hmac_key() -> bytes:
-    # 只读取、不在快照里创建 secret.key：创建文件会改变 auth._sign_key()
-    # 的缓存指纹，可能让同一请求内刚签发的 scope token 验签失败。
-    try:
-        raw = config.SECRET_PATH.read_bytes().strip()
-    except FileNotFoundError:
-        raw = b"suk"
+    # 与认证/加密共用同一个经过校验的服务密钥；缺失或损坏时 fail closed，
+    # 绝不回退到固定常量。启动阶段已经完成初始化，正常请求不会创建新文件。
+    raw = ensure_secret_key().strip()
     return hashlib.sha256(raw + b"suk.qbit.config.v1").digest()
 
 

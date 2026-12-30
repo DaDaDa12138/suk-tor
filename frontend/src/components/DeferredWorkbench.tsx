@@ -63,6 +63,7 @@ const CONCLUSION_LABELS: Record<string, string> = {
   no_enabled_source: "没有启用的采集源",
   already_present: "已有已发送或已存在记录",
   already_authorized: "已有授权等待记录",
+  verification_required: "需先只读核对 qBittorrent",
 };
 
 function remaining(seconds: number | undefined | null): string {
@@ -108,6 +109,24 @@ function isActive(item: DeferredItem): boolean {
 function needsReview(item: DeferredItem): boolean {
   if (item.status === "review_required") return true;
   return isActive(item) && Boolean(item.policy_state && item.policy_state !== "authorized");
+}
+
+function isUnconfirmedSend(item: DeferredItem): boolean {
+  return item.policy_state === "uncertain" || item.terminal_reason === "send_unconfirmed";
+}
+
+function batchFailureText(result: {
+  ok: boolean;
+  error?: string;
+  items?: { infohash: string; ok: boolean; error?: string }[];
+}): string {
+  const failed = (result.items ?? []).filter((item) => !item.ok);
+  if (failed.length) {
+    return failed
+      .map((item) => item.error || `记录 ${item.infohash.slice(0, 12)} 操作失败`)
+      .join("；");
+  }
+  return result.ok ? "" : (result.error || "操作未完成，请刷新后重试");
 }
 
 function candidateLine(item: DeferredItem): string {
@@ -247,7 +266,8 @@ export function DeferredWorkbench({
     setActionError("");
     try {
       const result = await api.archiveDeferred(keys);
-      if (!result.ok && result.error) setActionError(result.error);
+      const failure = batchFailureText(result);
+      if (failure) setActionError(failure);
       setSelected(new Set());
       onRefresh();
     } catch (err) {
@@ -264,7 +284,8 @@ export function DeferredWorkbench({
     setActionError("");
     try {
       const result = await api.restoreDeferred(keys);
-      if (!result.ok && result.error) setActionError(result.error);
+      const failure = batchFailureText(result);
+      if (failure) setActionError(failure);
       setSelected(new Set());
       onRefresh();
     } catch (err) {
@@ -590,7 +611,9 @@ export function DeferredWorkbench({
                     <div className="muted small deferred-scope">{candidateLine(item)}</div>
                     {review ? (
                       <div className="deferred-reason small">
-                        需确认：不会自动发送。可查看候选后按番号等待，或软归档；精确版本请回种子库重新选择来源与版本。
+                        {isUnconfirmedSend(item)
+                          ? "需确认：发送结果未确认，不能自动发送或重新登记；请先只读核对 qBittorrent 后人工处理。"
+                          : "需确认：不会自动发送。可查看候选后按番号等待，或软归档；精确版本请回种子库重新选择来源与版本。"}
                       </div>
                     ) : null}
                     {item.status_hint && !review ? <div className="deferred-hint small">{item.status_hint}</div> : null}
@@ -637,7 +660,7 @@ export function DeferredWorkbench({
                         {item.last_advice ? <span className="deferred-advice">建议：{item.last_advice}</span> : null}
                       </div>
                     ) : null}
-                    {!canRetry && item.retry_reason && !review ? (
+                    {!canRetry && item.retry_reason ? (
                       <div className="deferred-reason small">{item.retry_reason}</div>
                     ) : null}
                   </div>
@@ -675,7 +698,7 @@ export function DeferredWorkbench({
                             {busyRow ? "提交中…" : retryLabel}
                           </button>
                         ) : null}
-                        {active ? (
+                        {active && !isUnconfirmedSend(item) ? (
                           <button
                             className="ghost-btn danger"
                             onClick={() => onCancel(item)}

@@ -30,6 +30,8 @@ async def snapshot(probe_qbit: bool = False) -> dict[str, Any]:
     source = str(settings_store.get("feed.url") or config.DEFAULT_RSS)
     data: dict[str, Any] = {
         "ok": True,
+        "live": True,
+        "ready": True,
         "timezone": config.TZ_NAME,
         "server_time": int(time.time()),
         "server_time_local": config.now_local().isoformat(timespec="seconds"),

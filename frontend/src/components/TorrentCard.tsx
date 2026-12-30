@@ -77,8 +77,8 @@ export function downloadBadge(item: {
   if (item.deferred) {
     return {
       badge: "⏳ 候补已登记",
-      button: "立即检查",
-      hint: "已登记到待发送 / 种子候补，保留原 infohash；后台复检达到做种阈值后才会送入 qB，点此可安排立即复检",
+      button: "查看候补",
+      hint: "已登记到待发送 / 种子候补，保留原 infohash；点此打开「下载任务 → Suk 待发送」并按 hash 定位；复检/发送仍由候补工作台按既有授权与保护执行",
       disabled: false,
       pending: true,
     };
@@ -189,6 +189,7 @@ export function TorrentCard({
   onSmart,
   onGoDownloads,
   onGoSendHistory,
+  onViewDeferred,
   onRefresh,
   refreshDisabled = false,
   followed = false,
@@ -221,6 +222,8 @@ export function TorrentCard({
   /** 跳到下载页并按 hash 定位 qB 任务 */
   onGoDownloads?: (infohash?: string) => void;
   onGoSendHistory?: (requestId?: string) => void;
+  /** 跳到下载页的 Suk 待发送并按 hash 定位候补记录 */
+  onViewDeferred?: (infohash: string) => void;
   /** 筛选范围失效时让列表按当前条件重新加载 */
   onRefresh?: () => void;
   /** 列表来源尚未确认或加载失败时，禁用会触发列表刷新的入口 */
@@ -847,7 +850,7 @@ export function TorrentCard({
               const smartTargetChanged = smartStatus === "target_changed";
               const smartRetryable = Boolean(smartResult && !smartBusy && smartCanRetry(smartResult));
               const smartLabel = deferredPending
-                ? dl?.button || "立即检查"
+                ? dl?.button || "查看候补"
                 : manualAgain
                   ? "再次下载"
                   : smartInProgress
@@ -873,21 +876,20 @@ export function TorrentCard({
                                   : "发送此版本";
               const label = smartLabel;
               const refreshCta = smartLabel === "刷新后重试";
-              const disabled =
-                busy ||
-                (smartBusy && !smartInProgress) ||
-                (refreshCta && refreshDisabled) ||
-                (smartOk && (smartSelectedHash ? !onGoDownloads : !onGoSendHistory)) ||
-                (smartMaySubmitted && !onGoSendHistory) ||
-                (smartConflict && !onGoSendHistory) ||
-                (!smartOk && !smartMaySubmitted && !smartReview && !smartStale && !smartTargetChanged && !smartConflict &&
-                  (smartRetryable
-                    ? !onSmart
-                    : (deferredPending || manualAgain
-                      ? false
-                      : Boolean(exactBlocked) || !onSmart)));
+              const disabled = deferredPending
+                ? busy || !onViewDeferred
+                : busy ||
+                  (smartBusy && !smartInProgress) ||
+                  (refreshCta && refreshDisabled) ||
+                  (smartOk && (smartSelectedHash ? !onGoDownloads : !onGoSendHistory)) ||
+                  (smartMaySubmitted && !onGoSendHistory) ||
+                  (smartConflict && !onGoSendHistory) ||
+                  (!smartOk && !smartMaySubmitted && !smartReview && !smartStale && !smartTargetChanged && !smartConflict &&
+                    (smartRetryable
+                      ? !onSmart
+                      : (manualAgain ? false : Boolean(exactBlocked) || !onSmart)));
               const title = deferredPending
-                ? dl?.hint
+                ? (onViewDeferred ? dl?.hint : "请到下载任务 → Suk 待发送查看候补记录")
                 : manualAgain
                   ? "打开版本列表，手动确认来源后再次发送具体版本"
                   : smartInProgress
@@ -910,8 +912,12 @@ export function TorrentCard({
                               ? "自动选择已确认活跃中体积最大的版本：按体积降序，同体积比较实测做种，只发送该精确 hash"
                               : "只下载当前这个版本；服务端仍会核验来源与实测做种";
               const onClick = () => {
-                if (deferredPending || manualAgain) {
-                  if (manualAgain && onCode) onCode(item);
+                if (deferredPending) {
+                  if (onViewDeferred) onViewDeferred(String(item.infohash || "").toLowerCase());
+                  return;
+                }
+                if (manualAgain) {
+                  if (onCode) onCode(item);
                   else onDownload(item);
                   return;
                 }

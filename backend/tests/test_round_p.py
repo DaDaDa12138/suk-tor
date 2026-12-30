@@ -17,7 +17,21 @@ RSS = """<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.c
 </channel></rss>"""
 
 
-def test_preflight_rejects_private_loopback_credentials_and_scheme() -> None:
+def test_preflight_rejects_private_loopback_credentials_and_scheme(monkeypatch) -> None:
+    import socket
+
+    real_getaddrinfo = preflight.socket.getaddrinfo
+
+    def local_getaddrinfo(host, port, *args, **kwargs):
+        # Normal resolution for the synthetic external host, without public DNS.
+        if host == "example.org":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                 ("93.184.216.34", port))
+            ]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(preflight.socket, "getaddrinfo", local_getaddrinfo)
     for url, code in [
         ("http://127.0.0.1/rss", "blocked_address"),
         ("http://localhost/rss", "blocked_address"),

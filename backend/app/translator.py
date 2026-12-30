@@ -54,6 +54,7 @@ SAMPLE = "新人NO.1STYLE 専属デビュー 巨乳 中出し"
 LAST: dict[str, Any] = {"at": 0, "ok": False, "error": "", "count": 0, "ms": 0}
 FAILS = 0
 PAUSED_UNTIL = 0.0
+STATE_VERSION = 0
 PAUSE_SECONDS = 600.0
 PAUSE_MAX = 3600.0
 MAX_CONSECUTIVE_FAILS = 3
@@ -391,9 +392,18 @@ async def translate_batch(
     )
 
 
-def note_success() -> None:
-    global FAILS
+def state_version() -> int:
+    """Monotonic state generation; prevents stale success from clearing new failures."""
+    return STATE_VERSION
+
+
+def note_success(*, expected_version: int | None = None) -> bool:
+    global FAILS, PAUSED_UNTIL
+    if expected_version is not None and expected_version != STATE_VERSION:
+        return False
     FAILS = 0
+    PAUSED_UNTIL = 0.0
+    return True
 
 
 def note_failure(error: str, *, status: int = 0) -> None:
@@ -401,8 +411,9 @@ def note_failure(error: str, *, status: int = 0) -> None:
 
     429（限流）单独处理：立刻暂停，并且等待时间翻倍（10 分钟 → 20 → 40 → 60 分钟封顶）。
     """
-    global FAILS, PAUSED_UNTIL
+    global FAILS, PAUSED_UNTIL, STATE_VERSION
     FAILS += 1
+    STATE_VERSION += 1
     LAST.update({"at": int(time.time()), "ok": False, "error": error[:200], "count": 0, "ms": 0})
     if status == 429:
         wait = min(PAUSE_MAX, PAUSE_SECONDS * (2 ** min(FAILS - 1, 3)))
@@ -414,6 +425,7 @@ def note_failure(error: str, *, status: int = 0) -> None:
 
 
 def reset_pause() -> None:
-    global FAILS, PAUSED_UNTIL
+    global FAILS, PAUSED_UNTIL, STATE_VERSION
     FAILS = 0
     PAUSED_UNTIL = 0.0
+    STATE_VERSION += 1

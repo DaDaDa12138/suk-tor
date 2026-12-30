@@ -19,12 +19,18 @@ export function DataMaintenancePanel({ onOpenTranslation }: { onOpenTranslation?
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const aliveRef = useRef(true);
+  const requestSeq = useRef(0);
+  const manualPending = useRef(0);
 
   const load = async (manual = false) => {
-    if (manual) setBusy(true);
+    const seq = ++requestSeq.current;
+    if (manual) {
+      manualPending.current += 1;
+      setBusy(true);
+    }
     try {
       const next = await api.maintenanceOverview(manual);
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || seq !== requestSeq.current) return;
       setData(next);
       setLastGoodAt(next.generated_at * 1000);
       setError("");
@@ -34,10 +40,13 @@ export function DataMaintenancePanel({ onOpenTranslation }: { onOpenTranslation?
           : "已刷新只读总览（未执行任何清理或写入）。");
       }
     } catch (err) {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || seq !== requestSeq.current) return;
       setError((err as Error).message || "读取数据与维护总览失败");
     } finally {
-      if (aliveRef.current) setBusy(false);
+      if (manual) {
+        manualPending.current = Math.max(0, manualPending.current - 1);
+        if (aliveRef.current && manualPending.current === 0) setBusy(false);
+      }
     }
   };
 
@@ -45,7 +54,7 @@ export function DataMaintenancePanel({ onOpenTranslation }: { onOpenTranslation?
     aliveRef.current = true;
     void load();
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void load();
+      if (document.visibilityState === "visible" && manualPending.current === 0) void load();
     }, 30_000);
     return () => {
       aliveRef.current = false;

@@ -17,7 +17,7 @@ import time
 import weakref
 from typing import Any, Iterable
 
-from . import auth, db, deferred, discovery, fallback, redact, repo, repo_list, selector, settings_store, sources
+from . import auth, db, deferred, discovery, fallback, qbit, redact, repo, repo_list, selector, settings_store, sources
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,8 @@ OP_STATUSES = (
     "confirmation_required", "oversize_available", "confirmation_invalid",
 )
 SUBMIT_DISPOSITIONS = ("", "not_attempted", "confirmed_not_sent", "may_have_submitted", "confirmed_present")
+MANUAL_UNCERTAIN_PREFIX = "手动发送结果未确认"
+_LOCAL_MANUAL_UNCERTAIN: dict[str, dict[str, Any]] = {}
 SCOPE_SORTS = ("date", "published", "first_seen", "source_order", "added", "rating", "seeders", "leechers", "size", "discovered")
 
 SCOPE_KEYS = (
@@ -1052,10 +1054,51 @@ def get_operation(request_id: str, user: str) -> dict[str, Any] | None:
     return _op_public(op)
 
 
+def remember_local_uncertain(infohash: str, code_key: str, error: str = "") -> None:
+    """Process-local last-resort guard when both durable ledgers failed to write."""
+    h = str(infohash or "").strip().lower()
+    if not h:
+        return
+    if len(_LOCAL_MANUAL_UNCERTAIN) >= 1000:
+        _LOCAL_MANUAL_UNCERTAIN.pop(next(iter(_LOCAL_MANUAL_UNCERTAIN)), None)
+    _LOCAL_MANUAL_UNCERTAIN[h] = {
+        "infohash": h,
+        "code_key": str(code_key or "").strip().upper(),
+        "error": str(error or "")[:240],
+        "at": int(time.time()),
+    }
+
+
+def clear_local_uncertain(infohash: str | None = None) -> None:
+    if infohash is None:
+        _LOCAL_MANUAL_UNCERTAIN.clear()
+        return
+    _LOCAL_MANUAL_UNCERTAIN.pop(str(infohash or "").strip().lower(), None)
+
+
+def _local_unresolved_conflict(code_key: str, infohash: str) -> dict[str, Any] | None:
+    for h, item in list(_LOCAL_MANUAL_UNCERTAIN.items()):
+        if (infohash and h == infohash) or (code_key and item.get("code_key") == code_key):
+            return {
+                "request_id": None,
+                "status": "uncertain",
+                "code_key": str(item.get("code_key") or code_key),
+                "infohash": h,
+                "created_at": item.get("at"),
+                "updated_at": item.get("at"),
+                "source": "memory",
+                "history_available": False,
+            }
+    return None
+
+
 def unresolved_conflict(code_key: str, infohash: str = "", *, exclude_request_id: str | None = None) -> dict[str, Any] | None:
     """First unresolved operation that could collide with this send target."""
     code_key = str(code_key or "").strip().upper()
     infohash = str(infohash or "").strip().lower()
+    local = _local_unresolved_conflict(code_key, infohash)
+    if local:
+        return local
     clauses: list[str] = []
     args: list[Any] = ["in_progress", "uncertain"]
     if code_key:
@@ -1077,8 +1120,47 @@ def unresolved_conflict(code_key: str, infohash: str = "", *, exclude_request_id
     sql += " ORDER BY updated_at DESC LIMIT 1"
     with db.session() as conn:
         row = conn.execute(sql, args).fetchone()
-    if not row:
-        return None
+        if not row:
+            # Legacy/manual uncertain rows are identified by structured status
+            # and authoritative hash/code identity, never by error wording.  A
+            # row stays blocking until a later positive/settled log row proves
+            # the object was resolved; a missing/failed read never settles it.
+            manual = conn.execute(
+                """SELECT d.id, d.infohash, d.added_at, d.error,
+                          t.code_key, t.code
+                     FROM download_log d
+                     LEFT JOIN torrents t ON t.infohash=d.infohash
+                    WHERE d.status='uncertain'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM download_log settled
+                           WHERE settled.infohash=d.infohash
+                             AND settled.id > d.id
+                             AND settled.status NOT IN ('uncertain','failed')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM smart_operations settled_op
+                           WHERE settled_op.status IN ('sent','already_present')
+                             AND (settled_op.selected_infohash=d.infohash
+                                  OR settled_op.infohash=d.infohash)
+                             AND COALESCE(settled_op.resolved_at, settled_op.updated_at,
+                                          settled_op.created_at) > d.added_at
+                      )
+                      AND (d.infohash=? OR (?<>'' AND t.code_key=?))
+                    ORDER BY d.added_at DESC, d.id DESC LIMIT 1""",
+                (infohash, code_key, code_key),
+            ).fetchone()
+            if manual:
+                return {
+                    "request_id": None,
+                    "status": "uncertain",
+                    "code_key": str(manual["code_key"] or code_key or ""),
+                    "infohash": str(manual["infohash"] or infohash or ""),
+                    "created_at": manual["added_at"],
+                    "updated_at": manual["added_at"],
+                    "source": "download_log",
+                    "history_available": False,
+                }
+            return None
     item = dict(row)
     return {
         "request_id": item.get("request_id"),
@@ -1087,7 +1169,80 @@ def unresolved_conflict(code_key: str, infohash: str = "", *, exclude_request_id
         "infohash": item.get("selected_infohash") or item.get("infohash") or "",
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at"),
+        "source": "smart_operations",
+        "history_available": True,
     }
+
+
+def conflict_message(conflict: dict[str, Any], *, suffix: str = "未提交种子") -> str:
+    if conflict.get("source") in ("download_log", "memory") or not conflict.get("history_available", True):
+        return f"存在未确认的发送记录，请先在 qBittorrent 或下载对账中核对，{suffix}"
+    return (f"存在未确认的发送记录（{conflict.get('request_id')}，{conflict.get('status')}），"
+            f"请先在发送历史中核对，{suffix}")
+
+
+def record_manual_uncertain(request_id: str, user: str, code_key: str, infohash: str,
+                            selected: dict[str, Any], error: str, *, target: dict[str, Any],
+                            config_fp: str, target_fp: str, auth_fp: str,
+                            now: int | None = None) -> bool:
+    """Persist a manual post-submit uncertainty in the shared operation ledger.
+
+    The row uses the same status/verify/read-only settle contract as smart
+    operations so every later send path sees it and the existing verify
+    endpoint can confirm presence without resubmitting.
+    """
+    at = int(now or time.time())
+    fingerprint = _fingerprint("manual", code_key, infohash, selected.get("source_id"), {})
+    result = {
+        "request_id": request_id,
+        "status": "uncertain",
+        "submit_disposition": "may_have_submitted",
+        "error": error,
+        "selected": selected,
+        "infohash": infohash,
+    }
+    try:
+        with db.session() as conn:
+            conn.execute(
+                """INSERT INTO smart_operations(
+                       request_id,user,fingerprint,mode,code_key,infohash,status,
+                       result_json,created_at,updated_at,stage,selected_json,selected_infohash,
+                       selected_source_id,evidence_rev,target_json,config_fp,scope_json,
+                       summary_json,policy_version,owner_token,heartbeat_at,target_fp,auth_fp,
+                       check_at,last_error,submit_disposition)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)""",
+                (
+                    request_id, user, fingerprint, "manual", code_key, infohash, "uncertain",
+                    json.dumps(result, ensure_ascii=False), at, at, "uncertain",
+                    json.dumps(selected, ensure_ascii=False), infohash,
+                    selected.get("source_id"), str(selected.get("evidence_rev") or ""),
+                    json.dumps(target or {}, ensure_ascii=False), config_fp, "{}", "{}",
+                    OP_POLICY_VERSION, at, target_fp, auth_fp, at,
+                    redact.sanitize_error(error, 240), "may_have_submitted",
+                ),
+            )
+        return True
+    except Exception:  # noqa: BLE001 - caller still keeps download_log uncertainty
+        logger.exception("manual uncertain operation persistence failed")
+        return False
+
+
+def settle_manual_uncertain_present(infohash: str, now: int | None = None) -> bool:
+    """Settle a manual uncertain operation after read-only exact-hash presence."""
+    target_hash = str(infohash or "").strip().lower()
+    if not target_hash:
+        return False
+    with db.session() as conn:
+        row = conn.execute(
+            """SELECT * FROM smart_operations
+                WHERE mode='manual' AND status='uncertain'
+                  AND (selected_infohash=? OR infohash=?)
+                ORDER BY updated_at DESC LIMIT 1""",
+            (target_hash, target_hash),
+        ).fetchone()
+    if not row:
+        return False
+    return _confirm_operation_present(dict(row), target_hash, int(now or time.time()))
 
 
 def _fingerprint(mode: str, code_key: str, infohash: str, source_id: int | None, scope: dict[str, Any]) -> str:
@@ -1860,7 +2015,7 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     conflict = await asyncio.to_thread(unresolved_conflict, code_key, infohash, exclude_request_id=request_id)
     if conflict:
         return {**base, "status": "unresolved_conflict", "conflict": conflict,
-                "error": f"存在未确认的发送记录（{conflict['request_id']}，{conflict['status']}），请先在发送历史中核对，未提交种子"}
+                "error": conflict_message(conflict)}
 
     # qBittorrent must be readable before any write; failure is unknown, not a submit.
     try:
@@ -1911,6 +2066,14 @@ async def _finalize_smart(request_id: str, owner: str, mode: str, code_key: str,
     magnet = downloads_api._magnet_for(row, infohash)
     try:
         added = await client.add(magnet, savepath=savepath, category=category)
+    except qbit.QbitPreSubmitError as exc:
+        # QbitPreSubmitError is only raised by checks that run before the single
+        # torrents/add POST. No submit happened, so do not create an uncertain
+        # blocking ledger entry; keep the disposition provably not attempted.
+        safe = redact.sanitize_error(exc, 200)
+        return {**base, "status": "not_sent", "submit_disposition": "not_attempted",
+                "qbit_result": {"ok": False, "submitted": False, "error": safe},
+                "error": f"发送前检查失败，未提交种子：{safe}"}
     except Exception as exc:  # noqa: BLE001 - timeout may have delivered; verify read-only
         safe = redact.sanitize_error(exc, 200)
         try:

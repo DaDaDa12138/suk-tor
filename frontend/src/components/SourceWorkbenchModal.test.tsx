@@ -586,4 +586,89 @@ describe("SourceWorkbenchModal", () => {
     expect(lines[1]).toContain("JavBus 分享时间 2026-10-06 10:30:00");
     expect(lines[1]).toContain("6.0 GiB");
   });
+
+  it("切换作品等待期间隐藏旧作品详情，返回后只显示新作品", async () => {
+    const user = userEvent.setup();
+    const workOf = (key: string, title: string) => ({
+      ...listResponse().items[0],
+      work_key: key,
+      work_id: key,
+      title,
+    });
+    const detailOf = (key: string, title: string) => ({
+      ...detailResponse(),
+      work_key: key,
+      work: { ...detailResponse().work, work_key: key, work_id: key, title },
+    });
+    sourceWorks.mockResolvedValue(listResponse({
+      items: [workOf("WORK-A", "作品 A"), workOf("WORK-B", "作品 B")],
+    }));
+    let resolveB: (value: unknown) => void = () => undefined;
+    sourceWork
+      .mockResolvedValueOnce(detailOf("WORK-A", "作品 A"))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveB = resolve; }));
+    render(
+      <SourceWorkbenchModal sourceId={14} initialWorkKey="WORK-A" onClose={() => {}} />,
+    );
+    await screen.findByText("作品 A", { selector: ".wk-detail-head h3" });
+    const section = () => screen.getByRole("region", { name: "作品资料详情" });
+
+    await user.click(screen.getByRole("button", { name: /作品 B/ }));
+    await waitFor(() => expect(sourceWork).toHaveBeenCalledTimes(2));
+    expect(section().textContent).not.toContain("作品 A");
+    expect(within(section()).getByText("读取作品详情…")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveB(detailOf("WORK-B", "作品 B"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("作品 B", { selector: ".wk-detail-head h3" })).toBeInTheDocument();
+  });
+
+  it("旧作品迟到成功与快速切换失败都不显示旧作品资料", async () => {
+    const user = userEvent.setup();
+    const workOf = (key: string, title: string) => ({
+      ...listResponse().items[0],
+      work_key: key,
+      work_id: key,
+      title,
+    });
+    const detailOf = (key: string, title: string) => ({
+      ...detailResponse(),
+      work_key: key,
+      work: { ...detailResponse().work, work_key: key, work_id: key, title },
+    });
+    sourceWorks.mockResolvedValue(listResponse({
+      items: [workOf("WORK-A", "作品 A"), workOf("WORK-B", "作品 B"), workOf("WORK-C", "作品 C")],
+    }));
+    let resolveA: (value: unknown) => void = () => undefined;
+    let rejectC: (err: Error) => void = () => undefined;
+    sourceWork
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveA = resolve; }))
+      .mockResolvedValueOnce(detailOf("WORK-B", "作品 B"))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectC = reject; }));
+    render(
+      <SourceWorkbenchModal sourceId={14} initialWorkKey="WORK-A" onClose={() => {}} />,
+    );
+    await waitFor(() => expect(sourceWork).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: /作品 B/ }));
+    expect(await screen.findByText("作品 B", { selector: ".wk-detail-head h3" })).toBeInTheDocument();
+
+    await act(async () => {
+      resolveA(detailOf("WORK-A", "作品 A"));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("作品 B", { selector: ".wk-detail-head h3" })).toBeInTheDocument();
+    expect(screen.queryByText("作品 A", { selector: ".wk-detail-head h3" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: /作品 C/ }));
+    await waitFor(() => expect(sourceWork).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      rejectC(new Error("C 加载失败"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("C 加载失败")).toBeInTheDocument();
+    expect(screen.queryByText("作品 B", { selector: ".wk-detail-head h3" })).toBeNull();
+    expect(screen.queryByText("作品 A", { selector: ".wk-detail-head h3" })).toBeNull();
+  });
 });

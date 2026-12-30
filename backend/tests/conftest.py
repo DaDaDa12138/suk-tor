@@ -18,6 +18,9 @@ def _auth_off():
     from app import auth, db, settings_store
 
     db.init_db()
+    # 测试进程没有经过 main.lifespan 时也按真实启动顺序先初始化服务密钥；
+    # 这同时保证 test_auth 等后续设置密码哈希的用例不会把缺钥误判成旧安装。
+    settings_store.ensure_secret_key()
     # 台账是最新加的全局状态，测试之间必须隔离，否则前一个用例下的种子会
     # 让后一个用例的 /api/feed 少几条（默认隐藏已下载番号）。
     with db.session() as conn:

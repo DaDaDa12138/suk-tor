@@ -32,6 +32,30 @@ PAUSED_UNTIL = 0.0
 _OVERVIEW_CACHE: tuple[float, dict[str, Any]] | None = None
 
 
+def reset_pause() -> None:
+    """Explicit config reset clears both the provider and worker pause views."""
+    global PAUSED_UNTIL
+    translator.reset_pause()
+    PAUSED_UNTIL = 0.0
+
+
+def record_failure(error: str, *, status: int = 0) -> None:
+    """Record one real provider failure and keep both pause views in sync."""
+    global LAST_ERROR, PAUSED_UNTIL
+    LAST_ERROR = str(error)[:200]
+    translator.note_failure(str(error), status=status)
+    PAUSED_UNTIL = translator.PAUSED_UNTIL
+
+
+def record_success(expected_version: int) -> bool:
+    """Clear both pause views only when no newer failure intervened."""
+    global PAUSED_UNTIL
+    if not translator.note_success(expected_version=expected_version):
+        return False
+    PAUSED_UNTIL = 0.0
+    return True
+
+
 def _sq() -> asyncio.PriorityQueue[tuple[int, int, int, str, str]]:
     global _source_queue
     if _source_queue is None:
@@ -220,12 +244,11 @@ async def _translate_source_pairs(pairs: list[tuple[int, str, str]]) -> None:
         return
     RUNS += 1
     titles = [t for _sid, _h, t, _hash in fresh]
+    version_before = translator.state_version()
     try:
         results = await translator.translate_batch(titles)
     except translator.TranslateError as exc:
-        LAST_ERROR = str(exc)
-        translator.note_failure(str(exc), status=exc.status)
-        PAUSED_UNTIL = translator.PAUSED_UNTIL
+        record_failure(str(exc), status=exc.status)
         if exc.status == 429:
             # Rate limit is not the item's fault: no attempt consumed, retry after pause.
             for sid, infohash, title, sent_hash in fresh:
@@ -245,8 +268,7 @@ async def _translate_source_pairs(pairs: list[tuple[int, str, str]]) -> None:
             if attempts > 0:
                 FAILED += 1
         return
-    translator.note_success()
-    PAUSED_UNTIL = 0.0
+    record_success(version_before)
     current_after = _current_source_titles([(s, h, t) for s, h, t, _ in fresh])
     for (sid, infohash, title, sent_hash), out in zip(fresh, results):
         if not _source_eligible(sid):
@@ -287,6 +309,7 @@ async def translate_one(infohash: str, source_id: int | None = None) -> dict[str
 
     Never writes the global torrents.title_zh. Returns one result per relation.
     """
+    global LAST_ERROR, PAUSED_UNTIL
     infohash = str(infohash or "").lower()
     rows = _relation_rows(infohash, source_id)
     if not rows:
@@ -295,6 +318,9 @@ async def translate_one(infohash: str, source_id: int | None = None) -> dict[str
         return {"ok": False, "error": "翻译服务未配置或已关闭", "items": []}
     results: list[dict[str, Any]] = []
     any_ok = False
+    provider_succeeded = False
+    provider_failed = False
+    version_before = translator.state_version()
     for rel in rows:
         sid = int(rel["source_id"])
         title = str(rel["title"] or "")
@@ -315,10 +341,11 @@ async def translate_one(infohash: str, source_id: int | None = None) -> dict[str
             continue
         try:
             out = (await translator.translate_batch([title]))[0].strip()
+            provider_succeeded = True
         except translator.TranslateError as exc:
+            provider_failed = True
+            record_failure(str(exc), status=exc.status)
             if exc.status == 429:
-                translator.note_failure(str(exc), status=429)
-                PAUSED_UNTIL = translator.PAUSED_UNTIL
                 repo.reschedule_source_translation(sid, infohash, src_hash=src_hash,
                                                     delay_sec=max(60.0, PAUSED_UNTIL - time.time()))
                 item["status"] = "pending"
@@ -344,7 +371,10 @@ async def translate_one(infohash: str, source_id: int | None = None) -> dict[str
             item["status"] = "stale"
             item["error"] = "标题已变化，译文未写入"
         results.append(item)
-    translator.note_success()
+    # Only a real success with no failure in this call may clear both pause views,
+    # and only if no concurrent failure advanced the state generation meanwhile.
+    if provider_succeeded and not provider_failed:
+        record_success(version_before)
     return {"ok": any_ok, "infohash": infohash, "items": results,
             "ok_count": sum(1 for r in results if r["status"] == "ok"),
             "failed_count": sum(1 for r in results if r["status"] == "failed"),

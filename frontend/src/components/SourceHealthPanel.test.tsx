@@ -1299,4 +1299,100 @@ describe("SourceHealthPanel workbench", () => {
     await act(async () => { vi.advanceTimersByTime(30_000); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     expect(sourceHealth).toHaveBeenCalledTimes(3);
   });
+
+  it("切源立即解除仅元数据作品加载，旧请求成功不覆盖新来源", async () => {
+    const user = userEvent.setup();
+    sourceHealth.mockResolvedValue(snapshot([
+      item({ id: 1, name: "来源一", kind: "javdb", kind_label: "JavDB" }),
+      item({ id: 2, name: "来源二", kind: "javdb", kind_label: "JavDB" }),
+    ]));
+    sourceCoverage.mockResolvedValue(metadataCoverage());
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    sourceWorks.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    renderPanel();
+    const detail1 = await screen.findByRole("region", { name: "来源一 采集状态" });
+    await within(detail1).findByRole("button", { name: "查看仅元数据作品" });
+    await user.click(within(detail1).getByRole("button", { name: "查看仅元数据作品" }));
+    await waitFor(() => expect(sourceWorks).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole("button", { name: /来源二/ }));
+    const detail2 = await screen.findByRole("region", { name: "来源二 采集状态" });
+    await within(detail2).findByRole("button", { name: "查看仅元数据作品" });
+    await user.click(within(detail2).getByRole("button", { name: "查看仅元数据作品" }));
+    await waitFor(() => expect(sourceWorks).toHaveBeenCalledTimes(2));
+    expect(sourceWorks).toHaveBeenLastCalledWith(2, { metadata_only: true, limit: 50 });
+    expect(within(detail2).getByText("读取仅元数据作品…")).toBeInTheDocument();
+
+    await act(async () => {
+      first.resolve(metadataWorks("旧来源作品", "OLD-1"));
+      await Promise.resolve();
+    });
+    expect(within(detail2).queryByText("旧来源作品")).toBeNull();
+    expect(within(detail2).getByText("读取仅元数据作品…")).toBeInTheDocument();
+
+    await act(async () => {
+      second.resolve(metadataWorks("新来源作品", "NEW-2"));
+      await Promise.resolve();
+    });
+    expect(await within(detail2).findByText("新来源作品")).toBeInTheDocument();
+    expect(within(detail2).queryByText("旧来源作品")).toBeNull();
+  });
+
+  it("旧来源作品请求迟到失败不清除新来源加载/结果", async () => {
+    const user = userEvent.setup();
+    sourceHealth.mockResolvedValue(snapshot([
+      item({ id: 1, name: "来源一", kind: "javdb", kind_label: "JavDB" }),
+      item({ id: 2, name: "来源二", kind: "javdb", kind_label: "JavDB" }),
+    ]));
+    sourceCoverage.mockResolvedValue(metadataCoverage());
+    const first = deferred<unknown>();
+    sourceWorks.mockImplementationOnce(() => first.promise)
+      .mockResolvedValueOnce(metadataWorks("新来源作品", "NEW-2"));
+    renderPanel();
+    const detail1 = await screen.findByRole("region", { name: "来源一 采集状态" });
+    await within(detail1).findByRole("button", { name: "查看仅元数据作品" });
+    await user.click(within(detail1).getByRole("button", { name: "查看仅元数据作品" }));
+    await waitFor(() => expect(sourceWorks).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole("button", { name: /来源二/ }));
+    const detail2 = await screen.findByRole("region", { name: "来源二 采集状态" });
+    await within(detail2).findByRole("button", { name: "查看仅元数据作品" });
+    await user.click(within(detail2).getByRole("button", { name: "查看仅元数据作品" }));
+    expect(await within(detail2).findByText("新来源作品")).toBeInTheDocument();
+
+    await act(async () => {
+      first.reject(new Error("旧来源迟到失败"));
+      await Promise.resolve();
+    });
+    expect(within(detail2).getByText("新来源作品")).toBeInTheDocument();
+    expect(within(detail2).queryByText(/旧来源迟到失败/)).toBeNull();
+    expect(within(detail2).queryByRole("alert")).toBeNull();
+  });
 });
+
+function metadataCoverage() {
+  return {
+    source_id: 1, relations: 1, distinct_hashes: 1, groups: 1, missing_torrents: 0, identity_issue: 0,
+    size: { conflict: 0, unknown: 0, out_of_range: 0, in_range: 1 },
+    time: { conflict: 0, trusted: 1, unknown: 0 },
+    availability: { unknown: 0, known: 1 },
+    metadata: {
+      works: 1, metadata_only: 1, with_versions: 0,
+      fields: {}, properties: {}, capabilities: [], field_labels: {},
+    },
+    views: { default: 1, total: 1, preferred: 1, excluded: 0, selected: 1 },
+    filters: {},
+  };
+}
+
+function metadataWorks(title: string, key: string) {
+  return {
+    items: [{
+      source_id: 1, work_key: key, work_id: key, title,
+      release_date: "2026-01-01", metadata_status: "detail", properties: [], tags: [],
+      similar: [], version_count: 0, metadata_only: true, fields: {},
+    }],
+    total: 1, limit: 50, offset: 0, capabilities: [], field_labels: {},
+  };
+}

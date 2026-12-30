@@ -1,11 +1,21 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SourcesPanel } from "./SourcesPanel";
 
-const { sources, sourceHealth } = vi.hoisted(() => ({ sources: vi.fn(), sourceHealth: vi.fn() }));
+const { sources, sourceHealth, updateSource } = vi.hoisted(() => ({
+  sources: vi.fn(),
+  sourceHealth: vi.fn(),
+  updateSource: vi.fn(),
+}));
 vi.mock("../../api", () => ({
-  api: { sources, sourceHealth, categories: async () => ({}), sourcePresets: async () => ({ items: [] }) },
+  api: {
+    sources,
+    sourceHealth,
+    updateSource: (...args: unknown[]) => updateSource(...args),
+    categories: async () => ({}),
+    sourcePresets: async () => ({ items: [] }),
+  },
 }));
 vi.mock("../../components/ExternalApiCandidate", () => ({ ExternalApiCandidatePanel: () => null }));
 
@@ -25,6 +35,7 @@ describe("来源设置 JavBus 本轮最新分享日", () => {
   beforeEach(() => {
     sources.mockReset().mockResolvedValue({ items: [javbus, rss] });
     sourceHealth.mockReset().mockResolvedValue({ items: [health, { ...health, ...rss }] });
+    updateSource.mockReset();
   });
 
   it("仅在 JavBus 行按最新轮次显示上海日期，刷新依次区分部分成功、失败、旧轮和真实零", async () => {
@@ -93,5 +104,53 @@ describe("来源设置 JavBus 本轮最新分享日", () => {
     expect(row).not.toHaveTextContent("2026-03-01");
     await user.click(refresh);
     expect(row).toHaveTextContent("2026-03-01");
+  });
+
+  it("清空非 nyaa 来源关键词会删除 params.query 且保留其它参数", async () => {
+    const user = userEvent.setup();
+    const rssWithQuery = {
+      ...rss,
+      params: { query: "old-keyword", title_language: "original", custom: "keep" },
+    };
+    sources.mockResolvedValue({ items: [rssWithQuery] });
+    sourceHealth.mockResolvedValue({ items: [] });
+    updateSource.mockResolvedValue({ source: rssWithQuery });
+    renderPanel();
+    const row = (await screen.findByRole("button", { name: /合成乙/ })).closest(".source-row") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "编辑" }));
+    const keyword = await screen.findByLabelText(/关键词/);
+    await user.clear(keyword);
+    await user.click(within(row).getByRole("button", { name: "保存修改" }));
+    await waitFor(() => expect(updateSource).toHaveBeenCalledTimes(1));
+    const payload = updateSource.mock.calls[0][1] as { params: Record<string, unknown> };
+    expect(payload.params).not.toHaveProperty("query");
+    expect(payload.params.custom).toBe("keep");
+    expect(payload.params.title_language).toBe("original");
+  });
+
+  it("保存 nyaa 来源不新增或改写 query 参数", async () => {
+    const user = userEvent.setup();
+    const nyaaSource = {
+      id: 3,
+      kind: "nyaa",
+      name: "Sukebei 合成",
+      enabled: false,
+      url: "https://sukebei.nyaa.si/?c=2_2&f=2",
+      params: { title_language: "original", custom: "keep2" },
+      last_count: null,
+      last_error: null,
+    };
+    sources.mockResolvedValue({ items: [nyaaSource] });
+    sourceHealth.mockResolvedValue({ items: [] });
+    updateSource.mockResolvedValue({ source: nyaaSource });
+    renderPanel();
+    const row = (await screen.findByRole("button", { name: /Sukebei 合成/ })).closest(".source-row") as HTMLElement;
+    await user.click(within(row).getByRole("button", { name: "编辑" }));
+    await user.click(within(row).getByRole("button", { name: "保存修改" }));
+    await waitFor(() => expect(updateSource).toHaveBeenCalledTimes(1));
+    const payload = updateSource.mock.calls[0][1] as { params: Record<string, unknown> };
+    expect(payload.params).not.toHaveProperty("query");
+    expect(payload.params.custom).toBe("keep2");
+    expect(payload.params.title_language).toBe("original");
   });
 });

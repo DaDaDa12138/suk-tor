@@ -109,6 +109,12 @@ export function DownloadsPage({
     }
     if (focus.tab === "deferred") {
       setTab("deferred");
+      if (focus.hash) {
+        setDeferredStatus("");
+        setDeferredQuery(focus.hash);
+        setDeferredSearch(focus.hash.trim());
+        setDeferredOffset(0);
+      }
       return;
     }
     setTab("live");

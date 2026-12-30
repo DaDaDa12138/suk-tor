@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MaintenanceOverview } from "../../types";
@@ -166,5 +166,75 @@ describe("DataMaintenancePanel", () => {
     render(<DataMaintenancePanel />);
     expect(await screen.findByText(/读取总览失败：网络不可用/)).toBeTruthy();
     expect(screen.queryByText("数据目录用量")).toBeNull();
+  });
+
+  it("迟到的自动轮询响应不覆盖较新的手动刷新数据", async () => {
+    const user = userEvent.setup();
+    let resolveFirst: (value: MaintenanceOverview) => void = () => undefined;
+    let resolveSecond: (value: MaintenanceOverview) => void = () => undefined;
+    maintenanceOverview
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    render(<DataMaintenancePanel />);
+    await waitFor(() => expect(maintenanceOverview).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "刷新总览" }));
+    await waitFor(() => expect(maintenanceOverview).toHaveBeenCalledTimes(2));
+    expect(maintenanceOverview).toHaveBeenNthCalledWith(2, true);
+    expect(screen.getByRole("button", { name: "读取中…" })).toBeDisabled();
+
+    const fresh = overview({
+      generated_at: NOW + 10,
+      usage: {
+        ...overview().usage,
+        total_bytes: 2048,
+        total_files: 2,
+        categories: [{ key: "database", label: "数据库", bytes: 2048, files: 2 }],
+      },
+    });
+    await act(async () => { resolveSecond(fresh); await Promise.resolve(); });
+    expect((await screen.findAllByText("2.0 KiB")).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "刷新总览" })).toBeEnabled();
+
+    await act(async () => { resolveFirst(overview()); await Promise.resolve(); });
+    expect((await screen.findAllByText("2.0 KiB")).length).toBeGreaterThan(0);
+    expect(screen.queryAllByText("3.0 KiB")).toHaveLength(0);
+  });
+
+  it("迟到的旧轮询失败不覆盖新成功结果和错误状态", async () => {
+    const user = userEvent.setup();
+    let rejectFirst: (err: Error) => void = () => undefined;
+    let resolveSecond: (value: MaintenanceOverview) => void = () => undefined;
+    maintenanceOverview
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    render(<DataMaintenancePanel />);
+    await waitFor(() => expect(maintenanceOverview).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "刷新总览" }));
+    await waitFor(() => expect(maintenanceOverview).toHaveBeenCalledTimes(2));
+
+    const fresh = overview({
+      usage: { ...overview().usage, total_bytes: 2048, total_files: 2, categories: [{ key: "database", label: "数据库", bytes: 2048, files: 2 }] },
+    });
+    await act(async () => { resolveSecond(fresh); await Promise.resolve(); });
+    expect((await screen.findAllByText("2.0 KiB")).length).toBeGreaterThan(0);
+
+    await act(async () => { rejectFirst(new Error("旧自动请求失败")); await Promise.resolve(); });
+    expect((await screen.findAllByText("2.0 KiB")).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/读取总览失败/)).toBeNull();
+    expect(screen.getByRole("button", { name: "刷新总览" })).toBeEnabled();
+  });
+
+  it("最新手动刷新失败时保留上次成功数据显示并清除忙碌态", async () => {
+    const user = userEvent.setup();
+    maintenanceOverview
+      .mockResolvedValueOnce(overview())
+      .mockRejectedValueOnce(new Error("最新刷新失败"));
+    render(<DataMaintenancePanel />);
+    expect((await screen.findAllByText("3.0 KiB")).length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: "刷新总览" }));
+    expect(await screen.findByText(/读取总览失败：最新刷新失败/)).toBeInTheDocument();
+    expect((await screen.findAllByText("3.0 KiB")).length).toBeGreaterThan(0);
+    expect(screen.getByText(/当前显示 .* 的上次成功数据/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "刷新总览" })).toBeEnabled();
   });
 });

@@ -507,6 +507,7 @@ def test_o7_submit_disposition_matrix(monkeypatch) -> None:
     fake.tasks = [{"hash": h2}]
     with db.session() as conn:
         conn.execute("DELETE FROM smart_operations")
+        conn.execute("DELETE FROM download_log WHERE status='uncertain'")
     exact_token = _mint("exact", "DEF002", infohash=h2)
     here = _smart({"request_id": "req-o7-here", "mode": "exact", "infohash": h2, "code_key": "DEF002", "scope_token": exact_token}).json()
     assert here["status"] == "already_present" and here["submit_disposition"] == "confirmed_present"

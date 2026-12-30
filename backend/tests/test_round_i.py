@@ -399,6 +399,7 @@ def test_a6_already_present_same_work_risk_and_uncertain(monkeypatch) -> None:
     with db.session() as conn:
         conn.execute("DELETE FROM downloaded_codes")
         conn.execute("DELETE FROM smart_operations")
+        conn.execute("DELETE FROM download_log WHERE status='uncertain'")
     fake.info_fail = True
     token = _mint("exact", "ABC001", infohash="b" * 40)
     body = _smart({"request_id": "req-a6-info", "mode": "exact", "infohash": "b" * 40, "code_key": "ABC001", "scope_token": token}).json()

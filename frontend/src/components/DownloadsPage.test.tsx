@@ -10,6 +10,10 @@ const bulkDownload = vi.fn();
 const retryDeferred = vi.fn();
 const torrent = vi.fn();
 const cancelDeferred = vi.fn();
+const workPreview = vi.fn();
+const workConfirm = vi.fn();
+const archiveDeferred = vi.fn();
+const restoreDeferred = vi.fn();
 const stop = vi.fn();
 const start = vi.fn();
 const remove = vi.fn();
@@ -26,6 +30,10 @@ vi.mock("../api", () => ({
     retryDeferred: (...args: unknown[]) => retryDeferred(...args),
     torrent: (...args: unknown[]) => torrent(...args),
     cancelDeferred: (...args: unknown[]) => cancelDeferred(...args),
+    workPreview: (...args: unknown[]) => workPreview(...args),
+    workConfirm: (...args: unknown[]) => workConfirm(...args),
+    archiveDeferred: (...args: unknown[]) => archiveDeferred(...args),
+    restoreDeferred: (...args: unknown[]) => restoreDeferred(...args),
     stop: (...args: unknown[]) => stop(...args),
     start: (...args: unknown[]) => start(...args),
     remove: (...args: unknown[]) => remove(...args),
@@ -179,6 +187,10 @@ describe("DownloadsPage workbench", () => {
     bulkDownload.mockResolvedValue({ ok: true, action: "stop", total: 0, succeeded: [], failed: [] });
     retryDeferred.mockResolvedValue({ ok: true, started: true, action: "retry" });
     cancelDeferred.mockResolvedValue({ ok: true });
+    workPreview.mockResolvedValue({ ok: true, items: [], counts: {}, total: 0 });
+    workConfirm.mockResolvedValue({ ok: true, items: [], ok_count: 0, failed_count: 0 });
+    archiveDeferred.mockResolvedValue({ ok: true, items: [], ok_count: 0, failed_count: 0 });
+    restoreDeferred.mockResolvedValue({ ok: true, items: [], ok_count: 0, failed_count: 0 });
     stop.mockResolvedValue({ ok: true });
     start.mockResolvedValue({ ok: true });
     remove.mockResolvedValue({ ok: true });
@@ -444,5 +456,195 @@ describe("DownloadsPage workbench", () => {
     expect(await screen.findByText(/自动补发已关闭：候补只记录，不会自动复检或发送/)).toBeInTheDocument();
     expect(screen.getByText("自动补发已关闭，当前不会自动复检")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "安排复检" })).toBeDisabled();
+  });
+
+  it("uncertain 候补显示只读核对原因且不提供复检/重新登记入口", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([
+      deferredItem({
+        status: "review_required",
+        status_label: "需确认",
+        status_hint: "发送结果未确认，不能自动发送",
+        policy_state: "uncertain",
+        terminal_reason: "send_unconfirmed",
+        retry_allowed: false,
+        retry_action: null,
+        retry_reason: "发送结果未确认，需先只读核对 qBittorrent 后处理，不能重新登记",
+        auto_execute: false,
+      }),
+    ], { stats: stats({ waiting: 0, review_required: 1 }) }));
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+    expect(screen.getByText(/发送结果未确认，不能自动发送或重新登记/)).toBeInTheDocument();
+    expect(screen.getByText("发送结果未确认，需先只读核对 qBittorrent 后处理，不能重新登记")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "安排复检" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "重新选择来源" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "取消候补" })).toBeNull();
+  });
+
+  it("按番号等待预览显示 verification_required 且不提供确认提交", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([
+      deferredItem({
+        status: "review_required",
+        status_label: "需确认",
+        policy_state: "uncertain",
+        terminal_reason: "send_unconfirmed",
+        retry_allowed: false,
+        retry_action: null,
+        retry_reason: "发送结果未确认，需先只读核对 qBittorrent 后处理，不能重新登记",
+      }),
+    ], { stats: stats({ waiting: 0, review_required: 1 }) }));
+    workPreview.mockResolvedValue({
+      ok: true,
+      total: 1,
+      counts: { verification_required: 1 },
+      items: [{
+        code: "DEF-004",
+        code_key: "DEF004",
+        conclusion: "verification_required",
+        preview_token: "tok",
+        candidates: [],
+      }],
+    });
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "预览按番号等待" }));
+    expect(await screen.findByText("需先只读核对 qBittorrent")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认按番号等待并发送" })).toBeDisabled();
+    expect(workConfirm).not.toHaveBeenCalled();
+  });
+
+  it("批量归档遇到 state_changed 时显示具体错误并刷新，不伪造成功", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([
+      deferredItem({
+        status: "review_required",
+        status_label: "需确认",
+        policy_state: "uncertain",
+        terminal_reason: "send_unconfirmed",
+        retry_allowed: false,
+        retry_action: null,
+        retry_reason: "发送结果未确认，需先只读核对 qBittorrent 后处理，不能重新登记",
+      }),
+    ], { stats: stats({ waiting: 0, review_required: 1 }) }));
+    archiveDeferred.mockResolvedValue({
+      ok: false,
+      ok_count: 0,
+      failed_count: 1,
+      items: [{
+        infohash: HASH_D,
+        ok: false,
+        code: "state_changed",
+        error: "候补记录状态已变化，请刷新后重试",
+      }],
+    });
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
+    await screen.findByText("Delta 候补");
+    await user.click(screen.getByRole("button", { name: /^需确认/ }));
+    const checkbox = await screen.findByLabelText("选择 DEF-004");
+    await user.click(checkbox);
+    await user.click(screen.getByRole("button", { name: "批量软归档" }));
+    expect(await screen.findByText("候补记录状态已变化，请刷新后重试")).toBeInTheDocument();
+    expect(archiveDeferred).toHaveBeenCalledWith([HASH_D]);
+    expect(deferred.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("批量恢复遇到 state_changed 时显示具体错误并刷新", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([
+      deferredItem({
+        status: "archived",
+        status_label: "已归档",
+        retry_allowed: true,
+        retry_action: "requeue",
+        retry_reason: "已归档，可恢复后重新确认",
+      }),
+    ], { stats: stats({ waiting: 0, archived: 1 }) }));
+    restoreDeferred.mockResolvedValue({
+      ok: true,
+      ok_count: 1,
+      failed_count: 0,
+      items: [{ infohash: HASH_D, ok: true }],
+    });
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
+    await screen.findByText("Delta 候补");
+    await user.click(screen.getByRole("button", { name: /^已归档或已终止/ }));
+    const checkbox = await screen.findByLabelText("选择 DEF-004");
+    await user.click(checkbox);
+    restoreDeferred.mockResolvedValueOnce({
+      ok: false,
+      ok_count: 0,
+      failed_count: 1,
+      items: [{
+        infohash: HASH_D,
+        ok: false,
+        code: "state_changed",
+        error: "恢复时记录状态已变化，请刷新后重试",
+      }],
+    });
+    await user.click(screen.getByRole("button", { name: "恢复所选" }));
+    expect(await screen.findByText("恢复时记录状态已变化，请刷新后重试")).toBeInTheDocument();
+    expect(deferred.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("候补复检遇到 409 state_changed 时提示错误并刷新，不显示成功", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([
+      deferredItem(),
+    ], { stats: stats({ waiting: 1 }) }));
+    retryDeferred.mockRejectedValueOnce(new Error("候补记录状态已变化，请刷新后重试"));
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "安排复检" }));
+    expect(await screen.findByText("候补记录状态已变化，请刷新后重试")).toBeInTheDocument();
+    expect(screen.queryByText("已安排立即复检")).toBeNull();
+    expect(deferred.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("活动 uncertain/send_unconfirmed 候补不显示取消入口，但保留其他只读/防护操作", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([
+      deferredItem({
+        infohash: HASH_D,
+        status: "waiting",
+        status_label: "已授权等待",
+        policy_state: "uncertain",
+        auth_state: "review",
+        terminal_reason: "send_unconfirmed",
+        retry_allowed: false,
+        retry_action: null,
+        retry_reason: "发送结果未确认，需先只读核对 qBittorrent 后处理，不能重新登记",
+      }),
+    ], { stats: stats({ waiting: 1 }) }));
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "取消候补" })).toBeNull();
+    expect(screen.getByRole("button", { name: "安排复检" })).toBeDisabled();
+    expect(screen.getByText(/需确认：发送结果未确认/)).toBeInTheDocument();
+    expect(cancelDeferred).not.toHaveBeenCalled();
+  });
+
+  it("普通活动候补仍可明确取消候补", async () => {
+    const user = userEvent.setup();
+    deferred.mockResolvedValue(deferredResponse([deferredItem()], { stats: stats({ waiting: 1 }) }));
+    renderPage();
+    await screen.findByText("Alpha 下载");
+    await user.click(screen.getByRole("tab", { name: /Suk 待发送/ }));
+    expect(await screen.findByText("Delta 候补")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消候补" }));
+    await waitFor(() => expect(cancelDeferred).toHaveBeenCalledWith(HASH_D));
   });
 });

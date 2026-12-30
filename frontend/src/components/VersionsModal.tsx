@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { CodeLive, CodeVersions, LiveVersion, SourceOption, Torrent } from "../types";
+import type { CodeLive, CodeVersions, DeferredItem, LiveVersion, SourceOption, Torrent } from "../types";
 import { bytes, compactDateTime, dateTime, formatEvidenceTime, issueTimeOf, precisionLabel, relative, workReleaseOf } from "../format";
 import { Modal, Spinner, useToast } from "../ui";
 import { useSmart, smartFallbackRateLimitText, smartLimited, smartMaxLabel, smartResultLine, smartSuccess } from "../smart";
@@ -21,6 +21,28 @@ type VersionRow = Torrent & Partial<LiveVersion> & {
   /** 库内记录的做种数；live 探测后 item.seeders 被实测值覆盖，原值保留用于并排对比 */
   collectedSeeders?: number;
 };
+
+type WaitRecord = DeferredItem & {
+  source_id?: number | null;
+  auth_source_id?: number | null;
+  evidence_rev?: string | null;
+  selected_rev?: string | null;
+};
+
+type WaitState =
+  | { status: "authorized"; key: string }
+  | { status: "blocked"; reason: string }
+  | { status: "protected"; reason: string }
+  | { status: "unsynced"; reason: string };
+
+function waitItemBelongsToHash(raw: DeferredItem, hash: string): boolean {
+  const item = raw as WaitRecord;
+  const target = hash.toLowerCase();
+  const itemHash = String(item.infohash || "").toLowerCase();
+  if (itemHash === target) return true;
+  if (String(item.selected_hash || "").toLowerCase() !== target) return false;
+  return item.scope === "work_code" || itemHash.startsWith("wc:");
+}
 
 const REASON_LABELS: Record<string, string> = {
   invalid_hash: "哈希无效",
@@ -44,6 +66,10 @@ function reasonLabel(code: string): string {
 }
 
 const LIVE_TTL_SEC = 300;
+
+function waitKey(infohash: string, sourceId?: number, evidenceRev?: string): string {
+  return `${infohash}:${sourceId ?? 0}:${evidenceRev ?? ""}`;
+}
 
 function usableOptions(item: Torrent, sourceId?: number): SourceOption[] {
   const opts = item.source_options ?? [];
@@ -263,6 +289,8 @@ export function VersionsModal({
 }) {
   const toast = useToast();
   const liveSeq = useRef(0);
+  const waitEpochRef = useRef(0);
+  const waitSeqRef = useRef<Record<string, number>>({});
   const [data, setData] = useState<CodeVersions | null>(null);
   const [error, setError] = useState("");
   const [live, setLive] = useState<CodeLive | null>(null);
@@ -271,6 +299,10 @@ export function VersionsModal({
   const [checkedAt, setCheckedAt] = useState(0);
   const [waiting, setWaiting] = useState<Set<string>>(new Set());
   const [waitingBusy, setWaitingBusy] = useState<Set<string>>(new Set());
+  const [waitStates, setWaitStates] = useState<Record<string, WaitState>>({});
+  const [waitChecking, setWaitChecking] = useState("");
+  const waitingRef = useRef(waiting);
+  waitingRef.current = waiting;
   const [choice, setChoice] = useState<Record<string, number>>({});
   const [selected, setSelected] = useState<string | null>(null);
   const [filter, setFilter] = useState<"eligible" | "all" | "excluded">("eligible");
@@ -284,6 +316,8 @@ export function VersionsModal({
   useEffect(() => {
     let alive = true;
     liveSeq.current += 1;
+    waitEpochRef.current += 1;
+    waitSeqRef.current = {};
     setLive(null);
     setCheckedAt(0);
     setData(null);
@@ -292,6 +326,9 @@ export function VersionsModal({
     setFilter("eligible");
     setSentKey("");
     setWaiting(new Set());
+    setWaitingBusy(new Set());
+    setWaitStates({});
+    setWaitChecking("");
     setCompare([]);
     setScopeView("hit");
     api
@@ -310,6 +347,7 @@ export function VersionsModal({
     return () => {
       alive = false;
       liveSeq.current += 1;
+      waitEpochRef.current += 1;
     };
     // discKey captures discover category/days/anchor; discover object identity is not stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -446,26 +484,224 @@ export function VersionsModal({
     return marked;
   }, [rows]);
 
+  const nextWaitSeq = (hash: string) => {
+    const next = (waitSeqRef.current[hash] ?? 0) + 1;
+    waitSeqRef.current[hash] = next;
+    return next;
+  };
+  const isWaitCurrent = (hash: string, seq: number, epoch: number) =>
+    epoch === waitEpochRef.current && waitSeqRef.current[hash] === seq;
+  const replaceWaitingForHash = (hash: string, key: string | null) => {
+    const prefix = `${hash}:`;
+    setWaiting((prev) => {
+      const next = new Set([...prev].filter((waitingKey) => !waitingKey.startsWith(prefix)));
+      if (key) next.add(key);
+      return next;
+    });
+  };
+  const applyWaitItem = (hash: string, raw: DeferredItem): WaitState => {
+    const item = raw as WaitRecord;
+    if (!waitItemBelongsToHash(raw, hash)) {
+      const state: WaitState = { status: "unsynced", reason: "返回的候补记录与当前版本不匹配" };
+      replaceWaitingForHash(hash, null);
+      setWaitStates((prev) => ({ ...prev, [hash]: state }));
+      return state;
+    }
+    const scope = item.scope;
+    if (scope && scope !== "exact_hash") {
+      const state: WaitState = {
+        status: "protected",
+        reason: item.retry_reason || item.policy_reason || "该番号已有按番号等待授权，不能按单版本更改来源",
+      };
+      replaceWaitingForHash(hash, null);
+      setWaitStates((prev) => ({ ...prev, [hash]: state }));
+      return state;
+    }
+    const active = item.status === "authorized_waiting" || item.status === "waiting";
+    const policy = item.policy_state ?? "authorized";
+    const authorized = active && policy === "authorized" && item.auth_state !== "review";
+    if (authorized) {
+      const sid = item.selected_source_id ?? item.auth_source_id ?? item.source_id;
+      const rev = item.evidence_rev ?? item.selected_rev;
+      if (sid == null || !rev) {
+        const state: WaitState = { status: "unsynced", reason: "候补记录缺少来源或证据版本，无法确认等待归属" };
+        replaceWaitingForHash(hash, null);
+        setWaitStates((prev) => ({ ...prev, [hash]: state }));
+        return state;
+      }
+      const key = waitKey(hash, Number(sid), String(rev));
+      const state: WaitState = { status: "authorized", key };
+      replaceWaitingForHash(hash, key);
+      setWaitStates((prev) => ({ ...prev, [hash]: state }));
+      return state;
+    }
+    const terminal = item.status === "sent" || item.status === "confirmed_present";
+    const uncertain = item.policy_state === "uncertain" || item.terminal_reason === "send_unconfirmed";
+    const protectedState = item.retry_allowed === false || uncertain || terminal || (item.checking === true && !authorized);
+    if (protectedState) {
+      const state: WaitState = {
+        status: "protected",
+        reason: item.retry_reason || item.policy_reason || item.error || "当前候补状态不允许重新登记",
+      };
+      replaceWaitingForHash(hash, null);
+      setWaitStates((prev) => ({ ...prev, [hash]: state }));
+      return state;
+    }
+    const state: WaitState = {
+      status: "blocked",
+      reason: item.retry_reason || item.policy_reason || "原授权已失效，请重新选择来源与版本后确认",
+    };
+    replaceWaitingForHash(hash, null);
+    setWaitStates((prev) => ({ ...prev, [hash]: state }));
+    return state;
+  };
+  const readWaitState = async (hash: string): Promise<{ ok: true; item: WaitRecord | null } | { ok: false }> => {
+    const deferredApi = (api as unknown as {
+      deferred?: (params: { status?: string; limit?: number; offset?: number; q?: string; sort?: string }) => Promise<{ ok: boolean; items?: DeferredItem[] }>;
+    }).deferred;
+    if (typeof deferredApi !== "function") return { ok: false };
+    const query = async (q: string) => {
+      try {
+        const result = await deferredApi({ status: "", limit: 200, offset: 0, q, sort: "last_at" });
+        if (!result || result.ok === false) return { ok: false as const };
+        const items = Array.isArray(result.items) ? result.items : [];
+        return { ok: true as const, items };
+      } catch {
+        return { ok: false as const };
+      }
+    };
+    const target = hash.toLowerCase();
+    const exactOf = (items: DeferredItem[]) =>
+      items.find((item) => waitItemBelongsToHash(item, hash));
+    const byHash = await query(hash);
+    if (!byHash.ok) return { ok: false };
+    const found = exactOf(byHash.items);
+    if (found) return { ok: true, item: found as WaitRecord };
+    if (codeKey && codeKey.toLowerCase() !== target) {
+      const byCode = await query(codeKey);
+      if (!byCode.ok) return { ok: false };
+      const foundByCode = exactOf(byCode.items);
+      if (foundByCode) return { ok: true, item: foundByCode as WaitRecord };
+    }
+    return { ok: true, item: null };
+  };
+  const markWaitUnsynced = (hash: string) => {
+    const state: WaitState = {
+      status: "unsynced",
+      reason: "等待状态未同步，无法确认原来源授权是否仍有效",
+    };
+    replaceWaitingForHash(hash, null);
+    setWaitStates((prev) => ({ ...prev, [hash]: state }));
+  };
+  const reconcileFailedWait = async (hash: string, seq: number, epoch: number, err: unknown) => {
+    const error = err as { message?: string; code?: string; body?: unknown; item?: DeferredItem };
+    const bodyItem = error && typeof error.body === "object" && error.body
+      ? (error.body as { item?: DeferredItem }).item
+      : undefined;
+    const returned = bodyItem ?? error.item;
+    if (returned && waitItemBelongsToHash(returned, hash)) {
+      if (!isWaitCurrent(hash, seq, epoch)) return;
+      applyWaitItem(hash, returned);
+      return;
+    }
+    const read = await readWaitState(hash);
+    if (!isWaitCurrent(hash, seq, epoch)) return;
+    if (read.ok && read.item) {
+      applyWaitItem(hash, read.item);
+      return;
+    }
+    if (read.ok && !read.item) {
+      // 空列表或只有其他 hash 都不能证明旧授权已不存在：按未同步处理，不伪装成正常放行。
+      markWaitUnsynced(hash);
+      return;
+    }
+    if (error.code === "verification_required" || error.code === "already_sent") {
+      const state: WaitState = {
+        status: "protected",
+        reason: error.message || "当前候补状态不允许重新登记",
+      };
+      replaceWaitingForHash(hash, null);
+      setWaitStates((prev) => ({ ...prev, [hash]: state }));
+      return;
+    }
+    if (error.code === "checking") {
+      const existingKey = [...waitingRef.current].find((waitingKey) => waitingKey.startsWith(`${hash}:`));
+      if (existingKey) {
+        setWaitStates((prev) => ({ ...prev, [hash]: { status: "authorized", key: existingKey } }));
+        return;
+      }
+    }
+    markWaitUnsynced(hash);
+  };
+  const recheckWaitState = async (hash: string) => {
+    if (waitChecking === hash) return;
+    const epoch = waitEpochRef.current;
+    const seq = nextWaitSeq(hash);
+    setWaitChecking(hash);
+    try {
+      const read = await readWaitState(hash);
+      if (!isWaitCurrent(hash, seq, epoch)) return;
+      if (read.ok && read.item) {
+        applyWaitItem(hash, read.item);
+      } else {
+        markWaitUnsynced(hash);
+      }
+    } finally {
+      if (epoch === waitEpochRef.current) {
+        setWaitChecking((prev) => (prev === hash ? "" : prev));
+      }
+    }
+  };
+
   const waitFor = async () => {
     if (!selectedRow || !selectedOption) return;
     const hash = selectedRow.infohash;
-    if (waitingBusy.has(hash) || waiting.has(hash)) return;
-    setWaitingBusy((prev) => new Set(prev).add(hash));
+    const sourceId = selectedOption.source_id;
+    const evidenceRev = selectedOption.evidence_rev || "";
+    const key = waitKey(hash, sourceId, evidenceRev);
+    const hashPrefix = `${hash}:`;
+    if (waitStates[hash]?.status === "protected") return;
+    if (waiting.has(key) || [...waitingBusy].some((busyKey) => busyKey.startsWith(hashPrefix))) return;
+    const epoch = waitEpochRef.current;
+    const seq = nextWaitSeq(hash);
+    setWaitingBusy((prev) => new Set(prev).add(key));
     try {
-      await api.waitDeferred(hash, {
-        source_id: selectedOption.source_id,
-        evidence_rev: selectedOption.evidence_rev,
+      const result = await api.waitDeferred(hash, {
+        source_id: sourceId,
+        evidence_rev: evidenceRev,
       });
-      setWaiting((prev) => new Set(prev).add(hash));
+      if (!isWaitCurrent(hash, seq, epoch)) return;
+      if (result && result.ok === false) throw new Error("登记候补失败");
+      if (result?.item) {
+        const applied = applyWaitItem(hash, result.item);
+        if (applied.status !== "authorized") {
+          toast("err", applied.status === "blocked" || applied.status === "protected" || applied.status === "unsynced" ? applied.reason : "登记候补失败");
+          return;
+        }
+      } else {
+        // 后端按单条候补记录更新授权：成功后清除同一 hash 的旧等待标记，只保留本次提交的来源/证据。
+        replaceWaitingForHash(hash, key);
+        setWaitStates((prev) => ({ ...prev, [hash]: { status: "authorized", key } }));
+      }
       toast("ok", "已登记等待此版本：达到做种阈值后只会自动提交一次，不会先创建 qB 任务");
     } catch (err) {
-      toast("err", (err as Error).message);
-    } finally {
+      if (!isWaitCurrent(hash, seq, epoch)) return;
       setWaitingBusy((prev) => {
+        if (!isWaitCurrent(hash, seq, epoch)) return prev;
         const next = new Set(prev);
-        next.delete(hash);
+        next.delete(key);
         return next;
       });
+      toast("err", (err as Error).message);
+      await reconcileFailedWait(hash, seq, epoch, err);
+    } finally {
+      if (isWaitCurrent(hash, seq, epoch)) {
+        setWaitingBusy((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
     }
   };
 
@@ -663,10 +899,26 @@ export function VersionsModal({
   const sent = selectedRow && selectedOption
     ? sentKey === `${selectedRow.infohash}:${selectedOption.evidence_rev}`
     : false;
-  const isWaiting = selectedRow ? waiting.has(selectedRow.infohash) : false;
-  const waitBusy = selectedRow ? waitingBusy.has(selectedRow.infohash) : false;
+  const selectedWaitKey = selectedRow && selectedOption
+    ? waitKey(selectedRow.infohash, selectedOption.source_id, selectedOption.evidence_rev)
+    : "";
+  const selectedWaitPrefix = selectedRow ? `${selectedRow.infohash}:` : "";
+  const isWaiting = Boolean(selectedWaitKey && waiting.has(selectedWaitKey));
+  const waitingElsewhere = Boolean(
+    selectedWaitKey
+    && [...waiting].some((key) => key.startsWith(selectedWaitPrefix) && key !== selectedWaitKey),
+  );
+  const waitBusy = Boolean(selectedWaitKey && waitingBusy.has(selectedWaitKey));
+  const otherWaitBusy = Boolean(
+    selectedWaitKey
+    && [...waitingBusy].some((key) => key.startsWith(selectedWaitPrefix) && key !== selectedWaitKey),
+  );
   const canSend = Boolean(!browseOnly && selectedRow && selectedOption && selectedRow.sendable && selectedOption.enabled);
-  const canWait = Boolean(selectedRow && selectedOption && selectedOption.enabled && selectedRow.eligible);
+  const selectedWaitState = selectedRow ? waitStates[selectedRow.infohash] : undefined;
+  const waitBlocked = selectedWaitState?.status === "blocked";
+  const waitUnsynced = selectedWaitState?.status === "unsynced";
+  const waitProtected = selectedWaitState?.status === "protected";
+  const canWait = Boolean(selectedRow && selectedOption && selectedOption.enabled && selectedRow.eligible && !waitProtected);
   const selReason = selectedRow?.reason_text || (selectedRow?.reasons?.length ? selectedRow.reasons.map(reasonLabel).join("；") : "") || "";
 
   const actionBar = data ? (
@@ -697,6 +949,39 @@ export function VersionsModal({
           <span className="muted small">
             等待只登记此版本的未来单次提交授权，不会创建 qB 任务；立即发送被拒绝也不会自动登记。
           </span>
+          {waitingElsewhere ? (
+            <span className="deferred-reason">
+              当前版本正在其他来源等待；再次提交会按既有安全流程把这条候补授权更改为当前所选来源/证据，不会创建第二份授权。
+            </span>
+          ) : null}
+          {waitBlocked ? (
+            <span className="deferred-reason">
+              原等待授权已失效，需重新登记：{selectedWaitState.reason}
+            </span>
+          ) : null}
+          {waitUnsynced ? (
+            <>
+              <span className="deferred-reason" role="status">
+                等待状态未同步：无法确认原来源授权是否仍有效；可点击下方按钮按当前来源明确重新登记（不会自动提交，后端仍会校验）。
+              </span>
+              <span className="deferred-reason">
+                也可先点击下方「重新核对等待状态」只读确认当前候补状态。
+              </span>
+              <button
+                type="button"
+                className="ghost-btn small"
+                onClick={() => void recheckWaitState(selectedRow.infohash)}
+                disabled={waitChecking === selectedRow.infohash}
+              >
+                {waitChecking === selectedRow.infohash ? "核对中…" : "重新核对等待状态"}
+              </button>
+            </>
+          ) : null}
+          {waitProtected ? (
+            <span className="deferred-reason">
+              当前候补状态不允许重新登记：{selectedWaitState.reason}
+            </span>
+          ) : null}
         </div>
         <div className="version-action-buttons">
           {canSend ? (
@@ -704,8 +989,16 @@ export function VersionsModal({
               {sent ? "已发送至 qB" : busy.has(selectedRow.infohash) ? "发送中…" : "发送此版本至 qB"}
             </button>
           ) : canWait ? (
-            <button className="ghost-btn" onClick={waitFor} disabled={isWaiting || waitBusy}>
-              {isWaiting ? "已登记等待" : waitBusy ? "登记中…" : "等待此版本可用并发送"}
+            <button className="ghost-btn" onClick={waitFor} disabled={isWaiting || waitBusy || otherWaitBusy}>
+              {isWaiting
+                ? "已登记等待"
+                : waitBusy
+                  ? "登记中…"
+                  : otherWaitBusy
+                    ? "正在登记其他来源…"
+                    : waitingElsewhere
+                      ? "更改等待来源并发送"
+                      : "等待此版本可用并发送"}
             </button>
           ) : (
             <button className="primary-btn" disabled>

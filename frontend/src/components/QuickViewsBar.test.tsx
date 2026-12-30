@@ -106,4 +106,44 @@ describe("QuickViewsBar", () => {
     expect(loadViews("nick").map((v) => v.id)).toEqual(["v2", "v3", "v4"]);
     confirmSpy.mockRestore();
   });
+
+  it("编辑快速视图切换来源时复用分类/评分兼容逻辑，不新增作品属性保存字段", async () => {
+    const mixedSources: Source[] = [
+      ...sources,
+      { id: 3, name: "Nyaa 备用源", kind: "nyaa", enabled: true } as Source,
+    ];
+    saveViews("nick", [{
+      id: "v-cross",
+      name: "JavDB 条件",
+      filters: { ...FEED_DEFAULTS, src: 1, cat: "censored", minRating: 4, tag: "keep-tag" },
+      discover: null,
+      pinned: false,
+    }]);
+    const onApply = vi.fn();
+    render(
+      <QuickViewsBar
+        user="nick"
+        filters={{ ...FEED_DEFAULTS }}
+        discover={null}
+        sources={mixedSources}
+        onApply={onApply}
+        onNotify={() => {}}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: /管理（1）/ }));
+    const manage = screen.getByRole("dialog", { name: "管理快速视图" });
+    await userEvent.click(within(manage).getByRole("button", { name: "编辑" }));
+    const edit = screen.getByRole("dialog", { name: "编辑快速视图" });
+    await userEvent.selectOptions(within(edit).getByLabelText("来源"), "3");
+    expect(within(edit).queryByText(/分类：censored/)).toBeNull();
+    expect(within(edit).queryByText(/评分 ≥ 4/)).toBeNull();
+    await userEvent.click(within(edit).getByRole("button", { name: "保存修改" }));
+
+    const saved = loadViews("nick")[0];
+    expect(saved.filters.src).toBe(3);
+    expect(saved.filters.cat).toBe("");
+    expect(saved.filters.minRating).toBe(0);
+    expect(saved.filters.tag).toBe("");
+    expect(saved.filters).not.toHaveProperty("workProps");
+  });
 });

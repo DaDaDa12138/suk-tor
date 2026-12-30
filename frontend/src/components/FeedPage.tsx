@@ -20,8 +20,9 @@ import { activeFilters, categoryValidForSource, clearFiltersPatch, sourceCompati
 import { useFeedFilters } from "../hooks/useFeedFilters";
 import { useFeedPagination, FEED_TIMEOUT_MS, type FeedErrorKind } from "../hooks/useFeedPagination";
 import {
-  getSmart, isSmartBusy, loadSmartRefs, newRequestId, rememberSmartRef,
-  setSmart, smartCodeKey, smartFallbackRateLimitText, smartResultLine, smartStateFromOperation, smartTarget,
+  clearSmart, forgetSmartRef, getSmart, isSmartBusy, loadSmartRefs, newRequestId, rememberSmartRef,
+  resetSmartStore, setSmart, smartCodeKey, smartFallbackRateLimitText, smartMatchOperation, smartProvenNotSent,
+  smartResultLine, smartStateFromOperation, smartSuccess, smartTarget, smartUserScope,
 } from "../smart";
 
 const AUTO_REFRESH_MS = 60_000;
@@ -38,6 +39,18 @@ type CommittedFeedSnapshot = {
   hideBefore: number;
   limit: number;
   sourceId: number;
+};
+
+type OversizeAttemptGuard = {
+  id: number;
+  user: string;
+  accountEpoch: number;
+  sourceEpoch: number;
+  key: string;
+  mode: "work" | "exact";
+  requestId: string;
+  submitted: boolean;
+  cancelled: boolean;
 };
 
 function versionsScopeFromSnapshot(snapshot: CommittedFeedSnapshot) {
@@ -190,6 +203,7 @@ export function FeedPage({
   onSmartDone,
   onGoDownloads,
   onGoSendHistory,
+  onGoDeferred,
   user,
   followedCodes,
   onToggleFollow,
@@ -218,6 +232,8 @@ export function FeedPage({
   onGoDownloads?: (infohash?: string) => void;
   /** 跳到本人发送记录并按 request_id 定位（非第一页也可） */
   onGoSendHistory?: (requestId?: string) => void;
+  /** 跳到下载任务 → Suk 待发送并按 hash 定位候补记录 */
+  onGoDeferred?: (infohash: string) => void;
   /** 当前登录用户（只用于发送记录的本地隔离与恢复） */
   user?: string | null;
   /** 已关注番号集合（作品级关注） */
@@ -281,8 +297,19 @@ export function FeedPage({
   const [historyTarget, setHistoryTarget] = useState<{ codeKey?: string; infohash?: string; title?: string } | null>(null);
   const [relationsTarget, setRelationsTarget] = useState<Torrent | null>(null);
   const [workbench, setWorkbench] = useState<{ sourceId: number; workKey?: string; sourceName?: string; sourceKind?: string } | null>(null);
-  const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string; sourceEpoch?: number } | null>(null);
+  const [oversize, setOversize] = useState<{ data: OversizeConfirmData; busy?: boolean; error?: string; sourceEpoch?: number; attemptId?: number } | null>(null);
   const oversizeRetry = useRef<((token: string) => Promise<void>) | null>(null);
+  const oversizeAttemptRef = useRef<OversizeAttemptGuard | null>(null);
+  const oversizeAttemptSeq = useRef(0);
+  const closeOversizeAttempt = useCallback((attemptId?: number) => {
+    const current = oversizeAttemptRef.current;
+    if (!current) return;
+    if (attemptId !== undefined && current.id !== attemptId) return;
+    current.cancelled = true;
+    oversizeAttemptRef.current = null;
+    oversizeRetry.current = null;
+    setOversize((prev) => (prev && (attemptId === undefined || prev.attemptId === attemptId) ? null : prev));
+  }, []);
   const facetsRequestRef = useRef(0);
   const facetsSourceRef = useRef<number | null>(null);
   // 来源代际：A→B→A 返回同一 sourceId 时，旧来源的异步结果仍必须失效。
@@ -292,6 +319,23 @@ export function FeedPage({
     lastEpochSourceRef.current = sourceId;
     sourceEpochRef.current += 1;
   }
+  const userRef = useRef(user);
+  userRef.current = user;
+  // 账号代际：A→B→A 回到同一账号时，旧账号会话的迟到结果仍必须失效。
+  const userScope = smartUserScope(user);
+  const accountEpochRef = useRef(0);
+  const lastUserScopeRef = useRef(userScope);
+  if (lastUserScopeRef.current !== userScope) {
+    lastUserScopeRef.current = userScope;
+    accountEpochRef.current += 1;
+  }
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const [versionsEpoch, setVersionsEpoch] = useState(-1);
   const [relationsEpoch, setRelationsEpoch] = useState(-1);
   const openVersions = useCallback((item: Torrent) => {
@@ -303,16 +347,23 @@ export function FeedPage({
     setRelationsEpoch(sourceEpochRef.current);
   }, []);
 
-  // 真实切源：关闭绑定旧来源的版本/关系弹窗与超大确认，并清除旧重试回调。
+  // 真实切源/切账号：关闭绑定旧来源或旧账号的弹窗，并让旧尝试失效。
   const modalSourceRef = useRef(sourceId);
   useEffect(() => {
     if (modalSourceRef.current === sourceId) return;
     modalSourceRef.current = sourceId;
     setVersions(null);
     setRelationsTarget(null);
-    setOversize(null);
-    oversizeRetry.current = null;
-  }, [sourceId]);
+    closeOversizeAttempt();
+  }, [sourceId, closeOversizeAttempt]);
+  const modalUserRef = useRef(userScope);
+  useEffect(() => {
+    if (modalUserRef.current === userScope) return;
+    modalUserRef.current = userScope;
+    closeOversizeAttempt();
+    // 与 App 登录切换一致：切账号后不把上一账号的进行中/终态内存结果带到新账号。
+    resetSmartStore();
+  }, [userScope, closeOversizeAttempt]);
 
   const notifiedSourceRef = useRef(sourceId);
   useLayoutEffect(() => {
@@ -647,24 +698,13 @@ export function FeedPage({
     async (item: Torrent, mode: "work" | "exact") => {
       const target = smartTarget(item, allVersions);
       const requestEpoch = sourceEpochRef.current;
+      const requestAccountEpoch = accountEpochRef.current;
       const pickedSid = pickedSource[item.infohash];
       const current = getSmart(target.key);
       if (isSmartBusy(current)) return;
       const requestId = newRequestId();
       const startedAt = Date.now();
       setSmart(target.key, { key: target.key, requestId, status: "checking", startedAt });
-      // Persist the minimal reference BEFORE any POST: after a refresh or a lost
-      // response the UI can ask the server about this exact request id without
-      // keeping a scope token, magnet, title or any credential locally.
-      rememberSmartRef({
-        request_id: requestId,
-        user,
-        key: target.key,
-        mode: target.mode,
-        code_key: smartCodeKey(item),
-        infohash: String(item.infohash || "").toLowerCase(),
-        created_at: startedAt,
-      });
       const query = {
         ...feedQueryFrom(
           { ...feedFilters, sort: effectiveSort, q: debounced },
@@ -687,6 +727,11 @@ export function FeedPage({
           code_key: item.code_key || undefined,
           infohash: item.infohash,
         });
+        if (!aliveRef.current || userRef.current !== user || accountEpochRef.current !== requestAccountEpoch) return;
+        if (sourceEpochRef.current !== requestEpoch) {
+          if (getSmart(target.key)?.requestId === requestId) clearSmart(target.key);
+          return;
+        }
         if (getSmart(target.key)?.requestId !== requestId) return;
         setSmart(target.key, { key: target.key, requestId, status: "verifying", startedAt });
         // 明确选源时保留预检的原条目供提交时复核；work 仍可在同源内择优。
@@ -696,12 +741,26 @@ export function FeedPage({
           ...(mode === "exact" || pickedSid ? { infohash: item.infohash } : {}),
           ...(pickedSid ? { source_id: pickedSid } : {}),
         };
+        // 引用在真实 POST 发出前一刻才持久化；此前 scope 失败只记未尝试标记。
+        const baseRef = {
+          request_id: requestId,
+          user,
+          key: target.key,
+          mode: target.mode,
+          code_key: smartCodeKey(item),
+          infohash: String(item.infohash || "").toLowerCase(),
+          created_at: startedAt,
+          submit_attempted: true,
+          ...(pickedSid ? { source_id: pickedSid } : {}),
+        };
+        rememberSmartRef(baseRef);
         postAttempted = true;
         const result = await api.smartDownload({
           request_id: requestId,
           ...submitTarget,
           scope_token: scope.scope_token,
         });
+        if (!aliveRef.current || userRef.current !== user || accountEpochRef.current !== requestAccountEpoch) return;
         if (getSmart(target.key)?.requestId !== requestId) return;
         setSmart(target.key, {
           key: target.key,
@@ -711,65 +770,116 @@ export function FeedPage({
           startedAt,
         });
         rememberSmartRef({
-          request_id: requestId,
-          user,
-          key: target.key,
-          mode: target.mode,
-          code_key: smartCodeKey(item),
+          ...baseRef,
           infohash: String(result.selected?.infohash || item.infohash || "").toLowerCase(),
-          created_at: startedAt,
         });
-        if (result.status === "sent" || result.status === "already_present") {
+        if (!smartSuccess(result) && result.status !== "in_progress" && result.status !== "uncertain"
+          && result.status !== "confirmation_required" && smartProvenNotSent(result)) {
+          forgetSmartRef(user, target.key, requestId);
+        }
+        if (sourceEpochRef.current !== requestEpoch) return;
+        if (smartSuccess(result)) {
           if (result.selected) onSmartDone?.(result.selected, result.status);
           toast("ok", smartResultLine(result));
         } else if (result.status === "confirmation_required" && result.confirmation_token && result.selected) {
           // >10 GiB：服务端已核验并返回一次性 token；此时尚未提交，等用户确认
           const sel = result.selected;
           const scopeToken = scope.scope_token;
+          const attemptId = oversizeAttemptSeq.current + 1;
+          oversizeAttemptSeq.current = attemptId;
+          const attempt: OversizeAttemptGuard = {
+            id: attemptId,
+            user: smartUserScope(user),
+            accountEpoch: requestAccountEpoch,
+            sourceEpoch: requestEpoch,
+            key: target.key,
+            mode: target.mode,
+            requestId,
+            submitted: false,
+            cancelled: false,
+          };
           const retry = async (token: string) => {
+            // 每次确认回调最多消费一次：账号/来源/范围/当前尝试都必须匹配。
+            if (!aliveRef.current) return;
+            if (userRef.current !== user || accountEpochRef.current !== requestAccountEpoch) return;
             if (sourceEpochRef.current !== requestEpoch) return;
+            if (oversizeAttemptRef.current !== attempt) return;
+            if (attempt.cancelled || attempt.submitted) return;
+            if (getSmart(target.key)?.requestId !== requestId) return;
+            attempt.submitted = true;
             const retryId = newRequestId();
             const retryAt = Date.now();
-            setOversize((prev) => (prev ? { ...prev, busy: true, error: "" } : prev));
+            const retryInfohash = String(sel.infohash || item.infohash || "").toLowerCase();
+            // 新提交在发出前先替换同账号同范围的引用；重载只查询这个实际提交编号。
+            rememberSmartRef({
+              request_id: retryId,
+              user,
+              key: target.key,
+              mode: target.mode,
+              code_key: smartCodeKey(item),
+              infohash: retryInfohash,
+              created_at: retryAt,
+              submit_attempted: true,
+              ...(pickedSid ? { source_id: pickedSid } : {}),
+            });
+            setOversize((prev) => (prev && prev.attemptId === attemptId ? { ...prev, busy: true, error: "" } : prev));
             setSmart(target.key, { key: target.key, requestId: retryId, status: "verifying", startedAt: retryAt });
+            let res2: SmartResult;
             try {
-              const res2 = await api.smartDownload({
+              res2 = await api.smartDownload({
                 request_id: retryId,
                 ...submitTarget,
                 scope_token: scopeToken,
                 confirmation_token: token,
               });
-              setSmart(target.key, { key: target.key, requestId: retryId, status: res2.status, result: res2, startedAt: retryAt });
-              if (res2.status === "sent" || res2.status === "already_present") {
-                if (res2.selected) onSmartDone?.(res2.selected, res2.status);
-                toast("ok", smartResultLine(res2));
-                setOversize(null);
-              } else if (res2.status === "confirmation_required" && res2.confirmation_token && res2.selected) {
-                if (sourceEpochRef.current !== requestEpoch) return;
-                const s2 = res2.selected;
-                setOversize({
-                  data: {
-                    from: "smart", infohash: s2.infohash, code: item.code || s2.code, title: item.title,
-                    source_id: s2.source_id, source_name: s2.source_name, size_bytes: s2.size_bytes,
-                    evidence_rev: s2.evidence_rev, confirmation_token: res2.confirmation_token,
-                    expires_at: res2.expires_at, target: res2.target, checked_at: s2.checked_at,
-                    seeders: s2.seeders,
-                  },
-                  sourceEpoch: requestEpoch,
-                });
-              } else {
-                if (sourceEpochRef.current !== requestEpoch) return;
-                const errorText = smartFallbackRateLimitText(res2) || res2.error || smartResultLine(res2);
-                setOversize((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
-                toast("err", errorText);
-              }
             } catch (err2) {
-              if (sourceEpochRef.current !== requestEpoch) return;
+              if (!aliveRef.current || userRef.current !== user || accountEpochRef.current !== requestAccountEpoch) return;
+              if (getSmart(target.key)?.requestId !== retryId) return;
               const msg2 = err2 instanceof ApiError ? err2.message : (err2 as Error).message || "提交失败";
-              setOversize((prev) => (prev ? { ...prev, busy: false, error: msg2 } : prev));
+              const uncertainResult: SmartResult = {
+                ok: false, request_id: retryId, status: "uncertain",
+                submit_disposition: "may_have_submitted", error: msg2,
+              };
+              setSmart(target.key, {
+                key: target.key, requestId: retryId, status: "uncertain", result: uncertainResult,
+                startedAt: retryAt, error: msg2,
+              });
+              const sameSourceNow = sourceEpochRef.current === requestEpoch;
+              const wasCancelled = attempt.cancelled;
+              closeOversizeAttempt(attemptId);
+              if (sameSourceNow && !wasCancelled) toast("err", msg2);
+              return;
+            }
+            if (!aliveRef.current || userRef.current !== user || accountEpochRef.current !== requestAccountEpoch) return;
+            if (getSmart(target.key)?.requestId !== retryId) return;
+            const normalizedResult: SmartResult = res2.status === "uncertain" && !res2.submit_disposition
+              ? { ...res2, submit_disposition: "may_have_submitted" }
+              : res2;
+            setSmart(target.key, {
+              key: target.key, requestId: retryId, status: normalizedResult.status,
+              result: normalizedResult, startedAt: retryAt,
+            });
+            if (!smartSuccess(normalizedResult) && normalizedResult.status !== "in_progress"
+              && normalizedResult.status !== "uncertain" && smartProvenNotSent(normalizedResult)) {
+              forgetSmartRef(user, target.key, retryId);
+            }
+            const sameSourceNow = sourceEpochRef.current === requestEpoch;
+            const wasCancelled = attempt.cancelled;
+            // 旧确认框对应的尝试已发出并已有结果：一律关闭旧框/清回调，绝不重开过时弹窗。
+            closeOversizeAttempt(attemptId);
+            if (!sameSourceNow) return;
+            if (smartSuccess(normalizedResult)) {
+              if (normalizedResult.selected) onSmartDone?.(normalizedResult.selected, normalizedResult.status);
+              toast("ok", smartResultLine(normalizedResult));
+            } else if (normalizedResult.status === "confirmation_required") {
+              // 已消费的旧确认不能重开；状态已记录，需要新操作时由既有入口重新发起。
+            } else {
+              const errorText = smartFallbackRateLimitText(normalizedResult) || normalizedResult.error || smartResultLine(normalizedResult);
+              if (!wasCancelled) toast("err", errorText);
             }
           };
-          if (sourceEpochRef.current !== requestEpoch) return;
+          if (oversizeAttemptRef.current) oversizeAttemptRef.current.cancelled = true;
+          oversizeAttemptRef.current = attempt;
           oversizeRetry.current = retry;
           setOversize({
             data: {
@@ -780,6 +890,7 @@ export function FeedPage({
               seeders: sel.seeders,
             },
             sourceEpoch: requestEpoch,
+            attemptId,
           });
         } else if (result.status === "oversize_available") {
           if (sourceEpochRef.current === requestEpoch) {
@@ -790,26 +901,60 @@ export function FeedPage({
           toast("err", smartFallbackRateLimitText(result) || result.error || smartResultLine(result));
         }
       } catch (err) {
+        if (!aliveRef.current || userRef.current !== user || accountEpochRef.current !== requestAccountEpoch) return;
+        if (sourceEpochRef.current !== requestEpoch && !postAttempted) {
+          if (getSmart(target.key)?.requestId === requestId) clearSmart(target.key);
+          return;
+        }
         const message = err instanceof ApiError ? err.message : (err as Error).message || "提交失败";
         const body = err instanceof ApiError && err.body && typeof err.body === "object"
-          ? (err.body as { request_id?: string; status?: string; error?: string })
+          ? (err.body as { request_id?: string; status?: string; error?: string; submit_disposition?: string })
           : null;
-        // 只有两种本地可证明的未提交：还没拿到范围令牌（POST 未发出），或
-        // 后端明确返回同一 request_id 的 status=failed（提交前拒绝）。代理/网关
-        // 4xx、网络中断、5xx 都可能是响应丢失，统一按未确认处理，不提示重试。
-        const serverRejected = !!body && body.request_id === requestId && body.status === "failed";
+        // 只有两种本地/服务端合同可证明的未提交：还没拿到范围令牌（POST 未发出），
+        // 或后端按合同对同一 request_id 返回 status=failed 且去向不是可能已提交。
+        // 代理/网关任意 4xx、网络中断、5xx 都可能是响应丢失，统一保守锁定。
+        const bodyDisposition = typeof body?.submit_disposition === "string" ? body.submit_disposition : "";
+        const dispositionAllowsUnsubmitted = !bodyDisposition
+          || bodyDisposition === "not_attempted" || bodyDisposition === "confirmed_not_sent";
+        const errStatus = err instanceof ApiError ? err.status : 0;
+        const serverRejected = errStatus >= 400 && errStatus < 500 && !!body && body.request_id === requestId
+          && body.status === "failed" && dispositionAllowsUnsubmitted;
         const provablyUnsubmitted = !postAttempted || serverRejected;
         const status: SmartResult["status"] = provablyUnsubmitted ? (serverRejected ? "failed" : "not_sent") : "uncertain";
+        const submitDisposition = provablyUnsubmitted ? "not_attempted" : "may_have_submitted";
         const reason = serverRejected ? (body?.error || message) : message;
         const shown = provablyUnsubmitted ? `未提交：${reason}` : "提交结果未确认，请查看发送历史或 qB 状态，勿重复提交";
-        const result: SmartResult = { ok: false, request_id: requestId, status, error: shown };
+        const result: SmartResult = {
+          ok: false, request_id: requestId, status, submit_disposition: submitDisposition, error: shown,
+        };
         if (getSmart(target.key)?.requestId === requestId) {
           setSmart(target.key, { key: target.key, requestId, status, result, startedAt, error: shown });
+          if (provablyUnsubmitted) {
+            if (!postAttempted) {
+              // 范围接口在真实 POST 前失败：只记录明确未尝试的本地引用，方便重载后解锁重试，
+              // 恢复逻辑不会把它当成已提交请求锁成 uncertain。
+              rememberSmartRef({
+                request_id: requestId,
+                user,
+                key: target.key,
+                mode: target.mode,
+                code_key: smartCodeKey(item),
+                infohash: String(item.infohash || "").toLowerCase(),
+                created_at: startedAt,
+                submit_attempted: false,
+                error: shown,
+                ...(pickedSid ? { source_id: pickedSid } : {}),
+              });
+            } else {
+              // POST 已被合同证明未提交：只清理本次同账号同范围请求引用，保留其它历史。
+              forgetSmartRef(user, target.key, requestId);
+            }
+          }
         }
-        toast("err", shown);
+        if (sourceEpochRef.current === requestEpoch) toast("err", shown);
       }
     },
-    [allVersions, debounced, feedFilters, effectiveSort, isJavdb, onSmartDone, openVersions, pageSize, pickedSource, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor],
+    [allVersions, debounced, feedFilters, effectiveSort, isJavdb, onSmartDone, openVersions, pageSize, pickedSource, toast, user, windowAnchor, discOpen, discCat, discDays, discAnchor, closeOversizeAttempt],
   );
 
   // 刷新/重新登录后只读恢复最近请求的结果；不重发、不存 token。
@@ -817,36 +962,82 @@ export function FeedPage({
   // 请求失败保留现有状态，登录隔离依赖按 user 读取本机引用与切换用户时清空内存态。
   useEffect(() => {
     if (!active) return;
-    const refs = loadSmartRefs(user);
-    if (!refs.length) return;
     let cancelled = false;
     let inFlight = false;
     const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
     const recover = () => {
       if (cancelled || inFlight || !visible()) return;
+      // 每次节奏点重新读取引用，才能覆盖挂载后才创建的操作；没有未决引用时不发请求。
+      const refs = loadSmartRefs(user).filter((ref) => {
+        const current = getSmart(ref.key);
+        if (!current) return true;
+        if (current.requestId !== ref.request_id) return false;
+        return current.status === "in_progress" || current.status === "uncertain";
+      });
+      if (!refs.length) return;
+      // submit_attempted === false 是纯本地“已知未尝试”标记：只做本地恢复与精确清理，
+      // 绝不贡献 smartOperations 请求编号，也不占用回查预算；缺省该字段的旧 refs 仍按已尝试核对。
+      const localUnattempted = refs.filter((ref) => ref.submit_attempted === false);
+      const queryRefs = refs.filter((ref) => ref.submit_attempted !== false);
+      localUnattempted.forEach((ref) => {
+        const current = getSmart(ref.key);
+        if (current && current.requestId !== ref.request_id) return;
+        if (current && (current.status === "checking" || current.status === "verifying")) return;
+        const error = ref.error || "发送前范围核验失败，未提交；可以重新发送";
+        const result: SmartResult = {
+          ok: false, request_id: ref.request_id, status: "not_sent",
+          submit_disposition: "not_attempted", error,
+        };
+        setSmart(ref.key, {
+          key: ref.key, requestId: ref.request_id, status: "not_sent",
+          startedAt: ref.created_at, result, error,
+        });
+        forgetSmartRef(user, ref.key, ref.request_id);
+      });
+      if (!queryRefs.length) return;
       inFlight = true;
+      const queryAccountEpoch = accountEpochRef.current;
+      const querySourceEpoch = sourceEpochRef.current;
       // Bounded own unresolved list: ask only about request ids saved on this
       // device, not the latest-30 history window (older unresolved ops still recover).
-      api.smartOperations({ request_ids: refs.map((ref) => ref.request_id).join(","), limit: 40 }).then((res) => {
-        if (cancelled) return;
-        const byId = new Map(res.items.map((item) => [item.request_id, item]));
-        refs.forEach((ref) => {
+      api.smartOperations({ request_ids: queryRefs.map((ref) => ref.request_id).join(","), limit: 40 }).then((res) => {
+        if (cancelled || !aliveRef.current || userRef.current !== user
+          || accountEpochRef.current !== queryAccountEpoch
+          || sourceEpochRef.current !== querySourceEpoch) return;
+        if (!res || res.ok === false || !Array.isArray(res.items)) return;
+        const allRefs = loadSmartRefs(user).filter((ref) => ref.submit_attempted !== false);
+        const refSet = allRefs.length ? allRefs : queryRefs;
+        queryRefs.forEach((ref) => {
           const current = getSmart(ref.key);
-          if (current && (isSmartBusy(current) || current.requestId !== ref.request_id)) return;
-          const op = byId.get(ref.request_id);
-          if (!op) {
-            // 没有记录不等于没提交：可能仍在处理、记录已过期，或请求从未到达。
-            // 只有超过 5 秒仍查不到时才降级为「未确认」，不提示可重新发起。
-            if (Date.now() - ref.created_at < 5000) return;
-            const error = "暂未找到操作记录（可能已过期或尚未落库），结果未确认；请查看发送历史或 qB 状态";
-            setSmart(ref.key, {
-              key: ref.key, requestId: ref.request_id, status: "uncertain", startedAt: ref.created_at,
-              error, result: { ok: false, request_id: ref.request_id, status: "uncertain", error },
-            });
+          if (current && current.requestId !== ref.request_id) return;
+          if (current && (current.status === "checking" || current.status === "verifying")) return;
+          const op = smartMatchOperation(ref, res.items, refSet);
+          if (op) {
+            const state = smartStateFromOperation(op, user);
+            if (state) {
+              // 兼容显示番号归一/后端小写历史别名：结果始终写回本机引用所在的账号+范围键。
+              setSmart(ref.key, { ...state, key: ref.key, requestId: ref.request_id });
+            }
             return;
           }
-          const state = smartStateFromOperation(op, user);
-          if (state) setSmart(state.key, state);
+          const lowerId = ref.request_id.toLowerCase();
+          const hasRelated = res.items.some(
+            (item) => item.request_id === ref.request_id || (lowerId !== ref.request_id && item.request_id === lowerId),
+          );
+          // 服务器虽有记录但账号/范围/来源/唯一性不匹配：绝不把别的操作写进本机引用。
+          if (hasRelated) return;
+          // 没有记录不等于没提交：可能仍在处理、记录已过期，或请求从未到达。
+          // 只有超过 5 秒仍查不到时才降级为「未确认」，不提示可重新发起。
+          if (Date.now() - ref.created_at < 5000) return;
+          const error = "暂未找到操作记录（可能已过期或尚未落库），结果未确认；请查看发送历史或 qB 状态";
+          const result: SmartResult = {
+            ok: false, request_id: ref.request_id, status: "uncertain",
+            submit_disposition: "may_have_submitted", error,
+          };
+          setSmart(ref.key, {
+            key: ref.key, requestId: ref.request_id, status: "uncertain", startedAt: ref.created_at,
+            error, result,
+          });
         });
       }).catch(() => undefined).finally(() => { inFlight = false; });
     };
@@ -1349,6 +1540,7 @@ export function FeedPage({
                   onSmart={handleSmart}
                   onGoDownloads={onGoDownloads}
                   onGoSendHistory={onGoSendHistory}
+                  onViewDeferred={onGoDeferred}
                   onRefresh={() => void loadFirst(true)}
                   refreshDisabled={!listReady}
                   lang={lang}
@@ -1569,16 +1761,21 @@ export function FeedPage({
         />
       ) : null}
 
-      {oversize && oversize.sourceEpoch === sourceEpochRef.current ? (
+      {oversize
+        && oversize.attemptId !== undefined
+        && oversizeAttemptRef.current?.id === oversize.attemptId
+        && oversizeAttemptRef.current.user === userScope
+        && oversize.sourceEpoch === sourceEpochRef.current ? (
         <OversizeConfirm
           data={oversize.data}
           busy={oversize.busy}
           error={oversize.error}
           onCancel={() => {
-            oversizeRetry.current = null;
-            setOversize(null);
+            closeOversizeAttempt(oversize.attemptId);
           }}
           onConfirm={() => {
+            const attempt = oversizeAttemptRef.current;
+            if (!attempt || attempt.id !== oversize.attemptId || attempt.cancelled || attempt.submitted) return;
             const retry = oversizeRetry.current;
             if (!retry) return;
             void retry(oversize.data.confirmation_token);

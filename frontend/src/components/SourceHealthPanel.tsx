@@ -316,6 +316,7 @@ export function SourceHealthPanel({
   const checkingRef = useRef<Record<number, number | null>>({});
   const roundsAbortRef = useRef<AbortController | null>(null);
   const roundsReqRef = useRef(0);
+  const worksReqRef = useRef(0);
   const selectedIdRef = useRef<number | null>(selectedId);
   selectedIdRef.current = selectedId;
 
@@ -390,6 +391,7 @@ export function SourceHealthPanel({
     document.addEventListener("visibilitychange", tick);
     return () => {
       aliveRef.current = false;
+      worksReqRef.current += 1;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
       roundsAbortRef.current?.abort();
@@ -460,22 +462,30 @@ export function SourceHealthPanel({
     return () => { alive = false; };
   }, [selected?.id, coverageKey, coverageNonce]);
   useEffect(() => {
+    worksReqRef.current += 1;
     setWorks(null);
     setWorksError(null);
     setShowWorks(false);
+    setWorksLoading(false);
   }, [selected?.id]);
   const loadWorks = useCallback(async () => {
     if (!selected) return;
     const sourceId = selected.id;
+    const request = ++worksReqRef.current;
     setWorksLoading(true);
     setWorksError(null);
     try {
       const res = await api.sourceWorks(sourceId, { metadata_only: true, limit: 50 });
-      if (selectedIdRef.current === sourceId) setWorks(res);
+      if (request !== worksReqRef.current || selectedIdRef.current !== sourceId) return;
+      setWorks(res);
     } catch (err) {
-      if (selectedIdRef.current === sourceId) setWorksError((err as Error).message || "仅元数据作品读取失败");
+      if (request !== worksReqRef.current || selectedIdRef.current !== sourceId) return;
+      if ((err as { code?: string }).code === "cancelled") return;
+      setWorksError((err as Error).message || "仅元数据作品读取失败");
     } finally {
-      if (selectedIdRef.current === sourceId) setWorksLoading(false);
+      if (request === worksReqRef.current && selectedIdRef.current === sourceId) {
+        setWorksLoading(false);
+      }
     }
   }, [selected?.id]);
   const currentPref = coverageFilters?.preferred === "preferred"

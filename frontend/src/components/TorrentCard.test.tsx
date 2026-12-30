@@ -547,8 +547,9 @@ describe("TorrentCard 时间与推荐", () => {
     expect(screen.queryByText(/▲ 0/)).toBeNull();
   });
 
-  it("候补登记按钮为立即检查", () => {
+  it("候补登记按钮只查看候补，不借普通发送路径", () => {
     const onDownload = vi.fn();
+    const onViewDeferred = vi.fn();
     render(
       <TorrentCard
         item={torrent({ deferred: true })}
@@ -556,11 +557,22 @@ describe("TorrentCard 时间与推荐", () => {
         busy={false}
         onOpen={() => {}}
         onDownload={onDownload}
+        onViewDeferred={onViewDeferred}
       />,
     );
     expect(screen.getByText("⏳ 候补已登记")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "立即检查：ABC-001 测试标题" }));
-    expect(onDownload).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "查看候补：ABC-001 测试标题" }));
+    expect(onViewDeferred).toHaveBeenCalledWith("a".repeat(40));
+    expect(onDownload).not.toHaveBeenCalled();
+  });
+
+  it("没有候补入口回调时禁用候补按钮，不落到普通发送", () => {
+    const onDownload = vi.fn();
+    renderCard(torrent({ deferred: true }));
+    const button = screen.getByRole("button", { name: "查看候补：ABC-001 测试标题" });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(onDownload).not.toHaveBeenCalled();
   });
 
   it("没有有效评分时显示刷新状态，不把 0 当评分", () => {
@@ -986,8 +998,8 @@ describe("TorrentCard 刷新列表控件就绪", () => {
   });
 
   it.each([
-    ["deferred", "scope_changed", "立即检查：ABC-001"],
-    ["deferred", "target_changed", "立即检查：ABC-001"],
+    ["deferred", "scope_changed", "查看候补：ABC-001"],
+    ["deferred", "target_changed", "查看候补：ABC-001"],
     ["downloaded", "scope_changed", "再次下载：ABC-001"],
     ["downloaded", "target_changed", "再次下载：ABC-001"],
   ] as const)("refreshDisabled 下 %s + %s 主按钮仍执行原非刷新动作", (ops, state, label) => {
@@ -998,6 +1010,7 @@ describe("TorrentCard 刷新列表控件就绪", () => {
       ...(ops === "deferred" ? { deferred: true } : { downloaded: true }),
     });
     const onDownload = vi.fn();
+    const onViewDeferred = vi.fn();
     const onCode = vi.fn();
     const onRefresh = vi.fn();
     const onSmart = vi.fn();
@@ -1008,6 +1021,7 @@ describe("TorrentCard 刷新列表控件就绪", () => {
         busy={false}
         onOpen={() => {}}
         onDownload={onDownload}
+        onViewDeferred={onViewDeferred}
         onCode={onCode}
         onSmart={onSmart}
         onRefresh={onRefresh}
@@ -1018,11 +1032,13 @@ describe("TorrentCard 刷新列表控件就绪", () => {
     expect(primary).toBeEnabled();
     fireEvent.click(primary);
     if (ops === "deferred") {
-      expect(onDownload).toHaveBeenCalledWith(cardItem);
+      expect(onViewDeferred).toHaveBeenCalledWith(cardItem.infohash);
+      expect(onDownload).not.toHaveBeenCalled();
       expect(onCode).not.toHaveBeenCalled();
     } else {
       expect(onCode).toHaveBeenCalledWith(cardItem);
       expect(onDownload).not.toHaveBeenCalled();
+      expect(onViewDeferred).not.toHaveBeenCalled();
     }
     expect(onRefresh).not.toHaveBeenCalled();
     expect(onSmart).not.toHaveBeenCalled();

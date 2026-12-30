@@ -12,6 +12,7 @@ export function DetailModal({
   busy,
   onClose,
   onDownload,
+  onGoSendHistory,
   onPrev,
   onNext,
   index = 0,
@@ -27,6 +28,8 @@ export function DetailModal({
   busy: boolean;
   onClose: () => void;
   onDownload: (item: Torrent, opts?: { source_id?: number; evidence_rev?: string }) => void | Promise<boolean | SendOutcome>;
+  /** 504 未确认后用现有发送历史按 request_id 只读核对，不执行响应体 URL */
+  onGoSendHistory?: (requestId?: string) => void;
   onPrev?: () => void;
   onNext?: () => void;
   index?: number;
@@ -56,24 +59,42 @@ export function DetailModal({
   // 弹窗里的按钮点完要立刻变「已添加」，不必等列表重新拉一遍
   const [sent, setSent] = useState(false);
   const [outcome, setOutcome] = useState<SendOutcome | null>(null);
+  const [reconcileState, setReconcileState] = useState<{ context: string; busy: boolean; text: string }>({
+    context: contextKey, busy: false, text: "",
+  });
   const sendSeq = useRef(0);
+  const reconcileSeq = useRef(0);
   const detailReq = useRef(0);
   const contextKeyRef = useRef(contextKey);
   contextKeyRef.current = contextKey;
   const [sourceChoice, setSourceChoice] = useState<number | null>(null);
-  const [translating, setTranslating] = useState(false);
-  // 评分：列表里可能还没抓到，这里允许现取一次，取到后本地立刻显示
-  const [rating, setRating] = useState<number | null>(item.rating ?? null);
-  const [votes, setVotes] = useState<number>(item.rating_votes ?? 0);
-  const [taking, setTaking] = useState(false);
+  const [translatingState, setTranslatingState] = useState<{ key: string; busy: boolean }>({ key: "", busy: false });
+  // 评分：列表里可能还没抓到，这里允许现取一次，取到后本地立刻显示；状态必须绑定当前上下文。
+  const [ratingState, setRatingState] = useState<{
+    context: string;
+    score: number | null;
+    votes: number;
+  }>(() => ({ context: contextKey, score: item.rating ?? null, votes: item.rating_votes ?? 0 }));
+  const [takingState, setTakingState] = useState<{ context: string; busy: boolean }>({
+    context: contextKey,
+    busy: false,
+  });
+  const ratingSeq = useRef(0);
+  const translateSeq = useRef(0);
+  const rating = ratingState.context === contextKey ? ratingState.score : item.rating ?? null;
+  const votes = ratingState.context === contextKey ? ratingState.votes : item.rating_votes ?? 0;
+  const taking = takingState.context === contextKey && takingState.busy;
   const takeRating = useCallback(async () => {
-    if (!item.code_key || taking) return;
-    setTaking(true);
+    const codeKey = item.code_key;
+    if (!codeKey || taking) return;
+    const key = contextKeyRef.current;
+    const seq = ++ratingSeq.current;
+    setTakingState({ context: key, busy: true });
     try {
-      const one = await api.fetchRating(item.code_key);
+      const one = await api.fetchRating(codeKey);
+      if (contextKeyRef.current !== key || seq !== ratingSeq.current) return;
       if (one.status === "ok" && one.score) {
-        setRating(one.score);
-        setVotes(one.votes);
+        setRatingState({ context: key, score: one.score, votes: one.votes });
         toast("ok", `JavDB ${one.score.toFixed(2)} 分（${one.votes} 人评价）`);
       } else if (one.status === "missing") {
         toast("err", "JavDB 上没有给这部片打分");
@@ -83,17 +104,27 @@ export function DetailModal({
         toast("err", one.error || "取分失败");
       }
     } catch (exc) {
+      if (contextKeyRef.current !== key || seq !== ratingSeq.current) return;
       toast("err", exc instanceof Error ? exc.message : "取分失败");
     } finally {
-      setTaking(false);
+      if (contextKeyRef.current === key && seq === ratingSeq.current) {
+        setTakingState({ context: key, busy: false });
+      }
     }
   }, [item.code_key, taking, toast]);
 
   useEffect(() => {
     sendSeq.current += 1;
+    reconcileSeq.current += 1;
+    ratingSeq.current += 1;
+    translateSeq.current += 1;
     setOutcome(null);
     setSent(false);
-  }, [item.infohash, sourceId]);
+    setReconcileState({ context: contextKey, busy: false, text: "" });
+    setRatingState({ context: contextKey, score: item.rating ?? null, votes: item.rating_votes ?? 0 });
+    setTakingState({ context: contextKey, busy: false });
+    setTranslatingState({ key: "", busy: false });
+  }, [item.infohash, sourceId, contextKey]);
 
   const galleryKicked = useRef<Set<string>>(new Set());
   const galleryActionSeq = useRef(0);
@@ -149,10 +180,29 @@ export function DetailModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDetail?.infohash, item.infohash, sourceOpts.length, enabledSourceOpts.length]);
 
+  const translateKey = `${contextKey}|${selectedSource?.source_id ?? "none"}`;
+  const selectedSourceIdRef = useRef<number | undefined>(selectedSource?.source_id);
+  selectedSourceIdRef.current = selectedSource?.source_id;
+  const translating = translatingState.key === translateKey && translatingState.busy;
+
+  useEffect(() => {
+    translateSeq.current += 1;
+    setTranslatingState({ key: "", busy: false });
+  }, [translateKey]);
+
   const translateTitle = async () => {
-    setTranslating(true);
+    const key = contextKeyRef.current;
+    const sourceId = selectedSource?.source_id;
+    const requestKey = `${key}|${sourceId ?? "none"}`;
+    const seq = ++translateSeq.current;
+    setTranslatingState({ key: requestKey, busy: true });
     try {
-      const out = await api.translateOne(item.infohash, selectedSource?.source_id);
+      const out = await api.translateOne(item.infohash, sourceId);
+      if (
+        contextKeyRef.current !== key
+        || selectedSourceIdRef.current !== sourceId
+        || seq !== translateSeq.current
+      ) return;
       const first = (out.items ?? []).find((row) => row.title_zh) || (out.items ?? [])[0];
       if (out.ok && first?.title_zh) {
         setDetail((prev) => (prev ? { ...prev, title_zh: first.title_zh, title_zh_status: first.status || "ok" } : prev));
@@ -163,9 +213,20 @@ export function DetailModal({
         toast("err", out.error ?? "标题暂未翻译成功，已保留原文");
       }
     } catch (err) {
+      if (
+        contextKeyRef.current !== key
+        || selectedSourceIdRef.current !== sourceId
+        || seq !== translateSeq.current
+      ) return;
       toast("err", (err as Error).message);
     } finally {
-      setTranslating(false);
+      if (
+        contextKeyRef.current === key
+        && selectedSourceIdRef.current === sourceId
+        && seq === translateSeq.current
+      ) {
+        setTranslatingState({ key: requestKey, busy: false });
+      }
     }
   };
 
@@ -343,6 +404,29 @@ export function DetailModal({
     }
   };
 
+  const reconcileDownload = async () => {
+    if (reconcileState.busy) return;
+    const key = contextKey;
+    const seq = ++reconcileSeq.current;
+    setReconcileState({ context: key, busy: true, text: "" });
+    try {
+      const result = await api.reconcileDownloads();
+      if (contextKeyRef.current !== key || seq !== reconcileSeq.current) return;
+      const count = typeof result?.in_qbit === "number" ? `qB 当前 ${result.in_qbit} 个任务` : "已读取 qB 任务列表";
+      const text = result?.ok
+        ? `已完成下载对账：${count}。未见目标仍不代表从未提交，当前仍保持未确认保护，不会自动解锁重复发送。`
+        : `下载对账失败：${result?.error || "暂时无法读取 qBittorrent"}。当前仍保持未确认保护。`;
+      setReconcileState({ context: key, busy: false, text });
+    } catch (err) {
+      if (contextKeyRef.current !== key || seq !== reconcileSeq.current) return;
+      setReconcileState({
+        context: key,
+        busy: false,
+        text: `下载对账失败：${(err as Error)?.message || "请求失败"}。当前仍保持未确认保护。`,
+      });
+    }
+  };
+
   const actions = (
     <div className="detail-actions">
       {outcome ? (
@@ -350,6 +434,70 @@ export function DetailModal({
           {outcome.kind === "sent" ? "已发送：" : outcome.kind === "already_present" ? "已在 qBittorrent：" : outcome.kind === "blocked" ? "未发送：" : outcome.kind === "confirmed_not_sent" ? "确认未发送：" : "结果未确认："}
           {outcome.message || (outcome.kind === "sent" ? "已提交到 qBittorrent" : "请检查任务列表后再决定是否重试")}
         </p>
+      ) : null}
+      {outcome?.kind === "uncertain" ? (
+        <div className="detail-uncertain" role="status">
+          {outcome.requestId ? <span>请求编号：<code>{outcome.requestId}</code></span> : null}
+          {outcome.requestId && onGoSendHistory ? (
+            <button type="button" className="ghost-btn small" onClick={() => onGoSendHistory(outcome.requestId)}>
+              到发送历史核对
+            </button>
+          ) : null}
+          {(!outcome.requestId || outcome.reconciliationRequired || outcome.historyAvailable === false) ? (
+            <>
+              <button
+                type="button"
+                className="ghost-btn small"
+                onClick={() => void reconcileDownload()}
+                disabled={reconcileState.busy}
+              >
+                {reconcileState.busy ? "下载对账中…" : "执行下载对账核对"}
+              </button>
+              <span className="muted small">使用既有下载对账（固定内置）只读核对 qB；不执行响应体路径。</span>
+            </>
+          ) : null}
+          {outcome.persistenceState === "insufficient" || outcome.persisted === false ? (
+            <span className="deferred-reason" role="alert">
+              未确认结果未持久化：本地记录写入不完整，服务重启后不会保留本机防重保护；当前页面仍禁用重复发送，请立即在 qBittorrent 核对并通过下载对账确认。
+            </span>
+          ) : outcome.persistenceState === "download_log_fallback" ? (
+            <span className="deferred-reason">
+              发送历史未写入（不可按编号查询）；下载日志回退已保存未确认记录。请使用既有下载对账核对 qBittorrent 任务列表；当前保持未确认，不会解锁发送。
+            </span>
+          ) : (!outcome.requestId || outcome.reconciliationRequired || outcome.historyAvailable === false) ? (
+            <span className="muted small">
+              当前未确认记录没有可用发送历史编号；请使用既有下载对账核对 qB；未见目标不等于未发送，未确认前不要重复提交。
+            </span>
+          ) : (
+            <span className="muted small">
+              请到发送历史使用只读「核对 qB」确认；未见目标不等于未发送，未确认前不要重复提交。
+            </span>
+          )}
+          {outcome.persistenceWarning && (outcome.persistenceState === "insufficient" || outcome.persistenceState === "download_log_fallback") ? (
+            <span className="muted small">{outcome.persistenceWarning}</span>
+          ) : null}
+          {reconcileState.context === contextKey && reconcileState.text ? (
+            <span className="muted small" role="status">{reconcileState.text}</span>
+          ) : null}
+        </div>
+      ) : null}
+      {outcome?.kind === "confirmed_not_sent" && outcome.retryDisabled ? (
+        <div className="detail-uncertain" role="status">
+          <button
+            type="button"
+            className="ghost-btn small"
+            onClick={() => void reconcileDownload()}
+            disabled={reconcileState.busy}
+          >
+            {reconcileState.busy ? "下载对账中…" : "执行下载对账核对"}
+          </button>
+          <span className="muted small">
+            存在未确认的历史发送记录；请先在 qBittorrent 或既有下载对账核对。未见目标不等于可安全重发，当前不会重新提交。
+          </span>
+          {reconcileState.context === contextKey && reconcileState.text ? (
+            <span className="muted small" role="status">{reconcileState.text}</span>
+          ) : null}
+        </div>
       ) : null}
 
             {sourceOpts.length ? (
@@ -385,19 +533,22 @@ export function DetailModal({
             </button>
             <button
               className={`primary-btn wide detail-send-btn${item.downloaded ? " is-done" : ""}${outcome?.kind === "uncertain" ? " is-uncertain" : ""}`}
-              disabled={busy || !selectedSource || !selectedSource.enabled}
-              title={!selectedSource ? "请先选择启用来源" : undefined}
+              disabled={busy || !selectedSource || !selectedSource.enabled || outcome?.kind === "uncertain" || Boolean(outcome?.retryDisabled)}
+              title={outcome?.kind === "uncertain" ? "结果未确认，请先到发送历史只读核对，勿重复提交" : outcome?.retryDisabled ? "存在未确认的历史发送记录，请先核对，勿直接重发" : !selectedSource ? "请先选择启用来源" : undefined}
               onClick={async () => {
-                if (!selectedSource || busy) return;
+                if (!selectedSource || busy || outcome?.kind === "uncertain" || outcome?.retryDisabled) return;
                 const seq = ++sendSeq.current;
                 const infohash = item.infohash;
+                const context = contextKey;
+                reconcileSeq.current += 1;
+                setReconcileState({ context, busy: false, text: "" });
                 setOutcome(null);
                 try {
                   const out = await Promise.resolve(onDownload(item, {
                     source_id: selectedSource.source_id,
                     evidence_rev: selectedSource.evidence_rev,
                   }));
-                  if (seq !== sendSeq.current) return;
+                  if (seq !== sendSeq.current || item.infohash !== infohash || contextKeyRef.current !== context) return;
                   let next: SendOutcome;
                   if (typeof out === "boolean") {
                     next = { kind: out ? "sent" : "confirmed_not_sent" };
@@ -409,7 +560,13 @@ export function DetailModal({
                   setOutcome(next);
                   if (next.kind === "sent" || next.kind === "already_present") setSent(true);
                 } catch (err) {
-                  if (seq !== sendSeq.current || item.infohash !== infohash) return;
+                  if (seq !== sendSeq.current || item.infohash !== infohash || contextKeyRef.current !== context) return;
+                  const error = err as { body?: unknown };
+                  const body = error && typeof error.body === "object" && error.body
+                    ? error.body as { infohash?: unknown }
+                    : null;
+                  const responseHash = body && typeof body.infohash === "string" ? body.infohash.toLowerCase() : "";
+                  if (responseHash && responseHash !== infohash.toLowerCase()) return;
                   setOutcome(sendOutcomeFromError(err));
                 }
               }}
@@ -421,7 +578,9 @@ export function DetailModal({
                   : outcome?.kind === "blocked"
                     ? "未发送 · 查看原因后重试"
                     : outcome?.kind === "confirmed_not_sent"
-                      ? "确认未发送 · 重试"
+                      ? outcome.retryDisabled
+                        ? "确认未发送 · 先核对未确认记录"
+                        : "确认未发送 · 重试"
                       : outcome?.kind === "uncertain"
                         ? "结果未确认 · 先检查 qB 再发"
                         : item.download_status === "completed"

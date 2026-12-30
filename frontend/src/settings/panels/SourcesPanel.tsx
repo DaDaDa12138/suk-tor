@@ -267,8 +267,10 @@ export function SourcesPanel({
         params.fresh_only = draft.freshOnly;
         if (draft.cookie.trim()) params.cookie = draft.cookie.trim();
         else delete params.cookie;
-      } else if ((source.kind ?? "nyaa") !== "nyaa" && draft.keyword.trim()) {
-        params.query = draft.keyword.trim();
+      } else if (source.kind === "rss" || source.kind === "knaben" || source.kind === "apibay") {
+        const keyword = draft.keyword.trim();
+        if (keyword) params.query = keyword;
+        else delete params.query;
       }
       await api.updateSource(source.id, {
         name: draft.name,

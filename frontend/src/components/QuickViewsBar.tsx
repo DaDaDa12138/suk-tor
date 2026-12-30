@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FeedState } from "../urlState";
 import type { Source } from "../types";
+import { sourceCompatibilityPatch } from "../feedFilters";
 import {
   BUILTIN_VIEWS, QUICK_VIEW_LIMIT, QUICK_VIEW_NAME_LIMIT, QUICK_VIEW_PIN_LIMIT,
   describeQuickView, filtersFromFeed, loadViews, saveViews,
@@ -85,6 +86,18 @@ export function QuickViewsBar({ user, filters, discover, sources, onApply, onNot
     onApply(view);
   };
 
+  const displayFilters = (view: QuickView, useCurrent: boolean, nextSrc: number) => {
+    const base = useCurrent ? filtersFromFeed(filters) : view.filters;
+    if (base.src === nextSrc) return { ...base, src: nextSrc };
+    return {
+      ...base,
+      ...sourceCompatibilityPatch(nextSrc, sources, {
+        currentSourceId: base.src,
+        currentCat: base.cat,
+      }),
+    };
+  };
+
   const openSave = () => {
     setEditId("");
     setName("");
@@ -145,11 +158,10 @@ export function QuickViewsBar({ user, filters, discover, sources, onApply, onNot
       setError("请选择一个当前启用的来源，或选择「不限来源」。");
       return;
     }
-    const base = useCurrent ? filtersFromFeed(filters) : view.filters;
     const nextView: QuickView = {
       ...view,
       name: name.trim(),
-      filters: { ...base, src: editSrc },
+      filters: displayFilters(view, useCurrent, editSrc),
       discover: useCurrent ? (discover ? { ...discover } : null) : (view.discover ?? null),
       updated_at: Date.now(),
     };
@@ -263,7 +275,13 @@ export function QuickViewsBar({ user, filters, discover, sources, onApply, onNot
                 panel === "edit"
                   ? {
                       ...(views.find((v) => v.id === editId) || { id: "", name: "", filters: filtersFromFeed(filters) }),
-                      filters: { ...(panel === "edit" && !useCurrent ? (views.find((v) => v.id === editId)?.filters ?? filtersFromFeed(filters)) : filtersFromFeed(filters)), src: editSrc },
+                      filters: panel === "edit"
+                        ? displayFilters(
+                            views.find((v) => v.id === editId) || { id: "", name: "", filters: filtersFromFeed(filters) },
+                            useCurrent,
+                            editSrc,
+                          )
+                        : filtersFromFeed(filters),
                       discover: panel === "edit" && !useCurrent ? (views.find((v) => v.id === editId)?.discover ?? null) : (discover ? { ...discover } : null),
                     }
                   : { id: "", name: "", filters: filtersFromFeed(filters), discover: discover ? { ...discover } : null },

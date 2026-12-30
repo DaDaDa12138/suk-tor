@@ -1930,7 +1930,7 @@ export type SmartOperation = {
   status: SmartStatus | "in_progress";
   stage: string;
   submit_disposition?: SmartDisposition | string;
-  mode: "work" | "exact";
+  mode: "work" | "exact" | "manual";
   code_key: string;
   infohash: string;
   created_at: number;

@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { SmartResult, Torrent } from "./types";
 import {
   getSmart,
+  loadSmartRefs,
+  rememberSmartRef,
   isSmartBusy,
   newRequestId,
   resetSmartStore,
@@ -77,6 +79,10 @@ describe("smart download state", () => {
     expect(smartMayHaveSubmitted({ ...base, status: "uncertain", submit_disposition: "may_have_submitted" })).toBe(true);
     expect(smartProvenNotSent({ ...base, status: "not_sent", submit_disposition: "confirmed_not_sent" })).toBe(true);
     expect(smartCanRetry({ ...base, status: "not_sent", submit_disposition: "confirmed_not_sent" })).toBe(true);
+    const preSubmitNotAttempted = { ...base, status: "not_sent" as const, submit_disposition: "not_attempted" };
+    expect(smartProvenNotSent(preSubmitNotAttempted)).toBe(true);
+    expect(smartCanRetry(preSubmitNotAttempted)).toBe(true);
+    expect(smartMayHaveSubmitted(preSubmitNotAttempted)).toBe(false);
     expect(smartCanRetry({ ...base, status: "sent", submit_disposition: "confirmed_present" })).toBe(false);
     expect(smartCanRetry({ ...base, status: "already_present", submit_disposition: "confirmed_present" })).toBe(false);
   });
@@ -132,4 +138,22 @@ describe("smart download state", () => {
     expect(smartError({ ok: false, request_id: "r5", status: "no_eligible", error: generic })).toBe(generic);
     expect(smartResultLine({ ok: true, request_id: "ok", status: "sent", fallback_result: "rate_limited", fallback_reason: "rate_limited" })).toBe("已送入 qB");
   });
+
+  it("引用按账号+范围隔离，保存新引用保留其它账号与历史范围", () => {
+    window.localStorage.clear();
+    resetSmartStore();
+    const base = {
+      infohash: row.infohash, mode: "work" as const, code_key: "ABC001", created_at: Date.now(),
+    };
+    rememberSmartRef({ ...base, request_id: "sreq-alice-work", user: "alice", key: "c:ABC001" });
+    rememberSmartRef({ ...base, request_id: "sreq-bob-work", user: "bob", key: "c:ABC001" });
+    rememberSmartRef({ ...base, request_id: "sreq-alice-exact", user: "alice", key: "h:" + row.infohash, mode: "exact" });
+    expect(loadSmartRefs("alice").map((ref) => ref.request_id)).toEqual(["sreq-alice-exact", "sreq-alice-work"]);
+    expect(loadSmartRefs("bob").map((ref) => ref.request_id)).toEqual(["sreq-bob-work"]);
+
+    rememberSmartRef({ ...base, request_id: "sreq-alice-work-2", user: "alice", key: "c:ABC001" });
+    expect(loadSmartRefs("alice").map((ref) => ref.request_id)).toEqual(["sreq-alice-work-2", "sreq-alice-exact"]);
+    expect(loadSmartRefs("bob").map((ref) => ref.request_id)).toEqual(["sreq-bob-work"]);
+  });
+
 });

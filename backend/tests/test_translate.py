@@ -250,6 +250,46 @@ def test_worker_requeues_on_429_without_burning_attempts(monkeypatch) -> None:
     assert translator.PAUSED_UNTIL > time.time()
 
 
+def test_translate_one_429_keeps_backoff_until_real_success(monkeypatch) -> None:
+    _seed_source("k" * 40, "SSIS-858 新人 巨乳")
+    translator.reset_pause()
+    translate_worker.PAUSED_UNTIL = 0.0
+
+    async def fail_429(texts, **kwargs):
+        raise translator.TranslateError("too many requests", status=429, retry_after=5)
+
+    monkeypatch.setattr(translator, "translate_batch", fail_429)
+    asyncio.run(translate_worker.translate_one("k" * 40, source_id=9001))
+    assert translator.FAILS == 1
+    first_until = translator.PAUSED_UNTIL
+    assert first_until > time.time()
+    assert translate_worker.PAUSED_UNTIL == first_until
+
+    asyncio.run(translate_worker.translate_one("k" * 40, source_id=9001))
+    assert translator.FAILS == 2
+    assert translator.PAUSED_UNTIL > first_until
+    assert translate_worker.PAUSED_UNTIL == translator.PAUSED_UNTIL
+
+    async def fail_other(texts, **kwargs):
+        raise translator.TranslateError("upstream failed", status=500)
+
+    monkeypatch.setattr(translator, "translate_batch", fail_other)
+    asyncio.run(translate_worker.translate_one("k" * 40, source_id=9001))
+    assert translator.FAILS == 3
+
+    async def success(texts, **kwargs):
+        return ["SSIS-858 新人出道 巨乳"]
+
+    monkeypatch.setattr(translator, "translate_batch", success)
+    out = asyncio.run(translate_worker.translate_one("k" * 40, source_id=9001))
+    assert out["ok"] is True and out["ok_count"] == 1
+    assert translator.FAILS == 0
+    assert translator.PAUSED_UNTIL == 0.0
+    assert translate_worker.PAUSED_UNTIL == 0.0
+    assert translator.status()["paused"] is False
+    assert translate_worker.status()["paused"] is False
+
+
 def test_split_by_chars_keeps_groups_under_budget() -> None:
     groups = translator._split_by_chars(["a" * 100, "b" * 100, "c" * 100], 250)
     assert [len(g) for g in groups] == [2, 1]
@@ -297,3 +337,116 @@ def test_parse_mymemory_handles_quota_and_text() -> None:
     assert translator._parse_mymemory(b'{"responseData":{"translatedText":"\u4f60\u597d"},"responseStatus":200}') == "你好"
     with pytest.raises(translator.TranslateError):
         translator._parse_mymemory(b'{"quotaFinished":true,"responseStatus":429}')
+
+
+def test_translate_one_mixed_success_and_failure_keeps_backoff_until_clean_success(monkeypatch) -> None:
+    h = "m" * 40
+    _seed_source(h, "SSIS-858 新人 巨乳", source_id=9001)
+    _seed_source(h, "SSIS-858 新人 巨乳", source_id=9002)
+    translator.reset_pause()
+    translate_worker.PAUSED_UNTIL = 0.0
+    calls = 0
+
+    async def mixed(texts, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ["SSIS-858 新人出道 巨乳"]
+        raise translator.TranslateError("too many requests", status=429, retry_after=5)
+
+    monkeypatch.setattr(translator, "translate_batch", mixed)
+    out = asyncio.run(translate_worker.translate_one(h))
+    assert out["ok_count"] == 1 and out["failed_count"] == 0
+    assert {i["status"] for i in out["items"]} == {"ok", "pending"}
+    assert translator.FAILS == 1
+    assert translator.PAUSED_UNTIL > time.time()
+    assert translate_worker.PAUSED_UNTIL == translator.PAUSED_UNTIL
+    assert translator.status()["paused"] is True
+    assert translate_worker.status()["paused"] is True
+
+    # A later call with only a real success clears both pause views.
+    async def clean(texts, **kwargs):
+        return ["SSIS-858 新人出道 巨乳"]
+
+    monkeypatch.setattr(translator, "translate_batch", clean)
+    _seed_source("n" * 40, "SSIS-858 新人 巨乳", source_id=9001)
+    clean_out = asyncio.run(translate_worker.translate_one("n" * 40, source_id=9001))
+    assert clean_out["ok"] is True
+    assert translator.FAILS == 0
+    assert translator.PAUSED_UNTIL == 0.0
+    assert translate_worker.PAUSED_UNTIL == 0.0
+    assert translator.status()["paused"] is False
+    assert translate_worker.status()["paused"] is False
+
+
+def test_translate_one_success_does_not_clear_newer_concurrent_failure(monkeypatch) -> None:
+    h = "p" * 40
+    _seed_source(h, "SSIS-858 新人 巨乳", source_id=9001)
+    translator.reset_pause()
+    translate_worker.PAUSED_UNTIL = 0.0
+
+    async def concurrent_failure_then_success(texts, **kwargs):
+        # Simulate another task recording a newer 429 while this provider call
+        # is in flight; our later success must not overwrite it.
+        translate_worker.record_failure("concurrent 429", status=429)
+        return ["SSIS-858 新人出道 巨乳"]
+
+    monkeypatch.setattr(translator, "translate_batch", concurrent_failure_then_success)
+    out = asyncio.run(translate_worker.translate_one(h, source_id=9001))
+    assert out["ok_count"] == 1
+    assert translator.FAILS == 1
+    assert translator.PAUSED_UNTIL > time.time()
+    assert translate_worker.PAUSED_UNTIL == translator.PAUSED_UNTIL
+    assert translator.status()["paused"] is True
+    assert translate_worker.status()["paused"] is True
+
+
+def test_auto_translate_success_clears_both_pause_views(monkeypatch) -> None:
+    h = "q" * 40
+    _seed_source(h, "SSIS-858 新人 巨乳", source_id=9001)
+    translator.reset_pause()
+    translate_worker.PAUSED_UNTIL = 0.0
+    translate_worker.record_failure("synthetic 429", status=429)
+    assert translator.PAUSED_UNTIL > time.time()
+    assert translate_worker.PAUSED_UNTIL == translator.PAUSED_UNTIL
+
+    async def ok_batch(texts, **kwargs):
+        return ["SSIS-858 新人出道 巨乳"]
+
+    monkeypatch.setattr(translator, "translate_batch", ok_batch)
+    asyncio.run(translate_worker._translate_source_pairs([(9001, h, "SSIS-858 新人 巨乳")]))
+    assert translator.FAILS == 0
+    assert translator.PAUSED_UNTIL == 0.0
+    assert translate_worker.PAUSED_UNTIL == 0.0
+    assert translator.status()["paused"] is False
+    assert translate_worker.status()["paused"] is False
+
+
+def test_translate_one_mixed_success_and_ordinary_failure_keeps_existing_pause(monkeypatch) -> None:
+    h = "r" * 40
+    _seed_source(h, "SSIS-858 新人 巨乳", source_id=9001)
+    _seed_source(h, "SSIS-858 新人 巨乳", source_id=9002)
+    translator.reset_pause()
+    translate_worker.PAUSED_UNTIL = 0.0
+    for _ in range(3):
+        translate_worker.record_failure("synthetic upstream", status=500)
+    pause_before = translator.PAUSED_UNTIL
+    assert translator.FAILS == 3 and pause_before > time.time()
+    assert translate_worker.PAUSED_UNTIL == pause_before
+    calls = 0
+
+    async def mixed(texts, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ["SSIS-858 新人出道 巨乳"]
+        raise translator.TranslateError("upstream failed", status=500)
+
+    monkeypatch.setattr(translator, "translate_batch", mixed)
+    out = asyncio.run(translate_worker.translate_one(h))
+    assert out["ok_count"] == 1 and out["failed_count"] == 1
+    assert translator.FAILS == 4
+    assert translator.PAUSED_UNTIL >= pause_before
+    assert translate_worker.PAUSED_UNTIL == translator.PAUSED_UNTIL
+    assert translator.status()["paused"] is True
+    assert translate_worker.status()["paused"] is True

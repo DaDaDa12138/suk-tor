@@ -1,12 +1,13 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastHost } from "../ui";
 import { compactDateTime, compactDateTimeSeconds } from "../format";
-import type { CodeVersions, SourceOption, Torrent } from "../types";
+import type { CodeVersions, DeferredItem, SourceOption, Torrent } from "../types";
 
 const codeVersions = vi.fn();
 const codeLive = vi.fn();
 const waitDeferred = vi.fn();
+const deferred = vi.fn();
 
 vi.mock("../api", () => ({
   asset: (path: string) => path,
@@ -14,6 +15,7 @@ vi.mock("../api", () => ({
     codeVersions: (...args: unknown[]) => codeVersions(...args),
     codeLive: (...args: unknown[]) => codeLive(...args),
     waitDeferred: (...args: unknown[]) => waitDeferred(...args),
+    deferred: (...args: unknown[]) => deferred(...args),
   },
 }));
 
@@ -85,6 +87,55 @@ function payload(items: Torrent[], over: Partial<CodeVersions> = {}): CodeVersio
   return { code: "ABC-001", code_key: "ABC001", items, threshold: 2, probed: false, ...over } as CodeVersions;
 }
 
+type WaitItemFixture = DeferredItem & {
+  source_id?: number | null;
+  auth_source_id?: number | null;
+  evidence_rev?: string | null;
+  selected_rev?: string | null;
+};
+
+function deferredItem(hash: string, over: Partial<WaitItemFixture> = {}): WaitItemFixture {
+  return {
+    infohash: hash,
+    status: "authorized_waiting",
+    policy_state: "authorized",
+    auth_state: "authorized",
+    scope: "exact_hash",
+    selected_source_id: 1,
+    auth_source_id: 1,
+    source_id: 1,
+    evidence_rev: "rev-1",
+    checking: false,
+    auto_execute: true,
+    retry_allowed: true,
+    retry_action: "retry",
+    retry_reason: null,
+    ...over,
+  };
+}
+
+function deferredPage(items: WaitItemFixture[]) {
+  return {
+    ok: true,
+    items,
+    stats: { enabled: true, waiting: items.length, sent: 0, cancelled: 0, expired: 0, due: 0, interval: 600, days: 7 },
+    total: items.length,
+    limit: 200,
+    offset: 0,
+    status: "",
+    q: "",
+    sort: "last_at",
+    has_more: false,
+  };
+}
+
+function deferredPromise<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
 function sourceOption(
   source_id: number,
   name: string,
@@ -127,6 +178,7 @@ beforeEach(() => {
   codeVersions.mockReset();
   codeLive.mockReset();
   waitDeferred.mockReset();
+  deferred.mockReset();
   resetSmartStore();
 });
 
@@ -652,5 +704,485 @@ describe("VersionsModal", () => {
     expect(decision.textContent).toContain("候选漏斗");
     expect(decision.textContent).toContain("主要未入选原因");
     expect(decision.textContent).toContain("below ×1");
+  });
+
+  it("等待状态绑定 hash + 来源 + 证据版本，切换来源需显式更改单条授权", async () => {
+    waitDeferred.mockResolvedValue({ ok: true });
+    const multi = version(HASH_A, {
+      source_options: [sourceOption(1, "来源一", "nyaa"), sourceOption(2, "来源二", "nyaa")],
+      sendable: false,
+      eligible: true,
+      availability: "unprobed",
+    });
+    codeVersions.mockResolvedValue(payload([multi]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    const select = await screen.findByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    fireEvent.change(select, { target: { value: "1" } });
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledWith(HASH_A, {
+      source_id: 1,
+      evidence_rev: "rev-1",
+    }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: "2" } });
+    const change = await within(bar).findByRole("button", { name: "更改等待来源并发送" });
+    expect(change).toBeEnabled();
+    expect(within(bar).getByText(/不会创建第二份授权/)).toBeInTheDocument();
+    fireEvent.click(change);
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(2));
+    expect(waitDeferred).toHaveBeenLastCalledWith(HASH_A, {
+      source_id: 2,
+      evidence_rev: "rev-2",
+    });
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByRole("button", { name: "更改等待来源并发送" })).toBeEnabled();
+  });
+
+  it("等待请求进行中切源不冒认新来源忙碌，失败不标记已等待", async () => {
+    let rejectWait: (err: Error) => void = () => undefined;
+    waitDeferred.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectWait = reject; }));
+    const multi = version(HASH_A, {
+      source_options: [sourceOption(1, "来源一", "nyaa"), sourceOption(2, "来源二", "nyaa")],
+      sendable: false,
+      eligible: true,
+      availability: "unprobed",
+    });
+    codeVersions.mockResolvedValue(payload([multi]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    const select = await screen.findByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    fireEvent.change(select, { target: { value: "1" } });
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(select, { target: { value: "2" } });
+    expect(within(bar).getByRole("button", { name: "正在登记其他来源…" })).toBeDisabled();
+    expect(within(bar).queryByRole("button", { name: "登记中…" })).toBeNull();
+
+    await act(async () => {
+      rejectWait(new Error("后台 worker 未运行"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/后台 worker 未运行/)).toBeInTheDocument();
+    expect(within(bar).getByRole("button", { name: "等待此版本可用并发送" })).toBeEnabled();
+    expect(within(bar).queryByRole("button", { name: "已登记等待" })).toBeNull();
+    expect(waitDeferred).toHaveBeenCalledTimes(1);
+  });
+
+  it("更改来源的等待登记失败时保留原来源授权状态，不把拒绝改成成功", async () => {
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error("正在复检或发送，请等待本轮结果"));
+    deferred.mockResolvedValue(deferredPage([deferredItem(HASH_A, {
+      checking: true,
+      auto_execute: true,
+      retry_allowed: false,
+      retry_action: null,
+      retry_reason: "正在复检或发送，请等待本轮结果",
+    })]));
+    const multi = version(HASH_A, {
+      source_options: [sourceOption(1, "来源一", "nyaa"), sourceOption(2, "来源二", "nyaa")],
+      sendable: false,
+      eligible: true,
+      availability: "unprobed",
+    });
+    codeVersions.mockResolvedValue(payload([multi]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    const select = await screen.findByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    fireEvent.change(select, { target: { value: "1" } });
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(1));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/正在复检或发送/)).toBeInTheDocument();
+    await waitFor(() => expect(deferred).toHaveBeenCalledWith(expect.objectContaining({ q: HASH_A, status: "", limit: 200 })));
+    expect(within(bar).getByRole("button", { name: "更改等待来源并发送" })).toBeEnabled();
+
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+  });
+});
+
+describe("F4 等待授权冲突与只读状态核对", () => {
+  async function openMulti(options = [sourceOption(1, "来源一", "nyaa"), sourceOption(2, "来源二", "nyaa")]) {
+    const multi = version(HASH_A, {
+      source_options: options,
+      sendable: false,
+      eligible: true,
+      availability: "unprobed",
+    });
+    codeVersions.mockResolvedValue(payload([multi]));
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    const select = await screen.findByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+    fireEvent.change(select, { target: { value: "1" } });
+    return { select, bar };
+  }
+
+  it("真实 409 阻断后按只读状态清除旧等待，旧来源可显式重新登记且不自动提交", async () => {
+    const conflict = Object.assign(new Error("该版本的来源证据已更新，请刷新版本列表后重试"), {
+      status: 409,
+      body: { detail: "该版本的来源证据已更新，请刷新版本列表后重试" },
+    });
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ ok: true });
+    deferred.mockResolvedValue(deferredPage([deferredItem(HASH_A, {
+      status: "review_required",
+      policy_state: "blocked",
+      auth_state: "review",
+      auto_execute: false,
+      retry_allowed: true,
+      retry_action: "requeue",
+      retry_reason: "旧候补需按当前规则预览候选后确认",
+    })]));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    expect(await screen.findByText(/该版本的来源证据已更新/)).toBeInTheDocument();
+    await waitFor(() => expect(deferred).toHaveBeenCalledWith(expect.objectContaining({
+      status: "", limit: 200, offset: 0, q: HASH_A, sort: "last_at",
+    })));
+    expect(await within(bar).findByText(/原等待授权已失效/)).toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: "1" } });
+    const retry = await within(bar).findByRole("button", { name: "等待此版本可用并发送" });
+    expect(retry).toBeEnabled();
+    expect(within(bar).queryByRole("button", { name: "已登记等待" })).toBeNull();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(retry);
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(3));
+    expect(waitDeferred).toHaveBeenLastCalledWith(HASH_A, { source_id: 1, evidence_rev: "rev-1" });
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    expect(deferred).toHaveBeenCalledTimes(1);
+  });
+
+  it("policy_blocked 但只读状态仍为原来源已授权时不误清、不当作撤销", async () => {
+    const conflict = Object.assign(new Error("不符合当前策略"), {
+      status: 409,
+      code: "policy_blocked",
+      body: { detail: "不符合当前策略" },
+    });
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(conflict);
+    deferred.mockResolvedValue(deferredPage([deferredItem(HASH_A)]));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    expect(await screen.findByText("不符合当前策略")).toBeInTheDocument();
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(1));
+    expect(within(bar).queryByText(/原等待授权已失效/)).toBeNull();
+
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+  });
+
+  it("错误响应携带可靠候补项目时优先采用，不额外读状态", async () => {
+    const conflict = Object.assign(new Error("该版本的来源证据已更新，请刷新版本列表后重试"), {
+      status: 409,
+      body: {
+        detail: "该版本的来源证据已更新，请刷新版本列表后重试",
+        item: deferredItem(HASH_A, {
+          policy_state: "blocked",
+          auth_state: "review",
+          auto_execute: false,
+          retry_allowed: true,
+          retry_action: "requeue",
+          retry_reason: "授权已失效，请重新选择来源与版本后确认",
+        }),
+      },
+    });
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(conflict);
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(within(bar).getByRole("button", { name: "等待此版本可用并发送" })).toBeEnabled());
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByRole("button", { name: "等待此版本可用并发送" })).toBeEnabled();
+    expect(deferred).not.toHaveBeenCalled();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+  });
+
+  it("只读核对失败时如实显示状态未同步并给安全入口，不自动重试", async () => {
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error("该版本的来源证据已更新，请刷新版本列表后重试"));
+    deferred.mockRejectedValue(new Error("read failed"));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    expect(await screen.findByText(/该版本的来源证据已更新/)).toBeInTheDocument();
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(1));
+    expect(await within(bar).findByText(/等待状态未同步/)).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByRole("button", { name: "等待此版本可用并发送" })).toBeEnabled();
+    expect(within(bar).queryByRole("button", { name: "已登记等待" })).toBeNull();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+  });
+
+  it("只读状态为发送结果未确认时保留不可重新登记保护", async () => {
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error("发送结果未确认，需先只读核对 qBittorrent 后处理，不能重新登记"));
+    deferred.mockResolvedValue(deferredPage([deferredItem(HASH_A, {
+      status: "review_required",
+      policy_state: "uncertain",
+      auth_state: "review",
+      terminal_reason: "send_unconfirmed",
+      auto_execute: false,
+      retry_allowed: false,
+      retry_action: null,
+      retry_reason: "发送结果未确认，需先只读核对 qBittorrent 后处理，不能重新登记",
+    })]));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(1));
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByText(/当前候补状态不允许重新登记/)).toBeInTheDocument();
+    expect(within(bar).queryByRole("button", { name: "等待此版本可用并发送" })).toBeNull();
+    expect(within(bar).queryByRole("button", { name: "已登记等待" })).toBeNull();
+    expect(within(bar).getByRole("button", { name: "不可发送" })).toBeDisabled();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+  });
+
+  it("只读状态为已送入终态时保留不可重新登记保护", async () => {
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error("已送入 qB，不能重复登记，避免重复提交"));
+    deferred.mockResolvedValue(deferredPage([deferredItem(HASH_A, {
+      status: "sent",
+      policy_state: "authorized",
+      auth_state: "authorized",
+      auto_execute: false,
+      retry_allowed: false,
+      retry_action: null,
+      retry_reason: "已送入 qB 或已确认存在，不能重复登记",
+    })]));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(1));
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByText(/当前候补状态不允许重新登记/)).toBeInTheDocument();
+    expect(within(bar).queryByRole("button", { name: "等待此版本可用并发送" })).toBeNull();
+    expect(within(bar).getByRole("button", { name: "不可发送" })).toBeDisabled();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+  });
+
+  it("正常切换来源只替换同 hash 标记，不误清且不影响其他 hash", async () => {
+    const multiA = version(HASH_A, {
+      source_options: [sourceOption(1, "来源一", "nyaa"), sourceOption(2, "来源二", "nyaa")],
+      sendable: false, eligible: true, availability: "unprobed",
+    });
+    const multiB = version(HASH_B, {
+      source_options: [sourceOption(1, "来源一", "nyaa"), sourceOption(2, "来源二", "nyaa")],
+      sendable: false, eligible: true, availability: "unprobed",
+    });
+    codeVersions.mockResolvedValue(payload([multiA, multiB]));
+    waitDeferred.mockResolvedValue({ ok: true });
+    render(<ToastHost><VersionsModal codeKey="ABC001" current={HASH_A} onClose={() => {}} onDownload={async () => true} busy={new Set()} /></ToastHost>);
+    await waitFor(() => expect(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` })).toBeTruthy());
+    const bar = screen.getByRole("region", { name: "已选版本操作" });
+
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    let select = await screen.findByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    fireEvent.change(select, { target: { value: "1" } });
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_B.slice(0, 8)}` }));
+    select = await screen.findByLabelText(`版本 ${HASH_B.slice(0, 8)} 的来源`);
+    fireEvent.change(select, { target: { value: "1" } });
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_A.slice(0, 8)}` }));
+    select = await screen.findByLabelText(`版本 ${HASH_A.slice(0, 8)} 的来源`);
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(3));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByRole("button", { name: "更改等待来源并发送" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: `选择版本 ${HASH_B.slice(0, 8)}` }));
+    select = await screen.findByLabelText(`版本 ${HASH_B.slice(0, 8)} 的来源`);
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    expect(await within(bar).findByRole("button", { name: "更改等待来源并发送" })).toBeEnabled();
+    expect(deferred).not.toHaveBeenCalled();
+  });
+
+  it("迟到的旧只读核对结果不覆盖切源后的新操作", async () => {
+    const second = deferredPromise<{ ok: boolean }>();
+    const read = deferredPromise<ReturnType<typeof deferredPage>>();
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockImplementationOnce(() => second.promise)
+      .mockResolvedValueOnce({ ok: true });
+    deferred.mockImplementationOnce(() => read.promise);
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      second.reject(new Error("该版本的来源证据已更新，请刷新版本列表后重试"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(1));
+    const again = await within(bar).findByRole("button", { name: "更改等待来源并发送" });
+    expect(again).toBeEnabled();
+    fireEvent.click(again);
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(3));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+
+    await act(async () => {
+      read.resolve(deferredPage([deferredItem(HASH_A, {
+        policy_state: "blocked",
+        auth_state: "review",
+        auto_execute: false,
+        retry_allowed: true,
+        retry_action: "requeue",
+        retry_reason: "授权已失效，请重新选择来源与版本后确认",
+      })]));
+      await Promise.resolve();
+    });
+    expect(within(bar).getByRole("button", { name: "已登记等待" })).toBeDisabled();
+    expect(within(bar).queryByText(/原等待授权已失效/)).toBeNull();
+    expect(waitDeferred).toHaveBeenCalledTimes(3);
+  });
+
+  it("按 hash 未命中时按番号只读核对，按番号授权不误当成单版本等待或已撤销", async () => {
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(Object.assign(new Error("按番号授权的候补不能按单 hash 直接换源"), {
+        status: 409,
+        code: "policy_blocked",
+      }));
+    deferred
+      .mockResolvedValueOnce(deferredPage([]))
+      .mockResolvedValueOnce(deferredPage([deferredItem(HASH_A, {
+        infohash: "wc:ABC001",
+        selected_hash: HASH_A,
+        scope: "work_code",
+        selected_source_id: 1,
+        auth_source_id: 1,
+        evidence_rev: "rev-1",
+        retry_allowed: true,
+        retry_action: "retry",
+      })]));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(2));
+    expect(deferred).toHaveBeenNthCalledWith(1, expect.objectContaining({ q: HASH_A }));
+    expect(deferred).toHaveBeenNthCalledWith(2, expect.objectContaining({ q: "ABC001" }));
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(await within(bar).findByText(/当前候补状态不允许重新登记/)).toBeInTheDocument();
+    expect(within(bar).queryByRole("button", { name: "等待此版本可用并发送" })).toBeNull();
+    expect(within(bar).getByRole("button", { name: "不可发送" })).toBeDisabled();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+  });
+
+  it("错误体按作品候补 item 通过 selected_hash 归属当前 hash：零只读、保持保护不降级", async () => {
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(Object.assign(new Error("按番号授权的候补不能按单 hash 直接换源"), {
+        status: 409,
+        code: "policy_blocked",
+        body: {
+          detail: "按番号授权的候补不能按单 hash 直接换源",
+          item: deferredItem(HASH_A, {
+            infohash: "wc:ABC001",
+            selected_hash: HASH_A,
+            scope: "work_code",
+            retry_allowed: true,
+            retry_action: "retry",
+          }),
+        },
+      }));
+    deferred.mockRejectedValue(new Error("read failed"));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(waitDeferred).toHaveBeenCalledTimes(2));
+    expect(await within(bar).findByText(/当前候补状态不允许重新登记/)).toBeInTheDocument();
+    expect(deferred).not.toHaveBeenCalled();
+    fireEvent.change(select, { target: { value: "1" } });
+    expect(within(bar).queryByRole("button", { name: "等待此版本可用并发送" })).toBeNull();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+  });
+
+  it("只读空列表或仅其他 hash 属未同步，支持显式只读重核对且不自动写", async () => {
+    waitDeferred
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error("该版本的来源证据已更新，请刷新版本列表后重试"));
+    deferred.mockResolvedValue(deferredPage([deferredItem(HASH_B)]));
+    const { select, bar } = await openMulti();
+    fireEvent.click(within(bar).getByRole("button", { name: "等待此版本可用并发送" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    fireEvent.change(select, { target: { value: "2" } });
+    fireEvent.click(await within(bar).findByRole("button", { name: "更改等待来源并发送" }));
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(2));
+    expect(await within(bar).findByText(/等待状态未同步/)).toBeInTheDocument();
+    expect(within(bar).queryByText(/原等待授权已失效/)).toBeNull();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+
+    fireEvent.change(select, { target: { value: "1" } });
+    const recheck = await within(bar).findByRole("button", { name: "重新核对等待状态" });
+    fireEvent.click(recheck);
+    await waitFor(() => expect(deferred).toHaveBeenCalledTimes(4));
+    expect(within(bar).getByText(/等待状态未同步/)).toBeInTheDocument();
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
+
+    deferred.mockResolvedValueOnce(deferredPage([deferredItem(HASH_A)]));
+    fireEvent.click(within(bar).getByRole("button", { name: "重新核对等待状态" }));
+    expect(await within(bar).findByRole("button", { name: "已登记等待" })).toBeDisabled();
+    expect(deferred).toHaveBeenCalledTimes(5);
+    expect(waitDeferred).toHaveBeenCalledTimes(2);
   });
 });

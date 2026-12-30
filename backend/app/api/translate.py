@@ -38,12 +38,13 @@ async def test_translate() -> dict[str, Any]:
     import time
 
     started = time.perf_counter()
+    version_before = translator.state_version()
     try:
         out = (await translator.translate_batch([translator.SAMPLE]))[0]
     except translator.TranslateError as exc:
-        translator.note_failure(str(exc), status=exc.status)
+        translate_worker.record_failure(str(exc), status=exc.status)
         return {"ok": False, "error": str(exc), "source": translator.SAMPLE}
-    translator.note_success()
+    translate_worker.record_success(version_before)
     return {
         "ok": True,
         "source": translator.SAMPLE,

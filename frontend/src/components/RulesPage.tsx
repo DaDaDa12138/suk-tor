@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { PageHeader } from "./PageHeader";
 import { bytes, dateTime, relative } from "../format";
@@ -112,23 +112,32 @@ export function RulesPage() {
   const toast = useToast();
   const [rules, setRules] = useState<Rule[] | null>(null);
   const [hits, setHits] = useState<RuleHit[]>([]);
+  const [loadError, setLoadError] = useState("");
   const [editing, setEditing] = useState<{ id: number | null; draft: Draft } | null>(null);
+  const requestSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
     try {
       const data = await api.rules();
+      if (seq !== requestSeq.current) return;
       setRules(data.items);
       setHits(data.hits);
+      setLoadError("");
     } catch (err) {
+      if (seq !== requestSeq.current) return;
+      setLoadError((err as Error).message || "读取规则失败");
       toast("err", (err as Error).message);
-      setRules([]);
     }
   }, [toast]);
 
   useEffect(() => {
     void load();
     const timer = window.setInterval(() => void load(), 20000);
-    return () => window.clearInterval(timer);
+    return () => {
+      requestSeq.current += 1;
+      window.clearInterval(timer);
+    };
   }, [load]);
 
   const toggle = async (rule: Rule) => {
@@ -185,9 +194,20 @@ export function RulesPage() {
       />
 
       <section className="panel rules-panel">
-        {rules === null ? <Spinner label="加载规则…" /> : null}
+        {loadError ? (
+          <div className="feed-error" role="alert">
+            <span>
+              读取规则失败：{loadError}
+              {rules ? "（下方保留上次成功获取的规则与命中）" : ""}
+            </span>
+            <button className="ghost-btn" type="button" onClick={() => void load()}>
+              重试
+            </button>
+          </div>
+        ) : null}
+        {rules === null && !loadError ? <Spinner label="加载规则…" /> : null}
 
-        {rules?.length === 0 ? (
+        {rules?.length === 0 && !loadError ? (
           <p className="muted small" style={{ padding: "4px 2px 0" }}>
             还没有规则。先建一条「追番号」的：匹配 `SIRO`，分类 `suk`，先勾上试跑观察几天。
           </p>

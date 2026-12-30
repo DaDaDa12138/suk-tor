@@ -76,6 +76,7 @@ function opStatusText(status: string): string {
 }
 
 function modeText(mode: string): string {
+  if (mode === "manual") return "手动发送";
   return mode === "work" ? "按番号自动选版本" : "按指定版本";
 }
 
@@ -129,7 +130,7 @@ export function SendHistory({
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setSearch(query.trim().toUpperCase());
+      setSearch(query.trim());
       setOffset(0);
     }, 350);
     return () => window.clearTimeout(timer);
@@ -179,13 +180,13 @@ export function SendHistory({
     if (!active) return;
     const mine = ++seq.current;
     setLoading(true);
-    const byRequest = /^s[0-9a-z]{8,47}$/i.test(search);
+    const byRequest = /^(?:s[0-9a-z]{8,47}|manual-[0-9a-f]{8,57})$/i.test(search);
     try {
       const result = await api.smartOperations({
         limit: PAGE_SIZE,
         offset,
         ...(status ? { status } : {}),
-        ...(search ? (byRequest ? { request_ids: search.toLowerCase() } : { code_key: search }) : {}),
+        ...(search ? (byRequest ? { request_ids: search } : { code_key: search.toUpperCase() }) : {}),
       });
       if (!alive.current || mine !== seq.current) return;
       const rows = result.items ?? [];

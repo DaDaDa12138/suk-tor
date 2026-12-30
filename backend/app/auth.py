@@ -29,7 +29,7 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from . import config, settings_store
+from . import settings_store
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,8 @@ DEFAULT_PASSWORD = "adminadmin"
 # 健康检查必须免鉴权：容器 HEALTHCHECK / systemd / 探活脚本都不会带 cookie
 PUBLIC_PATHS = {
     "/api/health",
+    "/api/health/live",
+    "/api/health/ready",
     "/api/auth",
     "/api/auth/login",
     "/api/auth/logout",
@@ -117,23 +119,9 @@ def ensure_defaults() -> None:
 # ---------------------------------------------------------------- 会话
 
 
-_SIGN_CACHE: tuple[tuple[int, int], bytes] | None = None
-
-
 def _sign_key() -> bytes:
-    global _SIGN_CACHE
-    path = config.SECRET_PATH
-    try:
-        stat = path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
-    except FileNotFoundError:
-        stamp = (-1, -1)
-    if _SIGN_CACHE is not None and _SIGN_CACHE[0] == stamp:
-        return _SIGN_CACHE[1]
-    raw = path.read_bytes() if path.exists() else b"suk"
-    key = hashlib.sha256(raw + b"suk.session.v1").digest()
-    _SIGN_CACHE = (stamp, key)
-    return key
+    raw = settings_store.signing_key()
+    return hashlib.sha256(raw + b"suk.session.v1").digest()
 
 
 def _b64(data: bytes) -> str:
@@ -208,7 +196,11 @@ def _presented_token(request: Request) -> str:
 
 
 def current_user(request: Request) -> str | None:
-    """cookie 登录态优先；再退到固定口令（脚本用）。"""
+    """cookie 登录态优先；再退到固定口令（脚本用）。
+
+    密钥不可用时直接 fail closed，绝不使用任何固定回退密钥或仅凭固定口令放行。
+    """
+    settings_store.ensure_secret_key()
     name = session_username(request.cookies.get(SESSION_COOKIE, ""))
     if name:
         return name
@@ -315,7 +307,15 @@ async def guard(request: Request, call_next):
         return await call_next(request)
     if path in PUBLIC_PATHS:
         return await call_next(request)
-    if not authenticated(request):
+    try:
+        settings_store.ensure_secret_key()
+        authed = authenticated(request)
+    except settings_store.SecretKeyError:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "服务密钥不可用，已拒绝操作"},
+        )
+    if not authed:
         return JSONResponse(
             status_code=401,
             content={"detail": "需要登录", "auth_required": True},

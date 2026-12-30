@@ -349,4 +349,23 @@ describe("App 顶栏来源计数", () => {
     expect(download).toHaveBeenCalledTimes(2);
     confirmSpy.mockRestore();
   });
+
+  it("候补卡片只打开下载任务候补页并按 hash 定位，不调用普通发送", async () => {
+    const user = userEvent.setup();
+    const hash = "a".repeat(40);
+    feed.mockResolvedValue(feedResp([row({ deferred: true })], 0, 1));
+    deferredList.mockResolvedValue({ ok: true, items: [], stats: null, total: 0, has_more: false });
+    window.history.replaceState(null, "", "/");
+    render(<App />);
+    await screen.findByText("SSIS-001 テスト");
+    await user.click(screen.getByRole("button", { name: "查看候补：SSIS-001" }));
+    await waitFor(() => expect(deferredList).toHaveBeenCalled());
+    expect(deferredList).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: "",
+      q: hash,
+      offset: 0,
+    }));
+    expect(download).not.toHaveBeenCalled();
+    expect(screen.getByRole("tab", { name: /Suk 待发送/ })).toHaveAttribute("aria-selected", "true");
+  });
 });

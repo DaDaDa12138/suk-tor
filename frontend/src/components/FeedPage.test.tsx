@@ -61,7 +61,7 @@ vi.mock("../api", () => ({
 
 import { ApiError } from "../api";
 import { FeedPage } from "./FeedPage";
-import { rememberSmartRef, resetSmartStore, setSmart } from "../smart";
+import { getSmart, rememberSmartRef, resetSmartStore, setSmart } from "../smart";
 
 const row = {
   infohash: "a".repeat(40),
@@ -3598,4 +3598,329 @@ describe("FeedPage v2026-12-23r 超大确认与卡片来源", () => {
       expect(text).not.toContain("333");
     });
   });
+
+  describe("F10 智能操作引用与只读恢复", () => {
+    const selectedExact = {
+      code: "SSIS-001", code_key: "SSIS-001", infohash: row.infohash, source_id: 12,
+      evidence_rev: "rev-exact", source_name: "SUK", quality_label: "4K",
+      size_bytes: 12 * 1024 ** 3, seeders: 9, checked_at: 1_800_000_000,
+    };
+    const selectedBig = { ...selectedExact, infohash: "c".repeat(40), evidence_rev: "rev-big" };
+
+    function pending<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+      return { promise, resolve, reject };
+    }
+
+    function flush(n = 4) {
+      return act(async () => {
+        for (let i = 0; i < n; i += 1) await Promise.resolve();
+      });
+    }
+
+    function storedRefs(): { request_id: string; user: string; key: string }[] {
+      return JSON.parse(window.localStorage.getItem("suk.smart.refs.v1") || "[]");
+    }
+
+    function op(request_id: string, status: string, selected: typeof selectedExact, mode: "work" | "exact" = "work") {
+      return {
+        request_id,
+        user: "alice",
+        mode,
+        code_key: "SSIS-001",
+        infohash: selected.infohash,
+        status,
+        stage: "done",
+        created_at: Math.floor(Date.now() / 1000),
+        updated_at: Math.floor(Date.now() / 1000),
+        selected,
+        submit_disposition: status === "sent" ? "confirmed_present" : status === "confirmation_required" ? "not_attempted" : "",
+        result: {
+          ok: status === "sent",
+          request_id,
+          status,
+          selected,
+          submit_disposition: status === "sent" ? "confirmed_present" : status === "confirmation_required" ? "not_attempted" : "",
+        },
+      };
+    }
+
+    function tree(user?: string | null, onSmartDone?: (selected: typeof selectedExact, status: string) => void) {
+      return (
+        <ToastHost>
+          <FeedPage
+            blur={false}
+            pageSize={48}
+            onOpen={() => undefined}
+            onDownload={async () => true}
+            busy={new Set()}
+            refreshToken={0}
+            onStats={() => undefined}
+            onSmartDone={onSmartDone as never}
+            onGoDownloads={() => undefined}
+            onGoSendHistory={() => undefined}
+            user={user}
+          />
+        </ToastHost>
+      );
+    }
+
+    function renderF10(user?: string | null, onSmartDone?: (selected: typeof selectedExact, status: string) => void) {
+      return render(tree(user, onSmartDone));
+    }
+
+    beforeEach(() => {
+      window.localStorage.clear();
+      resetSmartStore();
+      window.history.replaceState(null, "", "/");
+      smartOperations.mockReset().mockResolvedValue({ ok: true, items: [], total: 0, limit: 40, offset: 0 });
+      smartDownload.mockReset();
+      feedScope.mockReset();
+      bootstrapMeta.mockReset().mockResolvedValue(metaResponse([]));
+      feed.mockReset().mockResolvedValue({ items: [row], total: 1, page: 1, pages: 1, next_cursor: "" });
+    });
+
+    it("无未决引用时，30 秒恢复节奏不发起任何只读请求", async () => {
+      vi.useFakeTimers();
+      try {
+        renderF10();
+        await flush(4);
+        expect(screen.getByText("SSIS-001 テスト")).toBeInTheDocument();
+        expect(smartOperations).not.toHaveBeenCalled();
+        await act(async () => { vi.advanceTimersByTime(90_000); await Promise.resolve(); await Promise.resolve(); });
+        expect(smartOperations).not.toHaveBeenCalled();
+        expect(smartDownload).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("初始无引用时，提交响应丢失后按现有 30 秒节奏只读核对新 request_id，不自动重发", async () => {
+      vi.useFakeTimers();
+      try {
+        feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1_800_000_600, mode: "work", target: "SSIS-001" });
+        smartDownload.mockRejectedValueOnce(new Error("Failed to fetch"));
+        const ops = pending<unknown>();
+        smartOperations.mockReset().mockImplementationOnce(() => ops.promise);
+        renderF10();
+        await flush(4);
+        expect(screen.getByText("SSIS-001 テスト")).toBeInTheDocument();
+        expect(smartOperations).not.toHaveBeenCalled();
+
+        fireEvent.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+        await flush(8);
+        expect(smartDownload).toHaveBeenCalledTimes(1);
+        const refs = storedRefs();
+        expect(refs).toHaveLength(1);
+        const requestId = refs[0].request_id;
+        expect(requestId).toMatch(/^s/);
+        expect(screen.getAllByText(/提交结果未确认/).length).toBeGreaterThan(0);
+        expect(smartOperations).not.toHaveBeenCalled();
+
+        await act(async () => { vi.advanceTimersByTime(29_999); await Promise.resolve(); });
+        expect(smartOperations).not.toHaveBeenCalled();
+        await act(async () => { vi.advanceTimersByTime(1); await Promise.resolve(); });
+        expect(smartOperations).toHaveBeenCalledTimes(1);
+        expect(smartOperations.mock.calls[0][0]).toMatchObject({ request_ids: requestId, limit: 40 });
+        expect(smartDownload).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          ops.resolve({ ok: true, items: [op(requestId, "sent", selectedBig)], total: 1, limit: 40, offset: 0 });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.getByRole("button", { name: "查看任务：SSIS-001" })).toBeEnabled();
+        expect(smartDownload).toHaveBeenCalledTimes(1);
+        await act(async () => { vi.advanceTimersByTime(30_000); await Promise.resolve(); await Promise.resolve(); });
+        // 已有终态结果，不再对无未决记录反复发只读恢复请求。
+        expect(smartOperations).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("超大确认重试在写请求前把新 retryId 写入同账号引用，重载只查询最新实际提交编号", async () => {
+      vi.useFakeTimers();
+      try {
+        window.history.replaceState(null, "", "/?allver=1");
+        feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1_800_000_600, mode: "exact", target: row.infohash });
+        smartDownload.mockResolvedValueOnce({
+          ok: false, request_id: "ignored", status: "confirmation_required", reason: "oversize",
+          selected: selectedExact, confirmation_token: "tok-1", expires_at: 1_800_000_300,
+          target: { savepath: "/downloads", category: "jav" }, submit_disposition: "not_attempted",
+          error: "需要再次确认",
+        });
+        const retry = pending<unknown>();
+        smartDownload.mockImplementationOnce(() => retry.promise);
+        const view = renderF10();
+        await flush(4);
+        fireEvent.click(screen.getByRole("button", { name: "发送此版本：SSIS-001" }));
+        await flush(8);
+        expect(smartDownload).toHaveBeenCalledTimes(1);
+        const oldId = smartDownload.mock.calls[0][0].request_id;
+        expect(storedRefs()[0].request_id).toBe(oldId);
+        expect(screen.getByRole("dialog", { name: /超过默认 10 GiB/ })).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole("button", { name: "确认发送" }));
+        await flush(2);
+        expect(smartDownload).toHaveBeenCalledTimes(2);
+        const retryId = smartDownload.mock.calls[1][0].request_id;
+        expect(retryId).not.toBe(oldId);
+        const refs = storedRefs();
+        expect(refs).toHaveLength(1);
+        expect(refs[0].request_id).toBe(retryId);
+
+        await act(async () => {
+          retry.resolve({ ok: true, request_id: retryId, status: "sent", selected: selectedExact, submit_disposition: "attempted" });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.getByRole("button", { name: "查看任务：SSIS-001" })).toBeEnabled();
+        expect(smartDownload).toHaveBeenCalledTimes(2);
+
+        view.unmount();
+        resetSmartStore();
+        smartOperations.mockReset().mockResolvedValue({ ok: true, items: [op(retryId, "sent", selectedExact, "exact")], total: 1, limit: 40, offset: 0 });
+        renderF10();
+        await flush(8);
+        expect(smartOperations).toHaveBeenCalledTimes(1);
+        expect(smartOperations.mock.calls[0][0]).toMatchObject({ request_ids: retryId, limit: 40 });
+        expect(screen.getByRole("button", { name: "查看任务：SSIS-001" })).toBeEnabled();
+        expect(smartDownload).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("迟到的原确认只读回复不覆盖新操作结果，也不提示可重新发送", async () => {
+      vi.useFakeTimers();
+      try {
+        rememberSmartRef({
+          request_id: "sreqoldconfirm", user: "alice", key: "c:SSIS-001", mode: "work",
+          code_key: "SSIS-001", infohash: row.infohash, created_at: Date.now(),
+        });
+        const oldOps = pending<unknown>();
+        smartOperations.mockReset().mockImplementationOnce(() => oldOps.promise);
+        feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1_800_000_600, mode: "work", target: "SSIS-001" });
+        smartDownload.mockResolvedValueOnce({ ok: true, request_id: "ignored", status: "sent", selected: selectedBig, submit_disposition: "attempted" });
+        renderF10("alice");
+        await flush(6);
+        expect(smartOperations).toHaveBeenCalledTimes(1);
+        expect(smartOperations.mock.calls[0][0].request_ids).toBe("sreqoldconfirm");
+
+        fireEvent.click(screen.getByRole("button", { name: "一键发送：SSIS-001" }));
+        await flush(8);
+        expect(smartDownload).toHaveBeenCalledTimes(1);
+        const newId = smartDownload.mock.calls[0][0].request_id;
+        expect(screen.getByRole("button", { name: "查看任务：SSIS-001" })).toBeEnabled();
+        expect(storedRefs().some((ref) => ref.request_id === newId)).toBe(true);
+
+        await act(async () => {
+          oldOps.resolve({ ok: true, items: [op("sreqoldconfirm", "confirmation_required", selectedBig)], total: 1, limit: 40, offset: 0 });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.getByRole("button", { name: "查看任务：SSIS-001" })).toBeEnabled();
+        expect(screen.queryByRole("dialog", { name: /超过默认 10 GiB/ })).toBeNull();
+        expect(screen.queryByRole("button", { name: /重试发送|重新核验|一键发送/ })).toBeNull();
+        expect(smartDownload).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("切源后迟到的确认重试结果不触发旧源成功回传或重开确认框，也不留在忙碌态", async () => {
+      vi.useFakeTimers();
+      try {
+        const javdbSource = { id: 11, name: "JavDB 主源", kind: "javdb", enabled: true } as Source;
+        const sukSource = { id: 12, name: "SUK", kind: "nyaa", enabled: true } as Source;
+        bootstrapMeta.mockReset().mockResolvedValue(metaResponse([javdbSource, sukSource]));
+        window.history.replaceState(null, "", "/?src=12&allver=1");
+        feedScope.mockResolvedValue({ ok: true, scope_token: "t", expires_at: 1_800_000_600, mode: "exact", target: row.infohash });
+        smartDownload.mockResolvedValueOnce({
+          ok: false, request_id: "ignored", status: "confirmation_required", reason: "oversize",
+          selected: selectedExact, confirmation_token: "tok-1", expires_at: 1_800_000_300,
+          target: { savepath: "/downloads", category: "jav" }, submit_disposition: "not_attempted", error: "需要确认",
+        });
+        const retry = pending<unknown>();
+        smartDownload.mockImplementationOnce(() => retry.promise);
+        const onSmartDone = vi.fn();
+        renderF10(undefined, onSmartDone);
+        await flush(8);
+        const srcBar = screen.getByRole("group", { name: "订阅源" });
+        fireEvent.click(screen.getByRole("button", { name: "发送此版本：SSIS-001" }));
+        await flush(8);
+        expect(screen.getByRole("dialog", { name: /超过默认 10 GiB/ })).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "确认发送" }));
+        await flush(2);
+        expect(smartDownload).toHaveBeenCalledTimes(2);
+        const retryId = smartDownload.mock.calls[1][0].request_id;
+        expect(storedRefs()[0].request_id).toBe(retryId);
+
+        fireEvent.click(within(srcBar).getByRole("button", { name: /JavDB/ }));
+        await flush(8);
+        await act(async () => {
+          retry.resolve({ ok: true, request_id: retryId, status: "sent", selected: selectedExact, submit_disposition: "attempted" });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.queryByRole("dialog", { name: /超过默认 10 GiB/ })).toBeNull();
+        expect(onSmartDone).not.toHaveBeenCalled();
+        expect(smartDownload).toHaveBeenCalledTimes(2);
+        expect(getSmart(`h:${row.infohash}`)?.status).toBe("sent");
+        fireEvent.click(within(srcBar).getByRole("button", { name: /^SUK/ }));
+        await flush(8);
+        expect(screen.queryByText(/核验候选…|检测活跃度…/)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("恢复只查询当前账号引用，切换账号后旧账号迟到回复不写入新账号", async () => {
+      vi.useFakeTimers();
+      try {
+        rememberSmartRef({
+          request_id: "sreqalice", user: "alice", key: "c:SSIS-001", mode: "work",
+          code_key: "SSIS-001", infohash: row.infohash, created_at: Date.now(),
+        });
+        rememberSmartRef({
+          request_id: "sreqbob", user: "bob", key: "c:SSIS-001", mode: "work",
+          code_key: "SSIS-001", infohash: row.infohash, created_at: Date.now(),
+        });
+        const aliceOps = pending<unknown>();
+        const bobOps = pending<unknown>();
+        smartOperations.mockReset()
+          .mockImplementationOnce(() => aliceOps.promise)
+          .mockImplementationOnce(() => bobOps.promise);
+        const view = renderF10("alice");
+        await flush(4);
+        expect(smartOperations).toHaveBeenCalledTimes(1);
+        expect(smartOperations.mock.calls[0][0].request_ids).toBe("sreqalice");
+
+        view.rerender(tree("bob"));
+        await flush(4);
+        expect(smartOperations).toHaveBeenCalledTimes(2);
+        expect(smartOperations.mock.calls[1][0].request_ids).toBe("sreqbob");
+        await act(async () => {
+          aliceOps.resolve({ ok: true, items: [op("sreqalice", "sent", selectedBig)], total: 1, limit: 40, offset: 0 });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getSmart("c:SSIS-001")?.requestId).not.toBe("sreqalice");
+        await act(async () => {
+          bobOps.resolve({ ok: true, items: [op("sreqbob", "sent", selectedBig)], total: 1, limit: 40, offset: 0 });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getSmart("c:SSIS-001")?.requestId).toBe("sreqbob");
+        expect(screen.getByText("SSIS-001 テスト")).toBeInTheDocument();
+        expect(smartDownload).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
 });

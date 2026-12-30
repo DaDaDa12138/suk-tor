@@ -278,6 +278,11 @@ async def backfill(source: dict[str, Any], target: int | None = None) -> dict[st
     url = source.get("url") or ""
     if listing_url(url, 1) is None:
         return {"ok": True, "skipped": "no category", "pages": 0, "new": 0}
+    gate = cr.get_gate("nyaa")
+    if gate:
+        msg = f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"
+        return {"ok": False, "skipped": "site_gate", "pages": 0, "new": 0,
+                "error": msg, "gate_reason": gate["reason"], "retry_after": gate["remaining"]}
 
     def total() -> int:
         return repo.source_item_count(int(source.get("id") or 0))
@@ -289,7 +294,13 @@ async def backfill(source: dict[str, Any], target: int | None = None) -> dict[st
     pages = 0
     added = 0
     new_hashes: list[str] = []
+    stopped_by_gate: dict[str, Any] | None = None
     while current < target and pages < MAX_BACKFILL_PAGES:
+        gate = cr.get_gate("nyaa")
+        if gate:
+            stopped_by_gate = {"gate_reason": gate["reason"], "retry_after": gate["remaining"],
+                               "error": f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"}
+            break
         pages += 1
         page_url = listing_url(url, pages)
         try:
@@ -297,6 +308,11 @@ async def backfill(source: dict[str, Any], target: int | None = None) -> dict[st
                 net.get(page_url, delay=3.0), timeout=config.HTTP_TIMEOUT * 2 + 10
             )
         except Exception as exc:  # noqa: BLE001 - 单页失败不废掉整次回溯
+            reason, retry_after = cr.classify_exception(exc)
+            if reason in cr.BLOCKING_REASONS:
+                cr.set_gate("nyaa", reason, retry_after=retry_after, stage="list")
+                stopped_by_gate = {"gate_reason": reason, "retry_after": retry_after,
+                                   "error": f"同站访问限制已触发（{cr.REASON_LABELS.get(reason, reason)}），停止回溯"}
             logger.warning("backfill %s page %d failed: %s", source.get("name"), pages,
                            str(exc) or type(exc).__name__)
             break
@@ -319,6 +335,9 @@ async def backfill(source: dict[str, Any], target: int | None = None) -> dict[st
             logger.warning("translate enqueue failed: %s", exc)
     logger.info("backfill %s: %d pages, %d new, total %d/%d",
                 source.get("name"), pages, added, current, target)
+    if stopped_by_gate is not None:
+        return {"ok": False, "skipped": "site_gate", "pages": pages, "new": added,
+                "total": current, **stopped_by_gate}
     return {"ok": True, "pages": pages, "new": added, "total": current}
 
 
@@ -829,6 +848,16 @@ async def refresh_all() -> dict[str, Any]:
         backfills = []
         for source in active:
             if (source.get("kind") or "nyaa") != "nyaa":
+                continue
+            if "nyaa" in stopped_sites:
+                gate = cr.get_gate("nyaa")
+                backfills.append({
+                    "ok": False, "source_id": source.get("id"),
+                    "skipped": "site_gate", "pages": 0, "new": 0,
+                    "error": (f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"
+                              if gate else "本轮同站访问限制已触发，跳过回溯"),
+                    **({"gate_reason": gate["reason"], "retry_after": gate["remaining"]} if gate else {}),
+                })
                 continue
             try:
                 backfills.append(await backfill(source))

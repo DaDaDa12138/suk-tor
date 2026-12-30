@@ -81,9 +81,12 @@ def save_source(payload: dict[str, Any], source_id: int | None = None, *, preser
             existing = conn.execute("SELECT external_api FROM sources WHERE id=?", (source_id,)).fetchone()
         if existing is not None and int(existing["external_api"] or 0) == 1:
             raise HTTPException(status_code=400, detail="正式 API 来源由授权流程管理，不能在此直接修改")
-    params = dict(payload.get("params") or {})
-    if not isinstance(payload.get("params") or {}, dict):
+    raw_params = payload.get("params")
+    if raw_params is None:
+        raw_params = {}
+    if not isinstance(raw_params, dict):
         raise HTTPException(status_code=400, detail="params 必须是对象")
+    params = dict(raw_params)
     # v2026-12-21c: 全局中文优先；显式选择保留原文才写 original。
     if "title_language" in params:
         params["title_language"] = "original" if str(params.get("title_language") or "").lower() == "original" else "zh"

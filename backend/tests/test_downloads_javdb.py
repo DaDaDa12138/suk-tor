@@ -152,6 +152,7 @@ def test_javdb_download_requires_existing_category(javdb_item, monkeypatch) -> N
     monkeypatch.setattr(selector, "live_stats", live)
     response = post({"infohash": HASH, "category": "does-not-exist"})
 
-    assert response.status_code == 502
+    assert response.status_code == 409
+    assert response.json()["code"] == "pre_submit_failed"
     assert "不存在" in response.json()["detail"]
     assert fake.added == []

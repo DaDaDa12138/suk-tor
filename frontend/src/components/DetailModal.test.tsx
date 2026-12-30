@@ -9,17 +9,34 @@ const torrent = vi.fn();
 const markViewed = vi.fn();
 const buildGallery = vi.fn();
 
+const fetchRating = vi.fn();
+const translateOne = vi.fn();
+const reconcileDownloads = vi.fn();
+
 vi.mock("../api", () => ({
+  ApiError: class ApiError extends Error {
+    status: number;
+    code?: string;
+    body?: unknown;
+    constructor(message: string, status = 0, code?: string, body?: unknown) {
+      super(message);
+      this.status = status;
+      this.code = code;
+      this.body = body;
+    }
+  },
   api: {
     torrent: (...args: unknown[]) => torrent(...args),
     markViewed: (...args: unknown[]) => markViewed(...args),
     buildGallery: (...args: unknown[]) => buildGallery(...args),
-    fetchRating: vi.fn(),
-    translateOne: vi.fn(),
+    fetchRating: (...args: unknown[]) => fetchRating(...args),
+    translateOne: (...args: unknown[]) => translateOne(...args),
+    reconcileDownloads: (...args: unknown[]) => reconcileDownloads(...args),
   },
   asset: (path: string) => path,
 }));
 
+import { ApiError } from "../api";
 import { DetailModal } from "./DetailModal";
 
 const GIB = 1024 ** 3;
@@ -74,6 +91,8 @@ function baseItem(options: SourceOption[]): Torrent {
   } as Torrent;
 }
 
+const defaultOptions = [option(1, "JavDB 主源", true, 5 * GIB, "rev-a")];
+
 describe("DetailModal 来源选择", () => {
   beforeEach(() => {
     torrent.mockReset().mockImplementation(async () => ({
@@ -83,6 +102,8 @@ describe("DetailModal 来源选择", () => {
     }));
     markViewed.mockReset().mockResolvedValue({ ok: true });
     buildGallery.mockReset().mockResolvedValue({ ok: true });
+    fetchRating.mockReset();
+    translateOne.mockReset();
     window.scrollTo = vi.fn();
   });
 
@@ -869,5 +890,354 @@ describe("DetailModal 图集来源", () => {
     expect(document.querySelector(".gallery-item img")?.getAttribute("src")).toContain("source-12/0.webp");
     expect(document.querySelector(".gallery-item img")?.getAttribute("src")).not.toContain("source-11/9.webp");
     expect(buildGallery.mock.calls).toEqual([[infohash, true, 11]]);
+  });
+
+  it("切到另一 infohash 时不沿用上一条的评分和票数", async () => {
+    const itemA = { ...baseItem(defaultOptions), rating: 4.5, rating_votes: 100 };
+    const itemB = {
+      ...baseItem(defaultOptions),
+      infohash: "b".repeat(40),
+      code: "XYZ-002",
+      code_key: "XYZ002",
+      title: "B 条目",
+      rating: null,
+      rating_votes: 0,
+    };
+    torrent.mockImplementation(async (hash: string) => ({
+      ...(hash === itemB.infohash ? itemB : itemA),
+      images: [],
+      gallery_status: "done",
+    }));
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    expect(await screen.findByText("★ 4.50")).toBeInTheDocument();
+    expect(screen.getByText("100 人")).toBeInTheDocument();
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("★ 4.50")).toBeNull();
+    expect(screen.queryByText("100 人")).toBeNull();
+  });
+
+  it("旧条目的迟到翻译结果不覆盖新条目", async () => {
+    const user = userEvent.setup();
+    const itemA = { ...baseItem(defaultOptions), title: "A 条目" };
+    const itemB = {
+      ...baseItem(defaultOptions),
+      infohash: "b".repeat(40),
+      code: "XYZ-002",
+      code_key: "XYZ002",
+      title: "B 条目",
+    };
+    let resolveTranslate: (value: unknown) => void = () => undefined;
+    translateOne.mockImplementation(() => new Promise((resolve) => { resolveTranslate = resolve; }));
+    torrent.mockImplementation(async (hash: string) => ({
+      ...(hash === itemB.infohash ? itemB : itemA),
+      images: [],
+      gallery_status: "done",
+    }));
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "翻译标题" }));
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      resolveTranslate({ ok: true, items: [{ source_id: 1, status: "ok", title_zh: "A 的迟到译文" }] });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("A 的迟到译文")).toBeNull();
+  });
+
+  it("旧条目的迟到手动取分不写入新条目", async () => {
+    const user = userEvent.setup();
+    const itemA = { ...baseItem(defaultOptions), title: "A 条目", rating: null, rating_votes: 0 };
+    const itemB = {
+      ...baseItem(defaultOptions),
+      infohash: "b".repeat(40),
+      code: "XYZ-002",
+      code_key: "XYZ002",
+      title: "B 条目",
+      rating: null,
+      rating_votes: 0,
+    };
+    let resolveRating: (value: unknown) => void = () => undefined;
+    fetchRating.mockImplementation(() => new Promise((resolve) => { resolveRating = resolve; }));
+    torrent.mockImplementation(async (hash: string) => ({
+      ...(hash === itemB.infohash ? itemB : itemA),
+      images: [],
+      gallery_status: "done",
+    }));
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "现在取分" }));
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      resolveRating({ status: "ok", score: 5, votes: 42 });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("★ 5.00")).toBeNull();
+    expect(screen.queryByText("42 人")).toBeNull();
+  });
+
+  it("同一 hash 切换实际发送来源后，旧来源的迟到翻译不覆盖当前来源", async () => {
+    const user = userEvent.setup();
+    const sourceOptions = [
+      option(1, "来源一", true, 5 * GIB, "rev-1"),
+      option(2, "来源二", true, 6 * GIB, "rev-2"),
+    ];
+    const item = { ...baseItem(sourceOptions), title: "多来源条目" };
+    let resolveTranslate: (value: unknown) => void = () => undefined;
+    translateOne.mockImplementation(() => new Promise((resolve) => { resolveTranslate = resolve; }));
+    torrent.mockResolvedValue({ ...item, images: [], gallery_status: "done" });
+    render(
+      <ToastHost>
+        <DetailModal item={item} blur={false} busy={false} onClose={() => {}} onDownload={async () => true} />
+      </ToastHost>,
+    );
+    const sourceSelect = await screen.findByLabelText("发送来源");
+    await user.selectOptions(sourceSelect, "1");
+    await user.click(screen.getByRole("button", { name: "翻译标题" }));
+    await user.selectOptions(sourceSelect, "2");
+    await act(async () => {
+      resolveTranslate({ ok: true, items: [{ source_id: 1, status: "ok", title_zh: "来源一的迟到译文" }] });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("来源一的迟到译文")).toBeNull();
+    expect(translateOne).toHaveBeenCalledWith(item.infohash, 1);
+  });
+});
+
+describe("DetailModal 手动发送 504 未确认保护", () => {
+  const MANUAL_ID = "manual-abc1234567890";
+
+  beforeEach(() => {
+    torrent.mockReset().mockResolvedValue({
+      ...baseItem(defaultOptions),
+      images: [],
+      gallery_status: "done",
+    });
+    markViewed.mockReset().mockResolvedValue({ ok: true });
+    buildGallery.mockReset().mockResolvedValue({ ok: true });
+    fetchRating.mockReset();
+    translateOne.mockReset();
+    reconcileDownloads.mockReset().mockResolvedValue({ ok: true, in_qbit: 2, checked: 2 });
+    window.scrollTo = vi.fn();
+  });
+
+  it("504 submit_uncertain 显示未确认、禁用重复发送、按 request_id 进发送历史核对且不执行任意 URL", async () => {
+    const user = userEvent.setup();
+    const body = {
+      ok: false, code: "submit_uncertain", detail: "发送结果未确认，请先在 qB 中检查，勿盲目重复提交",
+      request_id: MANUAL_ID, infohash: "a".repeat(40), status: "uncertain",
+      reconcile_required: true, retryable: false,
+      verify_endpoint: `https://attacker.invalid/api/downloads/smart/operations/${MANUAL_ID}/verify`,
+    };
+    const onDownload = vi.fn().mockRejectedValueOnce(
+      new ApiError(body.detail, 504, "submit_uncertain", body),
+    );
+    const onGoSendHistory = vi.fn();
+    render(
+      <ToastHost>
+        <DetailModal
+          item={baseItem(defaultOptions)}
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={onDownload}
+          onGoSendHistory={onGoSendHistory}
+        />
+      </ToastHost>,
+    );
+    expect(await screen.findByRole("button", { name: /发送到 qBittorrent/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /发送到 qBittorrent/ }));
+    expect(await screen.findByText(/结果未确认：发送结果未确认/)).toBeInTheDocument();
+    expect(screen.queryByText(/^已发送：/)).toBeNull();
+    const btn = screen.getByRole("button", { name: "结果未确认 · 先检查 qB 再发" });
+    expect(btn).toBeDisabled();
+    expect(screen.getByText(MANUAL_ID)).toBeInTheDocument();
+    await user.click(btn);
+    await waitFor(() => expect(onDownload).toHaveBeenCalledTimes(1));
+    expect(onGoSendHistory).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "执行下载对账核对" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "到发送历史核对" }));
+    expect(onGoSendHistory).toHaveBeenCalledTimes(1);
+    expect(onGoSendHistory).toHaveBeenCalledWith(MANUAL_ID);
+    expect(JSON.stringify(onGoSendHistory.mock.calls)).not.toContain("attacker.invalid");
+  });
+
+  it("504 download_log_fallback 无编号时保持未确认并提供既有下载对账界面", async () => {
+    const user = userEvent.setup();
+    const body = {
+      ok: false, code: "submit_uncertain", detail: "发送结果未确认，请先在 qB 中检查，勿盲目重复提交",
+      request_id: null, infohash: "a".repeat(40), status: "uncertain", reconcile_required: true, retryable: false,
+      verify_endpoint: "/api/downloads/reconcile", verify_mode: "reconcile",
+      persistence_state: "download_log_fallback", persisted: true, history_available: false,
+      persistence_warning: "发送历史未写入；请使用既有下载对账核对 qBittorrent 任务列表",
+    };
+    const onDownload = vi.fn().mockRejectedValueOnce(new ApiError(body.detail, 504, "submit_uncertain", body));
+    const onGoSendHistory = vi.fn();
+    render(
+      <ToastHost>
+        <DetailModal
+          item={baseItem(defaultOptions)}
+          blur={false}
+          busy={false}
+          onClose={() => {}}
+          onDownload={onDownload}
+          onGoSendHistory={onGoSendHistory}
+        />
+      </ToastHost>,
+    );
+    await user.click(await screen.findByRole("button", { name: /发送到 qBittorrent/ }));
+    expect(await screen.findByText(/结果未确认：发送结果未确认/)).toBeInTheDocument();
+    const btn = screen.getByRole("button", { name: "结果未确认 · 先检查 qB 再发" });
+    expect(btn).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "到发送历史核对" })).toBeNull();
+    expect(screen.queryByText(MANUAL_ID)).toBeNull();
+    expect(screen.getByText(/发送历史未写入（不可按编号查询）/)).toBeInTheDocument();
+    expect(onGoSendHistory).not.toHaveBeenCalled();
+    const reconcile = screen.getByRole("button", { name: "执行下载对账核对" });
+    await user.click(reconcile);
+    await waitFor(() => expect(reconcileDownloads).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/已完成下载对账：qB 当前 2 个任务/)).toBeInTheDocument();
+    expect(screen.getByText(/不会自动解锁重复发送/)).toBeInTheDocument();
+    expect(btn).toBeDisabled();
+    expect(onDownload).toHaveBeenCalledTimes(1);
+  });
+
+  it("504 insufficient 无编号未持久化时明确提示重启不保留防重并保持禁用", async () => {
+    const user = userEvent.setup();
+    const body = {
+      ok: false, code: "submit_uncertain", detail: "发送结果未确认，请先在 qB 中检查，勿盲目重复提交",
+      request_id: null, infohash: "a".repeat(40), status: "uncertain", reconcile_required: true, retryable: false,
+      verify_endpoint: "/api/downloads/reconcile", verify_mode: "reconcile",
+      persistence_state: "insufficient", persisted: false, history_available: false,
+      persistence_warning: "本地发送记录写入不完整；重启后无法自动恢复该未确认保护，请先在 qBittorrent 核对",
+    };
+    reconcileDownloads.mockRejectedValueOnce(new Error("synthetic reconcile unavailable"));
+    const onDownload = vi.fn().mockRejectedValueOnce(new ApiError(body.detail, 504, "submit_uncertain", body));
+    render(
+      <ToastHost>
+        <DetailModal item={baseItem(defaultOptions)} blur={false} busy={false} onClose={() => {}} onDownload={onDownload} />
+      </ToastHost>,
+    );
+    await user.click(await screen.findByRole("button", { name: /发送到 qBittorrent/ }));
+    expect(await screen.findByText(/结果未确认：发送结果未确认/)).toBeInTheDocument();
+    const btn = screen.getByRole("button", { name: "结果未确认 · 先检查 qB 再发" });
+    expect(btn).toBeDisabled();
+    expect(screen.getByText(/未确认结果未持久化/)).toBeInTheDocument();
+    expect(screen.getByText(/服务重启后不会保留本机防重保护/)).toBeInTheDocument();
+    expect(screen.getByText(/重启后无法自动恢复该未确认保护/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "到发送历史核对" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "执行下载对账核对" }));
+    expect(await screen.findByText(/下载对账失败：synthetic reconcile unavailable/)).toBeInTheDocument();
+    expect(btn).toBeDisabled();
+    expect(onDownload).toHaveBeenCalledTimes(1);
+  });
+
+  it("409 unresolved_operation 保持可见确认未发送，但不提供可重试安全重发入口，改为显式下载对账", async () => {
+    const user = userEvent.setup();
+    const message = "存在未确认的发送记录，请先在 qBittorrent 或下载对账中核对，未提交种子";
+    const onDownload = vi.fn().mockRejectedValueOnce(
+      new ApiError(message, 409, "unresolved_operation", { ok: false, code: "unresolved_operation", error: message }),
+    );
+    render(
+      <ToastHost>
+        <DetailModal item={baseItem(defaultOptions)} blur={false} busy={false} onClose={() => {}} onDownload={onDownload} />
+      </ToastHost>,
+    );
+    await user.click(await screen.findByRole("button", { name: /发送到 qBittorrent/ }));
+    expect(await screen.findByText(new RegExp(`确认未发送：${message}`))).toBeInTheDocument();
+    const guarded = screen.getByRole("button", { name: "确认未发送 · 先核对未确认记录" });
+    expect(guarded).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "确认未发送 · 重试" })).toBeNull();
+    expect(screen.queryByText(/^已发送：/)).toBeNull();
+    expect(screen.getByText(/未见目标不等于可安全重发/)).toBeInTheDocument();
+    await user.click(guarded);
+    expect(onDownload).toHaveBeenCalledTimes(1);
+    expect(reconcileDownloads).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "执行下载对账核对" }));
+    await waitFor(() => expect(reconcileDownloads).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/已完成下载对账：qB 当前 2 个任务/)).toBeInTheDocument();
+    expect(guarded).toBeDisabled();
+    expect(onDownload).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/^已发送：/)).toBeNull();
+  });
+
+  it("409 pre_submit_failed 仍显示确认未发送并可显式重试", async () => {
+    const user = userEvent.setup();
+    const onDownload = vi.fn().mockRejectedValueOnce(
+      new ApiError("发送前检查失败，未提交种子：分类不存在", 409, "pre_submit_failed", {
+        ok: false, code: "pre_submit_failed", error: "发送前检查失败，未提交种子：分类不存在",
+      }),
+    );
+    render(
+      <ToastHost>
+        <DetailModal item={baseItem(defaultOptions)} blur={false} busy={false} onClose={() => {}} onDownload={onDownload} />
+      </ToastHost>,
+    );
+    await user.click(await screen.findByRole("button", { name: /发送到 qBittorrent/ }));
+    expect(await screen.findByText(/确认未发送：发送前检查失败/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认未发送 · 重试" })).toBeEnabled();
+  });
+
+  it("旧条目的迟到 504 未确认不污染新条目的发送入口", async () => {
+    const user = userEvent.setup();
+    let rejectOld: (err: Error) => void = () => undefined;
+    const onDownload = vi.fn().mockImplementationOnce(
+      () => new Promise<never>((_resolve, reject) => { rejectOld = reject; }),
+    );
+    const itemA = baseItem(defaultOptions);
+    const itemB = { ...baseItem(defaultOptions), infohash: "b".repeat(40), code: "XYZ-002", code_key: "XYZ002", title: "B 条目" };
+    torrent.mockImplementation(async (hash: string) => ({
+      ...(hash === itemB.infohash ? itemB : itemA),
+      images: [],
+      gallery_status: "done",
+    }));
+    const view = render(
+      <ToastHost>
+        <DetailModal item={itemA} blur={false} busy={false} onClose={() => {}} onDownload={onDownload} />
+      </ToastHost>,
+    );
+    await screen.findByRole("button", { name: /发送到 qBittorrent/ });
+    await user.click(screen.getByRole("button", { name: /发送到 qBittorrent/ }));
+    await waitFor(() => expect(onDownload).toHaveBeenCalledTimes(1));
+    view.rerender(
+      <ToastHost>
+        <DetailModal item={itemB} blur={false} busy={false} onClose={() => {}} onDownload={onDownload} />
+      </ToastHost>,
+    );
+    await waitFor(() => expect(torrent).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      rejectOld(new ApiError("发送结果未确认，请先在 qB 中检查", 504, "submit_uncertain", {
+        request_id: MANUAL_ID, infohash: itemA.infohash, status: "uncertain",
+      }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/结果未确认：/)).toBeNull();
+    expect(screen.getByRole("button", { name: /发送到 qBittorrent/ })).toBeEnabled();
   });
 });
