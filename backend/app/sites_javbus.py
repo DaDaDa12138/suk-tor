@@ -1206,6 +1206,7 @@ async def _process_work(
     except cr.CollectorStop as exc:
         _record_fetch_failure(stats, exc)
         _bump(stats, "javbus_details_failed")
+        cr.add_reason(stats, exc.reason, 1)
         if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":
             raise
         return {"status": "detail_failed", "reason": exc.reason}
@@ -1334,6 +1335,7 @@ async def _process_work(
         if exc.reason in cr.BLOCKING_REASONS or exc.reason == "identity_mismatch":
             raise
         _bump(stats, "javbus_magnets_failed")
+        cr.add_reason(stats, exc.reason, 1)
         return {
             "status": "magnet_failed",
             "reason": exc.reason,
