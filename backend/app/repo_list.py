@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import time
 from typing import Any
 
@@ -310,6 +311,18 @@ def normalize_sort(sort: str, *, code_source_id: int = 0) -> str:
     return s
 
 
+def sqlite_supports_materialized_cte() -> bool:
+    """Runtime SQLite capability check for ``WITH ... AS MATERIALIZED`` (3.35+).
+
+    Older SQLite (or unusual shims without version info) must keep the original
+    query path; no feature-dependent SQL is emitted unless this returns True.
+    """
+    try:
+        return tuple(int(x) for x in sqlite3.sqlite_version_info) >= (3, 35, 0)
+    except Exception:  # pragma: no cover - defensive for unusual sqlite shims
+        return False
+
+
 def cursor_anchor(cursor: str) -> int:
     """Extract the fixed days-window anchor from a cursor, or 0 when absent."""
     if not cursor:
@@ -598,15 +611,39 @@ def list_torrents(
     # Source-scoped identity never falls back to the mutable global torrent key:
     # own title/version evidence wins; an existing per-source key is the final
     # source-local fallback (legacy hyphen keys / real JavBus adapter).
-    source_identity_expr = (
+    raw_source_identity_expr = (
         db.source_identity_sql("si", "t")
         if source_view
         else "NULLIF(suk_code_key(t.code_key), '')"
     )
-    source_display_expr = (
+    raw_source_display_expr = (
         db.source_display_sql("si", "t")
         if source_view
         else "NULLIF(t.code_key, '')"
+    )
+    # The materialized source-relation CTE amortizes identity/display UDFs only
+    # for whole-source list views. Highly selective index/probe calls keep the
+    # original query path so they do not pay to materialize the entire source.
+    # Mismatched internal ids also keep the original path, preserving its exact
+    # version/variants/excluded/total/order semantics.
+    selective_legacy = bool(
+        infohash or code or query or all_versions or count_only or candidate_mode
+        or work_tokens or history or watch_user
+    )
+    mismatched_source_ids = bool(
+        source_id and code_source_id and int(source_id) != int(code_source_id)
+    )
+    optimize_source_view = bool(
+        source_view
+        and not selective_legacy
+        and not mismatched_source_ids
+        and sqlite_supports_materialized_cte()
+    )
+    source_identity_expr = (
+        "si._src_identity" if optimize_source_view else raw_source_identity_expr
+    )
+    source_display_expr = (
+        "si._src_display" if optimize_source_view else raw_source_display_expr
     )
     if source_view:
         _view_is_javdb = bool(code_source_id)
@@ -644,20 +681,34 @@ def list_torrents(
     # 一个种子在一个源里最多一行，JOIN 不会放大结果；但 SQLite 可以按主键顺序扫描
     # 这个源的全部条目，比「扫 2 万行 torrents、每行再探一次 EXISTS」快 4 倍。
     # 站点视图与普通源筛选共用这一段，语义不变。
+    cte_prefix = ""
     base_join = ""
     base_params: list[Any] = []
     if code_source_id or source_id:
-        base_join = " JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?"
         base_params = [code_source_id or source_id]
+        if optimize_source_view:
+            cte_prefix = (
+                "WITH src_si AS MATERIALIZED ("
+                "SELECT si.*, "
+                f"{raw_source_identity_expr} AS _src_identity, "
+                f"{raw_source_display_expr} AS _src_display "
+                "FROM source_items si WHERE si.source_id = ?) "
+            )
+            base_join = " JOIN src_si si ON si.infohash = t.infohash"
+        else:
+            base_join = " JOIN source_items si ON si.infohash = t.infohash AND si.source_id = ?"
     # Filter site_codes by the source's own normalized identities.  The
     # expression index idx_sc_source_norm(source_id, suk_code_key(code_key))
     # turns this into an index search instead of a full source/site_codes scan;
     # historical site rows not present in this source are never touched.
-    source_keys_sql = (
-        "SELECT DISTINCT " + db.source_identity_sql("si2", "t2")
-        + " FROM source_items si2 LEFT JOIN torrents t2 ON t2.infohash = si2.infohash"
-        + " WHERE si2.source_id = ?"
-    )
+    if optimize_source_view:
+        source_keys_sql = "SELECT DISTINCT _src_identity FROM src_si"
+    else:
+        source_keys_sql = (
+            "SELECT DISTINCT " + db.source_identity_sql("si2", "t2")
+            + " FROM source_items si2 LEFT JOIN torrents t2 ON t2.infohash = si2.infohash"
+            + " WHERE si2.source_id = ?"
+        )
     sc_join = ""
     sc_params: list[Any] = []
     source_release_join = ""
@@ -696,7 +747,7 @@ def list_torrents(
                 " ) WHERE _rn = 1 GROUP BY _norm_key"
                 ") sc ON sc._norm_key = " + source_identity_expr
             )
-            sc_params = [_sid, _sid]
+            sc_params = [_sid] if optimize_source_view else [_sid, _sid]
             release_expr = "sc._max_release"
         else:
             source_release_join = (
@@ -708,7 +759,7 @@ def list_torrents(
                 "  GROUP BY suk_code_key(code_key)"
                 ") wrel ON wrel.code_key = " + source_identity_expr
             )
-            source_release_params = [_sid, _sid]
+            source_release_params = [_sid] if optimize_source_view else [_sid, _sid]
             release_expr = "wrel.release_at"
     else:
         global_release_join = (
@@ -941,13 +992,21 @@ def list_torrents(
         if source_view:
             sibling_pref = sibling_pref.replace("si.", "si2.")
             sibling_group = f"COALESCE({source_display_expr.replace('si.', 'si2.')}, 'h:' || t2.infohash)"
-            where.append(
-                f"{gk} NOT IN (SELECT {sibling_group}"
-                " FROM torrents t2 JOIN source_items si2"
-                " ON si2.infohash = t2.infohash AND si2.source_id = ?"
-                f" WHERE {sibling_pref} GROUP BY 1)"
-            )
-            params.append(int(source_id or code_source_id))
+            if optimize_source_view:
+                where.append(
+                    f"{gk} NOT IN (SELECT {sibling_group}"
+                    " FROM torrents t2 JOIN src_si si2"
+                    " ON si2.infohash = t2.infohash"
+                    f" WHERE {sibling_pref} GROUP BY 1)"
+                )
+            else:
+                where.append(
+                    f"{gk} NOT IN (SELECT {sibling_group}"
+                    " FROM torrents t2 JOIN source_items si2"
+                    " ON si2.infohash = t2.infohash AND si2.source_id = ?"
+                    f" WHERE {sibling_pref} GROUP BY 1)"
+                )
+                params.append(int(source_id or code_source_id))
         else:
             where.append(
                 f"{gk} NOT IN (SELECT COALESCE(t2.code_key, 'h:' || t2.infohash)"
@@ -1227,11 +1286,11 @@ def list_torrents(
             )
         with db.session() as conn:
             total = int(conn.execute(
-                f"SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
+                f"{cte_prefix}SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
                 count_params + params,
             ).fetchone()["c"])
             rows = conn.execute(
-                f"""SELECT t.infohash, t.code_key, t.code, t.title, t.work_title, t.version_tags,
+                f"""{cte_prefix}SELECT t.infohash, t.code_key, t.code, t.title, t.work_title, t.version_tags,
                            t.version_title_raw, t.quality_evidence, t.quality_conflict, t.time_conflict,
                            t.size_bytes, t.seeders, t.source_id, t.magnet,
                            t.torrent_url, t.view_url, t.time_kind, t.time_precision,
@@ -1251,12 +1310,12 @@ def list_torrents(
         with db.session() as conn:
             if all_versions:
                 total = conn.execute(
-                    f"SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
+                    f"{cte_prefix}SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
                     count_params + params,
                 ).fetchone()["c"]
             else:
                 total = conn.execute(
-                    f"SELECT COUNT(DISTINCT {group_expr}) AS c FROM torrents t{count_join}{clause}",
+                    f"{cte_prefix}SELECT COUNT(DISTINCT {group_expr}) AS c FROM torrents t{count_join}{clause}",
                     count_params + params,
                 ).fetchone()["c"]
         return [], int(total)
@@ -1610,13 +1669,20 @@ def list_torrents(
     if source_view:
         sid_int = int(source_id or code_source_id)
         row_tail_sql = _ROW_TAIL_SQL.replace("x.code_key", "x._src_identity")
+        if optimize_source_view:
+            variants_sql = f"""(SELECT COUNT(*) FROM torrents v JOIN src_si siv
+                         ON siv.infohash = v.infohash
+                        WHERE COALESCE(siv._src_display, 'h:' || v.infohash)
+                              = COALESCE(x._src_display, 'h:' || x.infohash)) AS variants"""
+        else:
+            variants_sql = f"""(SELECT COUNT(*) FROM torrents v JOIN source_items siv
+                         ON siv.infohash = v.infohash AND siv.source_id = {sid_int}
+                        WHERE COALESCE({db.source_display_sql('siv', 'v')}, 'h:' || v.infohash)
+                              = COALESCE(x._src_display, 'h:' || x.infohash)) AS variants"""
         row_tail_sql = row_tail_sql.replace(
             """(SELECT COUNT(*) FROM torrents v
                          WHERE v.code_key IS NOT NULL AND v.code_key = x._src_identity) AS variants""",
-            f"""(SELECT COUNT(*) FROM torrents v JOIN source_items siv
-                         ON siv.infohash = v.infohash AND siv.source_id = {sid_int}
-                        WHERE COALESCE({db.source_display_sql('siv', 'v')}, 'h:' || v.infohash)
-                              = COALESCE(x._src_display, 'h:' || x.infohash)) AS variants""",
+            variants_sql,
         )
         row_tail_sql = row_tail_sql.replace(
             "(SELECT s.kind FROM sources s WHERE s.id = x.source_id) AS source_kind",
@@ -1628,7 +1694,7 @@ def list_torrents(
         count_started = time.perf_counter()
         if all_versions:
             total = conn.execute(
-                f"SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
+                f"{cte_prefix}SELECT COUNT(*) AS c FROM torrents t{count_join}{clause}",
                 count_params + params,
             ).fetchone()["c"]
         elif fast:
@@ -1637,7 +1703,7 @@ def list_torrents(
             # 分组，23k 行约 30–90ms，抓取写入期间会被放大到 500ms。
             fast_where = clause + (" AND " if clause else " WHERE ") + "t.is_primary = 1"
             total = conn.execute(
-                f"SELECT COUNT(*) AS c FROM torrents t{count_join}{fast_where}",
+                f"{cte_prefix}SELECT COUNT(*) AS c FROM torrents t{count_join}{fast_where}",
                 count_params + params,
             ).fetchone()["c"]
         elif grouped:
@@ -1652,7 +1718,7 @@ def list_torrents(
             # 折叠模式下总数 = 过滤后的番号数（没有番号的按 infohash 各算一条），
             # 比再跑一遍窗口函数快十几倍
             total = conn.execute(
-                f"""SELECT COUNT(*) AS c FROM (
+                f"""{cte_prefix}SELECT COUNT(*) AS c FROM (
                         SELECT 1 FROM torrents t{count_join}{clause}
                          GROUP BY {group_expr})""",
                 count_params + params,
@@ -1713,7 +1779,7 @@ def list_torrents(
             from_sql = f"({src}) x"
         if not grouped:
             rows = conn.execute(
-                f"""SELECT {select_cols}, {row_tail_sql}
+                f"""{cte_prefix}SELECT {select_cols}, {row_tail_sql}
                     FROM {from_sql} WHERE 1=1{pick}{cursor_where} ORDER BY {order} LIMIT ?{"" if cursor_where else " OFFSET ?"}""",
                 [*join_params, *params, *cursor_params, limit, *([] if cursor_where else [offset])],
             ).fetchall()

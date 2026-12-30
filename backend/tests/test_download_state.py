@@ -304,5 +304,6 @@ def test_feed_rows_carry_bounded_source_relations() -> None:
         assert {r["source_id"]: r["selected"] for r in one["source_relations"]}[912] is True
     finally:
         with db.session() as conn:
+            conn.execute("DELETE FROM torrents WHERE infohash=?", (a,))
             conn.execute("DELETE FROM source_items WHERE source_id IN (911,912,913)")
             conn.execute("DELETE FROM sources WHERE id IN (911,912,913)")
