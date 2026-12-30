@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -284,8 +285,10 @@ def list_source_relations(
     }
 
 
-# 上一次查询耗时（毫秒），由 repo.list_torrents 的包装层读取
+# 上一次查询耗时（毫秒）；保留给既有诊断/兼容读取。
+# repo.list_torrents 使用本次调用在关联装配前写入的线程局部计时结果。
 LAST_MS = 0.0
+_LAST_CALL_MS = threading.local()
 
 logger = logging.getLogger("app.repo")
 
@@ -579,6 +582,10 @@ def list_torrents(
     count_only: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     from .selector import MAX_BYTES, MIN_BYTES
+
+    # 本次调用的计时结果仅在关联装配前的原计时点写入；提前返回或异常
+    # 不得让包装层读到上一次调用的旧值。
+    _LAST_CALL_MS.value = None
 
     sort = normalize_sort(sort, code_source_id=code_source_id)
     discover = discovery.normalize_discover(discover)
@@ -1860,7 +1867,9 @@ def list_torrents(
     # 计时交给 repo 的包装层：慢查询计数器是模块级变量，metrics 与测试直接读它，
     # 在这里自增会变成另一个变量。
     global LAST_MS, LAST_BREAKDOWN
-    LAST_MS = (time.perf_counter() - started) * 1000
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    LAST_MS = elapsed_ms
+    _LAST_CALL_MS.value = elapsed_ms
     LAST_BREAKDOWN = {
         "count_ms": round(count_ms, 3),
         "rows_ms": round(rows_ms, 3),

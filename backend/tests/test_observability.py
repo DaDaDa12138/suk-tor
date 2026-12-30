@@ -44,3 +44,25 @@ def test_repo_counts_slow_query(monkeypatch):
     db.init_db()
     repo.list_torrents(limit=1)
     assert repo.SLOW_QUERIES == before + 1
+
+
+def test_slow_query_log_never_echoes_untrusted_fields(monkeypatch, caplog):
+    monkeypatch.setattr(repo, "SLOW_QUERY_MS", -1.0)
+    sort_sentinel = "SYNTHETIC-SORT-SENTINEL-4f9c-NOT-REAL"
+    query_sentinel = "SYNTHETIC-QUERY-SENTINEL-8b2d-NOT-REAL"
+    db.init_db()
+    before = repo.SLOW_QUERIES
+    with caplog.at_level("WARNING", logger="app.repo"):
+        rows, total = repo.list_torrents(
+            sort=sort_sentinel, query=query_sentinel, page=0, limit=500,
+        )
+    assert isinstance(rows, list) and isinstance(total, int)
+    assert repo.SLOW_QUERIES == before + 1
+    messages = [r.getMessage() for r in caplog.records
+                if "slow query list_torrents" in r.getMessage()]
+    assert messages
+    message = messages[-1]
+    assert sort_sentinel not in message
+    assert query_sentinel not in message
+    assert "q=" not in message
+    assert "sort=? page=? limit=?" in message

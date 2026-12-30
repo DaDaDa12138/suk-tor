@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from datetime import datetime
 from typing import Any, Iterable
@@ -40,6 +41,28 @@ logger = logging.getLogger(__name__)
 # 慢查询计数（>=100ms 记一次），给 /api/metrics 用
 SLOW_QUERIES = 0
 SLOW_QUERY_MS = 100.0
+_SLOW_QUERY_LOCK = threading.Lock()
+# 慢查询告警只接受已知排序标签与有限正整数，避免直接内部调用把任意输入写入日志。
+_SLOW_LOG_MAX_PAGE = 1_000_000
+_SLOW_LOG_MAX_LIMIT = 200
+_SLOW_LOG_PLACEHOLDER = "?"
+
+
+def _format_slow_query_fields(kwargs: dict[str, Any]) -> tuple[str, str, str]:
+    sort = kwargs.get("sort", "date")
+    if type(sort) is str and sort in repo_list.SORTS:
+        sort_text = sort
+    else:
+        sort_text = _SLOW_LOG_PLACEHOLDER
+
+    def _bounded_int(value: Any, low: int, high: int) -> str:
+        if type(value) is not int or value < low or value > high:
+            return _SLOW_LOG_PLACEHOLDER
+        return str(value)
+
+    page = _bounded_int(kwargs.get("page", 1), 1, _SLOW_LOG_MAX_PAGE)
+    limit = _bounded_int(kwargs.get("limit", 48), 1, _SLOW_LOG_MAX_LIMIT)
+    return sort_text, page, limit
 
 # 只要在 qBittorrent 里存在过就算「下过」，包括后来被删掉的（removed）。
 # 不然用户清理完硬盘，卡片上的「已添加」会全部消失，看起来像从来没下过。
@@ -1274,17 +1297,19 @@ def list_torrents(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]
     """包装 repo_list.list_torrents：搬运后仍在这里数慢查询。
 
     计数器是模块级变量，metrics.py 与 test_observability 都直接读它，
-    所以计时必须在 repo 这一层结算。
+    所以计数必须在 repo 这一层结算。耗时读取 repo_list 本次调用在关联装配前
+    写入的线程局部结果，不再读取并发共享的 LAST_MS；告警只含非敏感字段。
     """
     global SLOW_QUERIES
     rows, total = repo_list.list_torrents(*args, **kwargs)
-    elapsed_ms = repo_list.LAST_MS
-    if elapsed_ms >= SLOW_QUERY_MS:
-        SLOW_QUERIES += 1
+    elapsed_ms = getattr(repo_list._LAST_CALL_MS, "value", None)
+    if elapsed_ms is not None and elapsed_ms >= SLOW_QUERY_MS:
+        with _SLOW_QUERY_LOCK:
+            SLOW_QUERIES += 1
+        sort_text, page_text, limit_text = _format_slow_query_fields(kwargs)
         logger.warning(
-            "slow query list_torrents %.0f ms (q=%r sort=%s page=%s limit=%s)",
-            elapsed_ms, kwargs.get("query", ""), kwargs.get("sort", "date"),
-            kwargs.get("page", 1), kwargs.get("limit", 48),
+            "slow query list_torrents %.0f ms (sort=%s page=%s limit=%s)",
+            elapsed_ms, sort_text, page_text, limit_text,
         )
     sid = int(kwargs.get("source_id") or kwargs.get("code_source_id") or 0)
     if sid and rows:
