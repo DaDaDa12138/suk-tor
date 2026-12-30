@@ -1318,15 +1318,18 @@ def _work_candidate_pool(code_key: str, source_ids: list[int], *, exact: bool = 
         return []
     pool: dict[str, dict[str, Any]] = {}
     alias_keys: list[str] | None = None
+    alias_status = None
     if not exact:
         resolved = identity.resolve_alias(code_key)
-        if resolved.get("status") == "verified":
+        alias_status = resolved.get("status")
+        if alias_status == "verified":
             alias_keys = list(resolved.get("keys") or [])
     for sid in allowed:
         try:
             rows = selector.version_rows(
                 code_key, limit=1000, source_id=sid,
                 alias_keys=alias_keys,
+                alias_status=alias_status,
                 exact_key=code_key if exact else None,
             )
         except Exception:  # noqa: BLE001 - one malformed relation must not hide others
@@ -1434,7 +1437,7 @@ async def preview_work_codes(codes: list[str], *, now: int | float | None = None
     for code in normalized:
         code_key = selector.normalize_query(code) or code
         existing = _get_work_row(code_key)
-        res = await work_candidates(code_key, sources_now, probe_budget=WORK_PREVIEW_PROBE_BUDGET, now=at)
+        res = await work_candidates(code, sources_now, probe_budget=WORK_PREVIEW_PROBE_BUDGET, now=at)
         token = _preview_token()
         chosen = res.get("chosen")
         expires = int(time.time()) + WORK_PREVIEW_TTL
@@ -1533,7 +1536,7 @@ async def confirm_work_codes(items: list[dict[str, Any]], *, operator: str = "",
                 results.append({**base, "ok": False, "code_error": "already_authorized",
                                 "error": "该番号已有精确 hash 授权等待记录，请先取消或等待其完成"})
                 continue
-            fresh = await work_candidates(code_key, preview.get("sources") or sources_now,
+            fresh = await work_candidates(code, preview.get("sources") or sources_now,
                                           probe_budget=WORK_PREVIEW_PROBE_BUDGET, now=at)
             chosen = fresh.get("chosen")
             if not chosen or (chosen["infohash"] != shown["infohash"]

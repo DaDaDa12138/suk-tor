@@ -897,8 +897,7 @@ def upsert_items(
             key = item.get("code_key") or (parse_code(item.get("title") or "") or (None, None))[1]
             if not key or not item.get("site_release_at"):
                 continue
-            parsed_key = parse_code(str(key)) or parse_code(str(item.get("title") or ""))
-            unified_key = parsed_key[1] if parsed_key else (normalize_query(str(key)) or str(key).strip())
+            unified_key = db.source_lookup_key(key) or db._sql_parse_code_key(item.get("title")) or str(key).strip()
             # Only list sampling (touch_site_ranks) may write rank/sample time.
             # Normal/detail upserts may fill the source-scoped release date only,
             # never as a current rank row.
@@ -1207,8 +1206,7 @@ def touch_site_ranks(pairs: Iterable[tuple[str, int]], at: int | None = None,
         text = str(code or "").strip()
         if not text:
             continue
-        parsed = parse_code(text)
-        key = parsed[1] if parsed else normalize_query(text)
+        key = db.source_lookup_key(text)
         if not key or key in seen_keys:
             continue
         try:
@@ -1703,18 +1701,14 @@ def apply_source_evidence(rows: list[dict[str, Any]], source_id: int | None) -> 
 
 
 def _normalize_code_key_list(keys: Iterable[str]) -> list[str]:
-    out: list[str] = []
+    out: dict[str, None] = {}
     for raw in keys:
         text = str(raw or "").strip()
         if not text:
             continue
-        parsed = parse_code(text)
-        norm = parsed[1] if parsed else normalize_query(text)
-        if not norm:
-            norm = text.upper()
-        if norm and norm not in out:
-            out.append(norm)
-    return out
+        norm = db.source_lookup_key(text) or text.upper()
+        out[norm] = None
+    return list(out)
 
 
 def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -1731,6 +1725,10 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
         return {}
     resolved = identity.resolve_many(keys)
     query_keys = sorted({key for item in resolved.values() for key in item.get("keys") or []})
+    if source_id:
+        # Collapse display aliases before chunking, so a group that straddles
+        # two SQL batches never yields the same source relation twice.
+        query_keys = _normalize_code_key_list(query_keys)
     if not query_keys:
         return {k: [] for k in keys}
     collected: list[dict[str, Any]] = []
@@ -1743,7 +1741,7 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
             joins = ""
             where_sql = f" WHERE t.code_key IN ({marks})"
             if source_id:
-                batch_keys = _normalize_code_key_list(chunk)
+                batch_keys = chunk
                 marks_batch = ",".join("?" for _ in batch_keys)
                 select_extra += """, (
                            SELECT s.kind FROM source_items si JOIN sources s ON s.id=si.source_id
@@ -1861,6 +1859,9 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
                 row_norm = norms[0] if norms else ""
             for requested, norms in requested_norm.items():
                 if row_norm and row_norm in norms:
+                    if (resolved[requested]["status"] == "ambiguous"
+                            and str(row.get("code_key") or "").upper() != requested.upper()):
+                        continue
                     out.setdefault(requested, []).append(row)
     else:
         for row in collected:
@@ -1869,14 +1870,18 @@ def versions_for_codes(code_keys: list[str], source_id: int | None = None, *, re
                     out.setdefault(requested, []).append(row)
     return out
 
-def versions(code_key: str, source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None, alias_keys: list[str] | None = None) -> list[dict[str, Any]]:
+def versions(code_key: str, source_id: int | None = None, *, rel_start: int | None = None, rel_anchor: int | None = None, alias_keys: list[str] | None = None, alias_status: str | None = None) -> list[dict[str, Any]]:
     """同一番号的所有版本，按体积从大到小。带 source_id 时只取该订阅源见过的版本。
 
     ``alias_keys`` is an explicit, evidence-verified key group supplied by the
     read-only identity resolver.  Callers that have not verified an alias keep
     the old exact-key behavior.
     """
-    query_keys = [str(k) for k in dict.fromkeys(alias_keys or [code_key]) if k]
+    if source_id and alias_status is None and normalize_query(code_key):
+        alias_status = identity.resolve_alias(code_key)["status"]
+    query_keys = [str(k) for k in dict.fromkeys(
+        [code_key] if alias_status == "ambiguous" else alias_keys or [code_key]
+    ) if k]
     marks = ",".join("?" for _ in query_keys)
     if source_id:
         batch_keys = _normalize_code_key_list(query_keys)
@@ -1915,8 +1920,13 @@ def versions(code_key: str, source_id: int | None = None, *, rel_start: int | No
         where_sql = f" WHERE {site_code_expr} IN ({marks_batch})"
         params: tuple[Any, ...] = (
             rel_start, rel_start, rel_anchor, rel_anchor,
-            int(source_id), int(source_id), *batch_keys, *batch_keys,
+            int(source_id), int(source_id), *batch_keys,
         )
+        if alias_status == "ambiguous":
+            where_sql = " WHERE UPPER(" + db.source_display_sql("si_rel", "t") + ") = ?"
+            params += (code_key.strip().upper(),)
+        else:
+            params += tuple(batch_keys)
     else:
         rel_join = ""
         release_cols = (

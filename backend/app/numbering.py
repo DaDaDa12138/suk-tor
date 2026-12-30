@@ -22,6 +22,8 @@ import re
 from functools import lru_cache
 import unicodedata
 
+from .evidence import GENERIC_TOKENS, RES_TOKENS, SECONDARY_TAG
+
 _FC2 = re.compile(r"FC2[\s_-]*PPV[\s_-]*(\d{5,8})", re.I)
 # JavDB 的 FC2 页把番号写成 `FC2-5009781`（没有 PPV 三个字）。key 必须和
 # `normalize_query("FC2-5009781")` 一致（都是 FC25009781），否则站点的位次/分类
@@ -34,11 +36,10 @@ _FC2_SHORT = re.compile(r"(?<![A-Z0-9])FC2[\s_-]?(\d{6,8})(?![0-9])", re.I)
 # 首页显示两张卡、versions() 里互相看不见。
 _DIGIT_PREFIX = re.compile(r"(?<![0-9A-Z])(\d{3})([A-Z]{2,6})[-_]?(\d{3,5})(?![0-9])")
 _LETTER_PREFIX = re.compile(r"(?<![A-Z0-9])([A-Z]{2,6})[-_](\d{2,5})(?![0-9])")
-_DATE_PREFIX = re.compile(
-    r"(?<!\d)(\d{6})[-_](\d{2,3})(?:[-_](?=[A-Z0-9]*[A-Z])([A-Z0-9]{2,7}))?(?!\d)"
-)
-# 日期式番号后面的「厂牌」也可能是画质标签（1080P / 4K），这类不算厂牌
-_QUALITY_SUFFIX = re.compile(r"^\d{3,4}[PIK]$")
+_DATE_PREFIX = re.compile(r"(?<!\d)([0-9]{6})[-_]+([0-9]{2,3})([-_][A-Za-z0-9_-]*)?(?![A-Za-z0-9])")
+_DATE_WITH_SUFFIX = re.compile(r"(?<!\d)[0-9]{6}[-_]*[0-9]{2,3}[-_ ][A-Za-z0-9_-]+")
+_DATE_STUDIO = re.compile(r"(?=[A-Z0-9]*[A-Z])[A-Z0-9]{2,7}")
+_QUALITY_SUFFIX = re.compile(r"(?:[0-9]{3,4}[PIK]|[248]K)")
 
 # 这些是标题里的画质/格式词，别被 `[A-Z]{2,6}-\d+` 误当成番号
 _BLOCKLIST = {
@@ -46,6 +47,90 @@ _BLOCKLIST = {
     "X264", "X265", "AVC", "AAC", "AC3", "WEB", "WEBRIP", "BLURAY", "DVD", "ISO",
     "PART", "DISC", "CD", "VOL", "EP", "SP", "PV",
 }
+
+# Only whole, delimited tags are metadata. Keep resolution recognition in
+# sync with version evidence without assigning any quality tier here.
+_DATE_TAGS = _BLOCKLIST | {s.upper() for s in (*RES_TOKENS, *GENERIC_TOKENS)}
+_SPECIAL_TAG = re.compile(rf"(?<=[-_])(?:{SECONDARY_TAG.pattern})(?![A-Za-z0-9])", SECONDARY_TAG.flags)
+
+
+def _single_field(match: re.Match[str]) -> str:
+    tag = match[0]
+    if tag.isascii() and tag.isalnum():
+        return tag
+    return _clean(tag) or "SUB"
+
+
+def date_title_tokens(text: str) -> str:
+    """Keep H.265, HDR10+, Dolby Vision and subtitle tags inside the date token.
+
+    Normalize these to their single-field spellings only inside titles.
+    The version text used for scoring and the stored key stay untouched.
+    """
+    if "." in text or "+" in text or not text.isascii() or "dolby" in text.lower():
+        return _SPECIAL_TAG.sub(_single_field, text)
+    return text
+
+
+def date_title_boundary(text: str, end: int) -> bool:
+    """Check where a complete ASCII date field gives way to title text."""
+    if end == len(text):
+        return True
+    ch = text[end]
+    if ch == ".":
+        # Sentence-ending periods and ellipses delimit a title. An internal
+        # dot in an unrecognized field such as H.265X stays in the field.
+        end += 1
+        while end < len(text) and text[end] == ".":
+            end += 1
+        if end == len(text):
+            return True
+        ch = text[end]
+    if ch.isspace() or ch in "[](){}<>,:;!?\"'|/\\":
+        return True
+    if ch.isascii():
+        return False
+    category = unicodedata.category(ch)
+    if category in ("Pd", "Ps", "Pe", "Pi", "Pf", "Po"):
+        return True
+    # Titles can start right after the code (CARIB作品). A preceding field
+    # separator or dot still introduces a suffix, and wide ASCII letters
+    # cannot act as a boundary for an otherwise glued ASCII field.
+    return (category.startswith("L") and end > 0 and text[end - 1] not in "-_."
+            and not unicodedata.normalize("NFKC", ch).isascii())
+
+
+@lru_cache(maxsize=1024)
+def is_date_tag(token: str) -> bool:
+    tag = token.upper()
+    return tag in _DATE_TAGS or bool(_QUALITY_SUFFIX.fullmatch(tag) or SECONDARY_TAG.fullmatch(token))
+
+
+def _date_code(match: re.Match[str]) -> tuple[str, str] | None:
+    if not date_title_boundary(match.string, match.end()):
+        return None
+    day, serial, suffix = match.groups()
+    display = f"{day}-{serial}"
+    if suffix:
+        studios = [s.upper() for s in re.split(r"[-_]+", suffix) if s and not is_date_tag(s)]
+        if studios:
+            if len(studios) != 1 or not _DATE_STUDIO.fullmatch(studios[0]):
+                return None  # Never truncate a longer or conflicting studio to a bare date.
+            display += "-" + studios[0]
+    return display, _clean(display)
+
+
+def _date_tag_overlap(match: re.Match[str]) -> bool:
+    # The generic prefix patterns can read CARIB-1080 inside a date's
+    # -CARIB-1080P. Keep their priority for independent titles like ABC-1080.
+    text = match.string
+    end = match.end()
+    if end == len(text) or text[end] not in "PpIiKk":
+        return False
+    # Mask complete secondary fields without moving offsets. This keeps
+    # VISION-2160 in a Dolby Vision-2160P suffix inside the date token.
+    text = _SPECIAL_TAG.sub(lambda m: "_" * len(m[0]), text)
+    return any(date.start() < match.start() < date.end() for date in _DATE_WITH_SUFFIX.finditer(text))
 
 
 def _clean(text: str) -> str:
@@ -71,27 +156,20 @@ def parse_code(title: str) -> tuple[str, str] | None:
         return display, f"FC2{match.group(1)}"
 
     match = _DIGIT_PREFIX.search(title)
-    if match:
+    if match and not _date_tag_overlap(match):
         display = f"{match.group(1)}{match.group(2).upper()}-{match.group(3)}"
         return display, _clean(display)
 
     for match in _LETTER_PREFIX.finditer(title):
         prefix = match.group(1).upper()
-        if prefix in _BLOCKLIST:
+        if prefix in _BLOCKLIST or (match.start() and _date_tag_overlap(match)):
             continue
         # `4K`/`8K` 之类不会走到这里（必须有短横线/下划线），但仍兜一层
         display = f"{prefix}-{match.group(2)}"
         return display, _clean(display)
 
-    match = _DATE_PREFIX.search(title)
-    if match:
-        studio = match.group(3)
-        if studio and (studio in _BLOCKLIST or _QUALITY_SUFFIX.match(studio)):
-            studio = None
-        display = f"{match.group(1)}-{match.group(2)}" + (f"-{studio}" if studio else "")
-        return display, _clean(display)
-
-    return None
+    match = _DATE_PREFIX.search(date_title_tokens(title))
+    return _date_code(match) if match else None
 
 
 @lru_cache(maxsize=65536)

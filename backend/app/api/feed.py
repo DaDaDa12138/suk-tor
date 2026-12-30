@@ -788,8 +788,6 @@ async def get_code(
             })
 
     def _work() -> dict[str, Any]:
-        from ..numbering import normalize_query
-
         raw_key = code_key.strip().upper()
         key = raw_key
         resolved = identity.resolve_alias(code_key)
@@ -810,6 +808,7 @@ async def get_code(
             rel_start=d_start if disc else None,
             rel_anchor=d_anchor if disc else None,
             alias_keys=alias_keys,
+            alias_status=resolved["status"],
         )
         if not rows:
             raise HTTPException(status_code=404, detail="code not found")

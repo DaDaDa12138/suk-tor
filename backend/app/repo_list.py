@@ -19,7 +19,6 @@ from typing import Any
 
 from . import db, discovery, identity, time_evidence, workmeta
 from . import history as history_facts
-from .numbering import parse_code
 
 # 只要在 qBittorrent 里存在过就算「下过」，包括后来被删掉的（removed）。
 # 与 repo.DONE_STATUSES 同源，改动要两边一起。
@@ -819,17 +818,19 @@ def list_torrents(
             if resolved.get("status") == "ambiguous":
                 ambiguous_identity = True
             else:
-                alias_keys = list(resolved.get("keys") or [])
+                # Source identities are already compact. Stored aliases are
+                # display keys and may contain spaces, hyphens or underscores.
+                alias_keys = [code_key] if source_view else list(resolved.get("keys") or [])
         if ambiguous_identity:
             key_like = "\u0000"
         stripped = query.strip()
         if source_view:
             source_match = "si.title LIKE ?"
             params.append(like)
+            # Check the normalized range first. Only its hits need the
+            # guard against partial matches of a prefixed date display.
+            partial_display = "si.source_code_key GLOB '*[A-Za-z]*[0-9][0-9][0-9][0-9][0-9][0-9][-_][0-9]*'"
             if code_key and not ambiguous_identity and stripped.upper() == code_key:
-                # A date-like suffix can be the parsed identity of EX877885-123.
-                # A matching suffix alone cannot vouch for a legacy key's prefix.
-                # Parsed displays are already covered by the identity branch.
                 # Only a retained source key can add a match: cheaply reject
                 # rows missing its first or last character before computing the
                 # trusted display. Allow separators anywhere in the stored key.
@@ -865,7 +866,8 @@ def list_torrents(
                 params.append(stripped.lower())
             if code_key and not ambiguous_identity:
                 if source_view:
-                    branches.append(f"({source_identity_expr} >= ? AND {source_identity_expr} < ?)")
+                    branches.append(f"({source_identity_expr} >= ? AND {source_identity_expr} < ?"
+                                    f" AND NOT COALESCE({partial_display}, 0))")
                 else:
                     branches.append("(t.code_key >= ? AND t.code_key < ?)")
                 params += [code_key, code_key + "\uffff"]
@@ -895,7 +897,7 @@ def list_torrents(
             raw_key = stripped.upper()
             if source_view:
                 where.append("(" + source_match + " OR t.infohash LIKE ? OR "
-                             + source_identity_expr + " LIKE ?"
+                             + f"({source_identity_expr} LIKE ? AND NOT COALESCE({partial_display}, 0))"
                              + alias_sql + " OR ("
                              + _eff_zh + " AND EXISTS (SELECT 1 FROM source_translations st2"
                              " WHERE st2.infohash = t.infohash AND st2.status = 'ok' AND st2.title_zh LIKE ?"
@@ -1036,26 +1038,25 @@ def list_torrents(
         # ``ARSO-26213``).  Expand through the same read-only identity evidence
         # used for search: verified groups and the single stored candidate;
         # ambiguous groups fail closed to the requested key.
+        raw_code = str(code).strip().upper()
         code_keys = [str(code)]
+        alias_status = "ambiguous"
         try:
             resolved = identity.resolve_alias(str(code))
+            alias_status = resolved["status"]
             resolved_keys = [str(k) for k in (resolved.get("keys") or []) if k]
             if resolved_keys:
                 code_keys = resolved_keys
         except Exception:  # noqa: BLE001 - never fail a listing on alias lookup
             code_keys = [str(code)]
         if source_view:
-            from .numbering import normalize_query
-            norm_keys: list[str] = []
-            for raw_key in code_keys:
-                parsed = parse_code(str(raw_key))
-                nk = parsed[1] if parsed else normalize_query(str(raw_key))
-                if nk and nk not in norm_keys:
-                    norm_keys.append(nk)
-            if not norm_keys:
-                norm_keys = [str(code).strip().upper()]
-            where.append(f"{source_identity_expr} IN (" + ",".join("?" for _ in norm_keys) + ")")
-            params.extend(norm_keys)
+            if alias_status == "ambiguous":
+                where.append(f"UPPER({source_display_expr}) = ?")
+                params.append(raw_code)
+            else:
+                norm_keys = list(dict.fromkeys(db.source_lookup_key(k) or k.upper() for k in code_keys))
+                where.append(f"{source_identity_expr} IN (" + ",".join("?" for _ in norm_keys) + ")")
+                params.extend(norm_keys)
         else:
             where.append("t.code_key IN (" + ",".join("?" for _ in code_keys) + ")")
             params.extend(code_keys)

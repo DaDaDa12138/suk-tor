@@ -16,6 +16,7 @@ from typing import Any, Iterator
 
 from . import config
 from .defaults import DEFAULTS
+from .numbering import date_title_boundary, date_title_tokens, is_date_tag, normalize_query, parse_code
 from .schema import FTS_SCHEMA, SCHEMA
 
 
@@ -615,7 +616,7 @@ def _repair_source_code_states(conn: sqlite3.Connection) -> int:
         own = _sql_parse_code_key(row["version_title_raw"]) or _sql_parse_code_key(row["title"])
         key = str(row["source_code_key"] or "").strip()
         collector = str(row["category_evidence"] or "").strip() == "source"
-        if own:
+        if own and own == _sql_source_code_key(key, row["version_title_raw"], row["title"]):
             state: str | None = "own"
         elif not key:
             state = None
@@ -713,29 +714,91 @@ def _migrate_source_items_evidence_v3(conn: sqlite3.Connection) -> None:
     )
 
 
+PREFIXED_DATE = re.compile(r"(?=.{1,24}$)[A-Z]+[0-9]{6}[-_]?[0-9]{2,3}", re.ASCII | re.I)
+_DATE_PART = re.compile(r"(?<![0-9])[0-9]{6}[-_]+[0-9]{2,3}(?![0-9])")
+_COMPACT_DATE = re.compile(r"[0-9]{8,9}[-_]*[A-Za-z0-9]{2,7}")
+_SPACED_STUDIO = re.compile(
+    r"(?<![A-Za-z0-9_-])([0-9]{6}[-_]+[0-9]{2,3}) +([A-Za-z0-9]{2,7}(?:[-_]+[A-Za-z0-9]+)*)(?![A-Za-z0-9_-])"
+)
+_WORD_WITH_SUFFIX = re.compile(r" [A-Za-z0-9]{2,7}[-_]")
+_SOURCE_TOKEN = re.compile(r"[A-Za-z0-9_-]+")
+_SPLIT_SERIAL = re.compile(r"[-_][0-9]{2,5}[-_]+[0-9]")
+_SIX_DIGITS = re.compile(r"[0-9](?:[-_]*[0-9]){5}")
+
+
+def _without_date_tags(token: str) -> str:
+    """Strip bounded title metadata only, never separators from a stored key."""
+    parts = re.split(r"([-_]+)", token)
+    while len(parts) >= 3 and is_date_tag(parts[-1]):
+        del parts[-2:]
+    return "".join(parts)
+
+
 @lru_cache(maxsize=65536)
-def _sql_code_key(value: Any) -> str:
-    """Repository-equivalent code normalization for SQL joins over legacy display keys."""
+def source_lookup_key(value: Any) -> str:
+    """Normalize a complete key exactly as the alias resolver does.
+
+    A title parser can extract a *different* key from a valid alias, e.g.
+    EX-121626-001 -> 121626001. Only fall back for keys normalize_query
+    doesn't recognize, such as a standalone date or a short AB-12.
+    """
     text = str(value or "").strip()
     if not text:
         return ""
-    from .numbering import normalize_query, parse_code
-
-    parsed = parse_code(text)
-    if parsed:
+    key = normalize_query(text)
+    if key:
+        return key
+    if re.fullmatch(r"[0-9]{8,9}", text):
+        return text
+    parsed = _source_title_code(text)
+    if parsed and re.sub(r"[\s_-]", "", text).upper() == parsed[0].replace("-", ""):
         return parsed[1]
-    return normalize_query(text) or ""
+    return ""
+
+
+# SQL joins over stored display keys must use the same complete identity.
+_sql_code_key = source_lookup_key
+
+
+@lru_cache(maxsize=65536)
+def _source_title_code(value: Any) -> tuple[str, str] | None:
+    """An embedded date is not independent title evidence for a stored key."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parsed = parse_code(text)
+    if parsed and parsed[0][0].isdigit() and _DATE_PART.match(parsed[0]):
+        match = _DATE_PART.search(text)
+        if match:
+            # A leading separator by itself does not turn a standalone date
+            # into an embedded one. Look behind the whole separator run.
+            before = text[:match.start()].rstrip("-_")
+            if before and _SOURCE_TOKEN.fullmatch(before[-1]):
+                return None
+            if _DATE_PART.search(text, match.end()):
+                normalized = date_title_tokens(text)
+                for field in _SOURCE_TOKEN.finditer(normalized):
+                    token = field[0]
+                    if _DATE_PART.search(token) and (
+                        not date_title_boundary(normalized, field.end())
+                        or not _DATE_PART.match(token.lstrip("-_"))
+                        or parse_code(token) != parsed
+                    ):
+                        return None
+    elif parsed and _SPLIT_SERIAL.search(text):
+        # A separator inside the digits can make the title parser stop at
+        # EX-121 in EX-121-626-001. Require the full stored key below.
+        for token in _SOURCE_TOKEN.findall(date_title_tokens(text)):
+            norm = normalize_query(_without_date_tags(token))
+            if norm and norm != parsed[1] and PREFIXED_DATE.fullmatch(norm) and parse_code(token) == parsed:
+                return None
+    return parsed
 
 
 @lru_cache(maxsize=65536)
 def _sql_parse_code_key(value: Any) -> str:
     """Strict title/version code extraction (no whole-string fuzzy fallback)."""
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    from .numbering import parse_code
-
-    parsed = parse_code(text)
+    parsed = _source_title_code(value)
     return parsed[1] if parsed else ""
 
 
@@ -756,7 +819,8 @@ def _source_key_unproven_global_sql(si_alias: str, t_alias: str) -> str:
     return (
         f"(COALESCE({si_alias}.source_code_key,'')<>'' "
         f"AND COALESCE({si_alias}.source_code_state,'') NOT IN ('own','source') "
-        f"AND {own} IS NULL)"
+        f"AND {own} IS NOT suk_source_code_key({si_alias}.source_code_key,"
+        f" {si_alias}.version_title_raw, {si_alias}.title))"
     )
 
 
@@ -789,12 +853,11 @@ def source_key_unproven(source_code_key: Any, version_title_raw: Any, title: Any
                         *, is_non_owner: bool = False,
                         source_code_state: Any = None) -> bool:
     """Python mirror of the runtime fail-closed source key guard."""
+    if not str(source_code_key or "").strip() or str(source_code_state or "").strip() in ("own", "source"):
+        return False
     own = _sql_parse_code_key(version_title_raw) or _sql_parse_code_key(title)
-    if own:
-        return False
-    if not str(source_code_key or "").strip():
-        return False
-    return str(source_code_state or "").strip() not in ("own", "source")
+    # A bare date parsed from a spaced display cannot prove a legacy prefix.
+    return not own or own != _sql_source_code_key(source_code_key, version_title_raw, title)
 
 
 def source_identity_value(source_code_key: Any, version_title_raw: Any, title: Any,
@@ -961,38 +1024,93 @@ def source_scope_sql(si_alias: str = "si", sc_alias: str | None = None,
 
 
 @lru_cache(maxsize=65536)
-def _sql_source_code_display(source_code_key: Any, version_title_raw: Any, title: Any) -> str:
-    """Source-local display identity for grouping: preserve existing raw forms
-    when corroborated by own title/version, otherwise use own display form."""
-    from .numbering import parse_code
+def _source_codes(key: Any, version: Any, title: Any) -> tuple[str, str]:
+    """Keep display and normalized identity on the same source evidence.
 
-    existing = str(source_code_key or "").strip()
-    own = parse_code(str(version_title_raw or "").strip()) or parse_code(str(title or "").strip())
-    if own:
-        if existing and _sql_code_key(existing) == own[1]:
-            return existing
-        return own[0]
-    return existing
+    A real version/title code wins. A date embedded in EX877885-123 can
+    corroborate a trusted full source key, but cannot supply a missing prefix
+    or prove a different key with the same suffix. The provenance guard is
+    shared by the SQL and Python callers.
+    """
+    raw = str(key or "").strip()
+    for text in (version,) if version == title else (version, title):
+        own = _source_title_code(text)
+        if own and raw == own[0] and not own[1].isdigit():
+            return own
+        if own and own[1].isdigit() and raw in own:
+            # Avoid re-tokenizing every matching title during a cold scan.
+            # Only a separated studio with attached tags can still conflict.
+            if not _WORD_WITH_SUFFIX.search(text):
+                return raw, own[1]
+        if text and (not own or own[1].isdigit()):
+            text = date_title_tokens(text)
+        if own and own[1].isdigit() and (studio := _SPACED_STUDIO.search(text)):
+            # A space is not independent proof of a studio. Accept it only
+            # when the complete source key corroborates the title.
+            if not date_title_boundary(text, studio.end()):
+                return "", ""
+            word = _without_date_tags(studio[2])
+            if not is_date_tag(word) and re.fullmatch(r"[A-Za-z0-9]{2,7}", word):
+                candidate = parse_code(f"{studio[1]}-{word}")
+                if candidate and candidate[1] == source_lookup_key(raw):
+                    return raw, candidate[1]
+                if word != studio[2]:
+                    return "", ""
+        # Prefix corroboration below operates on whole tokens. Remove only
+        # trailing quality/format fields, so EX...-1080P can match EX... but
+        # neither EX...-CARIB nor a longer serial can prove it.
+        if text and (not own or own[1].isdigit()) and _SIX_DIGITS.search(text):
+            text = _SOURCE_TOKEN.sub(
+                lambda m: _without_date_tags(m[0]) if _SIX_DIGITS.search(m[0]) else m[0], text,
+            )
+        # Join spaces only in a complete, bounded spelling of the stored key.
+        # A title can spell EX121626001 as EX 121626-001 independently of
+        # the stored separators. Never prepend arbitrary words to dates.
+        if text and " " in text and (own or " " in raw):
+            norm = normalize_query(raw)
+            if norm and PREFIXED_DATE.fullmatch(norm) and (not own or own[1] != norm):
+                pattern = r"(?<![A-Za-z0-9_-])[-_]*" + r"[-_ ]*".join(norm) + r"[-_]*(?![A-Za-z0-9_-])"
+                text = re.sub(pattern, norm, text, flags=re.ASCII | re.I)
+                own = _source_title_code(text)
+        if own:
+            stored = source_lookup_key(raw)
+            if raw and stored != own[1] and _DATE_PART.match(own[0]):
+                # A conflicting studio or a legacy truncated date cannot be
+                # repaired by guessing. This also guards startup key repair.
+                if not own[1].isdigit() or re.match(r"[0-9]{8}", stored):
+                    return "", ""
+                if PREFIXED_DATE.fullmatch(stored) and re.search(r"[A-Za-z]+ +[0-9]{6}[-_]", text):
+                    return "", ""
+            return (raw if raw and stored == own[1] else own[0]), own[1]
+        if not text or not _SIX_DIGITS.search(text):
+            continue
+        matched = False
+        for field in _SOURCE_TOKEN.finditer(text):
+            token = field[0]
+            norm = normalize_query(token)
+            if norm and PREFIXED_DATE.fullmatch(norm):
+                if norm != normalize_query(raw) or not date_title_boundary(text, field.end()):
+                    return "", ""
+                matched = True
+            elif _COMPACT_DATE.fullmatch(token) and not token.isdigit():
+                if norm != source_lookup_key(raw) or not date_title_boundary(text, field.end()):
+                    return "", ""
+                matched = True
+            elif _DATE_PART.search(token):
+                return "", ""
+        if matched:
+            return raw, source_lookup_key(raw)
+    return raw, source_lookup_key(raw) or raw.upper()
+
+
+@lru_cache(maxsize=65536)
+def _sql_source_code_display(source_code_key: Any, version_title_raw: Any, title: Any) -> str:
+    return _source_codes(source_code_key, version_title_raw, title)[0]
 
 
 @lru_cache(maxsize=65536)
 def _sql_source_code_key(source_code_key: Any, version_title_raw: Any, title: Any) -> str:
-    """Source-local normalized identity without borrowing the global code key.
-
-    A parseable own title/version is stronger evidence than a pre-existing
-    source_code_key (which an older backfill may have copied from the mutable
-    global torrents.code_key).  If the source has no parseable title evidence,
-    preserve the existing per-source key fallback (legacy hyphen keys and the
-    real JavBus adapter case where the upstream title has no code).
-    """
-    own = _sql_parse_code_key(version_title_raw) or _sql_parse_code_key(title)
-    if own:
-        return own
-    key = _sql_code_key(source_code_key)
-    if key:
-        return key
-    raw = str(source_code_key or "").strip()
-    return raw.upper() if raw else ""
+    return _source_codes(source_code_key, version_title_raw, title)[1]
 
 
 def _work_release_at_value(release_at: Any, release_date: Any) -> int:
@@ -1396,7 +1514,7 @@ def _correct_source_item_urls(conn: sqlite3.Connection, ident_expr: str) -> None
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """轻量迁移：老库缺列就地补，并把番号回填出来。"""
-    from .numbering import parse_code, payload_key as make_payload_key
+    from .numbering import payload_key as make_payload_key
     conn.create_function("suk_code_key", 1, _sql_code_key, deterministic=True)
     conn.create_function("suk_parse_code_key", 1, _sql_parse_code_key, deterministic=True)
     conn.create_function("suk_source_code_key", 3, _sql_source_code_key, deterministic=True)
@@ -1574,7 +1692,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
     #   fallback); repair from own evidence
     # - non-empty key without own evidence -> leave verbatim (legacy hyphen keys
     #   and real adapter keys whose upstream title lacks a code)
-    from .numbering import parse_code
     for row in conn.execute(
         """SELECT si.source_id, si.infohash, si.source_code_key,
                   si.version_title_raw, si.title
@@ -1589,9 +1706,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
                )"""
     ).fetchall():
         existing = str(row["source_code_key"] or "").strip()
-        parsed = parse_code(row["version_title_raw"] or "") or parse_code(row["title"] or "")
+        parsed = _source_title_code(row["version_title_raw"]) or _source_title_code(row["title"])
         key = parsed[0] if parsed else ""
-        if not key:
+        # A partial date parse or a conflicting lower-priority title cannot
+        # justify rewriting a stored source key on the next startup.
+        if not key or _sql_source_code_display(existing, row["version_title_raw"], row["title"]) != key:
             continue
         if not existing or _sql_code_key(existing) != parsed[1]:
             conn.execute(

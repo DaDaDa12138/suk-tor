@@ -71,6 +71,41 @@ def _all_keys(conn: Any) -> list[str]:
     ]
 
 
+# normalize_query strips leading whitespace and removes these separators.
+# Use BINARY index ranges to cover every possible first character without
+# loading (or normalizing in Python) unrelated library keys.
+_LEADING_SEPARATORS = "\t\n\v\f\r\x1c\x1d\x1e\x1f -_\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def _lookup_keys(conn: Any, code_key: str) -> list[str]:
+    key = _norm(code_key)
+    if not key:
+        return _all_keys(conn)
+    starts = {ord(key[0]), ord(key[0].lower()), *map(ord, _LEADING_SEPARATORS)}
+    spans: list[tuple[int, int]] = []
+    for n in sorted(starts):
+        if spans and n == spans[-1][1]:
+            spans[-1] = (spans[-1][0], n + 1)
+        else:
+            spans.append((n, n + 1))
+    # Filter in SQLite before Python's authoritative normalize_query check.
+    # Once a leading separator has been stripped, normalization keeps every
+    # letter/digit (FC2PPV is the only special spelling).
+    compact = "UPPER(REPLACE(REPLACE(REPLACE(TRIM(code_key, ?), ' ', ''), '-', ''), '_', ''))"
+    forms = (key, "FC2PPV" + key[3:] if key.startswith("FC2") else key)
+    # Drive the join from the small range table. DISTINCT with OR over all
+    # intervals can otherwise make SQLite scan the entire ordered index.
+    values = ",".join(["(?, ?)"] * len(spans))
+    bounds = [chr(n) for span in spans for n in span]
+    rows = conn.execute(
+        f"WITH spans(lo, hi) AS (VALUES {values}) "
+        "SELECT DISTINCT code_key FROM spans CROSS JOIN torrents "
+        f"WHERE code_key >= lo AND code_key < hi AND {compact} IN (?, ?)",
+        (*bounds, _LEADING_SEPARATORS, *forms),
+    )
+    return [str(row["code_key"]) for row in rows]
+
+
 def _resolve_with(
     conn: Any, code_key: str, all_keys: list[str],
     norm_map: dict[str, str] | None = None,
@@ -182,9 +217,9 @@ def resolve_alias(code_key: str, *, conn: Any | None = None) -> dict[str, Any]:
     stored key so callers fail closed instead of guessing.
     """
     if conn is not None:
-        return _resolve_with(conn, code_key, _all_keys(conn))
+        return _resolve_with(conn, code_key, _lookup_keys(conn, code_key))
     with db.session() as connection:
-        return _resolve_with(connection, code_key, _all_keys(connection))
+        return _resolve_with(connection, code_key, _lookup_keys(connection, code_key))
 
 
 def resolve_many(code_keys: list[str], *, conn: Any | None = None) -> dict[str, dict[str, Any]]:

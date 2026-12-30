@@ -41,6 +41,10 @@ _SECONDARY = (
     (r"(?:中字|字幕|subtitle|sub)(?![a-z])", 1),
 )
 
+# Identity parsing accepts a complete metadata field only. Keep its vocabulary
+# tied to the scoring rules without giving substrings (e.g. HDRX) tag status.
+SECONDARY_TAG = re.compile("|".join(pattern for pattern, _ in _SECONDARY), re.I)
+
 
 def compute_quality(
     version_text: str | None,

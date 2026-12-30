@@ -7,13 +7,13 @@ import io
 import time
 import weakref
 from collections import OrderedDict
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from .. import identity, repo, selector
+from .. import db, identity, repo, selector
 from ..numbering import normalize_query, parse_code
 
 router = APIRouter()
@@ -23,8 +23,25 @@ router = APIRouter()
 _LIVE_TTL = 300.0
 _LIVE_CACHE_MAX = 64
 _LIVE_MAX_CONCURRENCY = 4
-_LIVE_CACHE: "OrderedDict[str, tuple[float, dict[str, Any]]]" = OrderedDict()
-_LIVE_INFLIGHT: dict[str, asyncio.Task] = {}
+
+
+class _LiveScope(NamedTuple):
+    key: str
+    source_id: int
+    status: str
+    aliases: tuple[str, ...]
+    exact_request: str
+
+    @property
+    def cache_key(self) -> str | _LiveScope:
+        if not self.source_id and self.status == "unresolved":
+            return f"{self.key}|s0"
+        return self
+
+
+_LiveKey = str | _LiveScope
+_LIVE_CACHE: OrderedDict[_LiveKey, tuple[float, dict[str, Any]]] = OrderedDict()
+_LIVE_INFLIGHT: dict[_LiveKey, asyncio.Task] = {}
 _LIVE_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
     weakref.WeakKeyDictionary()
 )
@@ -49,15 +66,29 @@ def _live_semaphore() -> asyncio.Semaphore:
     return sem
 
 
-async def _fetch_live(code: str, key: str, source_id: int = 0,
-                      alias_keys: list[str] | None = None,
-                      identity_payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    cache_key = f"{key}|s{source_id or 0}"
+def _discard_changed_scopes(scope: _LiveScope) -> None:
+    # A -> B -> A must not restore the first A's snapshot. Detach old tasks
+    # without cancelling their waiters. Ambiguous siblings can coexist.
+    for mapping in (_LIVE_CACHE, _LIVE_INFLIGHT):
+        for old in list(mapping):
+            if isinstance(old, str):
+                stale = not scope.source_id and old == f"{scope.key}|s0" and old != scope.cache_key
+            else:
+                stale = (old.key == scope.key and old.source_id == scope.source_id
+                         and (old.status != scope.status or old.aliases != scope.aliases))
+            if stale:
+                mapping.pop(old, None)
+
+
+async def _fetch_live(scope: _LiveScope) -> dict[str, Any]:
+    key, source_id, status, alias_keys, exact_request = scope
     async with _live_semaphore():
         kwargs: dict[str, Any] = {"source_id": source_id or None}
-        if alias_keys and len(alias_keys) > 1:
-            kwargs["alias_keys"] = alias_keys
-        rows = selector.version_rows(key, **kwargs)
+        if status == "verified":
+            kwargs["alias_keys"] = list(alias_keys)
+        if source_id or exact_request:
+            kwargs["alias_status"] = status
+        rows = selector.version_rows(exact_request or key, **kwargs)
         in_range = [r for r in rows if selector.size_eligible(r.get("size_bytes"))]
         stats = await selector.live_stats(in_range) if in_range else {}
         now = int(time.time())
@@ -70,31 +101,30 @@ async def _fetch_live(code: str, key: str, source_id: int = 0,
         items.sort(key=lambda r: str(r.get("infohash") or ""))
         items.sort(key=selector.sort_key, reverse=True)
         payload = {
-            "code": code,
             "code_key": key,
             "source_id": source_id or None,
             "items": items,
             "recommended_hash": rec.get("recommended_hash"),
             "threshold": rec.get("threshold"),
             "checked_at": now,
-            "identity": identity_payload or {},
         }
-        _LIVE_CACHE[cache_key] = (float(now), payload)
-        _LIVE_CACHE.move_to_end(cache_key)
-        _prune_live_cache(float(now))
+        cache_key = scope.cache_key
+        if _LIVE_INFLIGHT.get(cache_key) is asyncio.current_task():
+            _LIVE_CACHE[cache_key] = (float(now), payload)
+            _LIVE_CACHE.move_to_end(cache_key)
+            _prune_live_cache(float(now))
         return payload
 
-def _start_live(code: str, key: str, source_id: int = 0,
-                alias_keys: list[str] | None = None,
-                identity_payload: dict[str, Any] | None = None) -> asyncio.Task:
-    """同一番号 + 同一来源只跑一个探测任务；后来者等待同一个 Future 的结果。"""
-    cache_key = f"{key}|s{source_id or 0}"
+
+def _start_live(scope: _LiveScope) -> asyncio.Task:
+    """同一来源、同一身份范围的请求共用一个探测任务。"""
+    cache_key = scope.cache_key
     task = _LIVE_INFLIGHT.get(cache_key)
     if task is None or task.done():
-        task = asyncio.create_task(_fetch_live(code, key, source_id, alias_keys, identity_payload))
+        task = asyncio.create_task(_fetch_live(scope))
         _LIVE_INFLIGHT[cache_key] = task
 
-        def _cleanup(done: asyncio.Task, cache_key: str = cache_key) -> None:
+        def _cleanup(done: asyncio.Task) -> None:
             if _LIVE_INFLIGHT.get(cache_key) is done:
                 _LIVE_INFLIGHT.pop(cache_key, None)
             if not done.cancelled():
@@ -127,24 +157,38 @@ def _key_of(text: str) -> tuple[str, str] | None:
 @router.get("/api/codes/{code_key}/live")
 async def code_live(code_key: str, refresh: int = 0, source_id: int = 0) -> dict[str, Any]:
     """按需探测同番号版本的实时做种数，返回 1–10 GiB 规则下的排序、排除原因与推荐（手动选版本用）。"""
-    parsed = _key_of(code_key)
+    # A source display may contain a date as a suffix. Keep the complete
+    # query in both the version lookup and the source-scoped live cache.
+    raw = code_key.strip()
+    if source_id:
+        source_key = db.source_lookup_key(raw)
+        parsed = (raw.upper(), source_key) if source_key else None
+    else:
+        parsed = _key_of(code_key)
     if not parsed:
         raise HTTPException(status_code=400, detail="识别不出番号")
     code, key = parsed
-    resolved = identity.resolve_alias(key)
+    resolved = identity.resolve_alias(raw if source_id and normalize_query(raw) == key else key)
     identity_payload = identity.public_identity(resolved)
-    alias_keys = list(resolved.get("keys") or [key])
+    status = resolved["status"]
+    alias_keys = ()
+    if status == "verified" or (status == "unresolved" and resolved["reason"] == "no_alias_candidate"):
+        alias_keys = tuple(sorted(resolved["keys"]))
+    exact_request = raw.upper() if status == "ambiguous" else ""
+    scope = _LiveScope(key, source_id, status, alias_keys, exact_request)
+    _discard_changed_scopes(scope)
+    cache_key = scope.cache_key
+    response = {"code": code, "identity": identity_payload}
     now = time.time()
     _prune_live_cache(now)
-    cache_key = f"{key}|s{source_id or 0}"
     cached = _LIVE_CACHE.get(cache_key)
     if not refresh and cached and now - cached[0] < _LIVE_TTL:
         _LIVE_CACHE.move_to_end(cache_key)
-        return {**cached[1], "cached": True, "identity": identity_payload}
+        return {**cached[1], **response, "cached": True}
 
-    task = _start_live(code, key, source_id, alias_keys, identity_payload)
+    task = _start_live(scope)
     payload = await asyncio.shield(task)
-    return {**payload, "cached": False}
+    return {**payload, **response, "cached": False}
 
 
 @router.get("/api/downloaded-codes")

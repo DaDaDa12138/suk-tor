@@ -6,7 +6,7 @@ Sukebei / JavDB 种子索引 + qBittorrent 一键下载。后端 FastAPI + SQLit
 
 ## 功能
 
-- **刷新结果补齐轮次状态（v2026-12-30a 候选）**：`POST /api/refresh` 的单个来源结果在部分失败分支补回已落库的 `outcome`。部分成功为 `partial`，`ok` 仍为 `false`；JavBus 零结果失败为 `failed`。见[发布说明](docs/RELEASE-NOTES-v2026-12-30a.md)。
+- **轮次状态与来源编号（v2026-12-30a 候选）**：刷新部分失败分支补回已落库的 `outcome`：部分成功为 `partial`，JavBus 零结果失败为 `failed`，两者 `ok` 均为 `false`。单源匹配区分可信完整编号、纯日期、厂牌与 `4K`、`HDR` 等画质标签，兼容完整日期编号紧邻日文或中文正文；歧义时限于请求的展示键，证据不足的旧编号可能仍无法匹配。见[发布说明](docs/RELEASE-NOTES-v2026-12-30a.md)。
 - **JavBus 轮次分享日与 JavDB 解析修正（v2026-12-29a）**：来源健康和设置页显示本轮已提交版本的最新有效上海分享日；修正 ISO 时间精度、过期轮次显示，以及 JavDB 列表结构分类和磁力行证据归属。本轮统计只覆盖本次返回且已提交的版本，见[发布说明](docs/RELEASE-NOTES-v2026-12-29a.md)。
 - **来源隔离与候补修订（v2026-12-28a）**：列表、筛选、详情和图集按所选来源取证；切源时隐藏旧结果，重试沿用已确认的目标。候补引入任务修订号，探测后重新核验再提交。同步修复作品资料搜索、来源轮次与发送历史、候选连接超时、限流和时间显示。含数据库迁移，见[发布说明](docs/RELEASE-NOTES-v2026-12-28a.md)。
 - **JavBus API v2.1.6/main 数据覆盖补修（v2026-12-27b）**：JavBus 磁力显式 `sortBy=date&sortOrder=desc` 后逐行验证、按 infohash 去重并按可证 `shareDate` 本地排序；响应上限 200 行/256 KiB，取消前 20 条预截断；新增磁力检查点、`history`/`head`/`recheck` 调度与有界头部短扫/旧作品复查；补充磁力重复/重对齐/缺锚点/超限/超时等诊断；`/api/movies/search` 仅发送兜底按需调用；前端统一展示分享日期、发售日与时间精度证据。不承诺全站最新或完整覆盖。
@@ -154,7 +154,7 @@ data/                 运行数据（不入库）
 - [外部 API 候选源审查](docs/EXTERNAL-API-CANDIDATE.md)：候选连接、正式源生命周期、授权边界与生产授权阻塞。
 - [设计细节与实测记录](docs/DESIGN.md)：抓取、封面、代理、性能、数据库演进。
 - [远程部署](docs/DEPLOY-REMOTE.md)：Docker Hub、OpenResty、证书、升级与回滚。
-- [v2026-12-30a 候选发布说明](docs/RELEASE-NOTES-v2026-12-30a.md)：刷新响应与已记录的轮次状态一致，含升级和回退要求。
+- [v2026-12-30a 候选发布说明](docs/RELEASE-NOTES-v2026-12-30a.md)：刷新轮次状态、来源编号与画质标签匹配、回退限制。
 - [v2026-12-29a 发布说明](docs/RELEASE-NOTES-v2026-12-29a.md)：JavBus 轮次分享日和 JavDB 解析修正，含升级和回退要求。
 - [v2026-12-28a 发布说明](docs/RELEASE-NOTES-v2026-12-28a.md)：来源隔离、候补修订、工作台、历史与显示修复，含升级和回退要求。
 - [v2026-12-27b 发布说明](docs/RELEASE-NOTES-v2026-12-27b.md)：JavBus API v2.1.6/main 数据覆盖补修。

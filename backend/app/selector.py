@@ -13,6 +13,7 @@ import time
 from typing import Any, Iterable
 
 from . import db, discovery, evidence, history as history_facts, peers, redact, repo, time_evidence
+from . import identity
 from .numbering import normalize_query, parse_code
 
 logger = logging.getLogger(__name__)
@@ -143,6 +144,7 @@ def candidate_rows(code_key: str, *, limit: int = MAX_PER_CODE) -> list[dict[str
 
 def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = None,
                  alias_keys: list[str] | None = None,
+                 alias_status: str | None = None,
                  exact_key: str | None = None) -> list[dict[str, Any]]:
     """Every stored version for a code, including out-of-range/unknown sizes.
 
@@ -158,8 +160,12 @@ def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = Non
     key = normalize_query(raw) or raw
     if not key:
         return []
+    if source_id and exact_key is None and alias_status is None and normalize_query(raw):
+        alias_status = identity.resolve_alias(raw)["status"]
     if exact_key is not None:
         query_keys = [str(exact_key).strip().upper()]
+    elif alias_status == "ambiguous":
+        query_keys = [raw]
     else:
         query_keys = [str(k).strip().upper() for k in dict.fromkeys(alias_keys or [key, raw]) if str(k).strip()]
     marks = ",".join("?" for _ in query_keys)
@@ -167,15 +173,11 @@ def version_rows(code_key: str, *, limit: int = 500, source_id: int | None = Non
         # Source-scoped version lookup must follow this source's own identity,
         # never the mutable global torrents.code_key.  exact_key keeps the
         # stored-key exactness used by send/deferred authorization.
-        if exact_key is not None:
+        if exact_key is not None or alias_status == "ambiguous":
             where_sql = "UPPER(" + db.source_display_sql("si_rel", "t") + ") IN (" + marks + ")"
             where_args = list(query_keys)
         else:
-            norm_keys: list[str] = []
-            for raw_key in query_keys:
-                nk = normalize_query(raw_key) or raw_key
-                if nk not in norm_keys:
-                    norm_keys.append(nk)
+            norm_keys = repo._normalize_code_key_list(query_keys)
             marks_norm = ",".join("?" for _ in norm_keys)
             where_sql = db.source_identity_sql("si_rel", "t") + " IN (" + marks_norm + ")"
             where_args = norm_keys
@@ -555,7 +557,7 @@ def scope_versions(
     hide_before_eff = int(hide_before or 0) or 2**31 - 1
     source_is_javdb = bool(source_id and str(evaluated[0].get("source_kind") or "") == "javdb") if evaluated else False
     norm_code_keys = (
-        {normalize_query(str(k)) or str(k).strip().upper() for k in code_keys}
+        set(repo._normalize_code_key_list(code_keys))
         if source_id and code_keys is not None else None
     )
 
@@ -705,7 +707,7 @@ def scope_versions(
         elif code:
             if source_id:
                 candidate = _row_source_key(r)
-                wanted = normalize_query(code) or str(code).strip().upper()
+                wanted = db.source_lookup_key(code) or str(code).strip().upper()
                 if not candidate or candidate != wanted:
                     continue
             elif code_key != code:
