@@ -129,6 +129,9 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
         whole_round_failed = _whole_round_failed(
             safe_stats, last_run, item.get("rounds"), actual_round
         )
+        structured_reason = _attempt_stop_reason(
+            safe_stats, last_run, item.get("rounds"), actual_round
+        )
         actual_ok = item.get("last_attempt_ok")
         actual_stop = item.get("last_attempt_stop_reason")
         gate_cond = gate_reason if (item.get("last_attempt_at") and actual_ok is False
@@ -145,6 +148,7 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
             whole_round_failed=whole_round_failed,
             gate_reason=gate_cond,
             metadata_only=bool(safe_stats.get("feed_metadata_only")),
+            structured_reason=structured_reason,
         )
         item["enabled"] = enabled
         item["status"] = status
@@ -156,7 +160,14 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
         item["last_new"] = last_new
         raw_safe = redact.sanitize_error(raw_error) if raw_error else None
         item["last_error"] = raw_safe
-        item["last_advice"] = redact.advice_for_error(raw_error) if raw_error else None
+        text_advice = redact.advice_for_error(raw_error) if raw_error else None
+        structured_conflict = bool(
+            raw_error and _structured_non_auth_failure(structured_reason)
+            and status == "failed" and redact.is_auth_error(raw_error)
+        )
+        item["last_advice"] = (
+            _structured_failure_advice(raw_error) if structured_conflict else text_advice
+        )
         item["last_result"] = _last_result(
             raw_error, last_ok, bool(safe_stats.get("partial_error")),
             whole_round_failed=whole_round_failed,
@@ -409,6 +420,51 @@ def _last_attempt_recorded(stats: dict[str, Any],
     return _associated_round(stats, last_run, rounds) is not None
 
 
+def _attempt_stop_reason(stats: dict[str, Any],
+                         last_run: int | None,
+                         rounds: list[dict[str, Any]] | None,
+                         actual_round: dict[str, Any] | None) -> str | None:
+    """Structured stop reason for the current attempt, if recorded.
+
+    Row stats are authoritative; an associated round is used only when its safe
+    stats match the row core (minus outcome), matching _whole_round_failed.
+    """
+    reason = stats.get("stop_reason")
+    if isinstance(reason, str) and reason in cr.REASONS:
+        return reason
+    matches = _associated_round(stats, last_run, rounds)
+    if matches is not None:
+        reason = matches.get("stop_reason")
+        if isinstance(reason, str) and reason in cr.REASONS:
+            return reason
+    rounds = rounds or []
+    latest_round = rounds[0] if rounds else None
+    if not last_run and latest_round is not None and actual_round is not None:
+        if (latest_round.get("id") == actual_round.get("id")
+                and latest_round.get("outcome") == "failed"):
+            reason = latest_round.get("stop_reason")
+            if isinstance(reason, str) and reason in cr.REASONS:
+                return reason
+    return None
+
+
+_AUTH_STATUS_REASONS = frozenset({
+    "auth_fail", "detail_permission_denied", "authorization_revoked",
+})
+_STRUCTURE_HINTS = ("parse", "structure", "schema", "解析", "结构", "unsupported", "布局")
+
+
+def _structured_non_auth_failure(reason: str | None) -> bool:
+    return bool(reason) and reason not in _AUTH_STATUS_REASONS
+
+
+def _structured_failure_advice(raw_error: str | None) -> str:
+    text = (raw_error or "").lower()
+    if any(hint in text for hint in _STRUCTURE_HINTS):
+        return "来源页面结构可能已变化：检查来源配置与解析结果，先不要反复重试。"
+    return "查看最近一次失败原因，确认来源可用后再重试。"
+
+
 def _whole_round_failed(
     stats: dict[str, Any],
     last_run: int | None,
@@ -507,6 +563,7 @@ def _status_for(
     whole_round_failed: bool = False,
     gate_reason: str | None = None,
     metadata_only: bool = False,
+    structured_reason: str | None = None,
 ) -> str:
     if not enabled:
         return "disabled"
@@ -522,6 +579,10 @@ def _status_for(
         return "rate_limited"
     if not whole_round_failed and last_error and partial_error:
         return "partial"
+    if structured_reason in _AUTH_STATUS_REASONS:
+        return "auth"
+    if _structured_non_auth_failure(structured_reason) and (whole_round_failed or last_error):
+        return "failed"
     if last_error and redact.is_auth_error(last_error):
         return "auth"
     if whole_round_failed or last_error:
@@ -799,8 +860,7 @@ def _diagnosis_group(status: str, result_kind: str, raw_error: str | None, advic
         return "permission_rate_limit", advice or "等退避结束后再试；不要连续手动检查。"
     if status == "failed":
         text = (raw_error or "").lower()
-        structure_hints = ("parse", "structure", "schema", "解析", "结构", "unsupported", "布局")
-        if any(hint in text for hint in structure_hints):
+        if any(hint in text for hint in _STRUCTURE_HINTS):
             return "structure_adaptation", "来源页面结构可能已变化：检查来源配置与解析结果，先不要反复重试。"
         if "403" in text or "401" in text or "permission" in text or "权限" in text:
             return "permission_rate_limit", advice or "检查来源权限或登录态，不要连续手动重试。"
@@ -991,6 +1051,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         rounds = rounds_by_source.get(sid) or []
         actual_round = actual_rounds_by_source.get(sid)
         whole_round_failed = _whole_round_failed(safe_stats, last_run, rounds, actual_round)
+        structured_reason = _attempt_stop_reason(safe_stats, last_run, rounds, actual_round)
         last_attempt_at = (actual_round["at"] if actual_round
                            else (last_run if not rounds else None))
         gate_blocked_now = bool(rounds and int((rounds[0].get("stats") or {}).get("gate_blocked") or 0))
@@ -1021,6 +1082,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             gate_reason=gate_reason if (actual_round and not actual_round.get("ok")
                                         and actual_round.get("stop_reason") == gate_reason) else None,
             metadata_only=bool(safe_stats.get("feed_metadata_only")),
+            structured_reason=structured_reason,
         )
         block = feed.retry_block_reason(source, now)
         next_run_at = None
@@ -1045,7 +1107,16 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             "counts": None,
         }
         translation["counts"] = tr_stats_by_source.get(sid)
-        diagnosis_group, diagnosis_advice = _diagnosis_group(status, result_kind, raw_error, redact.advice_for_error(raw_error) if raw_error else None)
+        text_advice = redact.advice_for_error(raw_error) if raw_error else None
+        structured_conflict = bool(
+            raw_error and _structured_non_auth_failure(structured_reason)
+            and status == "failed" and redact.is_auth_error(raw_error)
+        )
+        diagnosis_group, diagnosis_advice = _diagnosis_group(
+            status, result_kind, raw_error,
+            None if structured_conflict else text_advice,
+        )
+        last_advice = diagnosis_advice if structured_conflict else text_advice
         latest_round = rounds[0] if rounds else None
         failure_evidenced = bool(
             latest_round and (latest_round.get("stop_reason") or latest_round.get("reasons"))
@@ -1090,7 +1161,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "last_count": last_count,
                 "last_new": last_new,
                 "last_error": safe_error,
-                "last_advice": redact.advice_for_error(raw_error) if raw_error else None,
+                "last_advice": last_advice,
                 "next_run_at": next_run_at,
                 "rate_limit_remaining": source_remaining,
                 "backoff_remaining": rate_limit_wait if status == "rate_limited" else 0,

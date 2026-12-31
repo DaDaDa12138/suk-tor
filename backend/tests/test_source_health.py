@@ -13,9 +13,11 @@ from app import (
     covers,
     db,
     feed,
+    javdb_auth,
     redact,
     sites,
     sites_javbus,
+    sites_javdb,
     source_health,
     sources,
     settings_store,
@@ -123,6 +125,31 @@ def _javbus_source(name: str = "Synthetic JavBus") -> dict:
         "kind": "javbus",
         "url": f"https://example.invalid/{slug}",
     }, allow_formal=True)
+
+
+def _javdb_source(name: str = "Synthetic JavDB") -> dict:
+    slug = "".join(ch if ch.isalnum() else "-" for ch in name).strip("-") or "source"
+    return sources.save_source({
+        "name": name,
+        "kind": "javdb",
+        "url": f"https://example.invalid/javdb/{slug}",
+        "params": {"pages": 1},
+    }, allow_formal=True)
+
+
+def _patch_javdb_list(monkeypatch, page) -> list[str]:
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        if isinstance(page, Exception):
+            raise page
+        return page.encode(), "text/html", url
+
+    monkeypatch.setattr(sites_javdb, "_pick", lambda url: (None, None))
+    monkeypatch.setattr(sites.net, "get", fake_get)
+    monkeypatch.setattr(javdb_auth, "stored_cookie", lambda: "")
+    return calls
 
 
 def _patch_refresh(monkeypatch) -> None:
@@ -1235,3 +1262,333 @@ def test_health_mixed_summary_and_cache_keep_failed_round_consistent(health_clea
         for field in ("status", "last_result", "result_kind", "diagnosis_group",
                       "diagnosis_advice", "latest_round", "reasons"):
             assert second_items[sid][field] == items[sid][field]
+
+
+def test_health_javdb_list_layout_failure_is_failed_not_auth(health_clean, monkeypatch) -> None:
+    """列表结构失败必须按结构化轮次显示失败，不能被“未重试匿名/自动登录”文本误报认证异常。"""
+    _patch_refresh(monkeypatch)
+    monkeypatch.setattr(cr, "set_gate", lambda *a, **k: None)
+    skeleton = '<div class="movie-list"><i></i></div>'
+    calls = _patch_javdb_list(monkeypatch, skeleton)
+    source = _javdb_source("Synthetic layout failure")
+
+    result = asyncio.run(feed.refresh_source(source))
+    assert len(calls) == 1 and "page=1" in calls[0]
+    assert result["ok"] is False and result["outcome"] == "failed"
+    assert result["items"] == 0 and result["new"] == 0
+    stored = sources.get_source(source["id"])
+    stored_stats = json.loads(stored["last_stats"])
+    assert stored_stats["stop_reason"] == "list_layout"
+    assert stored_stats["stop_stage"] == "list"
+    assert stored_stats["reasons"] == {"list_layout": 1}
+    assert stored_stats["list_layout"] == 1 and stored_stats["lists_failed"] == 0
+    assert "未重试匿名/自动登录" in stored["last_error"]
+    with db.session() as conn:
+        round_row = conn.execute(
+            "SELECT id, at, ok, stats FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 1",
+            (source["id"],),
+        ).fetchone()
+    round_stats = json.loads(round_row["stats"])
+    assert round_row["ok"] == 0 and round_stats["outcome"] == "failed"
+    assert {k: v for k, v in round_stats.items() if k != "outcome"} == stored_stats
+
+    with db.session() as conn:
+        before_source = dict(conn.execute(
+            "SELECT last_run,last_ok,last_new,last_count,last_error,last_stats FROM sources WHERE id=?",
+            (source["id"],),
+        ).fetchone())
+        before_round = dict(conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()[0])
+
+    body = _health_body()
+    item = _health_item(body, source["id"])
+    assert item["status"] == "failed" and item["status_label"] == "失败"
+    assert item["last_result"] == "failed" and item["result_kind"] == "unknown"
+    assert item["outcome"] == "failed" and item["latest_round"]["outcome"] == "failed"
+    assert item["last_attempt_recorded"] is True
+    assert item["stop_reason"] == "list_layout" and item["stop_stage"] == "list"
+    assert {r["code"]: r["count"] for r in item["reasons"]} == {"list_layout": 1}
+    assert item["last_stats"]["list_layout"] == 1
+    assert item["diagnosis_group"] == "structure_adaptation"
+    assert "结构" in item["diagnosis_advice"]
+    assert "登录" not in (item["last_advice"] or "")
+    assert "Cookie" not in (item["last_advice"] or "")
+    assert body["summary"]["counts"]["failed"] == 1
+    assert body["summary"]["counts"]["auth"] == 0
+    assert body["summary"]["attention"] == 1 and body["summary"]["healthy"] == 0
+    assert body["summary"]["quality"]["last_actual"]["counts"] == {"failed": 1}
+    assert body["cache"]["hit"] is False
+
+    with db.session() as conn:
+        after_source = dict(conn.execute(
+            "SELECT last_run,last_ok,last_new,last_count,last_error,last_stats FROM sources WHERE id=?",
+            (source["id"],),
+        ).fetchone())
+        after_round = dict(conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()[0])
+    assert after_source == before_source and after_round == before_round
+
+    second = _health_body()
+    second_item = _health_item(second, source["id"])
+    assert second["cache"]["hit"] is True
+    for field in ("status", "status_label", "last_result", "result_kind", "outcome",
+                  "diagnosis_group", "diagnosis_advice", "last_advice", "latest_round",
+                  "reasons", "last_attempt_recorded", "last_stats"):
+        assert second_item[field] == item[field]
+    assert second["summary"]["counts"] == body["summary"]["counts"]
+    assert second["summary"]["quality"]["last_actual"]["counts"] == \
+        body["summary"]["quality"]["last_actual"]["counts"]
+
+
+def test_health_network_and_real_auth_failures_keep_structured_classification(
+    health_clean, monkeypatch
+) -> None:
+    """network_error 仍是普通失败；真实 401/403 认证失败仍显示 auth，不被布局/失败覆盖。"""
+    _patch_refresh(monkeypatch)
+    monkeypatch.setattr(cr, "set_gate", lambda *a, **k: None)
+
+    network_error = httpx.HTTPStatusError(
+        "synthetic",
+        request=httpx.Request("GET", "https://example.invalid/"),
+        response=httpx.Response(503),
+    )
+    _patch_javdb_list(monkeypatch, network_error)
+    network = _javdb_source("Synthetic network failure")
+    network_result = asyncio.run(feed.refresh_source(network))
+    assert network_result["ok"] is False and network_result["outcome"] == "failed"
+
+    auth_error = httpx.HTTPStatusError(
+        "synthetic",
+        request=httpx.Request("GET", "https://example.invalid/"),
+        response=httpx.Response(401),
+    )
+    _patch_javdb_list(monkeypatch, auth_error)
+    auth = _javdb_source("Synthetic auth failure")
+    auth_result = asyncio.run(feed.refresh_source(auth))
+    assert auth_result["ok"] is False and auth_result["outcome"] == "blocked"
+    auth_row = sources.get_source(auth["id"])
+    auth_stats = json.loads(auth_row["last_stats"])
+    assert auth_stats["stop_reason"] == "auth_fail"
+    assert auth_stats["reasons"] == {"auth_fail": 1}
+    with db.session() as conn:
+        auth_round = conn.execute(
+            "SELECT ok,stats FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 1",
+            (auth["id"],),
+        ).fetchone()
+    assert auth_round["ok"] == 0
+    assert json.loads(auth_round["stats"])["outcome"] == "blocked"
+
+    body = _health_body()
+    network_item = _health_item(body, network["id"])
+    auth_item = _health_item(body, auth["id"])
+    assert network_item["status"] == "failed" and network_item["last_result"] == "failed"
+    assert network_item["outcome"] == "failed"
+    assert network_item["stop_reason"] == "network_error"
+    assert network_item["diagnosis_group"] != "permission_rate_limit"
+    assert "登录" not in (network_item["last_advice"] or "")
+    assert auth_item["status"] == "auth"
+    assert auth_item["status_label"] == "登录或认证异常"
+    assert auth_item["last_result"] == "failed" and auth_item["outcome"] == "blocked"
+    assert auth_item["stop_reason"] == "auth_fail"
+    assert auth_item["latest_round"]["outcome"] == "blocked"
+    assert auth_item["diagnosis_group"] == "permission_rate_limit"
+    assert auth_item["last_attempt_recorded"] is True
+    assert "登录" in (auth_item["last_advice"] or "")
+    assert body["summary"]["counts"]["failed"] == 1
+    assert body["summary"]["counts"]["auth"] == 1
+    assert body["summary"]["attention"] == 2
+
+
+def test_health_legacy_unknown_unrecorded_layout_statuses(health_clean) -> None:
+    """旧记录文本回退、未知原因、未记录轮次均按明确结构化证据给出稳定状态。"""
+    now = int(time.time())
+    legacy_auth = _javbus_source("Legacy auth text")
+    _set_source_run(
+        legacy_auth["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="401 Unauthorized 登录态失效", last_stats={},
+    )
+
+    unknown = _javbus_source("Unknown reason layout text")
+    unknown_stats = {
+        "outcome": "failed", "stop_reason": "unknown_result", "stop_stage": "list",
+        "reasons": {"unknown_result": 1},
+    }
+    _set_source_run(
+        unknown["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录",
+        last_stats={k: v for k, v in unknown_stats.items() if k != "outcome"},
+    )
+    _add_round(unknown["id"], now, False, unknown_stats)
+
+    unrecorded = _javbus_source("Unrecorded fallback layout")
+    unrecorded_stats = {
+        "outcome": "failed", "stop_reason": "list_layout", "stop_stage": "list",
+        "reasons": {"list_layout": 1}, "list_layout": 1, "round_recorded": 0,
+    }
+    _set_source_run(
+        unrecorded["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录",
+        last_stats=unrecorded_stats,
+    )
+
+    missing_marker = _javbus_source("Missing marker layout")
+    missing_stats = {
+        "outcome": "failed", "stop_reason": "list_layout", "stop_stage": "list",
+        "reasons": {"list_layout": 1}, "list_layout": 1,
+    }
+    _set_source_run(
+        missing_marker["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录",
+        last_stats=missing_stats,
+    )
+
+    body = _health_body()
+    legacy_item = _health_item(body, legacy_auth["id"])
+    assert legacy_item["status"] == "auth"
+    assert legacy_item["diagnosis_group"] == "permission_rate_limit"
+    assert "登录" in (legacy_item["last_advice"] or "")
+
+    for source, expected_reason in (
+        (unknown, "unknown_result"),
+        (unrecorded, "list_layout"),
+        (missing_marker, "list_layout"),
+    ):
+        item = _health_item(body, source["id"])
+        assert item["status"] == "failed"
+        assert item["last_result"] == "failed"
+        assert item["diagnosis_group"] == "structure_adaptation"
+        assert "结构" in item["diagnosis_advice"]
+        assert "登录" not in (item["last_advice"] or "")
+        assert item["last_stats"]["stop_reason"] == expected_reason
+    unknown_item = _health_item(body, unknown["id"])
+    assert unknown_item["outcome"] == "failed"
+    assert unknown_item["latest_round"]["outcome"] == "failed"
+    assert unknown_item["stop_reason"] == "unknown_result"
+    for source in (unrecorded, missing_marker):
+        item = _health_item(body, source["id"])
+        assert item["latest_round"] is None and item["outcome"] is None
+        assert item["stop_reason"] is None
+        assert item["last_attempt_recorded"] is False
+    assert unknown_item["last_attempt_recorded"] is True
+    assert body["summary"]["counts"]["failed"] == 3
+    assert body["summary"]["counts"]["auth"] == 1
+    assert body["summary"]["attention"] == 4
+
+
+def test_health_same_second_layout_round_wins_over_older_auth_round(health_clean) -> None:
+    """同秒多条轮次按最新 id 关联；较旧 auth 轮次不能把 layout 失败改写成 auth。"""
+    now = int(time.time())
+    source = _javbus_source("Same second layout")
+    layout_stats = {
+        "outcome": "failed", "stop_reason": "list_layout", "stop_stage": "list",
+        "reasons": {"list_layout": 1}, "list_layout": 1, "round_recorded": 1,
+    }
+    _set_source_run(
+        source["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录",
+        last_stats={k: v for k, v in layout_stats.items() if k != "outcome"},
+    )
+    _add_round(source["id"], now, False, {
+        "outcome": "blocked", "stop_reason": "auth_fail", "stop_stage": "list",
+        "reasons": {"auth_fail": 1},
+    })
+    newer_id = _add_round(source["id"], now, False, layout_stats)
+
+    body = _health_body()
+    item = _health_item(body, source["id"])
+    assert item["latest_round"]["id"] == newer_id
+    assert item["status"] == "failed" and item["last_result"] == "failed"
+    assert item["outcome"] == "failed" and item["stop_reason"] == "list_layout"
+    assert item["last_attempt_recorded"] is True
+    assert item["diagnosis_group"] == "structure_adaptation"
+    assert "登录" not in (item["last_advice"] or "")
+
+
+def test_health_gate_priority_and_unrelated_source_status(health_clean, monkeypatch) -> None:
+    """闸门优先于文本/来源状态，但不改写不匹配闸门原因的其他来源实际结果。"""
+    now = int(time.time())
+    gates = {
+        "javbus": {
+            "kind": "javbus", "reason": "rate_limited", "label": "被限流", "stage": "list",
+            "until": now + 60, "remaining": 60, "at": now,
+        },
+        "nyaa": {
+            "kind": "nyaa", "reason": "auth_fail", "label": "登录态/访问被拒绝", "stage": "list",
+            "until": now + 60, "remaining": 60, "at": now,
+        },
+        "rss": {
+            "kind": "rss", "reason": "rate_limited", "label": "被限流", "stage": "list",
+            "until": now + 60, "remaining": 60, "at": now,
+        },
+    }
+    monkeypatch.setattr(cr, "get_gate", lambda kind, now=None: gates.get(kind))
+
+    rate = sources.save_source(
+        {"name": "Gate rate", "kind": "javbus", "url": "https://example.invalid/gate-rate"},
+        allow_formal=True,
+    )
+    rate_stats = {
+        "outcome": "blocked", "stop_reason": "rate_limited", "stop_stage": "list",
+        "reasons": {"rate_limited": 1},
+    }
+    _set_source_run(
+        rate["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="登录态失效", last_stats={k: v for k, v in rate_stats.items() if k != "outcome"},
+    )
+    _add_round(rate["id"], now, False, rate_stats)
+
+    auth = sources.save_source(
+        {"name": "Gate auth", "kind": "nyaa", "url": "https://example.invalid/gate-auth"},
+        allow_formal=True,
+    )
+    auth_stats = {
+        "outcome": "blocked", "stop_reason": "auth_fail", "stop_stage": "list",
+        "reasons": {"auth_fail": 1},
+    }
+    _set_source_run(
+        auth["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="javdb 列表结构无法解析（layout_or_empty）",
+        last_stats={k: v for k, v in auth_stats.items() if k != "outcome"},
+    )
+    _add_round(auth["id"], now, False, auth_stats)
+
+    unrelated = sources.save_source(
+        {"name": "Gate unrelated layout", "kind": "rss", "url": "https://example.invalid/gate-layout"},
+        allow_formal=True,
+    )
+    layout_stats = {
+        "outcome": "failed", "stop_reason": "list_layout", "stop_stage": "list",
+        "reasons": {"list_layout": 1}, "list_layout": 1,
+    }
+    _set_source_run(
+        unrelated["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录",
+        last_stats={k: v for k, v in layout_stats.items() if k != "outcome"},
+    )
+    _add_round(unrelated["id"], now, False, layout_stats)
+
+    body = _health_body()
+    rate_item = _health_item(body, rate["id"])
+    auth_item = _health_item(body, auth["id"])
+    unrelated_item = _health_item(body, unrelated["id"])
+    assert rate_item["status"] == "rate_limited" and rate_item["gate_reason"] == "rate_limited"
+    assert auth_item["status"] == "auth" and auth_item["gate_reason"] == "auth_fail"
+    assert unrelated_item["status"] == "failed"
+    assert unrelated_item["gate_reason"] == "rate_limited"
+    assert unrelated_item["last_result"] == "failed"
+    assert unrelated_item["diagnosis_group"] == "structure_adaptation"
+    assert "登录" not in (unrelated_item["last_advice"] or "")
+    assert body["summary"]["counts"]["rate_limited"] == 1
+    assert body["summary"]["counts"]["auth"] == 1
+    assert body["summary"]["counts"]["failed"] == 1
+    assert body["summary"]["gated"] == 3
+    second = _health_body()
+    assert second["cache"]["hit"] is True
+    for source, expected in (
+        (rate, "rate_limited"), (auth, "auth"), (unrelated, "failed"),
+    ):
+        assert _health_item(second, source["id"])["status"] == expected

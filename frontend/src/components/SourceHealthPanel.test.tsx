@@ -2675,6 +2675,151 @@ describe("SourceHealthPanel workbench", () => {
     });
   });
 
+  describe("手动检查等待上限与健康请求超时恢复", () => {
+    async function flush(n = 10) {
+      for (let i = 0; i < n; i += 1) await Promise.resolve();
+    }
+    function baseRound(id: number): SourceRound {
+      return {
+        id, at: NOW - 100, ok: true, outcome: "ok_no_new", outcome_label: "成功 · 无新增",
+        record_kind: "actual", record_kind_label: "实际尝试", reasons: [], stats: {},
+      };
+    }
+    function baseHealthItem(name: string): SourceHealthItem {
+      const round = baseRound(30);
+      return item({
+        id: 1, name, kind: "javbus", kind_label: "JavBus",
+        status: "ok_empty", status_label: "正常但无新结果", last_result: "ok",
+        last_attempt_at: round.at, last_ok_at: round.at, last_recorded_run_at: round.at,
+        latest_round: round, last_attempt_round: round, latest_round_id: 30,
+        outcome: "ok_no_new", outcome_label: "成功 · 无新增", retry_allowed: true,
+        last_new: 0, last_count: 1,
+      });
+    }
+
+    it.each([
+      ["retrying=true", { retrying: true, running_source_id: null, running_source_name: null }],
+      ["running_source_id=当前源", { retrying: false, running_source_id: 1, running_source_name: "持久运行源" }],
+    ] as const)("持久 active worker 信号（%s）：20 秒降频有界，60 秒退出未确认并停止快速轮询", async (_label, workerOver) => {
+      vi.useFakeTimers();
+      const initial = baseHealthItem("持久运行源");
+      const persistent = snapshot([initial]);
+      persistent.worker = { ...persistent.worker, ...workerOver };
+      sourceHealth.mockReset().mockResolvedValueOnce(snapshot([initial])).mockResolvedValue(persistent);
+      sourceRounds.mockResolvedValue({ source_id: 1, total: 1, limit: 10, offset: 0, items: [baseRound(30)] });
+      renderPanel();
+      await act(async () => { await flush(8); });
+      const detail = screen.getByRole("region", { name: /持久运行源 采集状态/ });
+      await act(async () => {
+        fireEvent.click(within(detail).getByRole("button", { name: "刷新" }));
+        await flush(10);
+      });
+      expect(within(detail).getByText("刷新中…")).toBeInTheDocument();
+      const callsAtStart = sourceHealth.mock.calls.length;
+      expect(callsAtStart).toBe(2);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000); await flush(12); });
+      expect(within(detail).getByText("刷新中…")).toBeInTheDocument();
+      expect(within(detail).queryByText(/上次手动检查未确认/)).toBeNull();
+      const callsAt20 = sourceHealth.mock.calls.length;
+      expect(callsAt20).toBeGreaterThan(callsAtStart);
+      expect(callsAt20).toBeLessThanOrEqual(callsAtStart + 8);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(880_000); await flush(16); });
+      expect(within(detail).queryByText("刷新中…")).toBeNull();
+      expect(within(detail).getByText(/上次手动检查未确认/)).toBeInTheDocument();
+      const toasts = Array.from(document.querySelectorAll(".toast"));
+      const lastToast = toasts[toasts.length - 1] as HTMLElement;
+      expect(lastToast.className).toContain("toast-err");
+      expect(lastToast.textContent).toContain("检查结果未确认");
+      expect(lastToast.textContent).toContain("等待上限");
+      expect(lastToast.textContent).not.toContain("检查完成");
+      const callsAtTimeout = sourceHealth.mock.calls.length;
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(8_000); await flush(12); });
+      expect(sourceHealth.mock.calls.length).toBe(callsAtTimeout);
+      vi.useRealTimers();
+    });
+
+    it("健康请求永久在途：10 秒超时解除 loading 并中止请求，顶部刷新可点击且手动恢复", async () => {
+      vi.useFakeTimers();
+      const initial = baseHealthItem("健康挂起源");
+      const recoveredRound = { ...baseRound(30), id: 31, at: NOW + 50, outcome: "ok_new", outcome_label: "成功 · 有新入库" };
+      const recovered = item({
+        ...initial, status: "ok", status_label: "正常", last_result: "ok",
+        last_attempt_at: recoveredRound.at, last_ok_at: recoveredRound.at, last_recorded_run_at: recoveredRound.at,
+        latest_round: recoveredRound, last_attempt_round: recoveredRound, latest_round_id: 31,
+        outcome: "ok_new", outcome_label: "成功 · 有新入库", last_new: 1, last_count: 1,
+      });
+      const never = new Promise<SourceHealthSnapshot>(() => undefined);
+      sourceHealth.mockReset().mockResolvedValueOnce(snapshot([initial])).mockReturnValueOnce(never).mockResolvedValue(snapshot([recovered]));
+      sourceRounds.mockResolvedValue({ source_id: 1, total: 1, limit: 10, offset: 0, items: [baseRound(30)] });
+      renderPanel();
+      await act(async () => { await flush(8); });
+      const detail = screen.getByRole("region", { name: /健康挂起源 采集状态/ });
+      await act(async () => {
+        fireEvent.click(within(detail).getByRole("button", { name: "刷新" }));
+        await flush(10);
+      });
+      expect(within(detail).getByText("刷新中…")).toBeInTheDocument();
+      expect(sourceHealth.mock.calls.length).toBe(2);
+      const signal = sourceHealth.mock.calls[1][0] as AbortSignal;
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBe(false);
+      const topRefresh = screen.getByRole("button", { name: "刷新状态" }) as HTMLButtonElement;
+      expect(topRefresh.disabled).toBe(true);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); await flush(12); });
+      expect(sourceHealth.mock.calls.length).toBe(2);
+      expect(within(detail).getByText("刷新中…")).toBeInTheDocument();
+      expect(topRefresh.disabled).toBe(true);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); await flush(16); });
+      expect(within(detail).queryByText("刷新中…")).toBeNull();
+      expect(within(detail).getByText(/上次手动检查未确认/)).toBeInTheDocument();
+      expect(sourceHealth.mock.calls.length).toBe(2);
+      expect(signal.aborted).toBe(true);
+      const toasts = Array.from(document.querySelectorAll(".toast"));
+      const lastToast = toasts[toasts.length - 1] as HTMLElement;
+      expect(lastToast.className).toContain("toast-err");
+      expect(lastToast.textContent).toContain("检查结果未确认");
+      expect(screen.getByText(/读取采集源状态超时/)).toBeInTheDocument();
+      expect(topRefresh.disabled).toBe(false);
+      expect(topRefresh.textContent).toBe("刷新状态");
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(8_000); await flush(12); });
+      expect(sourceHealth.mock.calls.length).toBe(2);
+
+      await act(async () => {
+        fireEvent.click(topRefresh);
+        await flush(12);
+      });
+      expect(sourceHealth.mock.calls.length).toBe(3);
+      expect(within(detail).queryByText(/上次手动检查未确认/)).toBeNull();
+      expect(screen.queryByText(/读取采集源状态超时/)).toBeNull();
+      expect(topRefresh.disabled).toBe(false);
+      vi.useRealTimers();
+    });
+
+    it("初始健康请求永久在途：超时后清除加载并显示错误与可重试按钮", async () => {
+      vi.useFakeTimers();
+      const never = new Promise<SourceHealthSnapshot>(() => undefined);
+      sourceHealth.mockReset().mockReturnValueOnce(never).mockResolvedValue(snapshot([baseHealthItem("初始挂起源")]));
+      renderPanel();
+      await act(async () => { await flush(8); });
+      expect(screen.getByText("正在读取采集源状态…")).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); await flush(12); });
+      expect(screen.queryByText("正在读取采集源状态…")).toBeNull();
+      expect(screen.getByRole("alert")).toHaveTextContent("读取采集源状态超时");
+      const retryBtn = screen.getByRole("button", { name: "重试" });
+      expect(retryBtn).toBeEnabled();
+      await act(async () => { fireEvent.click(retryBtn); await flush(12); });
+      expect(sourceHealth.mock.calls.length).toBe(2);
+      expect(screen.getAllByText("初始挂起源").length).toBeGreaterThan(0);
+      vi.useRealTimers();
+    });
+  });
+
   describe("JavBus 本轮最新分享日", () => {
     const latest = { ...ROUND_OLDER, id: 28, stats: { items_returned: 7, javbus_share_valid: 5, javbus_latest_share_ymd: 20261004 } };
     const older = { ...ROUND_OLDER, id: 27, at: NOW - 1800, ok: false, outcome: "partial", outcome_label: "部分成功",

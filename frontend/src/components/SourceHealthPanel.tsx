@@ -9,7 +9,11 @@ import type { SourceAttemptStats, SourceCoverageReport, SourceEvidenceCounters, 
 
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
+const FAST_POLL_SLOW_MS = 10_000;
+const FAST_POLL_BURST_MS = 14_000;
 const MANUAL_CHECK_TIMEOUT_MS = 10_000;
+const MANUAL_CHECK_ACTIVE_HARD_TIMEOUT_MS = 900_000;
+const HEALTH_REQUEST_TIMEOUT_MS = 10_000;
 const ROUND_PAGE = 10;
 // 后端健康快照每个来源最多附带最近 5 轮；轮次表每个来源保留最近 50 轮。
 const SNAPSHOT_ROUND_LIMIT = 5;
@@ -733,6 +737,11 @@ export function SourceHealthPanel({
   const [pending, setPending] = useState<number[]>([]);
   const aliveRef = useRef(true);
   const inflightRef = useRef(false);
+  const healthReqRef = useRef(0);
+  const healthAbortRef = useRef<AbortController | null>(null);
+  const [fastPollPaused, setFastPollPaused] = useState(false);
+  const fastPollPausedRef = useRef(false);
+  const workerPollRef = useRef<{ key: string; startedAt: number } | null>(null);
   const checkingRef = useRef<Record<number, CheckingBaseline>>({});
   const roundsAbortRef = useRef<AbortController | null>(null);
   const roundsReqRef = useRef(0);
@@ -799,11 +808,15 @@ export function SourceHealthPanel({
       const active = item?.status === "running"
         || worker?.running_source_id === id
         || Boolean(worker?.retrying && (!worker.running_source_id || worker.running_source_id === id));
-      if (active) continue;
+      if (active && now - baseline.startedAt < MANUAL_CHECK_ACTIVE_HARD_TIMEOUT_MS) continue;
       delete next[id];
       changed = true;
       setUnconfirmedChecks((prev) => ({ ...prev, [id]: { baseline, at: Date.now() } }));
-      toast("err", `「${item?.name ?? `来源 #${id}`}」检查结果未确认：未观察到新的轮次或来源记录，已停止等待，可手动刷新后重试`);
+      if (active) {
+        toast("err", `「${item?.name ?? `来源 #${id}`}」检查结果未确认：后台运行信号持续超过 ${Math.round(MANUAL_CHECK_ACTIVE_HARD_TIMEOUT_MS / 1000)} 秒等待上限，已停止等待，可手动刷新后重试`);
+      } else {
+        toast("err", `「${item?.name ?? `来源 #${id}`}」检查结果未确认：未观察到新的轮次或来源记录，已停止等待，可手动刷新后重试`);
+      }
     }
     if (changed) { checkingRef.current = next; setChecking(next); }
   }, [toast]);
@@ -992,12 +1005,33 @@ export function SourceHealthPanel({
 
   const load = useCallback(async (manual = false) => {
     if (inflightRef.current) return;
+    if (fastPollPausedRef.current) {
+      fastPollPausedRef.current = false;
+      setFastPollPaused(false);
+    }
     inflightRef.current = true;
+    const reqId = ++healthReqRef.current;
+    const controller = new AbortController();
+    healthAbortRef.current?.abort();
+    healthAbortRef.current = controller;
     setLoading(true);
     if (manual) setRefreshing(true);
+    let timedOut = false;
+    let timeoutId: number | undefined;
+    const timeoutError = () => new Error(`读取采集源状态超时（超过 ${Math.round(HEALTH_REQUEST_TIMEOUT_MS / 1000)} 秒）`);
     try {
-      const snapshot = await api.sourceHealth(undefined, manual);
-      if (!aliveRef.current) return;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          reject(timeoutError());
+        }, HEALTH_REQUEST_TIMEOUT_MS);
+      });
+      const snapshot = await Promise.race([
+        api.sourceHealth(controller.signal, manual),
+        timeoutPromise,
+      ]);
+      if (!aliveRef.current || reqId !== healthReqRef.current) return;
       const stale = snapshot.stale || snapshot.cache?.stale;
       setData(snapshot);
       setLastGoodAt(snapshot.generated_at * 1000);
@@ -1033,11 +1067,19 @@ export function SourceHealthPanel({
         });
       }
     } catch (err) {
-      if (!aliveRef.current) return;
-      setError((err as Error).message || "读取采集源状态失败");
+      if (!aliveRef.current || reqId !== healthReqRef.current) return;
+      if (timedOut) {
+        fastPollPausedRef.current = true;
+        setFastPollPaused(true);
+      }
+      setError(timedOut ? timeoutError().message : ((err as Error).message || "读取采集源状态失败"));
     } finally {
-      inflightRef.current = false;
-      if (aliveRef.current) { setLoading(false); if (manual) setRefreshing(false); }
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+      if (reqId === healthReqRef.current) {
+        inflightRef.current = false;
+        if (healthAbortRef.current === controller) healthAbortRef.current = null;
+        if (aliveRef.current) { setLoading(false); if (manual) setRefreshing(false); }
+      }
     }
   }, [settleChecking]);
 
@@ -1050,6 +1092,10 @@ export function SourceHealthPanel({
     return () => {
       aliveRef.current = false;
       worksReqRef.current += 1;
+      healthReqRef.current += 1;
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
+      inflightRef.current = false;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
       roundsAbortRef.current?.abort();
@@ -1058,11 +1104,57 @@ export function SourceHealthPanel({
 
   const running = Boolean(data?.worker.running_source_id || data?.worker.retrying);
   const checkingCount = Object.keys(checking).length;
+  const checkingStart = Object.values(checking).reduce<number | null>(
+    (min, baseline) => min == null ? baseline.startedAt : Math.min(min, baseline.startedAt),
+    null,
+  );
+  const workerSignalKey = `${data?.worker.running_source_id ?? ""}:${data?.worker.running_since ?? ""}:${data?.worker.retrying ? 1 : 0}`;
   useEffect(() => {
-    if (!running && checkingCount === 0) return;
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(); }, FAST_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [running, checkingCount, load]);
+    const now = Date.now();
+    if (!running) {
+      workerPollRef.current = null;
+    } else if (!workerPollRef.current || workerPollRef.current.key !== workerSignalKey) {
+      workerPollRef.current = { key: workerSignalKey, startedAt: now };
+    }
+    if ((!running && checkingCount === 0) || fastPollPaused) return;
+    const activeStarts = (current: number) => {
+      const starts: number[] = [];
+      if (fastPollPausedRef.current) return starts;
+      if (running && workerPollRef.current
+        && current - workerPollRef.current.startedAt < MANUAL_CHECK_ACTIVE_HARD_TIMEOUT_MS) {
+        starts.push(workerPollRef.current.startedAt);
+      }
+      if (checkingStart != null && current - checkingStart < MANUAL_CHECK_ACTIVE_HARD_TIMEOUT_MS) {
+        starts.push(checkingStart);
+      }
+      return starts;
+    };
+    if (!activeStarts(now).length) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const schedule = () => {
+      if (stopped) return;
+      const current = Date.now();
+      const starts = activeStarts(current);
+      if (!starts.length) return;
+      const earliest = Math.min(...starts);
+      const hardDeadline = earliest + MANUAL_CHECK_ACTIVE_HARD_TIMEOUT_MS;
+      if (current >= hardDeadline) return;
+      const inBurst = starts.some((start) => current - start < FAST_POLL_BURST_MS);
+      const delay = inBurst ? FAST_POLL_MS : FAST_POLL_SLOW_MS;
+      if (current + delay >= hardDeadline) return;
+      timer = window.setTimeout(() => {
+        if (stopped || fastPollPausedRef.current) return;
+        if (document.visibilityState === "visible") void load();
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [running, workerSignalKey, checkingCount, checkingStart, load, fastPollPaused]);
   useEffect(() => {
     if (checkingCount === 0) return;
     const timer = window.setInterval(expireChecking, 1000);
