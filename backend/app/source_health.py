@@ -122,6 +122,13 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
         gate_reason = gate["reason"] if gate else None
         block = feed.retry_block_reason(source, now)
         safe_stats = item.get("last_stats") if isinstance(item.get("last_stats"), dict) else {}
+        actual_round = (
+            item.get("last_attempt_round")
+            if isinstance(item.get("last_attempt_round"), dict) else None
+        )
+        whole_round_failed = _whole_round_failed(
+            safe_stats, last_run, item.get("rounds"), actual_round
+        )
         actual_ok = item.get("last_attempt_ok")
         actual_stop = item.get("last_attempt_stop_reason")
         gate_cond = gate_reason if (item.get("last_attempt_at") and actual_ok is False
@@ -135,6 +142,7 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
             last_new=last_new,
             rate_limit_wait=rate_limit_wait,
             partial_error=bool(safe_stats.get("partial_error")) or bool(safe_stats.get("feed_partial")),
+            whole_round_failed=whole_round_failed,
             gate_reason=gate_cond,
             metadata_only=bool(safe_stats.get("feed_metadata_only")),
         )
@@ -149,7 +157,13 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
         raw_safe = redact.sanitize_error(raw_error) if raw_error else None
         item["last_error"] = raw_safe
         item["last_advice"] = redact.advice_for_error(raw_error) if raw_error else None
-        item["last_result"] = _last_result(raw_error, last_ok, bool(safe_stats.get("partial_error")))
+        item["last_result"] = _last_result(
+            raw_error, last_ok, bool(safe_stats.get("partial_error")),
+            whole_round_failed=whole_round_failed,
+        )
+        item["last_attempt_recorded"] = _last_attempt_recorded(
+            safe_stats, last_run, item.get("rounds")
+        )
         item["gate"] = gate
         item["gate_reason"] = gate_reason
         item["gate_remaining"] = gate["remaining"] if gate else 0
@@ -365,11 +379,85 @@ RESULT_KIND_LABELS = {
 }
 
 
+def _associated_round(stats: dict[str, Any],
+                      last_run: int | None,
+                      rounds: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    rounds = rounds or []
+    latest_round = rounds[0] if rounds else None
+    if latest_round is None:
+        return None
+    if last_run and int(latest_round.get("at") or 0) < int(last_run):
+        return None
+    round_stats = latest_round.get("stats")
+    if not isinstance(round_stats, dict):
+        return None
+    row_core = {k: v for k, v in stats.items() if k != "outcome"}
+    round_core = {k: v for k, v in round_stats.items() if k != "outcome"}
+    return latest_round if row_core == round_core else None
+
+
+def _last_attempt_recorded(stats: dict[str, Any],
+                           last_run: int | None,
+                           rounds: list[dict[str, Any]] | None) -> bool | None:
+    marker = stats.get("round_recorded")
+    if marker in (0, 1):
+        if int(marker) == 0:
+            return False
+        return _associated_round(stats, last_run, rounds) is not None
+    if not last_run:
+        return None
+    return _associated_round(stats, last_run, rounds) is not None
+
+
+def _whole_round_failed(
+    stats: dict[str, Any],
+    last_run: int | None,
+    rounds: list[dict[str, Any]] | None,
+    actual_round: dict[str, Any] | None,
+) -> bool:
+    """Whether the current source row has explicit whole-round failure evidence.
+
+    Atomic writer rows carry explicit outcome + round_recorded; legacy rows are
+    associated only when the newest round is fresh and its safe stats equal the
+    source row's safe stats after removing "outcome". If that invariant does not
+    hold (missing/stale/conflicting round), preserve the source row.
+    """
+    row_outcome = stats.get("outcome")
+    if (
+        isinstance(row_outcome, str)
+        and row_outcome in sources.ROUND_OUTCOMES
+        and row_outcome != "unknown"
+    ):
+        return row_outcome == "failed"
+
+    matches = _associated_round(stats, last_run, rounds)
+    if matches is not None:
+        outcome = matches.get("outcome")
+        if outcome in sources.ROUND_OUTCOMES and outcome != "unknown":
+            return outcome == "failed"
+
+    # last_run=None/0 has no recorded row attempt time. Only when the newest
+    # inserted round itself is the latest real (non-gate-blocked) failed round
+    # is there explicit, non-conflicting failure evidence; a newer gate record
+    # or any mismatched stats keeps the source-row semantics.
+    rounds = rounds or []
+    latest_round = rounds[0] if rounds else None
+    if not last_run and latest_round is not None and actual_round is not None:
+        if (
+            latest_round.get("id") == actual_round.get("id")
+            and latest_round.get("outcome") == "failed"
+        ):
+            return True
+    return False
+
+
 def _result_kind(stats: dict[str, int], *, last_error: str | None, last_new: int | None,
-                 last_count: int | None) -> str:
+                 last_count: int | None, whole_round_failed: bool = False) -> str:
     if int(stats.get("feed_metadata_only") or 0):
         return "metadata_only"
-    if int(stats.get("feed_partial") or 0) or (last_error and stats.get("partial_error")):
+    if not whole_round_failed and (
+        int(stats.get("feed_partial") or 0) or (last_error and stats.get("partial_error"))
+    ):
         return "partial"
     if int(stats.get("feed_ok_empty") or 0):
         return "legal_empty"
@@ -384,7 +472,10 @@ def _result_kind(stats: dict[str, int], *, last_error: str | None, last_new: int
     return "unknown"
 
 
-def _last_result(last_error: str | None, last_ok: int | None, partial_error: bool = False) -> str | None:
+def _last_result(last_error: str | None, last_ok: int | None, partial_error: bool = False,
+                 whole_round_failed: bool = False) -> str | None:
+    if whole_round_failed:
+        return "failed"
     if last_error and partial_error:
         return "partial"
     if last_error:
@@ -413,6 +504,7 @@ def _status_for(
     last_new: int | None,
     rate_limit_wait: int,
     partial_error: bool = False,
+    whole_round_failed: bool = False,
     gate_reason: str | None = None,
     metadata_only: bool = False,
 ) -> str:
@@ -428,11 +520,11 @@ def _status_for(
     # 由 worker / gate 单独展示，不改写每个来源的实际状态。
     if rate_limit_wait > 0:
         return "rate_limited"
-    if last_error and partial_error:
+    if not whole_round_failed and last_error and partial_error:
         return "partial"
     if last_error and redact.is_auth_error(last_error):
         return "auth"
-    if last_error:
+    if whole_round_failed or last_error:
         return "failed"
     if last_run is None:
         return "never"
@@ -898,6 +990,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             coverage["plan"] = None
         rounds = rounds_by_source.get(sid) or []
         actual_round = actual_rounds_by_source.get(sid)
+        whole_round_failed = _whole_round_failed(safe_stats, last_run, rounds, actual_round)
         last_attempt_at = (actual_round["at"] if actual_round
                            else (last_run if not rounds else None))
         gate_blocked_now = bool(rounds and int((rounds[0].get("stats") or {}).get("gate_blocked") or 0))
@@ -912,7 +1005,8 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
         gate = cr.get_gate(kind, now)
         gate_reason = gate["reason"] if gate else None
         result_kind = _result_kind(
-            safe_stats, last_error=raw_error, last_new=last_new, last_count=last_count
+            safe_stats, last_error=raw_error, last_new=last_new, last_count=last_count,
+            whole_round_failed=whole_round_failed,
         )
         status = _status_for(
             enabled=enabled,
@@ -923,6 +1017,7 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             last_new=last_new,
             rate_limit_wait=rate_limit_wait,
             partial_error=bool(safe_stats.get("partial_error")) or bool(safe_stats.get("feed_partial")),
+            whole_round_failed=whole_round_failed,
             gate_reason=gate_reason if (actual_round and not actual_round.get("ok")
                                         and actual_round.get("stop_reason") == gate_reason) else None,
             metadata_only=bool(safe_stats.get("feed_metadata_only")),
@@ -985,7 +1080,13 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
                 "latest_record_kind": (rounds[0].get("record_kind") if rounds else None),
                 "latest_record_kind_label": (rounds[0].get("record_kind_label") if rounds else None),
                 "last_ok_at": last_ok,
-                "last_result": _last_result(raw_error, last_ok, bool(safe_stats.get("partial_error"))),
+                "last_result": _last_result(
+                    raw_error, last_ok, bool(safe_stats.get("partial_error")),
+                    whole_round_failed=whole_round_failed,
+                ),
+                "last_attempt_recorded": _last_attempt_recorded(
+                    safe_stats, last_run, rounds
+                ),
                 "last_count": last_count,
                 "last_new": last_new,
                 "last_error": safe_error,

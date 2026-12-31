@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -19,6 +20,7 @@ import json
 from . import categories, config, db, repo, settings_store, sites
 
 DEFAULT_NAME = "Real Life - Videos"
+logger = logging.getLogger(__name__)
 
 
 def _row(row: Any) -> dict[str, Any]:
@@ -230,6 +232,7 @@ _STAT_KEYS = {
     "javbus_date_ok", "javbus_date_unknown", "javbus_date_invalid",
     "javbus_meta_ok", "javbus_meta_invalid", "javbus_meta_missing", "javbus_meta_legacy",
     "javbus_seeders_unknown",
+    "round_recorded",
 }
 
 ROUND_OUTCOMES = {
@@ -272,8 +275,47 @@ def _safe_stats(stats: dict[str, Any] | None) -> str | None:
     return json.dumps(clean, ensure_ascii=False, sort_keys=True)
 
 
+def _insert_source_round(conn: Any, source_id: int, *, at: int, ok: bool,
+                         safe_stats: str | None) -> int | None:
+    cur = conn.execute(
+        "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
+        (int(source_id), int(at), 1 if ok else 0, safe_stats or "{}"),
+    )
+    round_id = int(cur.lastrowid) if cur.lastrowid is not None else None
+    conn.execute(
+        """DELETE FROM source_rounds WHERE source_id=? AND id NOT IN (
+               SELECT id FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 50)""",
+        (int(source_id), int(source_id)),
+    )
+    return round_id
+
+
+def _write_source_run(conn: Any, source_id: int, *, at: int, count: int,
+                      error: str | None, new: int | None, safe_stats: str | None) -> None:
+    if error:
+        conn.execute(
+            "UPDATE sources SET last_run=?, last_count=?, last_error=?, last_stats=? WHERE id=?",
+            (at, count, error, safe_stats, source_id),
+        )
+    else:
+        conn.execute(
+            """UPDATE sources SET last_run=?, last_count=?, last_error=NULL,
+                      last_ok=?, last_new=?, last_stats=? WHERE id=?""",
+            (at, count, at, int(new or 0), safe_stats, source_id),
+        )
+
+
+def _sanitize_run_error(error: str | None) -> str | None:
+    if not error:
+        return None
+    from .redact import sanitize_error
+
+    return sanitize_error(error)
+
+
 def record_round(source_id: int | None, ok: bool, stats: dict[str, Any] | None = None,
                  *, outcome: str | None = None) -> int | None:
+    """Standalone compatibility helper for direct callers; feed uses mark_run(..., round_ok=...)."""
     if source_id is None:
         return None
     payload = dict(stats or {})
@@ -281,18 +323,11 @@ def record_round(source_id: int | None, ok: bool, stats: dict[str, Any] | None =
         payload["outcome"] = outcome
     try:
         with db.session() as conn:
-            cur = conn.execute(
-                "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
-                (int(source_id), int(time.time()), 1 if ok else 0, _safe_stats(payload) or "{}"),
+            round_id_out = _insert_source_round(
+                conn, source_id, at=int(time.time()), ok=ok,
+                safe_stats=_safe_stats(payload) or "{}",
             )
-            round_id = int(cur.lastrowid) if cur.lastrowid is not None else None
-            conn.execute(
-                """DELETE FROM source_rounds WHERE source_id=? AND id NOT IN (
-                       SELECT id FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 50)""",
-                (int(source_id), int(source_id)),
-            )
-            round_id_out = round_id
-    except Exception:  # noqa: BLE001 - coverage history must not fail a scrape
+    except Exception:  # noqa: BLE001 - legacy coverage history must not fail a scrape
         return None
     _bust_health_cache()
     return round_id_out
@@ -304,30 +339,75 @@ def mark_run(
     error: str | None = None,
     new: int | None = None,
     stats: dict[str, Any] | None = None,
+    *,
+    round_ok: bool | None = None,
+    round_outcome: str | None = None,
 ) -> None:
     """记录一次抓取结果。
 
     last_run 是最近一次尝试（成功或失败），last_ok 只在成功时更新；失败时
     last_ok / last_new 保持上一次成功值，面板才能同时显示「最近成功」和「当前失败」。
+
+    当 round_ok 非 None 时，来源状态更新与轮次插入在同一 SQLite 事务提交。
+    若轮次插入/提交失败：事务回滚后只提交来源行（带 outcome 与
+    round_recorded=0），保留真实业务状态/错误/原因/退避，并由健康快照暴露
+    last_attempt_recorded=False；不丢弃本次失败，也不伪装成已有轮次。
     """
     if source_id is None:
         return
     now = int(time.time())
-    with db.session() as conn:
+    safe_error = _sanitize_run_error(error)
+    if round_ok is None:
         safe_stats = _safe_stats(stats)
-        if error:
-            from .redact import sanitize_error
+        with db.session() as conn:
+            _write_source_run(
+                conn, source_id, at=now, count=count, error=safe_error,
+                new=new, safe_stats=safe_stats,
+            )
+        _bust_health_cache()
+        return
 
-            conn.execute(
-                "UPDATE sources SET last_run=?, last_count=?, last_error=?, last_stats=? WHERE id=?",
-                (now, count, sanitize_error(error), safe_stats, source_id),
+    row_payload = dict(stats or {})
+    row_payload["round_recorded"] = 1
+    # Current writer contract: source row stats == round stats minus outcome.
+    row_payload.pop("outcome", None)
+    row_stats = _safe_stats(row_payload) or "{}"
+    round_payload = dict(row_payload)
+    if round_outcome and round_outcome in ROUND_OUTCOMES:
+        round_payload["outcome"] = round_outcome
+    round_stats = _safe_stats(round_payload) or "{}"
+    source_written = False
+    try:
+        with db.session() as conn:
+            _write_source_run(
+                conn, source_id, at=now, count=count, error=safe_error,
+                new=new, safe_stats=row_stats,
             )
-        else:
-            conn.execute(
-                """UPDATE sources SET last_run=?, last_count=?, last_error=NULL,
-                          last_ok=?, last_new=?, last_stats=? WHERE id=?""",
-                (now, count, now, int(new or 0), safe_stats, source_id),
+            source_written = True
+            _insert_source_round(
+                conn, source_id, at=now, ok=bool(round_ok),
+                safe_stats=round_stats,
             )
+    except Exception as exc:  # noqa: BLE001 - round history failure must not hide the run result
+        if not source_written:
+            raise
+        fallback = dict(row_payload)
+        if round_outcome and round_outcome in ROUND_OUTCOMES:
+            fallback["outcome"] = round_outcome
+        fallback["round_recorded"] = 0
+        fallback_stats = _safe_stats(fallback) or "{}"
+        try:
+            with db.session() as conn:
+                _write_source_run(
+                    conn, source_id, at=now, count=count, error=safe_error,
+                    new=new, safe_stats=fallback_stats,
+                )
+        except Exception:
+            raise exc
+        logger.warning(
+            "source round history not recorded; kept source run state (source_id=%s, error=%s)",
+            source_id, type(exc).__name__,
+        )
     _bust_health_cache()
 
 

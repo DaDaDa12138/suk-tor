@@ -27,6 +27,8 @@ export type SourceHealthStatus =
   | "metadata_only"
   | "auth";
 
+export type SourceAttemptStats = Record<string, number | string | Record<string, number> | null | undefined>;
+
 export type SourceHealthItem = {
   id: number;
   name: string;
@@ -43,6 +45,7 @@ export type SourceHealthItem = {
   last_attempt_stop_reason?: string | null;
   last_success_at?: number | null;
   last_recorded_run_at?: number | null;
+  last_attempt_recorded?: boolean | null;
   latest_record_kind?: string | null;
   latest_record_kind_label?: string | null;
   gate_blocked?: boolean;
@@ -59,7 +62,7 @@ export type SourceHealthItem = {
   retry_allowed: boolean;
   retry_reason: string | null;
   retry_after: number | null;
-  last_stats?: Record<string, number> | null;
+  last_stats?: SourceAttemptStats | null;
   coverage?: SourceCoverage;
   formal?: ExternalApiFormal | null;
   latest_round?: SourceRound | null;
@@ -313,6 +316,7 @@ export type SourceReason = {
 
 export type SourceRoundStats = Record<string, number> & {
   outcome?: string;
+  round_recorded?: number;
   stop_reason?: string;
   stop_stage?: string;
   reasons?: Record<string, number>;

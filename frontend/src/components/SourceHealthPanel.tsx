@@ -5,18 +5,146 @@ import { javbusRoundShare } from "../javbusRoundShare";
 import { Modal, Spinner, useToast } from "../ui";
 import { ExternalApiCandidateBar } from "./ExternalApiCandidate";
 import { SourceWorkbenchModal } from "./SourceWorkbenchModal";
-import type { SourceCoverageReport, SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound, SourceWorksResponse } from "../types";
+import type { SourceAttemptStats, SourceCoverageReport, SourceEvidenceCounters, SourceHealthItem, SourceHealthSnapshot, SourceQualitySummary, SourceRound, SourceWorksResponse } from "../types";
 
 const AUTO_REFRESH_MS = 30_000;
 const FAST_POLL_MS = 2_000;
+const MANUAL_CHECK_TIMEOUT_MS = 10_000;
 const ROUND_PAGE = 10;
+// 后端健康快照每个来源最多附带最近 5 轮；轮次表每个来源保留最近 50 轮。
+const SNAPSHOT_ROUND_LIMIT = 5;
+const ROUND_RETENTION_LIMIT = 50;
 
-type RoundPage = { items: SourceRound[]; total: number; loading: boolean; error: string | null; firstPageRequest: number };
+type RoundPage = {
+  items: SourceRound[];
+  total: number;
+  loading: boolean;
+  error: string | null;
+  firstPageRequest: number;
+  nextOffset: number;
+  needsRefresh: boolean;
+  keepSnapshotItems?: boolean;
+  latestKnownRoundId?: number | null;
+  staleRetryForId?: number | null;
+  totalUnverified?: boolean;
+};
 
-// 快照和分页可能乱序到达。按接口的 id 降序保留同一来源的新轮次，不改变历史选择。
-function includeLatest(page: RoundPage, latest?: SourceRound | null): RoundPage {
-  if (latest?.id == null || latest.id <= (page.items[0]?.id ?? 0)) return page;
-  return { ...page, items: [latest, ...page.items], total: page.total + 1 };
+function roundId(round: SourceRound | null | undefined): number | null {
+  return round?.id != null && Number.isFinite(round.id) ? round.id : null;
+}
+
+function mergeRoundItems(...groups: Array<Array<SourceRound | null | undefined>>): SourceRound[] {
+  const byId = new Map<number, SourceRound>();
+  const withoutId: SourceRound[] = [];
+  for (const group of groups) {
+    for (const round of group) {
+      if (!round) continue;
+      const id = roundId(round);
+      if (id == null) {
+        withoutId.push(round);
+        continue;
+      }
+      if (!byId.has(id)) byId.set(id, round);
+    }
+  }
+  return [
+    ...Array.from(byId.values()).sort((a, b) => (roundId(b) ?? 0) - (roundId(a) ?? 0)),
+    ...withoutId,
+  ];
+}
+
+function maxRoundId(a: number | null | undefined, b: number | null | undefined): number | null {
+  if (a == null) return b ?? null;
+  if (b == null) return a;
+  return Math.max(a, b);
+}
+
+function snapshotRoundsFor(item: SourceHealthItem): { rounds: SourceRound[]; windowFull: boolean } {
+  const raw = (item.rounds ?? []).filter((round) => round && roundId(round) != null);
+  const rounds = mergeRoundItems(raw, item.latest_round ? [item.latest_round] : []);
+  return { rounds, windowFull: raw.length >= SNAPSHOT_ROUND_LIMIT };
+}
+
+// 快照与分页可能乱序到达。按接口 id 降序并入快照已知轮次；若可能超出快照窗口或触及后端
+// 保留上限，不猜测缺失轮次，只标记 needsRefresh，由现有 rounds 首页接口做一次有限校准。
+function applySnapshotRounds(page: RoundPage, item: SourceHealthItem): RoundPage {
+  const { rounds, windowFull } = snapshotRoundsFor(item);
+  if (!rounds.length) return page;
+  const currentFirstId = roundId(page.items[0]);
+  const snapshotFirstId = roundId(rounds[0]);
+  const knownId = maxRoundId(maxRoundId(page.latestKnownRoundId, currentFirstId), snapshotFirstId);
+  if (snapshotFirstId == null || (currentFirstId != null && snapshotFirstId <= currentFirstId)) {
+    return knownId === (page.latestKnownRoundId ?? null) ? page : { ...page, latestKnownRoundId: knownId };
+  }
+  const pageIds = new Set(
+    page.items.map((round) => roundId(round)).filter((id): id is number => id != null),
+  );
+  const added = rounds.filter((round) => {
+    const id = roundId(round);
+    return id != null && !pageIds.has(id);
+  });
+  if (!added.length) {
+    return knownId === (page.latestKnownRoundId ?? null) ? page : { ...page, latestKnownRoundId: knownId };
+  }
+  const overlaps = rounds.some((round) => {
+    const id = roundId(round);
+    return id != null && pageIds.has(id);
+  });
+  const oldestSnapshotId = roundId(rounds[rounds.length - 1]);
+  const autoRetryBlocked = page.staleRetryForId === knownId;
+  const emptyFullWindow = windowFull && !overlaps && currentFirstId == null;
+  if (emptyFullWindow) {
+    // 空页只有满 5 条快照时无法判断服务端是否还有更早轮次：先展示快照并有限校准首页 total/偏移。
+    return {
+      ...page,
+      items: mergeRoundItems(rounds, page.items),
+      total: rounds.length,
+      nextOffset: rounds.length,
+      needsRefresh: !autoRetryBlocked,
+      keepSnapshotItems: autoRetryBlocked ? (page.keepSnapshotItems ?? false) : true,
+      latestKnownRoundId: knownId,
+      totalUnverified: true,
+    };
+  }
+  const possibleGap = windowFull && !overlaps && currentFirstId != null
+    && oldestSnapshotId != null && oldestSnapshotId > currentFirstId;
+  const crossesRetention = page.total + added.length > ROUND_RETENTION_LIMIT;
+  if (possibleGap || crossesRetention) {
+    return {
+      ...page,
+      needsRefresh: !autoRetryBlocked,
+      latestKnownRoundId: knownId,
+    };
+  }
+  const unknownTotalNeedsRecovery = Boolean(page.totalUnverified)
+    && page.staleRetryForId !== knownId;
+  return {
+    ...page,
+    items: mergeRoundItems(rounds, page.items),
+    total: page.total + added.length,
+    nextOffset: (page.nextOffset ?? page.items.length) + added.length,
+    needsRefresh: unknownTotalNeedsRecovery ? true : false,
+    latestKnownRoundId: knownId,
+    totalUnverified: page.totalUnverified ?? false,
+  };
+}
+
+function mergeNewerKnown(page: RoundPage, known: SourceRound[]): RoundPage {
+  const firstId = roundId(page.items[0]) ?? 0;
+  const pageIds = new Set(
+    page.items.map((round) => roundId(round)).filter((id): id is number => id != null),
+  );
+  const newer = known.filter((round) => {
+    const id = roundId(round);
+    return id != null && id > firstId && !pageIds.has(id);
+  });
+  if (!newer.length) return page;
+  return {
+    ...page,
+    items: mergeRoundItems(newer, page.items),
+    total: page.total + newer.length,
+    nextOffset: page.nextOffset + newer.length,
+  };
 }
 
 const QUALITY_STATUS_LABELS: Record<string, string> = {
@@ -104,6 +232,297 @@ function outcomeText(round: SourceRound | null | undefined, item?: SourceHealthI
   if (item?.last_result === "partial") return "部分失败";
   if (item?.last_result === "ok") return "成功";
   return "尚无记录";
+}
+
+// 手动重试完成提示：按当前结果合同字段分类，明确 blocked/failed/partial/成功优先于
+// 旧 last_error；前端不根据计数推断产出或改写后端状态。
+function retryOutcomeKind(item: SourceHealthItem): "ok" | "partial" | "failed" | "blocked" {
+  if (
+    item.gate_blocked
+    || item.latest_record_kind === "gate_blocked"
+    || item.outcome === "blocked"
+    || item.latest_round?.gate_blocked
+    || item.latest_round?.record_kind === "gate_blocked"
+    || item.latest_round?.outcome === "blocked"
+    || item.last_attempt_round?.gate_blocked
+    || item.last_attempt_round?.outcome === "blocked"
+  ) return "blocked";
+  if (
+    item.status === "failed"
+    || item.last_result === "failed"
+    || item.outcome === "failed"
+    || item.latest_round?.outcome === "failed"
+    || item.last_attempt_round?.outcome === "failed"
+  ) return "failed";
+  const successOutcomes = new Set(["ok_new", "ok_no_new", "ok_legal_empty", "ok_metadata"]);
+  if (
+    item.status === "metadata_only"
+    || item.outcome === "ok_metadata"
+    || item.latest_round?.outcome === "ok_metadata"
+    || item.last_attempt_round?.outcome === "ok_metadata"
+  ) return "ok";
+  if (
+    item.status === "partial"
+    || item.last_result === "partial"
+    || item.outcome === "partial"
+    || item.latest_round?.outcome === "partial"
+    || item.last_attempt_round?.outcome === "partial"
+  ) return "partial";
+  if (
+    item.status === "ok"
+    || item.status === "ok_empty"
+    || item.last_result === "ok"
+    || (item.outcome != null && successOutcomes.has(item.outcome))
+    || (item.latest_round?.outcome != null && successOutcomes.has(item.latest_round.outcome))
+    || (item.last_attempt_round?.outcome != null && successOutcomes.has(item.last_attempt_round.outcome))
+    || item.latest_round?.ok === true
+    || item.last_attempt_round?.ok === true
+  ) return "ok";
+  return item.last_error ? "failed" : "ok";
+}
+
+const ATTEMPT_REASON_LABELS: Record<string, string> = {
+  rate_limited: "被限流",
+  auth_fail: "登录态/访问被拒绝",
+  detail_permission_denied: "详情页要求登录或权限不足",
+  timeout: "请求超时",
+  network_error: "网络/连接失败",
+  list_layout: "列表结构无法解析",
+  identity_mismatch: "详情页番号不匹配",
+  parse_error: "页面解析失败",
+  detail_structure_unknown: "详情页结构未知",
+  response_too_large: "响应超过大小上限",
+  response_too_many: "响应条目超过上限",
+  detail_partial: "详情页结果不完整",
+  persist_failed: "写入数据库失败",
+  authorization_revoked: "授权已撤销",
+  address_rejected: "地址被安全策略拒绝",
+  contract_mismatch: "上游契约不符",
+  unknown_result: "未知失败",
+};
+
+const ATTEMPT_STAGE_LABELS: Record<string, string> = {
+  list: "列表页",
+  detail: "详情页",
+  "metadata-rating": "元数据/评分",
+  persist: "持久化",
+  auth: "认证/授权",
+  config: "配置/地址校验",
+  parse: "解析",
+  magnet: "磁力",
+};
+
+type AttemptOutcomeKind = "ok" | "partial" | "failed" | "blocked" | "unknown";
+
+type AttemptHistoryInfo = {
+  unrecorded: boolean;
+  reason: "no-round" | "newer-time" | "outcome-mismatch" | "not-recorded" | "same-time" | null;
+  attemptAt: number | null;
+  recordedAt: number | null;
+  rowKind: AttemptOutcomeKind;
+  roundKind: AttemptOutcomeKind;
+  zeroOutputFailure: boolean;
+};
+
+function finiteTime(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function sourceRowOutcomeKind(item: SourceHealthItem): AttemptOutcomeKind {
+  if (item.status === "metadata_only") return "ok";
+  if (item.status === "failed" || item.last_result === "failed") return "failed";
+  if (item.status === "partial" || item.last_result === "partial") return "partial";
+  if (item.status === "ok" || item.status === "ok_empty" || item.last_result === "ok") return "ok";
+  return "unknown";
+}
+
+function attemptStatsOf(item: SourceHealthItem): SourceAttemptStats | null {
+  return item.last_stats && typeof item.last_stats === "object" ? item.last_stats : null;
+}
+
+function attemptReasonText(item: SourceHealthItem): string {
+  const stats = attemptStatsOf(item);
+  const rawReasons = stats?.reasons;
+  const parts: string[] = [];
+  if (rawReasons && typeof rawReasons === "object" && !Array.isArray(rawReasons)) {
+    for (const [code, count] of Object.entries(rawReasons as Record<string, unknown>)) {
+      if (typeof count === "number" && Number.isFinite(count) && count > 0) {
+        parts.push(`${ATTEMPT_REASON_LABELS[code] ?? code} × ${count}`);
+      }
+    }
+  }
+  if (!parts.length) {
+    const stopReason = typeof stats?.stop_reason === "string" ? stats.stop_reason : null;
+    if (stopReason) parts.push(`${ATTEMPT_REASON_LABELS[stopReason] ?? stopReason} × 1`);
+  }
+  return parts.length ? parts.join("、") : "未记录（本次尝试未写入轮次历史）";
+}
+
+function attemptStageText(item: SourceHealthItem): string {
+  const stats = attemptStatsOf(item);
+  const stage = typeof stats?.stop_stage === "string" ? stats.stop_stage : null;
+  if (stage) return ATTEMPT_STAGE_LABELS[stage] ?? stage;
+  return "未记录（本次尝试未写入轮次历史）";
+}
+
+function roundOutcomeKind(round: SourceRound | null | undefined): AttemptOutcomeKind {
+  if (!round) return "unknown";
+  if (round.gate_blocked || round.record_kind === "gate_blocked" || round.outcome === "blocked") return "blocked";
+  if (round.legacy || round.outcome === "unknown") return "unknown";
+  if (round.outcome === "partial") return "partial";
+  if (round.outcome === "failed") return "failed";
+  if (round.outcome === "ok_new" || round.outcome === "ok_no_new"
+      || round.outcome === "ok_legal_empty" || round.outcome === "ok_metadata" || round.ok) return "ok";
+  return "unknown";
+}
+
+function hasZeroOutputFailure(item: SourceHealthItem): boolean {
+  if (!item.last_error) return false;
+  const stats = item.last_stats;
+  const returned = stats && typeof stats.items_returned === "number" && Number.isFinite(stats.items_returned)
+    ? stats.items_returned : null;
+  if (returned !== null) return returned === 0;
+  return item.last_count === 0 && item.last_new == null && sourceRowOutcomeKind(item) === "failed";
+}
+
+function attemptHistoryInfo(item: SourceHealthItem | null | undefined): AttemptHistoryInfo {
+  if (!item) {
+    return {
+      unrecorded: false, reason: null, attemptAt: null, recordedAt: null,
+      rowKind: "unknown", roundKind: "unknown", zeroOutputFailure: false,
+    };
+  }
+  const latestRound = item.latest_round ?? null;
+  const actualRound = item.last_attempt_round ?? null;
+  const effectiveRound = actualRound
+    ?? (latestRound && !latestRound.gate_blocked && latestRound.record_kind !== "gate_blocked" ? latestRound : null);
+  const recordedAt = finiteTime(latestRound?.at) ?? finiteTime(actualRound?.at);
+  const lastRun = finiteTime(item.last_recorded_run_at);
+  const lastAttempt = finiteTime(item.last_attempt_at);
+  const gateLatest = Boolean(
+    item.gate_blocked
+    || item.latest_record_kind === "gate_blocked"
+    || item.outcome === "blocked"
+    || latestRound?.gate_blocked
+    || latestRound?.record_kind === "gate_blocked"
+    || latestRound?.outcome === "blocked"
+  );
+  const rowKind = sourceRowOutcomeKind(item);
+  const roundKind = roundOutcomeKind(effectiveRound ?? latestRound);
+  const zeroOutputFailure = hasZeroOutputFailure(item);
+  const hasRound = Boolean(latestRound || actualRound || item.latest_round_id != null);
+  let unrecorded = false;
+  let reason: AttemptHistoryInfo["reason"] = null;
+  let attemptAt: number | null = null;
+
+  const recordedSignal = item.last_attempt_recorded;
+  if (recordedSignal === true || recordedSignal === null) {
+    return { unrecorded: false, reason: null, attemptAt: null, recordedAt, rowKind, roundKind, zeroOutputFailure };
+  }
+  if (recordedSignal === false) {
+    unrecorded = true;
+    if (!hasRound) {
+      reason = "no-round";
+      attemptAt = lastRun ?? lastAttempt;
+    } else if (lastRun != null && recordedAt != null && lastRun > recordedAt) {
+      reason = "newer-time";
+      attemptAt = lastRun;
+    } else if (!["rate_limited", "auth", "running", "disabled", "never"].includes(item.status)
+      && rowKind !== "unknown" && roundKind !== "unknown" && roundKind !== "blocked"
+      && rowKind !== roundKind) {
+      reason = "outcome-mismatch";
+      attemptAt = lastRun ?? lastAttempt ?? recordedAt;
+    } else {
+      reason = "same-time";
+      attemptAt = lastRun ?? lastAttempt ?? recordedAt;
+    }
+    return { unrecorded, reason, attemptAt, recordedAt, rowKind, roundKind, zeroOutputFailure };
+  }
+
+  // 兼容没有 last_attempt_recorded 的旧接口：仅在缺少字段时使用保守启发式。
+  if (!gateLatest) {
+    if (!hasRound) {
+      if (lastRun != null) {
+        unrecorded = true;
+        reason = "no-round";
+        attemptAt = lastRun;
+      }
+    } else if (lastRun != null && recordedAt != null && lastRun > recordedAt) {
+      unrecorded = true;
+      reason = "newer-time";
+      attemptAt = lastRun;
+    } else if (lastRun != null && recordedAt == null) {
+      unrecorded = true;
+      reason = "newer-time";
+      attemptAt = lastRun;
+    } else if (lastRun != null
+      && item.status !== "metadata_only"
+      && item.outcome !== "ok_metadata"
+      && latestRound?.outcome !== "ok_metadata"
+      && actualRound?.outcome !== "ok_metadata"
+      && !["rate_limited", "auth", "running", "disabled", "never"].includes(item.status)
+      && rowKind !== "unknown" && roundKind !== "unknown" && roundKind !== "blocked"
+      && rowKind !== roundKind) {
+      unrecorded = true;
+      reason = "outcome-mismatch";
+      attemptAt = lastRun ?? lastAttempt ?? recordedAt;
+    }
+  }
+  return { unrecorded, reason, attemptAt, recordedAt, rowKind, roundKind, zeroOutputFailure };
+}
+
+function currentAttemptStatusLabel(item: SourceHealthItem, info: AttemptHistoryInfo): string {
+  if (!info.unrecorded) return item.status_label;
+  if (info.zeroOutputFailure || info.rowKind === "failed") return "失败（本次尝试未写入轮次历史）";
+  if (info.rowKind === "partial") return "部分失败（本次尝试未写入轮次历史）";
+  if (info.rowKind === "ok") return "结果未确认（本次尝试未写入轮次历史）";
+  return "本次尝试未写入轮次历史";
+}
+
+function currentAttemptOutcomeLabel(item: SourceHealthItem, info: AttemptHistoryInfo): string {
+  if (!info.unrecorded) return outcomeText(null, item);
+  if (info.zeroOutputFailure || info.rowKind === "failed") return "失败（本次尝试未写入轮次历史）";
+  if (info.rowKind === "partial") return "未完整（本次尝试未写入轮次历史）";
+  if (info.rowKind === "ok") return "结果未确认（本次尝试未写入轮次历史）";
+  return "本次尝试未写入轮次历史";
+}
+
+type CheckingBaseline = {
+  latestRoundId: number | null;
+  lastAttemptAt: number | null;
+  lastRecordedRunAt: number | null;
+  startedAt: number;
+};
+
+function checkingBaselineFor(item: SourceHealthItem): CheckingBaseline {
+  const latestRoundId = item.latest_round_id ?? item.latest_round?.id ?? item.last_attempt_round?.id ?? null;
+  return {
+    latestRoundId: typeof latestRoundId === "number" && Number.isFinite(latestRoundId) ? latestRoundId : null,
+    lastAttemptAt: finiteTime(item.last_attempt_at),
+    lastRecordedRunAt: finiteTime(item.last_recorded_run_at),
+    startedAt: Date.now(),
+  };
+}
+
+function hasNewAttemptForCheck(item: SourceHealthItem, baseline: CheckingBaseline): boolean {
+  const nextLatestId = item.latest_round_id ?? item.latest_round?.id ?? item.last_attempt_round?.id ?? null;
+  const hasRoundIdentity = baseline.latestRoundId != null || nextLatestId != null;
+  if (hasRoundIdentity) {
+    if (baseline.latestRoundId != null && nextLatestId != null && nextLatestId < baseline.latestRoundId) return false;
+    if (nextLatestId != null && (baseline.latestRoundId == null || nextLatestId > baseline.latestRoundId)) return true;
+    const nextRun = finiteTime(item.last_recorded_run_at);
+    if (baseline.lastRecordedRunAt != null && nextRun != null && nextRun < baseline.lastRecordedRunAt) return false;
+    if (nextRun != null && (baseline.lastRecordedRunAt == null || nextRun > baseline.lastRecordedRunAt)) return true;
+    return false;
+  }
+  // 兼容完全没有结构化轮次身份的旧来源。
+  const nextRun = finiteTime(item.last_recorded_run_at);
+  if (baseline.lastRecordedRunAt != null && nextRun != null && nextRun < baseline.lastRecordedRunAt) return false;
+  if (nextRun != null && (baseline.lastRecordedRunAt == null || nextRun > baseline.lastRecordedRunAt)) return true;
+  const nextAttempt = finiteTime(item.last_attempt_at);
+  if (baseline.lastAttemptAt != null && nextAttempt != null && nextAttempt < baseline.lastAttemptAt) return false;
+  if (nextAttempt != null && (baseline.lastAttemptAt == null || nextAttempt > baseline.lastAttemptAt)) return true;
+  return item.last_attempt_at !== null && item.last_attempt_at !== baseline.lastAttemptAt;
 }
 
 function statusRank(item: SourceHealthItem): number {
@@ -309,16 +728,19 @@ export function SourceHealthPanel({
   const [workbench, setWorkbench] = useState<{ sourceId: number; sourceName: string; sourceKind?: string; workKey?: string } | null>(null);
   const [expiredNotice, setExpiredNotice] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
-  const [checking, setChecking] = useState<Record<number, number | null>>({});
+  const [checking, setChecking] = useState<Record<number, CheckingBaseline>>({});
+  const [unconfirmedChecks, setUnconfirmedChecks] = useState<Record<number, { baseline: CheckingBaseline; at: number }>>({});
   const [pending, setPending] = useState<number[]>([]);
   const aliveRef = useRef(true);
   const inflightRef = useRef(false);
-  const checkingRef = useRef<Record<number, number | null>>({});
+  const checkingRef = useRef<Record<number, CheckingBaseline>>({});
   const roundsAbortRef = useRef<AbortController | null>(null);
   const roundsReqRef = useRef(0);
   const worksReqRef = useRef(0);
   const selectedIdRef = useRef<number | null>(selectedId);
+  const dataRef = useRef<SourceHealthSnapshot | null>(null);
   selectedIdRef.current = selectedId;
+  dataRef.current = data;
 
   useEffect(() => {
     checkingRef.current = checking;
@@ -333,16 +755,239 @@ export function SourceHealthPanel({
     for (const id of ids) {
       const item = snapshot.items.find((row) => row.id === id);
       if (!item) { delete next[id]; changed = true; continue; }
-      if (item.last_attempt_at === null || item.last_attempt_at === current[id]) continue;
+      const baseline = current[id];
+      if (!baseline || !hasNewAttemptForCheck(item, baseline)) continue;
       delete next[id];
       changed = true;
-      if (item.last_error || item.last_result === "failed") {
+      const attempt = attemptHistoryInfo(item);
+      if (attempt.unrecorded) {
+        if (attempt.zeroOutputFailure || attempt.rowKind === "failed" || item.last_error) {
+          toast("err", `「${item.name}」检查失败或未完整：${item.last_error ?? "未观察到成功的轮次记录"}；本次尝试未写入轮次历史`);
+        } else {
+          toast("info", `「${item.name}」检查结果未确认：本次尝试未写入轮次历史`);
+        }
+        continue;
+      }
+      const kind = retryOutcomeKind(item);
+      if (kind === "blocked") {
+        const reason = item.last_error ?? item.stop_reason_label ?? item.latest_round?.stop_reason_label ?? "同站访问限制冷却中";
+        toast("info", `「${item.name}」检查未尝试（闸门拦截）：${reason}`);
+      } else if (kind === "failed") {
         toast("err", `「${item.name}」检查失败：${item.last_error ?? "未知错误"}`);
+      } else if (kind === "partial") {
+        toast("info", `「${item.name}」检查部分成功，新增 ${item.last_new ?? 0} 条${item.last_error ? `：${item.last_error}` : ""}`);
       } else {
         toast("ok", `「${item.name}」检查完成，新增 ${item.last_new ?? 0} 条`);
       }
     }
     if (changed) { checkingRef.current = next; setChecking(next); }
+  }, [toast]);
+
+  const expireChecking = useCallback(() => {
+    const current = checkingRef.current;
+    const ids = Object.keys(current).map(Number);
+    if (!ids.length) return;
+    const now = Date.now();
+    const snapshot = dataRef.current;
+    const next = { ...current };
+    let changed = false;
+    for (const id of ids) {
+      const baseline = current[id];
+      if (!baseline || now - baseline.startedAt < MANUAL_CHECK_TIMEOUT_MS) continue;
+      const item = snapshot?.items.find((row) => row.id === id);
+      const worker = snapshot?.worker;
+      const active = item?.status === "running"
+        || worker?.running_source_id === id
+        || Boolean(worker?.retrying && (!worker.running_source_id || worker.running_source_id === id));
+      if (active) continue;
+      delete next[id];
+      changed = true;
+      setUnconfirmedChecks((prev) => ({ ...prev, [id]: { baseline, at: Date.now() } }));
+      toast("err", `「${item?.name ?? `来源 #${id}`}」检查结果未确认：未观察到新的轮次或来源记录，已停止等待，可手动刷新后重试`);
+    }
+    if (changed) { checkingRef.current = next; setChecking(next); }
+  }, [toast]);
+
+  const loadRounds = useCallback(async (sourceId: number, offset = 0, append = false, force = false) => {
+    if (!append) roundsAbortRef.current?.abort();
+    const req = ++roundsReqRef.current;
+    if (!append) {
+      setMoreRequest(null);
+      const controller = new AbortController();
+      roundsAbortRef.current = controller;
+      setRounds((prev) => {
+        const cur = prev[sourceId];
+        return {
+          ...prev,
+          [sourceId]: {
+            items: cur?.items ?? [],
+            total: cur?.total ?? 0,
+            loading: true,
+            error: null,
+            firstPageRequest: req,
+            nextOffset: cur?.nextOffset ?? 0,
+            needsRefresh: false,
+            keepSnapshotItems: force ? false : (cur?.keepSnapshotItems ?? false),
+            latestKnownRoundId: cur?.latestKnownRoundId ?? null,
+            staleRetryForId: force ? null : (cur?.staleRetryForId ?? null),
+            totalUnverified: cur?.totalUnverified ?? false,
+          },
+        };
+      });
+      try {
+        const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset, controller.signal);
+        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
+        const resOffset = typeof res.offset === "number" ? res.offset : offset;
+        setRounds((prev) => {
+          const cur = prev[sourceId];
+          const responseFirstId = roundId(res.items[0]);
+          const knownNewestId = maxRoundId(cur?.latestKnownRoundId, roundId(cur?.items[0]));
+          const staleAgainstSnapshot = knownNewestId != null
+            && (responseFirstId == null || responseFirstId < knownNewestId);
+          if (staleAgainstSnapshot) {
+            // 校准在途时快照已带来更新轮次：旧响应不能覆盖快照/历史/total/offset，
+            // 仅对同一最新快照做至多一次有界重校准，避免循环刷新。
+            const alreadyRetried = cur?.staleRetryForId === knownNewestId;
+            return {
+              ...prev,
+              [sourceId]: {
+                items: cur?.items ?? [],
+                total: cur?.total ?? 0,
+                loading: false,
+                error: null,
+                firstPageRequest: req,
+                nextOffset: cur?.nextOffset ?? 0,
+                needsRefresh: !alreadyRetried,
+                keepSnapshotItems: cur?.keepSnapshotItems ?? false,
+                latestKnownRoundId: knownNewestId,
+                staleRetryForId: alreadyRetried ? cur?.staleRetryForId ?? null : knownNewestId,
+                totalUnverified: cur?.totalUnverified ?? false,
+              },
+            };
+          }
+          const nextKnownId = maxRoundId(knownNewestId, responseFirstId);
+          const page: RoundPage = {
+            items: res.items,
+            total: res.total,
+            loading: false,
+            error: null,
+            firstPageRequest: req,
+            nextOffset: resOffset + res.items.length,
+            needsRefresh: false,
+            latestKnownRoundId: nextKnownId,
+            staleRetryForId: null,
+            totalUnverified: false,
+          };
+          if (cur?.keepSnapshotItems && cur.items.length && res.items.length) {
+            const snapshotFirstId = roundId(cur.items[0]);
+            const newerFromResponse = res.items.filter((round) => {
+              const id = roundId(round);
+              return id != null && snapshotFirstId != null && id > snapshotFirstId;
+            });
+            const items = mergeRoundItems(newerFromResponse, cur.items);
+            const oldestDisplayedId = roundId(items[items.length - 1]);
+            const oldestIndex = oldestDisplayedId == null
+              ? -1
+              : res.items.findIndex((round) => roundId(round) === oldestDisplayedId);
+            if (oldestIndex >= 0) {
+              return {
+                ...prev,
+                [sourceId]: {
+                  ...page,
+                  items,
+                  nextOffset: resOffset + oldestIndex + 1,
+                  keepSnapshotItems: false,
+                },
+              };
+            }
+          }
+          const merged = res.items.length && cur ? mergeNewerKnown(page, cur.items) : page;
+          return { ...prev, [sourceId]: merged };
+        });
+      } catch (err) {
+        if ((err as Error).name === "AbortError" || req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
+        setRounds((prev) => {
+          const cur = prev[sourceId];
+          const knownId = maxRoundId(cur?.latestKnownRoundId, roundId(cur?.items[0]));
+          return {
+            ...prev,
+            [sourceId]: {
+              items: cur?.items ?? [],
+              total: cur?.total ?? 0,
+              loading: false,
+              error: (err as Error).message || "读取轮次失败",
+              firstPageRequest: cur?.firstPageRequest ?? req,
+              nextOffset: cur?.nextOffset ?? 0,
+              needsRefresh: false,
+              keepSnapshotItems: cur?.keepSnapshotItems ?? false,
+              latestKnownRoundId: knownId,
+              staleRetryForId: knownId ?? cur?.staleRetryForId ?? null,
+              totalUnverified: cur?.totalUnverified ?? false,
+            },
+          };
+        });
+      }
+    } else {
+      setMoreRequest({ sourceId, req });
+      try {
+        const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset);
+        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
+        setRounds((prev) => {
+          const cur = prev[sourceId];
+          if (!cur) return prev;
+          if (cur.needsRefresh) {
+            // 快照已要求校准（窗口缺口/50 轮滚动）时，旧 append 响应不能改动页面状态。
+            return prev;
+          }
+          const oldestId = [...cur.items].reverse()
+            .map((round) => roundId(round))
+            .find((id): id is number => id != null) ?? null;
+          const overlap = oldestId != null && res.items.some((round) => {
+            const id = roundId(round);
+            return id != null && id >= oldestId;
+          });
+          if (overlap) {
+            // 服务端插入新轮次造成 offset 漂移/淘汰重叠；保留现有有效页面，做一次有界首页校准。
+            return {
+              ...prev,
+              [sourceId]: {
+                ...cur,
+                loading: false,
+                error: null,
+                needsRefresh: true,
+                staleRetryForId: null,
+                keepSnapshotItems: false,
+                latestKnownRoundId: maxRoundId(cur.latestKnownRoundId, roundId(res.items[0])),
+              },
+            };
+          }
+          const mergedItems = mergeRoundItems(cur.items, res.items);
+          const addedCount = mergedItems.length - cur.items.length;
+          // 响应 total 若落后于快照推进后的 cur.total，说明这是旧页；保留当前 total，
+          // nextOffset 从当前页面位置继续前进，不能回退成旧 resOffset+len。
+          const total = res.total < cur.total ? cur.total : res.total;
+          return {
+            ...prev,
+            [sourceId]: {
+              ...cur,
+              items: mergedItems,
+              total,
+              loading: false,
+              error: null,
+              nextOffset: (cur.nextOffset ?? offset) + addedCount,
+              needsRefresh: false,
+              keepSnapshotItems: false,
+              latestKnownRoundId: maxRoundId(cur.latestKnownRoundId, roundId(cur.items[0])),
+            },
+          };
+        });
+      } catch (err) {
+        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
+        toast("err", (err as Error).message || "读取更早轮次失败");
+      } finally {
+        setMoreRequest((current) => current?.req === req ? null : current);
+      }
+    }
   }, [toast]);
 
   const load = useCallback(async (manual = false) => {
@@ -365,11 +1010,24 @@ export function SourceHealthPanel({
             : "已重新聚合最新状态（未触发采集）。");
       }
       settleChecking(snapshot);
+      setUnconfirmedChecks((prev) => {
+        if (!Object.keys(prev).length) return prev;
+        const next = { ...prev };
+        let changed = false;
+        for (const id of Object.keys(prev).map(Number)) {
+          const item = snapshot.items.find((row) => row.id === id);
+          if (!item || hasNewAttemptForCheck(item, prev[id].baseline)) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       if (!stale) {
         setRounds((prev) => {
           const next = { ...prev };
-          for (const { id, latest_round: latest } of snapshot.items) {
-            if (prev[id]) next[id] = includeLatest(prev[id], latest);
+          for (const row of snapshot.items) {
+            if (prev[row.id]) next[row.id] = applySnapshotRounds(prev[row.id], row);
           }
           return next;
         });
@@ -405,6 +1063,11 @@ export function SourceHealthPanel({
     const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(); }, FAST_POLL_MS);
     return () => window.clearInterval(timer);
   }, [running, checkingCount, load]);
+  useEffect(() => {
+    if (checkingCount === 0) return;
+    const timer = window.setInterval(expireChecking, 1000);
+    return () => window.clearInterval(timer);
+  }, [checkingCount, expireChecking]);
 
   const items = useMemo(() => sortItems(data?.items ?? []), [data]);
   const itemBacklog = (item: SourceHealthItem) => {
@@ -492,49 +1155,6 @@ export function SourceHealthPanel({
     ? "preferred"
     : coverageFilters?.preferred === "excluded" ? "excluded" : "all";
 
-  const loadRounds = useCallback(async (sourceId: number, offset = 0, append = false) => {
-    if (!append) roundsAbortRef.current?.abort();
-    const req = ++roundsReqRef.current;
-    if (!append) {
-      setMoreRequest(null);
-      const controller = new AbortController();
-      roundsAbortRef.current = controller;
-      setRounds((prev) => ({
-        ...prev,
-        [sourceId]: { items: prev[sourceId]?.items ?? [], total: prev[sourceId]?.total ?? 0, loading: true, error: null, firstPageRequest: req },
-      }));
-      try {
-        const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset, controller.signal);
-        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
-        const page = { items: res.items, total: res.total, loading: false, error: null, firstPageRequest: req };
-        setRounds((prev) => ({ ...prev, [sourceId]: res.items.length ? includeLatest(page, prev[sourceId]?.items[0]) : page }));
-      } catch (err) {
-        if ((err as Error).name === "AbortError" || req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
-        setRounds((prev) => ({
-          ...prev,
-          [sourceId]: { ...prev[sourceId], loading: false, error: (err as Error).message || "读取轮次失败" },
-        }));
-      }
-    } else {
-      setMoreRequest({ sourceId, req });
-      try {
-        const res = await api.sourceRounds(sourceId, ROUND_PAGE, offset);
-        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
-        setRounds((prev) => {
-          const cur = prev[sourceId];
-          const seen = new Set((cur?.items ?? []).map((r) => r.id));
-          const merged = [...(cur?.items ?? []), ...res.items.filter((r) => r.id == null || !seen.has(r.id))];
-          return { ...prev, [sourceId]: { ...cur, items: merged, total: res.total, loading: false, error: null } };
-        });
-      } catch (err) {
-        if (req !== roundsReqRef.current || selectedIdRef.current !== sourceId) return;
-        toast("err", (err as Error).message || "读取更早轮次失败");
-      } finally {
-        setMoreRequest((current) => current?.req === req ? null : current);
-      }
-    }
-  }, [toast]);
-
   useEffect(() => {
     // 切到已有缓存的来源时也要使上一来源的分页请求失效。
     ++roundsReqRef.current;
@@ -550,6 +1170,12 @@ export function SourceHealthPanel({
   const roundState = selectedId != null ? rounds[selectedId] : undefined;
   const roundsLoadingMore = moreRequest?.sourceId === selectedId;
   const selectedRoundId = history?.sourceId === selectedId ? history.round.id ?? null : null;
+  const roundNeedsRefresh = selectedId != null && Boolean(rounds[selectedId]?.needsRefresh)
+    && !rounds[selectedId]?.loading;
+  useEffect(() => {
+    if (selectedId == null || !roundNeedsRefresh) return;
+    void loadRounds(selectedId, 0, false);
+  }, [selectedId, roundNeedsRefresh, loadRounds]);
   const selectRound = (round: SourceRound | null) => {
     setHistory(selectedId != null && round?.id != null ? { sourceId: selectedId, round } : null);
     setExpiredNotice(false);
@@ -590,15 +1216,23 @@ export function SourceHealthPanel({
     setPending((list) => [...list, item.id]);
     try {
       await api.retrySource(item.id);
-      checkingRef.current = { ...checkingRef.current, [item.id]: item.last_attempt_at };
+      if (!aliveRef.current) return;
+      checkingRef.current = { ...checkingRef.current, [item.id]: checkingBaselineFor(item) };
       setChecking(checkingRef.current);
+      setUnconfirmedChecks((prev) => {
+        if (!(item.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
       toast("ok", `已开始检查「${item.name}」`);
       void load();
     } catch (err) {
+      if (!aliveRef.current) return;
       toast("err", (err as Error).message || "未能开始检查");
       void load();
     } finally {
-      setPending((list) => list.filter((id) => id !== item.id));
+      if (aliveRef.current) setPending((list) => list.filter((id) => id !== item.id));
     }
   };
 
@@ -611,16 +1245,25 @@ export function SourceHealthPanel({
   const activeRound = selectedRound ?? roundList[0] ?? selected?.latest_round ?? null;
   const activeIndex = activeRound ? roundList.findIndex((r) => r.id === activeRound.id) : -1;
   const viewingHistory = selectedRoundId != null && selectedRound != null;
+  const selectedAttempt = attemptHistoryInfo(selected);
+  const unrecordedAttempt = selectedAttempt.unrecorded;
+  const selectedUnconfirmed = selected ? unconfirmedChecks[selected.id] ?? null : null;
   const snapshotStale = data?.stale || data?.cache?.stale;
   const latestShareUnavailable = sourceKind === "javbus" && !viewingHistory
     && (error || snapshotStale) && (!roundState || roundState.loading || roundState.error);
-  const roundLabel = viewingHistory ? "历史轮次" : latestShareUnavailable ? "缓存轮次" : "最新轮次";
-  const share = sourceKind === "javbus" && activeRound
+  const roundLabel = viewingHistory ? "历史轮次"
+    : latestShareUnavailable ? "缓存轮次"
+      : unrecordedAttempt ? "最近已记录轮次（非本次尝试）" : "最新轮次";
+  const share = sourceKind === "javbus" && activeRound && !(unrecordedAttempt && !viewingHistory)
     ? latestShareUnavailable ? "最新轮次暂不可用" : javbusRoundShare(activeRound)
     : null;
   const summary = stageSummary(activeRound);
   const identity = identitySummary(activeRound);
   const activeReasons = activeRound ? (activeRound.reasons ?? []) : (selected?.reasons ?? []);
+  const lastActualAttemptAt = unrecordedAttempt
+    ? (selectedAttempt.attemptAt ?? selected?.last_recorded_run_at ?? selected?.last_attempt_at ?? null)
+    : (selected?.last_attempt_round?.at ?? selected?.last_attempt_at ?? null);
+  const showActiveRoundTime = Boolean(activeRound) && activeRound.at !== lastActualAttemptAt;
   const isChecking = selected ? selected.id in checking || selected.status === "running" : false;
   const isPending = selected ? pending.includes(selected.id) : false;
   const canRetry = Boolean(selected?.retry_allowed && !isPending && !isChecking);
@@ -663,7 +1306,7 @@ export function SourceHealthPanel({
               {counts.never ? <span className="chip">尚未运行 {counts.never}</span> : null}
             </div>
           ) : null}
-          <button className="ghost-btn" onClick={() => { void load(true); if (selectedId != null) void loadRounds(selectedId, 0, false); }} disabled={refreshing || loading}>
+          <button className="ghost-btn" onClick={() => { setUnconfirmedChecks({}); void load(true); if (selectedId != null) void loadRounds(selectedId, 0, false, true); }} disabled={refreshing || loading}>
             {refreshing ? "刷新中…" : "刷新状态"}
           </button>
         </div>
@@ -747,6 +1390,12 @@ export function SourceHealthPanel({
               <nav className="src-master" aria-label="采集源列表">
                 {filtered.map((item) => {
                   const active = item.id === selectedId;
+                  const attempt = attemptHistoryInfo(item);
+                  const statusLabel = currentAttemptStatusLabel(item, attempt);
+                  const outcomeLabel = attempt.unrecorded ? currentAttemptOutcomeLabel(item, attempt) : outcomeText(null, item);
+                  const attemptAt = attempt.unrecorded
+                    ? (attempt.attemptAt ?? item.last_recorded_run_at ?? item.last_attempt_at)
+                    : item.last_attempt_at;
                   return (
                     <button
                       key={item.id}
@@ -757,15 +1406,15 @@ export function SourceHealthPanel({
                     >
                       <span className="src-master-top">
                         <strong>{item.name}</strong>
-                        <span className={`src-health-badge src-health-badge-${item.status}`}>{item.status_label}</span>
+                        <span className={`src-health-badge src-health-badge-${item.status}`}>{statusLabel}</span>
                       </span>
                       <span className="src-master-meta">
                         {item.kind_label} · {item.enabled ? "启用" : "禁用"}
-                        {item.last_attempt_at ? ` · 尝试 ${dateTime(item.last_attempt_at)}` : " · 尚未运行"}
+                        {attemptAt ? ` · 尝试 ${dateTime(attemptAt)}` : " · 尚未运行"}
                       </span>
                       <span className="src-master-meta">
-                        最近结果 {outcomeText(null, item)}
-                        {typeof item.last_new === "number" ? ` · 新增 ${item.last_new}` : ""}
+                        最近结果 {outcomeLabel}
+                        {typeof item.last_new === "number" && !attempt.unrecorded ? ` · 新增 ${item.last_new}` : ""}
                         {itemBacklog(item) > 0 ? ` · 待复检 ${itemBacklog(item)}` : ""}
                       </span>
                     </button>
@@ -783,7 +1432,7 @@ export function SourceHealthPanel({
                       <div className="src-detail-chips">
                         <span className="chip">{selected.kind_label}</span>
                         <span className={`chip src-health-enabled${selected.enabled ? "" : " is-off"}`}>{selected.enabled ? "启用" : "禁用"}</span>
-                        <span className={`src-health-badge src-health-badge-${selected.status}`}>{selected.status_label}</span>
+                        <span className={`src-health-badge src-health-badge-${selected.status}`}>{currentAttemptStatusLabel(selected, selectedAttempt)}</span>
                         {selected.gate_remaining ? <span className="chip">同站冷却 {remaining(selected.gate_remaining)}</span> : null}
                       </div>
                     </div>
@@ -805,40 +1454,81 @@ export function SourceHealthPanel({
 
                   <div className="src-detail-current" role="group" aria-label="当前状态">
                     <h4>当前结果</h4>
+                    {selectedUnconfirmed ? (
+                      <p className="src-health-warn src-unconfirmed-check" role="status">
+                        上次手动检查未确认：在限定等待内未观察到新的轮次或来源记录，当前仍可能显示旧结果，不代表本次检查成功或已入库；请手动刷新状态后重试。
+                      </p>
+                    ) : null}
+                    {unrecordedAttempt ? (
+                      <p className="src-health-warn src-unrecorded-attempt" role="status">
+                        <b>当前尝试未写入轮次历史</b>
+                        {selectedAttempt.attemptAt ? `：来源记录时间 ${dateTime(selectedAttempt.attemptAt)}` : ""}
+                        {selectedAttempt.reason === "newer-time" && selectedAttempt.recordedAt
+                          ? `，晚于最近已记录轮次${activeRound?.id != null ? ` #${activeRound.id}` : ""}（${dateTime(selectedAttempt.recordedAt)}）`
+                          : selectedAttempt.reason === "outcome-mismatch" && selectedAttempt.recordedAt
+                            ? `，与同时间已记录轮次${activeRound?.id != null ? ` #${activeRound.id}` : ""}（${dateTime(selectedAttempt.recordedAt)}）结果不一致`
+                            : selectedAttempt.reason === "same-time" && selectedAttempt.recordedAt
+                              ? `，同时间最近已记录轮次${activeRound?.id != null ? ` #${activeRound.id}` : ""}（${dateTime(selectedAttempt.recordedAt)}）仅作历史，不代表本次尝试`
+                              : selectedAttempt.reason === "not-recorded" ? "，本次尝试未进入轮次记录"
+                                : selectedAttempt.reason === "no-round" ? "，没有对应的轮次记录" : ""}
+                        。下方轮次列表仅代表历史记录，不代表本次尝试结果；当前结果未知或未完整，不能据此判定成功或已入库。
+                      </p>
+                    ) : null}
                     <div className="src-round-summary" aria-label="本轮摘要">
-                      <span>最近真实尝试 <b>{activeRound ? dateTime(activeRound.at) : (selected.last_attempt_at ? dateTime(selected.last_attempt_at) : "尚无记录")}</b></span>
+                      <span>最近真实尝试 <b>{lastActualAttemptAt ? dateTime(lastActualAttemptAt) : "尚无记录"}{unrecordedAttempt ? "（本次尝试未写入轮次历史）" : ""}</b></span>
+                      {showActiveRoundTime && activeRound ? (
+                        <span>{viewingHistory ? "所选历史轮次" : unrecordedAttempt ? "最近已记录轮次时间" : activeRound.gate_blocked ? "闸门拦截时间" : "最新轮次时间"} <b>{dateTime(activeRound.at)}{viewingHistory && activeRound.id != null ? ` · #${activeRound.id}` : ""}</b></span>
+                      ) : null}
                       <span>最近成功 <b>{selected.last_ok_at ? dateTime(selected.last_ok_at) : "尚无成功记录"}</b></span>
-                      <span>本轮实际新增/更新 <b>{roundDeltaText(activeRound)}</b></span>
+                      <span>本轮实际新增/更新 <b>{unrecordedAttempt && !viewingHistory ? "本次尝试未写入轮次历史" : roundDeltaText(activeRound)}</b></span>
                       <span>下次最早允许 <b>{selected.next_allowed_at ? dateTime(selected.next_allowed_at) : "无额外限制"}</b></span>
                       <span>下次计划 <b>{!selected.enabled ? "已禁用" : selected.next_run_at ? dateTime(selected.next_run_at) : selected.next_allowed_at ? `最早可尝试 ${dateTime(selected.next_allowed_at)}，计划待调度` : "计划待调度"}</b></span>
                       <span>当前阻塞 <b>{selected.retry_reason ?? "无"}</b></span>
-                      <span>本轮证据质量 <b>{roundEvidenceText(activeRound)}</b></span>
+                      <span>本轮证据质量 <b>{unrecordedAttempt && !viewingHistory ? "本次尝试未写入轮次历史" : roundEvidenceText(activeRound)}</b></span>
                       {share && activeRound ? (
                         <span>{roundLabel}{activeRound.id != null ? ` #${activeRound.id}` : ""} · 本轮最新分享日（上海） <b>{share}</b></span>
                       ) : null}
                     </div>
                     <dl className="src-health-facts">
-                      <div><dt>当前状态</dt><dd>{selected.status_label}</dd></div>
-                      <div><dt>最近结果</dt><dd>{outcomeText(roundList[0] ?? selected.latest_round, selected)}</dd></div>
-                      <div><dt>最近轮次类型</dt><dd>{selected.latest_record_kind_label ?? (roundList[0]?.record_kind_label ?? "尚无记录")}</dd></div>
-                      <div><dt>最近真实尝试</dt><dd>{selected.last_attempt_round
-                        ? `${dateTime(selected.last_attempt_round.at)} · ${outcomeText(selected.last_attempt_round)}`
-                        : (selected.last_attempt_at ? `${dateTime(selected.last_attempt_at)}（仅有旧运行时间，无结构化轮次）` : "尚无记录")}</dd></div>
-                      <div><dt>阶段</dt><dd>{selected.stop_stage_label ?? "无（未在失败阶段停止）"}</dd></div>
-                      <div><dt>原因</dt><dd>{selected.stop_reason_label ?? (selected.reasons?.length ? selected.reasons.map((r) => r.label).join("、") : "尚无明确失败原因")}</dd></div>
-                      <div><dt>上次尝试</dt><dd>{selected.last_attempt_at ? dateTime(selected.last_attempt_at) : "尚未运行"}</dd></div>
+                      <div><dt>当前状态</dt><dd>{currentAttemptStatusLabel(selected, selectedAttempt)}{selectedUnconfirmed ? "（本次手动检查未确认）" : ""}</dd></div>
+                      <div><dt>最近结果</dt><dd>{unrecordedAttempt
+                        ? currentAttemptOutcomeLabel(selected, selectedAttempt)
+                        : outcomeText(roundList[0] ?? selected.latest_round, selected)}{selectedUnconfirmed ? "（本次手动检查未确认）" : ""}</dd></div>
+                      <div><dt>最近轮次类型</dt><dd>{unrecordedAttempt
+                        ? `未写入轮次历史（最近历史：${selected.latest_record_kind_label ?? (roundList[0]?.record_kind_label ?? "尚无记录")}）`
+                        : (selected.latest_record_kind_label ?? (roundList[0]?.record_kind_label ?? "尚无记录"))}</dd></div>
+                      <div><dt>最近真实尝试</dt><dd>{unrecordedAttempt
+                        ? (lastActualAttemptAt ? `${dateTime(lastActualAttemptAt)} · 本次尝试未写入轮次历史` : "尚无记录")
+                        : (selected.last_attempt_round
+                          ? `${dateTime(selected.last_attempt_round.at)} · ${outcomeText(selected.last_attempt_round)}`
+                          : (selected.last_attempt_at ? `${dateTime(selected.last_attempt_at)}（仅有旧运行时间，无结构化轮次）` : "尚无记录"))}</dd></div>
+                      <div><dt>阶段</dt><dd>{unrecordedAttempt
+                        ? (selected.last_attempt_recorded === false ? attemptStageText(selected) : "未记录（本次尝试未写入轮次历史）")
+                        : (selected.stop_stage_label ?? "无（未在失败阶段停止）")}</dd></div>
+                      <div><dt>原因</dt><dd>{unrecordedAttempt
+                        ? (selected.last_attempt_recorded === false ? attemptReasonText(selected) : "未记录（本次尝试未写入轮次历史）")
+                        : (selected.stop_reason_label ?? (selected.reasons?.length ? selected.reasons.map((r) => r.label).join("、") : "尚无明确失败原因"))}</dd></div>
+                      <div><dt>上次尝试</dt><dd>{unrecordedAttempt
+                        ? (lastActualAttemptAt ? `${dateTime(lastActualAttemptAt)}（本次尝试未写入轮次历史）` : "尚未运行")
+                        : (selected.last_attempt_at ? dateTime(selected.last_attempt_at) : "尚未运行")}</dd></div>
                       <div><dt>上次成功</dt><dd>{selected.last_ok_at ? dateTime(selected.last_ok_at) : "尚无成功记录"}</dd></div>
                       <div><dt>最近成功提交</dt><dd>{selected.last_valid_commit_at ? dateTime(selected.last_valid_commit_at) : "尚无记录"}</dd></div>
                       <div><dt>下次允许</dt><dd>{selected.next_allowed_at ? dateTime(selected.next_allowed_at) : (selected.retry_reason ? "受刷新间隔/退避限制，见下" : "无额外限制")}</dd></div>
                       <div><dt>下次计划</dt><dd>{!selected.enabled ? "已禁用" : selected.status === "running" ? "正在抓取" : !worker?.alive ? "未知（采集循环未运行）" : selected.next_run_at ? dateTime(selected.next_run_at) : selected.next_allowed_at ? `最早可尝试 ${dateTime(selected.next_allowed_at)}，计划待调度` : "计划待调度"}</dd></div>
-                      <div><dt>最近新增</dt><dd>{typeof selected.last_new === "number" ? `${selected.last_new} 条` : (roundList[0] ?? selected.latest_round) ? "本轮未记录" : "尚无记录"}</dd></div>
-                      <div><dt>上次抓取</dt><dd>{typeof selected.last_count === "number" ? `${selected.last_count} 条` : (roundList[0] ?? selected.latest_round) ? "本轮未记录" : "尚无记录"}</dd></div>
+                      <div><dt>最近新增</dt><dd>{unrecordedAttempt
+                        ? "本次尝试未写入轮次历史"
+                        : (typeof selected.last_new === "number" ? `${selected.last_new} 条` : (roundList[0] ?? selected.latest_round) ? "本轮未记录" : "尚无记录")}</dd></div>
+                      <div><dt>上次抓取</dt><dd>{unrecordedAttempt
+                        ? "本次尝试未写入轮次历史"
+                        : (typeof selected.last_count === "number" ? `${selected.last_count} 条` : (roundList[0] ?? selected.latest_round) ? "本轮未记录" : "尚无记录")}</dd></div>
                       {selected.consecutive_failures ? <div><dt>连续失败</dt><dd>{selected.consecutive_failures} 轮</dd></div> : null}
                       {selected.gate_remaining ? <div><dt>同站冷却剩余</dt><dd>{remaining(selected.gate_remaining)}</dd></div> : null}
                       {selected.rate_limit_remaining ? <div><dt>限流/间隔剩余</dt><dd>{remaining(selected.rate_limit_remaining)}</dd></div> : null}
                       {selected.backoff_remaining ? <div><dt>退避剩余</dt><dd>{remaining(selected.backoff_remaining)}</dd></div> : null}
                     </dl>
-                    <p className="src-detail-next"><b>建议下一步：</b>{nextStep(selected)}</p>
+                    <p className="src-detail-next"><b>建议下一步：</b>{unrecordedAttempt
+                      ? "本次尝试未写入轮次历史，无法确认结果；请先按错误信息排查，再手动刷新状态或等待下一轮记录。"
+                      : nextStep(selected)}</p>
                     {selected.evidence_quality === "missing" ? (
                       <p className="src-health-warn">当前失败轮次只记录了通用错误，缺少结构化原因/阶段（旧记录）；无法据此判断是限流、权限还是解析失败。</p>
                     ) : null}
@@ -1036,6 +1726,9 @@ export function SourceHealthPanel({
                     {expiredNotice ? (
                       <div className="src-health-banner" role="status">所选历史轮次已过期或被清理，已切换回最新轮次。</div>
                     ) : null}
+                    {unrecordedAttempt && !viewingHistory ? (
+                      <p className="src-health-warn">以下为已记录的历史轮次，不代表本次未写入历史的尝试。</p>
+                    ) : null}
                     {viewingHistory && historyUnverified ? (
                       <div className="src-health-banner" role="status">暂时无法核对所选历史轮次，保留上次读取的详情。</div>
                     ) : null}
@@ -1082,8 +1775,12 @@ export function SourceHealthPanel({
                         );
                       })}
                     </ul>
-                    {roundState && roundList.length < roundState.total ? (
-                      <button type="button" className="ghost-btn" disabled={roundState.loading || roundsLoadingMore} onClick={() => void loadRounds(selected.id, roundList.length, true)}>
+                    {roundState?.totalUnverified ? (
+                      <p className="src-health-warn">
+                        轮次总数未知（校准未完成，当前已合并 {roundList.length} 条，列表可能不完整）；请点击上方“刷新状态”重试校准。
+                      </p>
+                    ) : roundState && roundList.length < roundState.total ? (
+                      <button type="button" className="ghost-btn" disabled={roundState.loading || roundsLoadingMore} onClick={() => void loadRounds(selected.id, roundState.nextOffset ?? roundList.length, true)}>
                         {roundsLoadingMore ? "加载中…" : `加载更早轮次（已显示 ${roundList.length} / ${roundState.total}）`}
                       </button>
                     ) : null}

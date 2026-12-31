@@ -435,8 +435,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         cr.add_reason(stats, gate["reason"], 1)
         msg = f"同站访问限制冷却中（{gate['label']}），约 {gate['remaining']} 秒后再试"
         repo.save_feed_state(url, error=msg, count=0)
-        sources.mark_run(source.get("id"), count=0, error=msg, stats=stats)
-        sources.record_round(source.get("id"), False, stats, outcome="blocked")
+        sources.mark_run(
+            source.get("id"), count=0, error=msg, stats=stats,
+            round_ok=False, round_outcome="blocked",
+        )
         RUNNING_SOURCE_ID = None
         RUNNING_SOURCE_NAME = None
         RUNNING_SINCE = 0.0
@@ -495,8 +497,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             msg = "订阅可解析但条目缺少可验证身份字段（仅文章元数据，未入库）"
             stats["partial_error"] = 1
             repo.save_feed_state(url, error=msg, count=0)
-            sources.mark_run(source.get("id"), count=0, error=msg, stats=stats)
-            sources.record_round(source.get("id"), False, stats, outcome="ok_metadata")
+            sources.mark_run(
+                source.get("id"), count=0, error=msg, stats=stats,
+                round_ok=False, round_outcome="ok_metadata",
+            )
             return {"source": name, "ok": False, "error": msg, "items": 0, "new": 0,
                     "hashes": [], "stats": stats, "outcome": "ok_metadata"}
         skipped = 0
@@ -710,9 +714,11 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
                             stage=str(stats.get("stop_stage") or "detail"))
             stats["partial_error"] = 1
             repo.save_feed_state(url, error=partial_error, count=len(items))
-            sources.mark_run(source.get("id"), count=len(items), error=partial_error, stats=stats)
             round_outcome = "failed" if kind == "javbus" and jb_zero_failure else "partial"
-            sources.record_round(source.get("id"), False, stats, outcome=round_outcome)
+            sources.mark_run(
+                source.get("id"), count=len(items), error=partial_error, stats=stats,
+                round_ok=False, round_outcome=round_outcome,
+            )
             logger.warning("feed %s partial failure: %s", name, partial_error)
             return {"source": name, "ok": False, "error": partial_error,
                     "items": len(items), "new": len(new_hashes), "skipped": skipped,
@@ -721,8 +727,10 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
             cr.clear_gate(kind)
         outcome = _round_outcome(kind, stats, len(new_hashes))
         repo.save_feed_state(url, error=None, count=len(items))
-        sources.mark_run(source.get("id"), count=len(items), new=len(new_hashes), stats=stats)
-        sources.record_round(source.get("id"), True, stats, outcome=outcome)
+        sources.mark_run(
+            source.get("id"), count=len(items), new=len(new_hashes), stats=stats,
+            round_ok=True, round_outcome=outcome,
+        )
         logger.info("feed %s: %d items, %d new, %d skipped, %d oversize", name,
                     len(items), len(new_hashes), skipped, oversize)
         return {"source": name, "ok": True, "items": len(items), "new": len(new_hashes),
@@ -756,9 +764,11 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         safe_detail = sanitize_error(detail)
         logger.warning("feed %s failed: %s", name, safe_detail)
         repo.save_feed_state(url, error=safe_detail, count=0)
-        sources.mark_run(source.get("id"), count=0, error=safe_detail, stats=stats)
         outcome = "blocked" if reason in cr.BLOCKING_REASONS else "failed"
-        sources.record_round(source.get("id"), False, stats, outcome=outcome)
+        sources.mark_run(
+            source.get("id"), count=0, error=safe_detail, stats=stats,
+            round_ok=False, round_outcome=outcome,
+        )
         return {"source": name, "ok": False, "error": safe_detail, "items": 0, "new": 0,
                 "hashes": [], "stats": stats, "outcome": outcome}
     finally:

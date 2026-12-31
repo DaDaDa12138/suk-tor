@@ -56,7 +56,11 @@ def test_source_round_preserves_list_failure(monkeypatch, reason):
     monkeypatch.setattr(cr, 'get_gate', lambda kind: None)
     monkeypatch.setattr(repo, 'codes_in_source', lambda sid: set())
     monkeypatch.setattr(repo, 'save_feed_state', lambda *a, **kw: None)
-    monkeypatch.setattr(sources, 'mark_run', lambda *a, **kw: None)
+    def capture_mark_run(sid, *args, round_ok=None, round_outcome=None, stats=None, **kwargs):
+        if round_ok is not None:
+            rounds.append((round_ok, round_outcome, json.loads(sources._safe_stats(stats))))
+
+    monkeypatch.setattr(sources, 'mark_run', capture_mark_run)
     monkeypatch.setattr(sources, 'record_round', lambda sid, ok, stats, outcome:
                         rounds.append((ok, outcome, json.loads(sources._safe_stats(stats)))))
     result = asyncio.run(feed.refresh_source(dict(source, name='fixture')))

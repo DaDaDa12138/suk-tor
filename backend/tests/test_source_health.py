@@ -8,7 +8,19 @@ import time
 import httpx
 import pytest
 
-from app import db, feed, redact, sources, settings_store
+from app import (
+    collect_reasons as cr,
+    covers,
+    db,
+    feed,
+    redact,
+    sites,
+    sites_javbus,
+    source_health,
+    sources,
+    settings_store,
+    translate_worker,
+)
 from app.main import app
 from app.schema import SCHEMA
 
@@ -49,6 +61,75 @@ def call(method: str, path: str, **kw):
             return await client.request(method, path, **kw)
 
     return asyncio.run(run())
+
+
+@pytest.fixture()
+def health_clean(clean):
+    source_health.clear_cache()
+    try:
+        yield
+    finally:
+        source_health.clear_cache()
+
+
+def _health_body() -> dict:
+    response = call("GET", "/api/sources/health")
+    assert response.status_code == 200
+    return response.json()
+
+
+def _health_item(body: dict, sid: int) -> dict:
+    return next(item for item in body["items"] if item["id"] == sid)
+
+
+def _set_source_run(
+    sid: int,
+    *,
+    last_run: int,
+    last_ok: int | None = None,
+    last_new: int | None = None,
+    last_count: int | None = 0,
+    last_error: str | None = None,
+    last_stats: dict | None = None,
+) -> None:
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE sources SET last_run=?, last_ok=?, last_new=?, last_count=?, "
+            "last_error=?, last_stats=? WHERE id=?",
+            (
+                last_run,
+                last_ok,
+                last_new,
+                last_count,
+                last_error,
+                json.dumps(last_stats or {}, ensure_ascii=False),
+                sid,
+            ),
+        )
+
+
+def _add_round(sid: int, at: int, ok: bool, stats: dict) -> int:
+    with db.session() as conn:
+        return int(conn.execute(
+            "INSERT INTO source_rounds(source_id, at, ok, stats) VALUES(?,?,?,?)",
+            (sid, at, 1 if ok else 0, json.dumps(stats, ensure_ascii=False)),
+        ).lastrowid)
+
+
+def _javbus_source(name: str = "Synthetic JavBus") -> dict:
+    slug = "".join(ch if ch.isalnum() else "-" for ch in name).strip("-") or "source"
+    return sources.save_source({
+        "name": name,
+        "kind": "javbus",
+        "url": f"https://example.invalid/{slug}",
+    }, allow_formal=True)
+
+
+def _patch_refresh(monkeypatch) -> None:
+    monkeypatch.setattr(covers, "enqueue_many", lambda *a, **k: None)
+    monkeypatch.setattr(translate_worker, "enqueue_source_hashes", lambda *a, **k: None)
+    monkeypatch.setattr(cr, "get_gate", lambda *a, **k: None)
+    monkeypatch.setattr(cr, "clear_gate", lambda *a, **k: None)
 
 
 def test_sanitize_error_hides_secrets_and_stack() -> None:
@@ -633,3 +714,524 @@ def test_snapshot_read_failure_keeps_stale_and_fails_without_cache(clean, monkey
             source_health.snapshot_cached(t + source_health.CACHE_TTL_SEC + 10)
     finally:
         source_health.clear_cache()
+
+
+def test_health_zero_output_javbus_failure_is_failed_not_partial(health_clean, monkeypatch) -> None:
+    """正常刷新入口的零产出整轮失败不能被 partial_error 改写成部分成功。"""
+    source = _javbus_source()
+    _patch_refresh(monkeypatch)
+
+    async def fetch(kind, src, *, stats_out, **kwargs):
+        stats_out.update({
+            "javbus_details_ok": 0,
+            "javbus_details_failed": 1,
+            "javbus_details_attempted": 1,
+            "javbus_magnets_failed": 0,
+            "reasons": {"timeout": 1},
+        })
+        return []
+
+    monkeypatch.setattr(sites, "fetch", fetch)
+    result = asyncio.run(feed.refresh_source(source))
+    assert result["ok"] is False and result["outcome"] == "failed"
+    stored = sources.get_source(source["id"])
+    stored_stats = json.loads(stored["last_stats"])
+    assert stored_stats["partial_error"] == 1
+    assert stored["last_error"]
+    assert stored["last_run"] is not None
+    with db.session() as conn:
+        round_row = conn.execute(
+            "SELECT stats FROM source_rounds WHERE source_id=? ORDER BY id DESC LIMIT 1",
+            (source["id"],),
+        ).fetchone()
+    round_stats = json.loads(round_row["stats"])
+    assert round_stats["outcome"] == "failed"
+    assert {k: v for k, v in round_stats.items() if k != "outcome"} == stored_stats
+
+    body = _health_body()
+    item = _health_item(body, source["id"])
+    assert item["latest_round"]["outcome"] == "failed"
+    assert item["outcome"] == "failed"
+    assert item["status"] == "failed"
+    assert item["last_result"] == "failed"
+    assert item["result_kind"] == "unknown"
+    assert item["result_kind_label"] == "尚无记录"
+    assert item["diagnosis_group"] == "insufficient_data"
+    assert "部分条目入库" not in item["diagnosis_advice"]
+    assert {r["code"]: r["count"] for r in item["reasons"]} == {
+        "timeout": 1, "detail_partial": 1,
+    }
+    assert item["consecutive_failures"] == 1
+    assert body["summary"]["counts"]["failed"] == 1
+    assert body["summary"]["counts"]["partial"] == 0
+    assert body["summary"]["result_counts"]["unknown"] == 1
+    assert body["summary"]["result_counts"]["partial"] == 0
+
+
+def test_health_reads_saved_failed_round_without_backfill(health_clean) -> None:
+    """已保存的完整写入不变量记录只读兼容：不迁移、不回写历史记录。"""
+    now = int(time.time())
+    source = _javbus_source("Saved failed")
+    stats = {
+        "partial_error": 1,
+        "javbus_details_failed": 2,
+        "stop_reason": "detail_partial",
+        "stop_stage": "detail",
+        "reasons": {"timeout": 2, "detail_partial": 1},
+    }
+    _set_source_run(
+        source["id"],
+        last_run=now,
+        last_ok=now - 300,
+        last_new=0,
+        last_count=0,
+        last_error="JavBus API 已尝试 2 个作品，详情失败 2 个、磁力失败 0 个，本次未得到可用磁力",
+        last_stats=stats,
+    )
+    _add_round(source["id"], now, False, {**stats, "outcome": "failed"})
+    with db.session() as conn:
+        before_source = dict(conn.execute(
+            "SELECT last_run,last_ok,last_new,last_count,last_error,last_stats "
+            "FROM sources WHERE id=?", (source["id"],)
+        ).fetchone())
+        before_exact = dict(conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()[0])
+
+    item = _health_item(_health_body(), source["id"])
+    assert item["status"] == "failed"
+    assert item["last_result"] == "failed"
+    assert item["result_kind"] == "unknown"
+    assert item["diagnosis_group"] == "insufficient_data"
+    assert "部分条目入库" not in item["diagnosis_advice"]
+    assert item["outcome"] == "failed"
+    assert item["latest_round"]["outcome"] == "failed"
+    assert item["evidence_quality"] == "recorded"
+    assert {r["code"]: r["count"] for r in item["reasons"]} == {
+        "timeout": 2, "detail_partial": 1,
+    }
+    with db.session() as conn:
+        after_source = dict(conn.execute(
+            "SELECT last_run,last_ok,last_new,last_count,last_error,last_stats "
+            "FROM sources WHERE id=?", (source["id"],)
+        ).fetchone())
+        after_exact = dict(conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()[0])
+    assert after_source == before_source
+    assert after_exact == before_exact
+
+
+def test_health_does_not_use_missing_or_stale_round(health_clean) -> None:
+    now = int(time.time())
+    error = "JavBus API 部分请求失败（详情 1 条、磁力 0 条），已保留成功解析的版本；失败条目将在后续轮次重试"
+    no_round = _javbus_source("No rounds")
+    _set_source_run(
+        no_round["id"], last_run=now, last_ok=now - 100, last_new=0,
+        last_error=error, last_stats={"partial_error": 1},
+    )
+    stale = _javbus_source("Stale round")
+    _set_source_run(
+        stale["id"], last_run=now, last_ok=now - 100, last_new=0,
+        last_error=error, last_stats={"partial_error": 1},
+    )
+    # Even an identical stats core cannot belong to the current attempt if the
+    # only round predates the current source-row attempt timestamp.
+    _add_round(stale["id"], now - 120, False, {
+        "outcome": "failed", "partial_error": 1,
+    })
+    explicit_failed = _javbus_source("Explicit row failed")
+    _set_source_run(
+        explicit_failed["id"], last_run=now, last_ok=now - 100, last_new=0,
+        last_error=error, last_stats={"partial_error": 1, "outcome": "failed"},
+    )
+    explicit_partial = _javbus_source("Explicit row partial")
+    _set_source_run(
+        explicit_partial["id"], last_run=now, last_ok=now - 100, last_new=0,
+        last_error=error, last_stats={"partial_error": 1, "outcome": "partial"},
+    )
+    body = _health_body()
+    for sid in (no_round["id"], stale["id"], explicit_partial["id"]):
+        item = _health_item(body, sid)
+        assert item["status"] == "partial"
+        assert item["last_result"] == "partial"
+        assert item["result_kind"] == "partial"
+    explicit_item = _health_item(body, explicit_failed["id"])
+    assert explicit_item["status"] == "failed"
+    assert explicit_item["last_result"] == "failed"
+    assert explicit_item["result_kind"] == "unknown"
+
+
+def test_health_last_run_missing_or_zero_uses_latest_real_failed_round(health_clean) -> None:
+    now = int(time.time())
+    error = "JavBus API 已尝试 2 个作品，详情失败 2 个、磁力失败 0 个，本次未得到可用磁力"
+    for label, last_run in (("Missing", None), ("Zero", 0)):
+        source = _javbus_source(f"Last run {label}")
+        _set_source_run(
+            source["id"], last_run=last_run, last_ok=None, last_new=None, last_count=0,
+            last_error=error, last_stats={"partial_error": 1},
+        )
+        _add_round(source["id"], now, False, {
+            "outcome": "failed", "partial_error": 1,
+            "stop_reason": "detail_partial", "stop_stage": "detail",
+            "reasons": {"timeout": 1},
+        })
+        item = _health_item(_health_body(), source["id"])
+        assert item["latest_round"]["outcome"] == "failed"
+        assert item["last_attempt_round"]["outcome"] == "failed"
+        assert item["status"] == "failed"
+        assert item["last_result"] == "failed"
+        assert item["result_kind"] == "unknown"
+        assert item["diagnosis_group"] == "insufficient_data"
+        assert "部分条目入库" not in item["diagnosis_advice"]
+
+    # A newer gate-blocked round means the latest record is not a real failed
+    # attempt; the timestamp-less row semantics remain unchanged.
+    gated = _javbus_source("Missing with newer gate")
+    _set_source_run(
+        gated["id"], last_run=None, last_ok=None, last_new=None, last_count=0,
+        last_error=error, last_stats={"partial_error": 1},
+    )
+    _add_round(gated["id"], now - 10, False, {
+        "outcome": "failed", "partial_error": 1,
+        "stop_reason": "detail_partial", "reasons": {"timeout": 1},
+    })
+    _add_round(gated["id"], now, False, {
+        "outcome": "blocked", "gate_blocked": 1, "stop_reason": "rate_limited",
+        "stop_stage": "list", "reasons": {"rate_limited": 1},
+    })
+    gated_item = _health_item(_health_body(), gated["id"])
+    assert gated_item["status"] == "partial"
+    assert gated_item["last_result"] == "partial"
+    assert gated_item["result_kind"] == "partial"
+
+
+def test_health_old_same_second_failed_round_cannot_override_partial_row(health_clean) -> None:
+    now = int(time.time())
+    error = "JavBus API 部分请求失败（详情 1 条、磁力 0 条），已保留成功解析的版本；失败条目将在后续轮次重试"
+    old_failed = _javbus_source("Old same second failed")
+    _set_source_run(
+        old_failed["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error=error, last_stats={"partial_error": 1},
+    )
+    _add_round(old_failed["id"], now, False, {
+        "outcome": "failed", "partial_error": 1, "stop_reason": "detail_partial",
+        "reasons": {"timeout": 1},
+    })
+    old_failed_gate = _javbus_source("Old same second gate")
+    _set_source_run(
+        old_failed_gate["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error=error, last_stats={"partial_error": 1},
+    )
+    _add_round(old_failed_gate["id"], now - 100, False, {
+        "outcome": "failed", "partial_error": 1, "stop_reason": "detail_partial",
+        "reasons": {"timeout": 1},
+    })
+    _add_round(old_failed_gate["id"], now, False, {
+        "outcome": "blocked", "gate_blocked": 1, "stop_reason": "rate_limited",
+        "stop_stage": "list", "reasons": {"rate_limited": 1},
+    })
+    body = _health_body()
+    for source in (old_failed, old_failed_gate):
+        item = _health_item(body, source["id"])
+        assert item["status"] == "partial"
+        assert item["last_result"] == "partial"
+        assert item["result_kind"] == "partial"
+        assert item["diagnosis_group"] == "structure_adaptation"
+        assert "部分条目入库" in item["diagnosis_advice"]
+        # Direct snapshot agrees with the cached ASGI response.
+        direct = source_health.snapshot(now=now)
+        direct_item = next(row for row in direct["items"] if row["id"] == source["id"])
+        assert direct_item["status"] == "partial"
+        assert direct_item["last_result"] == "partial"
+        assert direct_item["result_kind"] == "partial"
+    assert _health_item(body, old_failed["id"])["latest_round"]["outcome"] == "failed"
+    assert _health_item(body, old_failed_gate["id"])["latest_round"]["record_kind"] == "gate_blocked"
+
+
+def test_health_explicit_row_outcome_wins_over_conflicting_round_evidence(health_clean) -> None:
+    now = int(time.time())
+    error = "JavBus API 部分请求失败（详情 1 条、磁力 0 条），已保留成功解析的版本；失败条目将在后续轮次重试"
+    row_partial = _javbus_source("Row partial round failed")
+    _set_source_run(
+        row_partial["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error=error, last_stats={"partial_error": 1, "outcome": "partial"},
+    )
+    _add_round(row_partial["id"], now, False, {
+        "outcome": "failed", "partial_error": 1, "stop_reason": "detail_partial",
+        "reasons": {"timeout": 1},
+    })
+    row_failed = _javbus_source("Row failed round partial")
+    _set_source_run(
+        row_failed["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error=error, last_stats={"partial_error": 1, "outcome": "failed"},
+    )
+    _add_round(row_failed["id"], now, False, {
+        "outcome": "partial", "partial_error": 1, "reasons": {"timeout": 1},
+    })
+    body = _health_body()
+    partial_item = _health_item(body, row_partial["id"])
+    assert partial_item["status"] == "partial"
+    assert partial_item["last_result"] == "partial"
+    assert partial_item["result_kind"] == "partial"
+    failed_item = _health_item(body, row_failed["id"])
+    assert failed_item["status"] == "failed"
+    assert failed_item["last_result"] == "failed"
+    assert failed_item["result_kind"] == "unknown"
+
+
+def test_health_same_second_rounds_by_latest_id(health_clean) -> None:
+    now = int(time.time())
+    newer_partial = _javbus_source("Same second newer partial")
+    newer_failed = _javbus_source("Same second newer failed")
+    for source in (newer_partial, newer_failed):
+        _set_source_run(
+            source["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+            last_error="JavBus API 部分请求失败（详情 1 条、磁力 0 条），已保留成功解析的版本；失败条目将在后续轮次重试",
+            last_stats={"partial_error": 1},
+        )
+    # Both rounds share the exact stats core of the source row at the same
+    # second; the newest id decides the current outcome.
+    _add_round(newer_partial["id"], now, False, {"outcome": "failed", "partial_error": 1})
+    _add_round(newer_partial["id"], now, False, {"outcome": "partial", "partial_error": 1})
+    _add_round(newer_failed["id"], now, False, {"outcome": "partial", "partial_error": 1})
+    _add_round(newer_failed["id"], now, False, {"outcome": "failed", "partial_error": 1})
+    body = _health_body()
+    partial_item = _health_item(body, newer_partial["id"])
+    assert partial_item["latest_round"]["outcome"] == "partial"
+    assert partial_item["status"] == "partial"
+    assert partial_item["last_result"] == "partial"
+    assert partial_item["result_kind"] == "partial"
+    failed_item = _health_item(body, newer_failed["id"])
+    assert failed_item["latest_round"]["outcome"] == "failed"
+    assert failed_item["status"] == "failed"
+    assert failed_item["last_result"] == "failed"
+    assert failed_item["result_kind"] == "unknown"
+
+
+def test_health_true_partial_and_normal_empty_are_preserved(health_clean, monkeypatch) -> None:
+    _patch_refresh(monkeypatch)
+    partial_source = _javbus_source("True partial")
+    empty_source = _javbus_source("Normal empty")
+    movie = {"id": "SYN-001", "title": "Synthetic", "date": "2020-08-15"}
+
+    async def fetch(kind, src, *, stats_out, **kwargs):
+        if src["id"] == partial_source["id"]:
+            stats_out.update({
+                "javbus_magnets_failed": 1,
+                "javbus_details_ok": 1,
+                "javbus_details_failed": 0,
+                "reasons": {"timeout": 1},
+            })
+            return [sites_javbus._work_item(
+                movie, movie,
+                {"link": "magnet:?xt=urn:btih:" + "a" * 40,
+                 "shareDate": "2020-08-15", "size": "2GB"},
+            )]
+        stats_out.update({
+            "javbus_lists": 1, "javbus_pages_read": 1, "javbus_movies": 0,
+            "javbus_details_attempted": 0, "javbus_details_ok": 0,
+            "javbus_details_failed": 0, "javbus_magnets_failed": 0,
+        })
+        return []
+
+    monkeypatch.setattr(sites, "fetch", fetch)
+    partial_result = asyncio.run(feed.refresh_source(partial_source))
+    empty_result = asyncio.run(feed.refresh_source(empty_source))
+    assert partial_result["outcome"] == "partial"
+    assert empty_result["ok"] is True and empty_result["outcome"] == "ok_no_new"
+    body = _health_body()
+    partial_item = _health_item(body, partial_source["id"])
+    assert partial_item["status"] == "partial"
+    assert partial_item["last_result"] == "partial"
+    assert partial_item["result_kind"] == "partial"
+    assert partial_item["diagnosis_group"] == "structure_adaptation"
+    assert "部分条目入库" in partial_item["diagnosis_advice"]
+    assert partial_item["latest_round"]["outcome"] == "partial"
+    empty_item = _health_item(body, empty_source["id"])
+    assert empty_item["status"] == "ok_empty"
+    assert empty_item["last_result"] == "ok"
+    assert empty_item["result_kind"] != "partial"
+    assert empty_item["diagnosis_group"] == "normal_empty"
+    assert empty_item["latest_round"]["outcome"] == "ok_no_new"
+
+
+def test_health_newer_success_updates_real_row_and_stale_mismatch_stays_row_partial(
+    health_clean, monkeypatch
+) -> None:
+    _patch_refresh(monkeypatch)
+    source = _javbus_source("Success after failure")
+    movie = {"id": "SYN-002", "title": "Synthetic success", "date": "2020-08-16"}
+    item = sites_javbus._work_item(
+        movie, movie,
+        {"link": "magnet:?xt=urn:btih:" + "b" * 40,
+         "shareDate": "2020-08-16", "size": "2GB"},
+    )
+    phase = {"zero": True}
+
+    async def fetch(kind, src, *, stats_out, **kwargs):
+        if phase["zero"]:
+            stats_out.update({
+                "javbus_lists": 1, "javbus_pages_read": 1, "javbus_movies": 1,
+                "javbus_details_attempted": 1, "javbus_details_ok": 0,
+                "javbus_details_failed": 1, "javbus_magnets_failed": 0,
+                "reasons": {"timeout": 1},
+            })
+            return []
+        stats_out.update({
+            "javbus_lists": 1, "javbus_pages_read": 1, "javbus_movies": 1,
+            "javbus_details_attempted": 1, "javbus_details_ok": 1,
+            "javbus_details_failed": 0, "javbus_magnets_failed": 0,
+        })
+        return [item]
+
+    monkeypatch.setattr(sites, "fetch", fetch)
+    first = asyncio.run(feed.refresh_source(source))
+    assert first["outcome"] == "failed"
+    phase["zero"] = False
+    second = asyncio.run(feed.refresh_source(sources.get_source(source["id"])))
+    assert second["ok"] is True and second["outcome"] == "ok_new"
+    success_item = _health_item(_health_body(), source["id"])
+    assert success_item["status"] == "ok"
+    assert success_item["last_result"] == "ok"
+    assert success_item["result_kind"] == "new_versions"
+    assert success_item["diagnosis_group"] == "new_results"
+    assert success_item["latest_round"]["outcome"] == "ok_new"
+
+    # Mismatched stale row + newer ok_new round is not a writer-order state;
+    # without the exact stats association, preserve the current row semantics.
+    now = int(time.time())
+    stale = _javbus_source("Stale partial after ok_new")
+    _set_source_run(
+        stale["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error="JavBus API 部分请求失败（详情 1 条、磁力 0 条），已保留成功解析的版本；失败条目将在后续轮次重试",
+        last_stats={"partial_error": 1},
+    )
+    _add_round(stale["id"], now - 50, False, {
+        "outcome": "failed", "partial_error": 1, "stop_reason": "detail_partial",
+        "reasons": {"timeout": 1},
+    })
+    _add_round(stale["id"], now, True, {
+        "outcome": "ok_new", "ingest_new_hashes": 1,
+    })
+    stale_item = _health_item(_health_body(), stale["id"])
+    assert stale_item["latest_round"]["outcome"] == "ok_new"
+    assert stale_item["status"] == "partial"
+    assert stale_item["last_result"] == "partial"
+
+
+def test_health_newer_gate_records_follow_proven_association(health_clean) -> None:
+    now = int(time.time())
+    gate_stats = {
+        "gate_blocked": 1, "stop_reason": "rate_limited", "stop_stage": "list",
+        "reasons": {"rate_limited": 1},
+    }
+    # Real gate write order: mark_run writes the gate stats to the source row,
+    # and the newest round carries the same core stats plus outcome=blocked.
+    gate_row = _javbus_source("Real gate row")
+    _set_source_run(
+        gate_row["id"], last_run=now, last_ok=now - 300, last_new=0, last_count=0,
+        last_error="同站访问限制冷却中（被限流），约 60 秒后再试",
+        last_stats=gate_stats,
+    )
+    _add_round(gate_row["id"], now - 50, False, {
+        "outcome": "failed", "partial_error": 1, "stop_reason": "detail_partial",
+        "stop_stage": "detail", "reasons": {"timeout": 2, "detail_partial": 1},
+    })
+    _add_round(gate_row["id"], now, False, {**gate_stats, "outcome": "blocked"})
+    gate_item = _health_item(_health_body(), gate_row["id"])
+    assert gate_item["latest_round"]["outcome"] == "blocked"
+    assert gate_item["latest_round"]["record_kind"] == "gate_blocked"
+    assert gate_item["last_attempt_round"]["outcome"] == "failed"
+    assert gate_item["status"] == "rate_limited"
+    assert gate_item["last_result"] == "failed"
+    assert gate_item["result_kind"] == "unknown"
+    assert gate_item["diagnosis_group"] == "permission_rate_limit"
+
+    # A mismatched partial row plus a newer gate record has no proven row/round
+    # association; gate scheduling remains visible, source-row result is kept.
+    mismatch = _javbus_source("Mismatched gate row")
+    _set_source_run(
+        mismatch["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error="JavBus API 部分请求失败（详情 1 条、磁力 0 条），已保留成功解析的版本；失败条目将在后续轮次重试",
+        last_stats={"partial_error": 1},
+    )
+    _add_round(mismatch["id"], now - 100, False, {
+        "outcome": "failed", "partial_error": 1, "stop_reason": "detail_partial",
+        "reasons": {"timeout": 1},
+    })
+    _add_round(mismatch["id"], now, False, {**gate_stats, "outcome": "blocked"})
+    mismatch_item = _health_item(_health_body(), mismatch["id"])
+    assert mismatch_item["status"] == "partial"
+    assert mismatch_item["last_result"] == "partial"
+    assert mismatch_item["result_kind"] == "partial"
+
+
+def test_health_mixed_summary_and_cache_keep_failed_round_consistent(health_clean) -> None:
+    now = int(time.time())
+    error = "JavBus API 已尝试 2 个作品，详情失败 2 个、磁力失败 0 个，本次未得到可用磁力"
+    failed_stats = {
+        "partial_error": 1, "stop_reason": "detail_partial", "stop_stage": "detail",
+        "reasons": {"timeout": 2, "detail_partial": 1},
+    }
+    failed = _javbus_source("Mixed failed")
+    _set_source_run(
+        failed["id"], last_run=now, last_ok=now - 300, last_new=0, last_count=0,
+        last_error=error, last_stats=failed_stats,
+    )
+    _add_round(failed["id"], now, False, {**failed_stats, "outcome": "failed"})
+    partial_stats = {"partial_error": 1, "ingest_new_hashes": 1,
+                     "reasons": {"timeout": 1}}
+    partial = _javbus_source("Mixed partial")
+    _set_source_run(
+        partial["id"], last_run=now, last_ok=now - 200, last_new=1, last_count=1,
+        last_error="JavBus API 部分请求失败（详情 0 条、磁力 1 条），已保留成功解析的版本；失败条目将在后续轮次重试",
+        last_stats=partial_stats,
+    )
+    _add_round(partial["id"], now, False, {**partial_stats, "outcome": "partial"})
+    ok_stats = {"ingest_new_hashes": 1, "javbus_lists": 1, "javbus_pages_read": 1}
+    ok = sources.save_source({
+        "name": "Mixed ok nyaa", "kind": "nyaa",
+        "url": "https://example.invalid/mixed-ok-nyaa",
+    })
+    _set_source_run(
+        ok["id"], last_run=now, last_ok=now, last_new=1, last_count=1,
+        last_error=None, last_stats=ok_stats,
+    )
+    _add_round(ok["id"], now, True, {**ok_stats, "outcome": "ok_new"})
+
+    first = _health_body()
+    items = {item["id"]: item for item in first["items"]}
+    assert items[failed["id"]]["status"] == "failed"
+    assert items[failed["id"]]["result_kind"] == "unknown"
+    assert items[failed["id"]]["result_kind_label"] == "尚无记录"
+    assert "部分条目入库" not in items[failed["id"]]["diagnosis_advice"]
+    assert items[partial["id"]]["status"] == "partial"
+    assert items[partial["id"]]["result_kind"] == "partial"
+    assert "部分条目入库" in items[partial["id"]]["diagnosis_advice"]
+    assert items[ok["id"]]["kind"] == "nyaa"
+    assert items[ok["id"]]["status"] == "ok"
+    assert items[ok["id"]]["result_kind"] == "new_versions"
+    assert items[ok["id"]]["diagnosis_group"] == "new_results"
+    assert first["summary"]["total"] == 3
+    assert first["summary"]["healthy"] == 1
+    assert first["summary"]["attention"] == 2
+    assert first["summary"]["counts"]["failed"] == 1
+    assert first["summary"]["counts"]["partial"] == 1
+    assert first["summary"]["counts"]["ok"] == 1
+    assert first["summary"]["result_counts"]["unknown"] == 1
+    assert first["summary"]["result_counts"]["partial"] == 1
+    assert first["summary"]["result_counts"]["new_versions"] == 1
+    assert first["summary"]["quality"]["last_actual"]["counts"] == {
+        "failed": 1, "partial": 1, "ok": 1,
+    }
+    assert first["summary"]["quality"]["groups"][0]["attention"] == 2
+    second = _health_body()
+    assert second["cache"]["hit"] is True
+    second_items = {item["id"]: item for item in second["items"]}
+    for sid in (failed["id"], partial["id"], ok["id"]):
+        for field in ("status", "last_result", "result_kind", "diagnosis_group",
+                      "diagnosis_advice", "latest_round", "reasons"):
+            assert second_items[sid][field] == items[sid][field]
