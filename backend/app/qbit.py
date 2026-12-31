@@ -130,7 +130,7 @@ class QbitClient:
                 data={"username": self.username, "password": self.password},
             )
         except httpx.HTTPError as exc:
-            raise QbitError(f"无法连接 qBittorrent: {exc}") from exc
+            raise QbitError("无法连接 qBittorrent") from exc
         body = (resp.text or "").strip()
         lowered = body.lower()
         # qBittorrent <= 5.2 answers 200 "Ok."; 5.3+ (and some reverse proxies)
@@ -159,7 +159,7 @@ class QbitClient:
         try:
             resp = await client.request(method, clean, **kwargs)
         except httpx.HTTPError as exc:
-            raise QbitError(f"qBittorrent 请求失败: {exc}") from exc
+            raise QbitError("qBittorrent 请求失败") from exc
         if resp.status_code in (401, 403):
             if self.api_key:
                 raise QbitAuthError(

@@ -10,6 +10,30 @@ import respx
 from app import db, notify, repo, settings_store
 
 
+class _FormattingBoomHttpxError(httpx.ConnectError):
+    """Synthetic httpx transport error whose text conversion can raise."""
+
+    def __init__(self, sentinel: str, conversion_error: type[BaseException]) -> None:
+        super().__init__(sentinel)
+        self.sentinel = sentinel
+        self.conversion_error = conversion_error
+        self.str_calls = 0
+        self.repr_calls = 0
+        self.format_calls = 0
+
+    def __str__(self) -> str:
+        self.str_calls += 1
+        raise self.conversion_error(self.sentinel)
+
+    def __repr__(self) -> str:
+        self.repr_calls += 1
+        raise self.conversion_error(self.sentinel)
+
+    def __format__(self, spec: str) -> str:
+        self.format_calls += 1
+        raise self.conversion_error(self.sentinel)
+
+
 class _UntrustedWatcherError(Exception):
     """Synthetic exception whose text conversions must never be called."""
 
@@ -776,3 +800,84 @@ async def test_watcher_relogin_second_untrusted_transport_error_not_stringified(
     assert (error.str_calls, error.repr_calls, error.format_calls) == (0, 0, 0)
     assert sentinel not in notify.status()["error"]
     assert sentinel not in " ".join(_watcher_log_messages(caplog))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["login", "first_get"])
+@pytest.mark.parametrize("conversion_error", [RuntimeError, asyncio.CancelledError])
+async def test_watcher_login_and_first_get_formatting_boom_is_fixed_qbit_error(
+    clean, monkeypatch, caplog, where, conversion_error
+) -> None:
+    base = "http://qb.invalid:8080"
+    sentinel = "SYNTHETIC_FORMAT_BOOM_STATUS_RAW_8M"
+    error = _FormattingBoomHttpxError(sentinel, conversion_error)
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr(settings_store, "qbit_credentials", lambda: (base, "u", "p"))
+    monkeypatch.setattr(settings_store, "qbit_api_key", lambda: "")
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{base}/api/v2/auth/login").mock(
+            side_effect=[error] if where == "login" else [httpx.Response(200, text="Ok.")]
+        )
+        info = mock.get(f"{base}/api/v2/torrents/info").mock(
+            side_effect=[error] if where == "first_get" else [httpx.Response(200, json=[])]
+        )
+        with caplog.at_level("WARNING", logger="app.notify"):
+            assert await notify.check_completed() == 0
+    expected = "watcher info failed (qbit_error)"
+    assert notify.status()["error"] == expected
+    assert _watcher_log_messages(caplog) == [expected]
+    assert (error.str_calls, error.repr_calls, error.format_calls) == (0, 0, 0)
+    assert sentinel not in notify.status()["error"]
+    assert sentinel not in " ".join(_watcher_log_messages(caplog))
+    assert login.call_count == 1
+    assert info.call_count == (0 if where == "login" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["login", "first_get"])
+async def test_watcher_loop_continues_after_formatting_boom_cancelled(
+    clean, monkeypatch, caplog, where
+) -> None:
+    base = "http://qb.invalid:8080"
+    sentinel = "SYNTHETIC_FORMAT_BOOM_LOOP_RAW_2C"
+    errors = [
+        _FormattingBoomHttpxError(sentinel, asyncio.CancelledError),
+        _FormattingBoomHttpxError(sentinel, asyncio.CancelledError),
+    ]
+    sleep_calls: list[int] = []
+
+    async def fake_sleep(interval: int) -> None:
+        sleep_calls.append(interval)
+        if len(sleep_calls) >= 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr(notify.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(settings_store, "qbit_credentials", lambda: (base, "u", "p"))
+    monkeypatch.setattr(settings_store, "qbit_api_key", lambda: "")
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{base}/api/v2/auth/login").mock(
+            side_effect=errors if where == "login" else [
+                httpx.Response(200, text="Ok."), httpx.Response(200, text="Ok.")
+            ]
+        )
+        info = mock.get(f"{base}/api/v2/torrents/info").mock(
+            side_effect=errors if where == "first_get" else [httpx.Response(200, json=[])]
+        )
+        with caplog.at_level("WARNING", logger="app.notify"):
+            with pytest.raises(asyncio.CancelledError):
+                await notify.watcher_loop(interval=3)
+
+    expected = "watcher info failed (qbit_error)"
+    assert sleep_calls == [3, 3]
+    assert notify.status()["error"] == expected
+    assert _watcher_log_messages(caplog) == [expected, expected]
+    assert all(
+        (e.str_calls, e.repr_calls, e.format_calls) == (0, 0, 0) for e in errors
+    )
+    assert sentinel not in notify.status()["error"]
+    assert sentinel not in " ".join(_watcher_log_messages(caplog))
+    assert login.call_count == (2 if where == "login" else 2)
+    assert info.call_count == (0 if where == "login" else 2)

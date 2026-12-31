@@ -425,3 +425,81 @@ async def test_get_relogin_success_still_returns_rows() -> None:
     assert rows == [{"hash": HASH, "progress": 1.0}]
     assert login.call_count == 2
     assert info.call_count == 2
+
+
+class _FormattingBoomError(httpx.ConnectError):
+    def __init__(self, message: str, conversion_error: type[BaseException]) -> None:
+        super().__init__(message)
+        self.sentinel = message
+        self.conversion_error = conversion_error
+        self.str_calls = 0
+        self.repr_calls = 0
+        self.format_calls = 0
+
+    def __str__(self) -> str:
+        self.str_calls += 1
+        raise self.conversion_error(self.sentinel)
+
+    def __repr__(self) -> str:
+        self.repr_calls += 1
+        raise self.conversion_error(self.sentinel)
+
+    def __format__(self, spec: str) -> str:
+        self.format_calls += 1
+        raise self.conversion_error(self.sentinel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["login", "first_get"])
+@pytest.mark.parametrize("conversion_error", [RuntimeError, asyncio.CancelledError])
+async def test_transport_error_formatting_failure_keeps_fixed_qbit_error(
+    where, conversion_error
+) -> None:
+    sentinel = "SYNTHETIC_FORMAT_BOOM_RAW_8M"
+    error = _FormattingBoomError(sentinel, conversion_error)
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            side_effect=[error] if where == "login" else [httpx.Response(200, text="Ok.")]
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=[error] if where == "first_get" else [httpx.Response(200, json=[])]
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            with pytest.raises(QbitError) as excinfo:
+                await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    fixed = "无法连接 qBittorrent" if where == "login" else "qBittorrent 请求失败"
+    assert str(excinfo.value) == fixed
+    assert sentinel not in str(excinfo.value)
+    assert excinfo.value.__cause__ is error
+    assert (error.str_calls, error.repr_calls, error.format_calls) == (0, 0, 0)
+    assert login.call_count == 1
+    assert info.call_count == (0 if where == "login" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["login", "first_get"])
+async def test_transport_error_fixed_message_omits_untrusted_text(where) -> None:
+    sentinel = "SYNTHETIC_NORMAL_TRANSPORT_RAW_4V"
+    error = httpx.ConnectError(sentinel)
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            side_effect=[error] if where == "login" else [httpx.Response(200, text="Ok.")]
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=[error] if where == "first_get" else [httpx.Response(200, json=[])]
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            with pytest.raises(QbitError) as excinfo:
+                await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    fixed = "无法连接 qBittorrent" if where == "login" else "qBittorrent 请求失败"
+    assert str(excinfo.value) == fixed
+    assert sentinel not in str(excinfo.value)
+    assert excinfo.value.__cause__ is error
+    assert login.call_count == 1
+    assert info.call_count == (0 if where == "login" else 1)
