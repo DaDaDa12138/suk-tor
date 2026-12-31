@@ -1881,3 +1881,128 @@ def test_health_legacy_layout_hot_cold_cache_asgi_contract_no_writes(health_clea
             ).fetchall()],
         }
     assert after == before
+
+
+def test_health_javdb_config_advice_exact_same_attempt_cold_hot(health_clean) -> None:
+    """非法 pages/max_details 的同次 config 证据给出具体建议，冷热缓存一致且不写 DB。"""
+    now = int(time.time())
+    msg = sites_javdb.JAVDB_CONFIG_MESSAGES["pages"]
+    advice = sites_javdb.JAVDB_CONFIG_ADVICES["pages"]
+    stats = {
+        "outcome": "failed", "stop_reason": "unknown_result", "stop_stage": "config",
+        "reasons": {"unknown_result": 1}, "round_recorded": 1,
+    }
+    source = _javdb_source("F2b config pages")
+    _set_source_run(
+        source["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=msg, last_stats={k: v for k, v in stats.items() if k != "outcome"},
+    )
+    _add_round(source["id"], now, False, {
+        "outcome": "blocked", "stop_reason": "auth_fail", "stop_stage": "list",
+        "reasons": {"auth_fail": 1},
+    })
+    config_round_id = _add_round(source["id"], now, False, dict(stats))
+    with db.session() as conn:
+        before_source = dict(conn.execute("SELECT * FROM sources WHERE id=?", (source["id"],)).fetchone())
+        before_rounds = [dict(r) for r in conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()]
+
+    cold = _health_body()
+    item = _health_item(cold, source["id"])
+    assert cold["cache"]["hit"] is False
+    assert item["status"] == "failed" and item["diagnosis_group"] == "insufficient_data"
+    assert item["diagnosis_advice"] == advice and item["last_advice"] == advice
+    assert "pages" in advice and "本次未发起请求" in advice
+    assert "响应无法解析" not in (item["diagnosis_advice"] or "")
+    assert "连接失败" not in (item["last_advice"] or "")
+    assert item["last_error"] == msg
+    assert item["stop_reason"] == "unknown_result" and item["stop_stage"] == "config"
+    assert item["latest_round"]["id"] == config_round_id
+    assert item["latest_round"]["stop_stage"] == "config"
+    assert item["latest_round"]["reasons"] == [{"code": "unknown_result", "label": "未知失败", "count": 1}]
+
+    warm = _health_body()
+    assert warm["cache"]["hit"] is True
+    warm_item = _health_item(cold, source["id"])
+    assert warm_item["status"] == "failed"
+    assert warm_item["diagnosis_advice"] == advice and warm_item["last_advice"] == advice
+    with db.session() as conn:
+        after_source = dict(conn.execute("SELECT * FROM sources WHERE id=?", (source["id"],)).fetchone())
+        after_rounds = [dict(r) for r in conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()]
+    assert after_source == before_source and after_rounds == before_rounds
+
+
+def test_health_config_advice_does_not_override_unproven_or_other_evidence(health_clean) -> None:
+    now = int(time.time())
+    msg = sites_javdb.JAVDB_CONFIG_MESSAGES["pages"]
+    advice = sites_javdb.JAVDB_CONFIG_ADVICES["pages"]
+
+    # Row without explicit stop_stage but a round carrying it: core mismatch, no inference.
+    unproven = _javdb_source("F2b unproven stage")
+    row_stats = {"stop_reason": "unknown_result", "reasons": {"unknown_result": 1}}
+    _set_source_run(
+        unproven["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=msg, last_stats=row_stats,
+    )
+    _add_round(unproven["id"], now, False, {
+        "outcome": "failed", **row_stats, "stop_stage": "config",
+    })
+
+    # Stale matching round cannot supply config stage to an old row lacking it.
+    stale = _javdb_source("F2b stale config round")
+    stale_row_stats = {"stop_reason": "unknown_result", "reasons": {"unknown_result": 1}}
+    _set_source_run(
+        stale["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=msg, last_stats=stale_row_stats,
+    )
+    _add_round(stale["id"], now - 10, False, {"outcome": "failed", **stale_row_stats, "stop_stage": "config"})
+
+    # Unrecorded round with explicit row stop_stage + fixed message still uses row evidence.
+    unrecorded = _javdb_source("F2b unrecorded config row")
+    _set_source_run(
+        unrecorded["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=msg, last_stats={"stop_reason": "unknown_result", "stop_stage": "config",
+                                    "reasons": {"unknown_result": 1}, "round_recorded": 0},
+    )
+
+    # Normal network/parse exception keeps its own advice.
+    normal = _javdb_source("F2b real parse error")
+    _set_source_run(
+        normal["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="unrelated parser failure",
+        last_stats={"stop_reason": "unknown_result", "stop_stage": "list", "reasons": {"unknown_result": 1}},
+    )
+
+    # JavBus config-stage reasons must not be rewritten to JavDB param advice.
+    javbus_cfg = _javbus_source("F2b javbus config")
+    javbus_stats = {"stop_reason": "identity_mismatch", "stop_stage": "config", "reasons": {"identity_mismatch": 1}}
+    _set_source_run(
+        javbus_cfg["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="正式源源站配置无效", last_stats=javbus_stats,
+    )
+    _add_round(javbus_cfg["id"], now, False, {"outcome": "failed", **javbus_stats})
+
+    body = _health_body()
+    for source in (unproven, stale):
+        item = _health_item(body, source["id"])
+        assert item["diagnosis_advice"] != advice and item["last_advice"] != advice
+        assert "检查 pages" not in (item["last_advice"] or "")
+    unrecorded_item = _health_item(body, unrecorded["id"])
+    assert unrecorded_item["last_attempt_recorded"] is False
+    assert unrecorded_item["diagnosis_advice"] == advice
+    assert unrecorded_item["last_advice"] == advice
+    assert unrecorded_item["latest_round"] is None
+    normal_item = _health_item(body, normal["id"])
+    assert normal_item["diagnosis_group"] == "structure_adaptation"
+    assert "来源页面结构可能已变化" in (normal_item["diagnosis_advice"] or "")
+    assert "响应无法解析或为空" in (normal_item["last_advice"] or "")
+    assert "检查 pages" not in (normal_item["last_advice"] or "")
+    javbus_item = _health_item(body, javbus_cfg["id"])
+    assert javbus_item["stop_stage"] == "config"
+    assert "检查 pages" not in (javbus_item["diagnosis_advice"] or "")
+    assert "检查 pages" not in (javbus_item["last_advice"] or "")

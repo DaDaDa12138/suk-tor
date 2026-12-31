@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from . import collect_reasons as cr, db, feed, redact, repo, repo_list, sites, sources
+from . import collect_reasons as cr, db, feed, redact, repo, repo_list, sites, sites_javdb, sources
 
 _CACHE: dict[str, Any] = {"at": 0.0, "data": None, "fp": None, "version": 0, "lock": threading.Lock()}
 CACHE_TTL_SEC = 35.0
@@ -165,8 +165,12 @@ def _apply_live(base: dict[str, Any], now: float, rows: list[dict[str, Any]] | N
             raw_error and _structured_non_auth_failure(structured_reason)
             and status == "failed" and redact.is_auth_error(raw_error)
         )
+        config_advice = _javdb_config_advice(
+            safe_stats, last_run, item.get("rounds"), actual_round, raw_error, structured_reason, status
+        )
         item["last_advice"] = (
-            _structured_failure_advice(raw_error) if structured_conflict else text_advice
+            config_advice
+            or (_structured_failure_advice(raw_error) if structured_conflict else text_advice)
         )
         item["last_result"] = _last_result(
             raw_error, last_ok, bool(safe_stats.get("partial_error")),
@@ -522,6 +526,35 @@ def _structured_failure_advice(raw_error: str | None) -> str:
     if any(hint in text for hint in _STRUCTURE_HINTS):
         return "来源页面结构可能已变化：检查来源配置与解析结果，先不要反复重试。"
     return "查看最近一次失败原因，确认来源可用后再重试。"
+
+
+def _javdb_config_advice(
+    stats: dict[str, Any],
+    last_run: int | None,
+    rounds: list[dict[str, Any]] | None,
+    actual_round: dict[str, Any] | None,
+    raw_error: str | None,
+    structured_reason: str | None,
+    status: str,
+) -> str | None:
+    """Fixed JavDB pages/max_details config advice only on exact same-attempt evidence."""
+    if status != "failed" or structured_reason != "unknown_result" or not raw_error:
+        return None
+    advice = sites_javdb.JAVDB_CONFIG_ADVICE_BY_MESSAGE.get(raw_error)
+    if advice is None:
+        return None
+    stage = stats.get("stop_stage")
+    if stage is None:
+        matches = _associated_round(stats, last_run, rounds)
+        if matches is not None:
+            stage = matches.get("stop_stage")
+    if stage is None and not last_run and actual_round is not None:
+        latest_round = (rounds or [None])[0]
+        if (latest_round is not None
+                and latest_round.get("id") == actual_round.get("id")
+                and latest_round.get("outcome") == "failed"):
+            stage = latest_round.get("stop_stage")
+    return advice if stage == "config" else None
 
 
 def _whole_round_failed(
@@ -1171,11 +1204,14 @@ def snapshot(now: float | None = None) -> dict[str, Any]:
             raw_error and _structured_non_auth_failure(structured_reason)
             and status == "failed" and redact.is_auth_error(raw_error)
         )
+        config_advice = _javdb_config_advice(
+            safe_stats, last_run, rounds, actual_round, raw_error, structured_reason, status
+        )
         diagnosis_group, diagnosis_advice = _diagnosis_group(
             status, result_kind, raw_error,
-            None if structured_conflict else text_advice,
+            config_advice or (None if structured_conflict else text_advice),
         )
-        last_advice = diagnosis_advice if structured_conflict else text_advice
+        last_advice = config_advice or (diagnosis_advice if structured_conflict else text_advice)
         latest_round = rounds[0] if rounds else None
         failure_evidenced = bool(
             latest_round and (latest_round.get("stop_reason") or latest_round.get("reasons"))

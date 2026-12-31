@@ -824,6 +824,33 @@ def _anchor_hash(node: Any) -> tuple[str | None, str]:
     return _hex_from_btih(values[0]), "magnet:?" + query
 
 
+# Read-time config failure messages: fixed, whitelisted key only, never echo raw
+# values or exception text into persisted error/health snapshots.
+JAVDB_CONFIG_MESSAGES = {
+    "pages": "JavDB 来源参数配置无效：pages 必须为整数，本次未发起请求",
+    "max_details": "JavDB 来源参数配置无效：max_details 必须为整数，本次未发起请求",
+}
+JAVDB_CONFIG_ADVICES = {
+    "pages": "来源参数配置无效：检查 pages 是否为 1–20 的整数；本次未发起请求。",
+    "max_details": "来源参数配置无效：检查 max_details 是否为 1–200 的整数；本次未发起请求。",
+}
+JAVDB_CONFIG_ADVICE_BY_MESSAGE = {
+    JAVDB_CONFIG_MESSAGES[key]: JAVDB_CONFIG_ADVICES[key] for key in JAVDB_CONFIG_MESSAGES
+}
+
+
+def _javdb_config_int(params: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
+    """Preserve legacy int(raw or default) coercion/clamp; fail typed on int-only errors."""
+    raw = params.get(key)
+    try:
+        value = int(raw or default)
+    except (TypeError, ValueError, OverflowError):
+        raise cr.CollectorStop(
+            "unknown_result", stage="config", message=JAVDB_CONFIG_MESSAGES[key],
+        ) from None
+    return max(low, min(high, value))
+
+
 async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, cookie: str = "",
                        skip_codes: set[str] | None = None, rank_cb=None,
                        min_year: int = 0, stats_out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -849,8 +876,8 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         path = "/" + path
     if not path:
         path = f"/{scope}"
-    pages = max(1, min(20, int(params.get("pages") or 1)))
-    max_details = max(1, min(200, int(params.get("max_details") or _JD_MAX_DETAILS)))
+    pages = _javdb_config_int(params, "pages", 1, 1, 20)
+    max_details = _javdb_config_int(params, "max_details", _JD_MAX_DETAILS, 1, 200)
     magnet_only = bool(params.get("magnet_only", False))
     fresh_only = bool(params.get("fresh_only", False))
     cookie = str(cookie or params.get("cookie") or "").strip()

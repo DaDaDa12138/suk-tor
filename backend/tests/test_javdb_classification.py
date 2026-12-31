@@ -854,3 +854,77 @@ def test_list_two_sources_shared_gate_order_diagnostic_only(
         assert body['summary']['counts']['failed'] == 2
         assert body['summary']['counts']['auth'] == 0
         assert body['summary']['gated'] == 0
+
+
+@pytest.mark.parametrize('raw,expected', [
+    (None, 1), ('', 1), (0, 1), (-3, 1), (True, 1), (False, 1),
+    ([], 1), ({}, 1), ('2', 2), (2.9, 2), (25, 20),
+])
+def test_javdb_pages_config_int_preserves_legacy_coercion(raw, expected) -> None:
+    assert sites_javdb._javdb_config_int({'pages': raw}, 'pages', 1, 1, 20) == expected
+
+
+@pytest.mark.parametrize('raw,expected', [
+    (None, 60), ('', 60), (0, 60), (-3, 1), (True, 1), (False, 60),
+    ([], 60), ({}, 60), ('2', 2), (2.9, 2), (250, 200),
+])
+def test_javdb_max_details_config_int_preserves_legacy_coercion(raw, expected) -> None:
+    assert sites_javdb._javdb_config_int({'max_details': raw}, 'max_details', 60, 1, 200) == expected
+
+
+@pytest.mark.parametrize('key,raw', [
+    ('pages', 'bad'), ('pages', '2.5'), ('pages', ['2']), ('pages', {'n': 2}),
+    ('pages', float('nan')), ('pages', float('inf')), ('pages', float('-inf')),
+    ('max_details', 'bad'), ('max_details', '2.5'), ('max_details', ['2']),
+    ('max_details', {'n': 2}), ('max_details', float('nan')), ('max_details', float('inf')),
+])
+def test_javdb_config_int_raises_typed_config_stop_without_raw_leak(key, raw) -> None:
+    with pytest.raises(cr.CollectorStop) as caught:
+        sites_javdb._javdb_config_int({key: raw}, key, 1, 1, 20)
+    exc = caught.value
+    assert exc.reason == 'unknown_result' and exc.stage == 'config'
+    assert str(exc) == sites_javdb.JAVDB_CONFIG_MESSAGES[key]
+    assert cr.classify_exception(exc) == ('unknown_result', 0)
+
+
+@pytest.mark.parametrize('key,raw', [
+    ('pages', 'bad'), ('pages', ['2']), ('max_details', '2.5'), ('max_details', {'n': 2}),
+])
+def test_bad_pages_max_details_fails_before_request_with_config_advice(feed_env, monkeypatch, key, raw) -> None:
+    source = _feed_source('Bad config ' + key)
+    with db.session() as conn:
+        conn.execute('UPDATE sources SET params=? WHERE id=?', (
+            json.dumps({'scope': 'censored', 'pages': 1, 'max_details': 1, key: raw}, ensure_ascii=False),
+            source['id'],
+        ))
+    before_params = dict(sources.get_source(source['id'])['params'])
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        return _list_page(VALID_BOX).encode(), 'text/html', url
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_source(sources.get_source(source['id'])))
+    assert calls == []
+    assert result['ok'] is False and result['outcome'] == 'failed'
+    expected_msg = sites_javdb.JAVDB_CONFIG_MESSAGES[key]
+    expected_advice = sites_javdb.JAVDB_CONFIG_ADVICES[key]
+    assert result['error'] == expected_msg
+    stats = json.loads(sources.get_source(source['id'])['last_stats'])
+    assert stats['stop_reason'] == 'unknown_result' and stats['stop_stage'] == 'config'
+    assert stats['reasons'] == {'unknown_result': 1}
+    assert stats.get('http_requests', 0) == 0 and stats.get('list_layout', 0) == 0
+    assert cr.get_gate('javdb') is None
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 0
+    assert rounds[0][2]['stop_stage'] == 'config' and rounds[0][2]['stop_reason'] == 'unknown_result'
+    item, _ = _health_item(source['id'])
+    assert item['status'] == 'failed' and item['diagnosis_group'] == 'insufficient_data'
+    assert item['diagnosis_advice'] == expected_advice
+    assert item['last_advice'] == expected_advice
+    assert '本次未发起请求' in item['diagnosis_advice']
+    assert item['last_error'] == expected_msg
+    for leak in ('invalid literal', 'int() argument', 'cannot convert', "'bad'", "'2.5'", "['2']", "{'n'"):
+        assert leak not in (item['last_error'] or '')
+    assert dict(sources.get_source(source['id'])['params']) == before_params
