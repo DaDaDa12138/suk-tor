@@ -631,3 +631,226 @@ def test_bad_href_guard_does_not_swallow_unrelated_parse_error(monkeypatch) -> N
     with pytest.raises(RuntimeError, match='unrelated parser failure'):
         asyncio.run(sites.fetch('javdb', source, stats_out={}))
     assert calls == ['list']
+
+
+# ---- F1: HTTP 200 list login/permission page diagnostic-only tests ----
+NAV_LOGIN = '<nav><a href="/login">登录</a></nav>'
+F1_LOGIN_FORM = (
+    '<html><body><h2 class="title">登录</h2>'
+    '<form action="/login"><input type="password" name="password">'
+    '<button type="submit">登录</button></form></body></html>'
+)
+F1_STRONG_PERMISSION = '<html><body><h2>請先登入</h2></body></html>'
+F1_EMPTY_MARKER = '<div class="movie-list">NO RESULTS</div>'
+F1_EMPTY_CONTAINER = '<div class="movie-list"></div>'
+F1_SKELETON = '<div class="movie-list"><i></i></div>'
+F1_VALID_LIST = _list_page(VALID_BOX)
+F1_SEARCH_TEMPLATE = (
+    '<html><body><form action="/search"><input name="q">'
+    '<button type="submit">搜索</button></form><h1>维护中</h1></body></html>'
+)
+F1_FOOTER_LOGIN_TEMPLATE = (
+    '<html><body><h1>维护中</h1><footer><form action="/login">'
+    '<input type="password" name="password"><button>登录</button>'
+    '</form></footer></body></html>'
+)
+
+
+def _capture_feed(monkeypatch, handler, source, *, all_sources=False):
+    calls: list[str] = []
+    headers: list[dict] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        headers.append(dict(kwargs.get('headers') or {}))
+        return await handler(url, **kwargs)
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_all() if all_sources else feed.refresh_source(source))
+    return result, calls, headers
+
+
+@pytest.mark.parametrize(('case', 'page', 'cookie'), [
+    ('login_form_anonymous', F1_LOGIN_FORM, ''),
+    ('login_form_with_cookie', F1_LOGIN_FORM, 'sess=synthetic'),
+    ('strong_permission_text', F1_STRONG_PERMISSION, ''),
+    ('strong_access_restricted', '<html><body><p>访问受限</p></body></html>', ''),
+], ids=['login-form-anonymous', 'login-form-cookie', 'strong-permission-text', 'strong-access-restricted'])
+def test_list_strong_permission_page_is_diagnostic_only(
+    feed_env, monkeypatch, case, page, cookie,
+) -> None:
+    monkeypatch.setattr(javdb_auth, 'stored_cookie', lambda: cookie)
+    source = _feed_source(f'F1 {case}')
+
+    async def handler(url, **kwargs):
+        assert 'page=1' in url and '/v/' not in url
+        return page.encode(), 'text/html', url
+
+    result, calls, headers = _capture_feed(monkeypatch, handler, source)
+    assert len(calls) == 1
+    assert bool(headers[0].get('Cookie')) == bool(cookie)
+    assert result['ok'] is False and result['outcome'] == 'failed'
+    assert '登录或权限提示页' in result['error']
+    assert '未重试匿名/自动登录' in result['error']
+    assert 'layout_or_empty' not in result['error']
+    assert '结构无法解析' not in result['error']
+
+    stats = json.loads(sources.get_source(source['id'])['last_stats'])
+    assert stats['stop_reason'] == 'list_layout'
+    assert stats['stop_stage'] == 'list'
+    assert stats['reasons'] == {'list_layout': 1}
+    assert stats['list_layout'] == 1 and stats['lists_failed'] == 0
+    assert stats['http_requests'] == 1 and stats.get('details_planned', 0) == 0
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 0
+    assert rounds[0][2]['outcome'] == 'failed'
+    assert rounds[0][2]['stop_reason'] == 'list_layout'
+    assert cr.get_gate('javdb') is None
+
+    item, body = _health_item(source['id'])
+    assert item['status'] == 'failed' and item['last_result'] == 'failed'
+    assert item['outcome'] == 'failed' and item['stop_reason'] == 'list_layout'
+    assert item['diagnosis_group'] == 'permission_rate_limit'
+    assert ('权限' in (item['diagnosis_advice'] or '')) or ('登录' in (item['diagnosis_advice'] or ''))
+    assert '结构' not in (item['last_advice'] or '')
+    assert body['summary']['counts']['failed'] == 1
+    assert body['summary']['counts']['auth'] == 0
+    assert body['summary']['gated'] == 0
+
+
+@pytest.mark.parametrize(('case', 'page', 'outcome', 'diag', 'list_calls', 'detail_calls'), [
+    ('nav_login_valid_list', NAV_LOGIN + F1_VALID_LIST, 'ok_new', 'new_results', 1, 1),
+    ('nav_login_empty_marker', NAV_LOGIN + F1_EMPTY_MARKER, 'ok_legal_empty', 'normal_empty', 1, 0),
+    ('nav_login_empty_container', NAV_LOGIN + F1_EMPTY_CONTAINER, 'ok_legal_empty', 'normal_empty', 1, 0),
+    ('nav_login_skeleton', NAV_LOGIN + F1_SKELETON, 'failed', 'structure_adaptation', 1, 0),
+    ('nav_login_template', NAV_LOGIN + '<h1>维护中</h1>', 'failed', 'structure_adaptation', 1, 0),
+    ('login_form_with_valid_list', F1_LOGIN_FORM.replace('</body>', F1_VALID_LIST + '</body>'),
+     'ok_new', 'new_results', 1, 1),
+    ('search_form_template', F1_SEARCH_TEMPLATE, 'failed', 'structure_adaptation', 1, 0),
+    ('footer_login_form_template', F1_FOOTER_LOGIN_TEMPLATE, 'failed', 'structure_adaptation', 1, 0),
+    ('login_form_with_bad_href', F1_LOGIN_FORM.replace('</body>', _list_page(_bad_box('http://[bad')) + '</body>'),
+     'failed', 'structure_adaptation', 1, 0),
+    ('login_form_with_mixed_items',
+     F1_LOGIN_FORM.replace('</body>', _list_page(_bad_box('http://[bad'), VALID_BOX) + '</body>'),
+     'ok_new', 'new_results', 1, 1),
+], ids=[
+    'nav-login-valid-list', 'nav-login-empty-marker', 'nav-login-empty-container',
+    'nav-login-skeleton', 'nav-login-template', 'login-form-with-valid-list',
+    'search-form-template', 'footer-login-form-template', 'login-form-with-bad-href',
+    'login-form-with-mixed-items',
+])
+def test_list_login_counterexamples_keep_existing_classification(
+    feed_env, monkeypatch, case, page, outcome, diag, list_calls, detail_calls,
+) -> None:
+    source = _feed_source(f'F1 counterexample {case}')
+
+    async def handler(url, **kwargs):
+        if '/v/' in url:
+            return VALID_DETAIL.encode(), 'text/html', url
+        return page.encode(), 'text/html', url
+
+    result, calls, _headers = _capture_feed(monkeypatch, handler, source)
+    assert len([u for u in calls if '/v/' not in u]) == list_calls
+    assert len([u for u in calls if '/v/' in u]) == detail_calls
+    assert result['ok'] is (outcome in ('ok_new', 'ok_legal_empty'))
+    assert result['outcome'] == outcome
+    assert cr.get_gate('javdb') is None
+    item, body = _health_item(source['id'])
+    assert item['diagnosis_group'] == diag
+    if diag == 'structure_adaptation':
+        assert 'layout_or_empty' in result['error']
+        assert '登录或权限提示页' not in result['error']
+        assert item['status'] == 'failed'
+        assert body['summary']['counts']['failed'] == 1
+    elif outcome == 'ok_legal_empty':
+        assert item['status'] == 'ok_empty'
+        assert body['summary']['healthy'] == 1
+    else:
+        assert item['status'] == 'ok'
+        assert body['summary']['healthy'] == 1
+
+
+def test_list_page2_strong_login_diagnostic_preserves_existing_ranks(feed_env, monkeypatch) -> None:
+    source = _feed_source('F1 page2 login', pages=2)
+    repo.touch_site_ranks([('OLD-001', 0)], at=100, source_id=source['id'])
+    with db.session() as conn:
+        before_rows = [dict(r) for r in conn.execute(
+            'SELECT * FROM site_codes WHERE source_id=? ORDER BY code_key', (source['id'],)
+        ).fetchall()]
+        before_version = conn.execute(
+            'SELECT rank_sample_version FROM sources WHERE id=?', (source['id'],)
+        ).fetchone()[0]
+
+    async def handler(url, **kwargs):
+        if 'page=2' in url:
+            return F1_LOGIN_FORM.encode(), 'text/html', url
+        if 'page=1' in url:
+            return F1_VALID_LIST.encode(), 'text/html', url
+        raise AssertionError(f'unexpected request: {url}')
+
+    result, calls, _headers = _capture_feed(monkeypatch, handler, source)
+    assert len(calls) == 2
+    assert calls[0].endswith('/censored?page=1') and calls[1].endswith('/censored?page=2')
+    assert result['ok'] is False and result['outcome'] == 'failed'
+    assert '后页' in result['error'] and '登录或权限提示页' in result['error']
+    assert '保留上一轮完整榜位' in result['error']
+    assert 'layout_or_empty' not in result['error']
+    stats = json.loads(sources.get_source(source['id'])['last_stats'])
+    assert stats['stop_reason'] == 'list_layout' and stats['stop_stage'] == 'list'
+    assert stats['list_layout'] == 1 and stats['lists_failed'] == 0
+    assert stats['lists_scanned'] == 2 and stats['http_requests'] == 2
+    assert stats['details_planned'] == 0 and stats['details_attempted'] == 0
+    with db.session() as conn:
+        after_rows = [dict(r) for r in conn.execute(
+            'SELECT * FROM site_codes WHERE source_id=? ORDER BY code_key', (source['id'],)
+        ).fetchall()]
+        after_version = conn.execute(
+            'SELECT rank_sample_version FROM sources WHERE id=?', (source['id'],)
+        ).fetchone()[0]
+        item_count = conn.execute(
+            'SELECT COUNT(*) FROM source_items WHERE source_id=?', (source['id'],)
+        ).fetchone()[0]
+    assert after_rows == before_rows and after_version == before_version
+    assert item_count == 0
+    assert cr.get_gate('javdb') is None
+    item, _ = _health_item(source['id'])
+    assert item['status'] == 'failed'
+    assert item['diagnosis_group'] == 'permission_rate_limit'
+    assert item['stop_reason'] == 'list_layout'
+
+
+@pytest.mark.parametrize('cookie', ['', 'sess=synthetic'], ids=['anonymous', 'logged-in'])
+def test_list_two_sources_shared_gate_order_diagnostic_only(
+    feed_env, monkeypatch, cookie,
+) -> None:
+    monkeypatch.setattr(javdb_auth, 'stored_cookie', lambda: cookie)
+    a = _feed_source(f'F1 shared A {bool(cookie)}', path='/auth-a')
+    b = _feed_source(f'F1 shared B {bool(cookie)}', path='/auth-b')
+
+    async def handler(url, **kwargs):
+        assert '/v/' not in url
+        return F1_LOGIN_FORM.encode(), 'text/html', url
+
+    result, calls, headers = _capture_feed(monkeypatch, handler, None, all_sources=True)
+    assert len(calls) == 2
+    assert '/auth-a?page=1' in calls[0] and '/auth-b?page=1' in calls[1]
+    assert all(bool(h.get('Cookie')) == bool(cookie) for h in headers)
+    assert cr.get_gate('javdb') is None
+    assert len(result['results']) == 2
+    for row in result['results']:
+        assert row['ok'] is False and row['outcome'] == 'failed'
+        assert row.get('skipped') is None
+        assert '登录或权限提示页' in (row.get('error') or '')
+    for source in (a, b):
+        stats = json.loads(sources.get_source(source['id'])['last_stats'])
+        assert stats['stop_reason'] == 'list_layout' and stats['list_layout'] == 1
+        assert stats['http_requests'] == 1 and stats['lists_failed'] == 0
+        rounds = _rounds(source['id'])
+        assert len(rounds) == 1 and rounds[0][1] == 0
+        assert rounds[0][2]['outcome'] == 'failed'
+        item, body = _health_item(source['id'])
+        assert item['status'] == 'failed' and item['stop_reason'] == 'list_layout'
+        assert item['diagnosis_group'] == 'permission_rate_limit'
+        assert body['summary']['counts']['failed'] == 2
+        assert body['summary']['counts']['auth'] == 0
+        assert body['summary']['gated'] == 0

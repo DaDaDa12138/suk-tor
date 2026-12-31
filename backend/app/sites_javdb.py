@@ -487,6 +487,52 @@ def _detail_permission_hint(detail: Any) -> bool:
         return False
 
 
+def _in_page_chrome(node: Any) -> bool:
+    """True for nav/header/footer shell where generic login links/forms live."""
+    cur = node
+    for _ in range(6):
+        if cur is None:
+            return False
+        tag = str(getattr(cur, "tag", "") or "").lower()
+        attrs = getattr(cur, "attributes", None) or {}
+        classes = str(attrs.get("class") or "").lower().split()
+        if tag in ("nav", "header", "footer") or ("navbar" in classes) or ("footer" in classes):
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def _list_permission_hint(tree: Any) -> bool:
+    """Strong login/permission evidence in main list content (diagnostic only).
+
+    Generic navigation links, footer login forms, search forms and maintenance
+    templates are excluded so they keep their existing empty/skeleton/list_layout
+    classification.
+    """
+    try:
+        for form in tree.css("form"):
+            if _in_page_chrome(form):
+                continue
+            if form.css_first("input[type=password]") is None:
+                continue
+            action = str(form.attributes.get("action") or "").lower()
+            has_submit = form.css_first('button, input[type=submit], button[type=submit]') is not None
+            if action or has_submit or "login" in action:
+                return True
+        prominent_nodes = tree.css("title, h1, h2, h3, .alert, .notice, .error, .message, .panel-title")
+        prominent = " ".join(
+            (node.text(separator=" ", strip=True) or "") for node in prominent_nodes
+            if not _in_page_chrome(node)
+        ).lower()
+        if any(hint in prominent for hint in _PERMISSION_STRONG + _PERMISSION_WEAK):
+            return True
+        body = tree.css_first("body") or tree.root
+        text = str(body.text(separator=" ", strip=True) if body is not None else "").lower()
+        return len(text) <= 240 and any(hint in text for hint in _PERMISSION_STRONG)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 _DETAIL_MAGNET_SCOPES = (
     "#magnets-content", "#magnets", ".magnets", ".magnet-list",
     ".magnet-name", ".movie-magnets", "table.magnet-table",
@@ -968,6 +1014,19 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
                 state = _list_page_state(tree)
                 if state == "unknown":
                     stats["list_layout"] = 1
+                    if _list_permission_hint(tree):
+                        # Diagnostic-only: keep list_layout/non-blocking/gate
+                        # semantics; make the login/permission evidence explicit.
+                        if boxes > 0:
+                            raise JavDBListError(
+                                "javdb 列表后页返回登录或权限提示页，"
+                                "保留上一轮完整榜位，未重试匿名/自动登录；"
+                                "请更新登录态或检查来源权限"
+                            )
+                        raise JavDBListError(
+                            "javdb 列表返回登录或权限提示页，"
+                            "未重试匿名/自动登录；请更新登录态或检查来源权限"
+                        )
                     if boxes > 0:
                         raise JavDBListError(
                             "javdb 列表后页结构无法解析（layout_or_empty），"
