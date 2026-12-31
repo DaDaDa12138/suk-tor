@@ -420,6 +420,60 @@ def _last_attempt_recorded(stats: dict[str, Any],
     return _associated_round(stats, last_run, rounds) is not None
 
 
+def _legacy_list_layout_reason(stats: dict[str, Any],
+                               last_run: int | None,
+                               matches: dict[str, Any] | None) -> str | None:
+    """Recover legacy list_layout only from unambiguous same-attempt evidence.
+
+    Pre-atomic rows/rounds may lack stop_reason/outcome while retaining both the
+    explicit list_layout counter and reasons bucket.  Only trust that shape when
+    the source row has a recorded attempt time, the latest round is associated
+    with the row (core equality is established by _associated_round), the round
+    was not explicitly unrecorded, and row/round agree on exactly one structured
+    reason (list_layout) whose positive count equals the positive counter.
+    Mixed reasons, missing/invalid counters, missing/stale/conflicting rounds,
+    and newer unrelated rounds all keep the existing fallback semantics.
+    """
+    if not last_run or matches is None:
+        return None
+    if stats.get("round_recorded") == 0:
+        return None
+    round_stats = matches.get("stats")
+    if not isinstance(round_stats, dict):
+        return None
+
+    def evidence(source: dict[str, Any]) -> str | None:
+        reasons = source.get("reasons")
+        if not isinstance(reasons, dict):
+            return None
+        valid: dict[str, int] = {}
+        for code, count in reasons.items():
+            if code not in cr.REASONS:
+                continue
+            if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+                return None
+            valid[code] = count
+        if set(valid) != {"list_layout"}:
+            return None
+        count = valid["list_layout"]
+        counter = source.get("list_layout")
+        if isinstance(counter, bool) or not isinstance(counter, int) or counter <= 0:
+            return None
+        if counter != count:
+            return None
+        # Any other positive reason-named counter is conflicting structured
+        # evidence; a real zero counter carries no reason.
+        for other in ("identity_mismatch", "detail_structure_unknown", "detail_permission_denied"):
+            value = source.get(other)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value != 0):
+                return None
+        return "list_layout"
+
+    if evidence(stats) != "list_layout" or evidence(round_stats) != "list_layout":
+        return None
+    return "list_layout"
+
+
 def _attempt_stop_reason(stats: dict[str, Any],
                          last_run: int | None,
                          rounds: list[dict[str, Any]] | None,
@@ -428,6 +482,8 @@ def _attempt_stop_reason(stats: dict[str, Any],
 
     Row stats are authoritative; an associated round is used only when its safe
     stats match the row core (minus outcome), matching _whole_round_failed.
+    Legacy list_layout rows without stop_reason/outcome use only unambiguous
+    same-attempt counter+reasons evidence; no recent-history/dominant inference.
     """
     reason = stats.get("stop_reason")
     if isinstance(reason, str) and reason in cr.REASONS:
@@ -437,6 +493,9 @@ def _attempt_stop_reason(stats: dict[str, Any],
         reason = matches.get("stop_reason")
         if isinstance(reason, str) and reason in cr.REASONS:
             return reason
+    legacy_layout = _legacy_list_layout_reason(stats, last_run, matches)
+    if legacy_layout:
+        return legacy_layout
     rounds = rounds or []
     latest_round = rounds[0] if rounds else None
     if not last_run and latest_round is not None and actual_round is not None:

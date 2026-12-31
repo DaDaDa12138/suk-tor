@@ -890,15 +890,24 @@ async def _fetch_javdb(source: dict[str, Any], limit: int, *, has_code=None, coo
         raw_href = str(node.attributes.get("href") or "").strip()
         if not raw_href:
             return None
-        parts = urlsplit(raw_href)
+        try:
+            parts = urlsplit(raw_href)
+            hostname = parts.hostname
+            username = parts.username
+            password = parts.password
+        except ValueError:
+            # Malformed href (invalid IPv6/NFKC netloc) is an invalid list
+            # item, not an unhandled unknown_result. All-invalid pages still
+            # reach list_layout via page_identities == 0.
+            return None
         if parts.scheme or parts.netloc:
             scheme = parts.scheme.lower()
             if scheme and scheme not in ("http", "https"):
                 return None
-            host = (parts.hostname or "").lower()
+            host = (hostname or "").lower()
             if not (host == "javdb.com" or host.endswith(".javdb.com")):
                 return None
-            if parts.username or parts.password:
+            if username or password:
                 return None
             path = parts.path
             view_url = raw_href if scheme else f"https:{raw_href}"

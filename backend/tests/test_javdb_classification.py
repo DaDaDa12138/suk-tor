@@ -5,7 +5,24 @@ import json
 import httpx
 import pytest
 
-from app import collect_reasons as cr, feed, javdb_auth, repo, sites, sites_javdb, sources
+from app import (
+    collect_reasons as cr,
+    config,
+    covers,
+    db,
+    feed,
+    javdb_auth,
+    numbering,
+    repo,
+    rules,
+    settings_store,
+    sites,
+    sites_javdb,
+    source_health,
+    sources,
+    translate_worker,
+)
+from app.main import app
 
 
 LIST = ('<div class="movie-list"><a class="box" href="/v/test">'
@@ -176,3 +193,441 @@ def test_anchor_window_and_submission_cap_include_mixed_schemes(monkeypatch):
     assert len(items) == stats['anchors_submitted'] == 40
     assert stats['anchors_total'] == 201 and stats['anchors_truncated'] == 161
     assert stats['magnets_parsed'] == 200
+
+
+VALID_BOX = ('<a class="box" href="/v/AAA111">'
+             '<div class="video-title"><strong>ABC-123</strong> One</div>'
+             '<div class="meta">2026-12-20</div></a>')
+NO_ID_BOX = ('<a class="box" href="/v/">'
+             '<div class="video-title"><strong>NOP-001</strong> Missing ID</div>'
+             '<div class="meta">2026-12-20</div></a>')
+VALID_DETAIL = (
+    '<html><body><h2 class="title">ABC-123 Example</h2>'
+    '<div class="panel-block"><strong>番號:</strong><span class="value">ABC-123</span></div>'
+    '<div class="panel-block"><strong>類別:</strong><a href="/tags?c1">Drama</a></div>'
+    '<div class="panel-block"><strong>片商:</strong><a href="/makers/x">Maker</a></div>'
+    f'<div class="magnet-name"><div class="item" data-size="6000">'
+    f'<a href="magnet:?xt=urn:btih:{HASH}">Example</a></div></div>'
+    '</body></html>'
+)
+
+
+def _bad_box(href: str, code: str = 'BAD-001') -> str:
+    return (f'<a class="box" href="{href}">'
+            f'<div class="video-title"><strong>{code}</strong> Bad</div>'
+            '<div class="meta">2026-12-20</div></a>')
+
+
+def _list_page(*boxes: str) -> str:
+    return '<div class="movie-list">' + ''.join(boxes) + '</div>'
+
+
+@pytest.fixture
+def feed_env(tmp_path, monkeypatch):
+    async def no_background_action(*args, **kwargs):
+        return None
+
+    with monkeypatch.context() as m:
+        m.setattr(config, 'DB_PATH', tmp_path / 'javdb-layout.sqlite')
+        settings_store.invalidate()
+        db.init_db()
+        settings_store.set_many({'auth.enabled': False})
+        with db.session() as conn:
+            for table in ('source_items', 'detail_state', 'detail_pending',
+                          'source_rounds', 'torrents', 'sources', 'feed_state',
+                          'site_codes'):
+                try:
+                    conn.execute(f'DELETE FROM "{table}"')
+                except Exception:
+                    pass
+            conn.execute('DELETE FROM settings WHERE key=?', (cr.GATE_SETTING,))
+        settings_store.invalidate()
+        m.setattr(javdb_auth, 'stored_cookie', lambda: '')
+        m.setattr(sites_javdb, '_pick', lambda url: (None, None))
+        m.setattr(sites_javdb, '_DETAIL_CACHE', {})
+        m.setattr(sites_javdb, '_DETAIL_LOCKS', {})
+        m.setattr(sites, 'backfill_meta', no_background_action)
+        m.setattr(covers, 'enqueue_many', lambda *args, **kwargs: None)
+        m.setattr(translate_worker, 'enqueue_source_hashes', lambda *args, **kwargs: None)
+        m.setattr(rules, 'apply_new', no_background_action)
+        feed.RUNNING_SOURCE_ID = None
+        feed.RUNNING_SOURCE_NAME = None
+        feed.RUNNING_SINCE = 0.0
+        feed._RETRY_INFLIGHT = None
+        feed._RETRY_TASK = None
+        feed._LAST_MANUAL_RETRY.clear()
+        feed._refresh_lock = asyncio.Lock()
+        source_health.clear_cache()
+        try:
+            yield
+        finally:
+            source_health.clear_cache()
+            settings_store.invalidate()
+
+
+def _feed_source(name: str, *, pages: int = 1, max_details: int = 1,
+                 path: str | None = None) -> dict:
+    slug = ''.join(ch if ch.isalnum() else '-' for ch in name).strip('-') or 'source'
+    params = {'scope': 'censored', 'pages': pages, 'max_details': max_details}
+    if path:
+        params['path'] = path
+    return sources.save_source({
+        'name': name, 'kind': 'javdb',
+        'url': f'https://example.invalid/javdb/{slug}',
+        'params': params,
+    })
+
+
+def _rounds(sid: int) -> list[tuple[int, int, dict]]:
+    with db.session() as conn:
+        rows = conn.execute(
+            'SELECT id, ok, stats FROM source_rounds WHERE source_id=? ORDER BY id', (sid,)
+        ).fetchall()
+    return [(int(row['id']), int(row['ok']), json.loads(row['stats'] or '{}')) for row in rows]
+
+
+def _health_item(sid: int) -> tuple[dict, dict]:
+    source_health.clear_cache()
+
+    async def get():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url='http://test') as client:
+            response = await client.get('/api/sources/health')
+            assert response.status_code == 200
+            return response.json()
+
+    body = asyncio.run(get())
+    return next(item for item in body['items'] if item['id'] == sid), body
+
+
+@pytest.mark.parametrize('bad_href', [
+    'http://[bad',
+    'http://javdb.com／evil/v/ABC123',
+], ids=['invalid-ipv6', 'invalid-nfkc-netloc'])
+def test_bad_box_href_is_list_layout_not_unknown_result(feed_env, monkeypatch, bad_href) -> None:
+    source = _feed_source('Single bad href')
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        return _list_page(_bad_box(bad_href)).encode(), 'text/html', url
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_source(source))
+    assert len(calls) == 1 and calls[0].endswith('/censored?page=1')
+    assert result['ok'] is False and result['outcome'] == 'failed'
+    assert 'layout_or_empty' in result['error']
+    assert 'Invalid IPv6 URL' not in result['error']
+    row = sources.get_source(source['id'])
+    stats = json.loads(row['last_stats'])
+    assert stats['stop_reason'] == 'list_layout'
+    assert stats['stop_stage'] == 'list'
+    assert stats['reasons'] == {'list_layout': 1}
+    assert stats['list_layout'] == 1 and stats['lists_failed'] == 0
+    assert stats['lists_scanned'] == 1 and stats['http_requests'] == 1
+    assert stats.get('details_planned', 0) == 0 and stats.get('list_empty', 0) == 0
+    assert 'unknown_result' not in stats.get('reasons', {})
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 0
+    round_stats = rounds[0][2]
+    assert round_stats['outcome'] == 'failed'
+    assert round_stats['stop_reason'] == 'list_layout'
+    assert round_stats['reasons'] == {'list_layout': 1}
+    assert {k: v for k, v in round_stats.items() if k != 'outcome'} == stats
+    with db.session() as conn:
+        assert conn.execute(
+            'SELECT COUNT(*) FROM source_items WHERE source_id=?', (source['id'],)
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            'SELECT COUNT(*) FROM detail_pending WHERE source_id=?', (source['id'],)
+        ).fetchone()[0] == 0
+    item, body = _health_item(source['id'])
+    assert item['status'] == 'failed' and item['last_result'] == 'failed'
+    assert item['outcome'] == 'failed' and item['stop_reason'] == 'list_layout'
+    assert item['diagnosis_group'] == 'structure_adaptation'
+    assert '结构' in item['diagnosis_advice']
+    assert '登录' not in (item['last_advice'] or '')
+    assert body['summary']['counts']['failed'] == 1
+    assert body['summary']['counts']['auth'] == 0
+
+
+def test_all_bad_box_hrefs_are_list_layout_not_legal_empty(feed_env, monkeypatch) -> None:
+    source = _feed_source('All bad hrefs')
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        page = _list_page(
+            _bad_box('http://[bad', 'BAD-001'),
+            _bad_box('http://javdb.com／evil/v/BBB222', 'BAD-002'),
+        )
+        return page.encode(), 'text/html', url
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_source(source))
+    assert len(calls) == 1 and calls[0].endswith('/censored?page=1')
+    assert result['ok'] is False and result['outcome'] == 'failed'
+    assert 'layout_or_empty' in result['error']
+    stats = json.loads(sources.get_source(source['id'])['last_stats'])
+    assert stats['stop_reason'] == 'list_layout'
+    assert stats['reasons'] == {'list_layout': 1}
+    assert stats['list_layout'] == 1 and stats['lists_failed'] == 0
+    assert stats['lists_scanned'] == 1 and stats['http_requests'] == 1
+    assert stats.get('list_empty', 0) == 0
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 0
+    assert rounds[0][2]['outcome'] == 'failed'
+    assert rounds[0][2]['stop_reason'] == 'list_layout'
+    with db.session() as conn:
+        assert conn.execute(
+            'SELECT COUNT(*) FROM source_items WHERE source_id=?', (source['id'],)
+        ).fetchone()[0] == 0
+    item, _ = _health_item(source['id'])
+    assert item['status'] == 'failed' and item['diagnosis_group'] == 'structure_adaptation'
+    assert '登录' not in (item['last_advice'] or '')
+
+
+def test_mixed_bad_and_valid_boxes_keep_valid_item(feed_env, monkeypatch) -> None:
+    source = _feed_source('Mixed bad and valid')
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        if '/v/AAA111' in url:
+            return VALID_DETAIL.encode(), 'text/html', url
+        if 'page=1' in url:
+            return _list_page(
+                _bad_box('http://[bad', 'BAD-001'),
+                NO_ID_BOX,
+                VALID_BOX,
+            ).encode(), 'text/html', url
+        raise AssertionError(f'unexpected request: {url}')
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_source(source))
+    assert len(calls) == 2
+    assert calls[0].endswith('/censored?page=1')
+    assert calls[1].endswith('/v/AAA111')
+    assert result['ok'] is True and result['outcome'] == 'ok_new'
+    assert result['items'] == 1 and result['new'] == 1
+    row = sources.get_source(source['id'])
+    stats = json.loads(row['last_stats'])
+    assert stats.get('list_layout', 0) == 0
+    assert stats.get('stop_reason') is None and stats.get('reasons', {}) == {}
+    assert stats['lists_scanned'] == 1 and stats['works_scanned'] == 1
+    assert stats['works_unique'] == 1
+    assert stats['details_planned'] == 1 and stats['details_attempted'] == 1
+    assert stats['details_success'] == 1 and stats['details_failed'] == 0
+    assert stats['http_requests'] == 2 and stats['detail_requests'] == 1
+    with db.session() as conn:
+        items = conn.execute(
+            'SELECT infohash FROM source_items WHERE source_id=?', (source['id'],)
+        ).fetchall()
+        pending = conn.execute(
+            'SELECT COUNT(*) FROM detail_pending WHERE source_id=?', (source['id'],)
+        ).fetchone()[0]
+    assert [r['infohash'] for r in items] == [HASH]
+    assert pending == 0
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 1
+    assert rounds[0][2]['outcome'] == 'ok_new'
+    item, body = _health_item(source['id'])
+    assert item['status'] == 'ok' and item['last_result'] == 'ok'
+    assert body['summary']['healthy'] == 1
+
+
+def test_later_page_bad_href_preserves_existing_ranks(feed_env, monkeypatch) -> None:
+    source = _feed_source('Later page bad href', pages=2)
+    repo.touch_site_ranks([('OLD-001', 0)], at=100, source_id=source['id'])
+    with db.session() as conn:
+        before_rows = [dict(r) for r in conn.execute(
+            'SELECT * FROM site_codes WHERE source_id=? ORDER BY code_key', (source['id'],)
+        ).fetchall()]
+        before_version = conn.execute(
+            'SELECT rank_sample_version FROM sources WHERE id=?', (source['id'],)
+        ).fetchone()[0]
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        if 'page=2' in url:
+            return _list_page(_bad_box('http://[bad')).encode(), 'text/html', url
+        if 'page=1' in url:
+            return _list_page(VALID_BOX).encode(), 'text/html', url
+        raise AssertionError(f'unexpected request: {url}')
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_source(source))
+    assert len(calls) == 2
+    assert calls[0].endswith('/censored?page=1')
+    assert calls[1].endswith('/censored?page=2')
+    assert result['ok'] is False and result['outcome'] == 'failed'
+    assert '后页' in result['error'] and 'layout_or_empty' in result['error']
+    stats = json.loads(sources.get_source(source['id'])['last_stats'])
+    assert stats['stop_reason'] == 'list_layout'
+    assert stats['stop_stage'] == 'list'
+    assert stats['reasons'] == {'list_layout': 1}
+    assert stats['list_layout'] == 1 and stats['lists_failed'] == 0
+    assert stats['lists_scanned'] == 2 and stats['http_requests'] == 2
+    assert stats['details_planned'] == 0 and stats['details_attempted'] == 0
+    assert stats['works_scanned'] == 0
+    with db.session() as conn:
+        after_rows = [dict(r) for r in conn.execute(
+            'SELECT * FROM site_codes WHERE source_id=? ORDER BY code_key', (source['id'],)
+        ).fetchall()]
+        after_version = conn.execute(
+            'SELECT rank_sample_version FROM sources WHERE id=?', (source['id'],)
+        ).fetchone()[0]
+        item_count = conn.execute(
+            'SELECT COUNT(*) FROM source_items WHERE source_id=?', (source['id'],)
+        ).fetchone()[0]
+    assert after_rows == before_rows
+    assert after_version == before_version
+    assert item_count == 0
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 0
+    assert rounds[0][2]['outcome'] == 'failed'
+    assert rounds[0][2]['stop_reason'] == 'list_layout'
+    item, _ = _health_item(source['id'])
+    assert item['status'] == 'failed' and item['diagnosis_group'] == 'structure_adaptation'
+
+
+def test_legal_empty_and_skeleton_real_feed(feed_env, monkeypatch) -> None:
+    empty = _feed_source('Legal empty real feed', path='/legal-empty')
+    skeleton = _feed_source('Skeleton real feed', path='/skeleton')
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        if '/legal-empty' in url:
+            return '<div class="movie-list">NO RESULTS</div>'.encode(), 'text/html', url
+        if '/skeleton' in url:
+            return SKELETON.encode(), 'text/html', url
+        raise AssertionError(f'unexpected request: {url}')
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    empty_result = asyncio.run(feed.refresh_source(empty))
+    assert empty_result['ok'] is True and empty_result['outcome'] == 'ok_legal_empty'
+    empty_stats = json.loads(sources.get_source(empty['id'])['last_stats'])
+    assert empty_stats['list_empty'] == 1 and empty_stats.get('list_layout', 0) == 0
+    empty_rounds = _rounds(empty['id'])
+    assert len(empty_rounds) == 1 and empty_rounds[0][1] == 1
+    assert empty_rounds[0][2]['outcome'] == 'ok_legal_empty'
+    empty_item, _ = _health_item(empty['id'])
+    assert empty_item['status'] == 'ok_empty'
+    assert empty_item['diagnosis_group'] == 'normal_empty'
+
+    skeleton_result = asyncio.run(feed.refresh_source(skeleton))
+    assert skeleton_result['ok'] is False and skeleton_result['outcome'] == 'failed'
+    skeleton_stats = json.loads(sources.get_source(skeleton['id'])['last_stats'])
+    assert skeleton_stats['stop_reason'] == 'list_layout'
+    assert skeleton_stats['list_layout'] == 1 and skeleton_stats.get('list_empty', 0) == 0
+    skeleton_rounds = _rounds(skeleton['id'])
+    assert len(skeleton_rounds) == 1 and skeleton_rounds[0][1] == 0
+    assert skeleton_rounds[0][2]['outcome'] == 'failed'
+    skeleton_item, _ = _health_item(skeleton['id'])
+    assert skeleton_item['status'] == 'failed'
+    assert skeleton_item['diagnosis_group'] == 'structure_adaptation'
+    assert len(calls) == 2
+    assert calls[0].endswith('/legal-empty?page=1')
+    assert calls[1].endswith('/skeleton?page=1')
+
+
+@pytest.mark.parametrize(('status', 'outcome', 'reason', 'health_status'), [
+    (401, 'blocked', 'auth_fail', 'auth'),
+    (403, 'blocked', 'auth_fail', 'auth'),
+    (503, 'failed', 'network_error', 'failed'),
+], ids=['http-401', 'http-403', 'http-503'])
+def test_list_http_errors_real_feed(feed_env, monkeypatch, status, outcome, reason, health_status) -> None:
+    source = _feed_source(f'List HTTP {status}')
+    calls: list[str] = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        raise httpx.HTTPStatusError(
+            'synthetic', request=httpx.Request('GET', url), response=httpx.Response(status)
+        )
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_source(source))
+    assert len(calls) == 1 and calls[0].endswith('/censored?page=1')
+    assert result['ok'] is False and result['outcome'] == outcome
+    stats = json.loads(sources.get_source(source['id'])['last_stats'])
+    assert stats['stop_reason'] == reason
+    assert stats['stop_stage'] == 'list'
+    assert stats['reasons'] == {reason: 1}
+    assert stats['lists_failed'] == 1 and stats['http_requests'] == 1
+    assert stats.get('list_layout', 0) == 0
+    assert stats.get('details_planned', 0) == 0
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 0
+    assert rounds[0][2]['outcome'] == outcome
+    assert rounds[0][2]['stop_reason'] == reason
+    item, _ = _health_item(source['id'])
+    assert item['status'] == health_status
+    if reason == 'auth_fail':
+        assert item['diagnosis_group'] == 'permission_rate_limit'
+        assert '登录' in (item['last_advice'] or '')
+        gate = cr.get_gate('javdb')
+        assert gate and gate['reason'] == 'auth_fail'
+    else:
+        assert item['diagnosis_group'] == 'insufficient_data'
+        assert '连接失败' in (item['last_advice'] or '')
+        assert cr.get_gate('javdb') is None
+
+
+def test_detail_permission_page_real_feed_unchanged(feed_env, monkeypatch) -> None:
+    source = _feed_source('Detail permission page')
+    calls: list[str] = []
+    detail_login = (
+        '<html><body><h2 class="title">登录</h2>'
+        '<form action="/login"><input type="password" name="password">'
+        '<button type="submit">登录</button></form></body></html>'
+    )
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        if '/v/AAA111' in url:
+            return detail_login.encode(), 'text/html', url
+        return _list_page(VALID_BOX).encode(), 'text/html', url
+
+    monkeypatch.setattr(sites.net, 'get', fake_get)
+    result = asyncio.run(feed.refresh_source(source))
+    assert len(calls) == 2 and calls[1].endswith('/v/AAA111')
+    assert result['ok'] is False and result['outcome'] == 'blocked'
+    stats = json.loads(sources.get_source(source['id'])['last_stats'])
+    assert stats['stop_reason'] == 'detail_permission_denied'
+    assert stats['stop_stage'] == 'detail'
+    assert stats['reasons'] == {'detail_permission_denied': 1}
+    assert stats['detail_permission_denied'] == 1
+    assert stats['details_failed'] == 1 and stats['details_attempted'] == 1
+    assert stats['stopped_early'] == 1 and stats['http_requests'] == 2
+    rounds = _rounds(source['id'])
+    assert len(rounds) == 1 and rounds[0][1] == 0
+    assert rounds[0][2]['outcome'] == 'blocked'
+    assert rounds[0][2]['stop_reason'] == 'detail_permission_denied'
+    assert rounds[0][2]['stop_stage'] == 'detail'
+    item, _ = _health_item(source['id'])
+    assert item['status'] == 'auth' and item['diagnosis_group'] == 'permission_rate_limit'
+    assert '登录' in (item['last_advice'] or '')
+    gate = cr.get_gate('javdb')
+    assert gate and gate['reason'] == 'detail_permission_denied'
+    with db.session() as conn:
+        assert conn.execute(
+            'SELECT COUNT(*) FROM detail_pending WHERE source_id=?', (source['id'],)
+        ).fetchone()[0] == 1
+
+
+def test_bad_href_guard_does_not_swallow_unrelated_parse_error(monkeypatch) -> None:
+    source, calls = _pages(monkeypatch, [
+        '<div class="movie-list"><a class="box" href="/v/AAA111">'
+        '<div class="video-title"><strong>BAD</strong></div></a></div>'
+    ])
+
+    def boom(_text):
+        raise RuntimeError('unrelated parser failure')
+
+    monkeypatch.setattr(numbering, 'normalize_query', boom)
+    with pytest.raises(RuntimeError, match='unrelated parser failure'):
+        asyncio.run(sites.fetch('javdb', source, stats_out={}))
+    assert calls == ['list']

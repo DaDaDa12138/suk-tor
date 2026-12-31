@@ -1592,3 +1592,292 @@ def test_health_gate_priority_and_unrelated_source_status(health_clean, monkeypa
         (rate, "rate_limited"), (auth, "auth"), (unrelated, "failed"),
     ):
         assert _health_item(second, source["id"])["status"] == expected
+
+
+_LEGACY_LAYOUT_ERROR = "javdb 列表结构无法解析（layout_or_empty），未重试匿名/自动登录"
+_LEGACY_LAYOUT_STATS = {
+    "list_layout": 1, "lists_failed": 0, "lists_scanned": 1,
+    "reasons": {"list_layout": 1},
+}
+
+
+def test_health_legacy_layout_counter_reason_without_stop_reason_is_failed_not_auth(health_clean) -> None:
+    """旧行/旧轮缺 stop_reason/outcome，但有明确同次 list_layout 计数与 reasons。"""
+    now = int(time.time())
+    source = _javdb_source("Legacy layout counter")
+    _set_source_run(
+        source["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=dict(_LEGACY_LAYOUT_STATS),
+    )
+    _add_round(source["id"], now, False, dict(_LEGACY_LAYOUT_STATS))
+    with db.session() as conn:
+        before_source = dict(conn.execute(
+            "SELECT last_run,last_ok,last_new,last_count,last_error,last_stats "
+            "FROM sources WHERE id=?", (source["id"],)
+        ).fetchone())
+        before_rounds = [dict(r) for r in conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()]
+
+    body = _health_body()
+    item = _health_item(body, source["id"])
+    assert item["status"] == "failed"
+    assert item["status_label"] == "失败"
+    assert item["last_result"] == "failed"
+    assert item["diagnosis_group"] == "structure_adaptation"
+    assert "结构" in (item["last_advice"] or "")
+    assert "登录" not in (item["last_advice"] or "")
+    assert "结构" in (item["diagnosis_advice"] or "")
+    assert item["outcome"] == "unknown"
+    assert item["latest_round"]["outcome"] == "unknown"
+    assert item["latest_round"]["stop_reason"] is None
+    assert item["latest_round"]["reasons"] == [{"code": "list_layout", "label": "列表结构无法解析", "count": 1}]
+    assert item["stop_reason"] is None
+    assert item["evidence_quality"] == "recorded"
+    assert item["last_attempt_recorded"] is True
+    assert item["last_stats"] == _LEGACY_LAYOUT_STATS
+    assert body["summary"]["counts"]["failed"] == 1
+    assert body["summary"]["counts"]["auth"] == 0
+    direct = source_health.snapshot(now=now)
+    direct_item = next(row for row in direct["items"] if row["id"] == source["id"])
+    assert direct_item["status"] == "failed"
+    assert direct_item["diagnosis_group"] == "structure_adaptation"
+    assert "登录" not in (direct_item["last_advice"] or "")
+
+    with db.session() as conn:
+        after_source = dict(conn.execute(
+            "SELECT last_run,last_ok,last_new,last_count,last_error,last_stats "
+            "FROM sources WHERE id=?", (source["id"],)
+        ).fetchone())
+        after_rounds = [dict(r) for r in conn.execute(
+            "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+            (source["id"],),
+        ).fetchall()]
+    assert after_source == before_source
+    assert after_rounds == before_rounds
+
+
+def test_health_legacy_layout_same_second_latest_round_and_stale_round_not_reused(health_clean) -> None:
+    now = int(time.time())
+    marked = {**_LEGACY_LAYOUT_STATS, "round_recorded": 1}
+    matched = _javdb_source("Legacy same second matched")
+    _set_source_run(
+        matched["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=dict(marked),
+    )
+    _add_round(matched["id"], now, False, {
+        "outcome": "blocked", "stop_reason": "auth_fail", "stop_stage": "list",
+        "reasons": {"auth_fail": 1},
+    })
+    newer_id = _add_round(matched["id"], now, False, dict(marked))
+
+    stale = _javdb_source("Legacy stale matching round")
+    _set_source_run(
+        stale["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=dict(_LEGACY_LAYOUT_STATS),
+    )
+    _add_round(stale["id"], now - 10, False, dict(_LEGACY_LAYOUT_STATS))
+
+    older_match = _javdb_source("Legacy older match shadowed")
+    _set_source_run(
+        older_match["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=dict(_LEGACY_LAYOUT_STATS),
+    )
+    _add_round(older_match["id"], now - 1, False, dict(_LEGACY_LAYOUT_STATS))
+    _add_round(older_match["id"], now, False, {
+        "stop_reason": "auth_fail", "stop_stage": "list", "reasons": {"auth_fail": 1},
+    })
+
+    body = _health_body()
+    matched_item = _health_item(body, matched["id"])
+    assert matched_item["latest_round"]["id"] == newer_id
+    assert matched_item["status"] == "failed"
+    assert matched_item["diagnosis_group"] == "structure_adaptation"
+    assert "登录" not in (matched_item["last_advice"] or "")
+
+    for source in (stale, older_match):
+        item = _health_item(body, source["id"])
+        assert item["status"] == "auth"
+        assert item["diagnosis_group"] == "permission_rate_limit"
+        assert "登录" in (item["last_advice"] or "")
+
+
+def test_health_legacy_layout_rejects_conflict_missing_invalid_and_mixed_evidence(health_clean) -> None:
+    now = int(time.time())
+    cases: list[tuple[str, dict, dict | None, int | None, bool]] = [
+        ("row round conflict", dict(_LEGACY_LAYOUT_STATS),
+         {**_LEGACY_LAYOUT_STATS, "list_layout": 2, "reasons": {"list_layout": 2}}, now, True),
+        ("no round", dict(_LEGACY_LAYOUT_STATS), None, None, False),
+        ("unrecorded marker", {**_LEGACY_LAYOUT_STATS, "round_recorded": 0},
+         {**_LEGACY_LAYOUT_STATS, "round_recorded": 0}, now, True),
+        ("missing counter", {"lists_scanned": 1, "reasons": {"list_layout": 1}},
+         {"lists_scanned": 1, "reasons": {"list_layout": 1}}, now, True),
+        ("zero counter", {**_LEGACY_LAYOUT_STATS, "list_layout": 0},
+         {**_LEGACY_LAYOUT_STATS, "list_layout": 0}, now, True),
+        ("negative counter", {**_LEGACY_LAYOUT_STATS, "list_layout": -1},
+         {**_LEGACY_LAYOUT_STATS, "list_layout": -1}, now, True),
+        ("bool counter", {**_LEGACY_LAYOUT_STATS, "list_layout": True},
+         {**_LEGACY_LAYOUT_STATS, "list_layout": True}, now, True),
+        ("string counter", {**_LEGACY_LAYOUT_STATS, "list_layout": "1"},
+         {**_LEGACY_LAYOUT_STATS, "list_layout": "1"}, now, True),
+        ("count mismatch", {**_LEGACY_LAYOUT_STATS, "list_layout": 1, "reasons": {"list_layout": 2}},
+         {**_LEGACY_LAYOUT_STATS, "list_layout": 1, "reasons": {"list_layout": 2}}, now, True),
+        ("mixed reasons tie", {**_LEGACY_LAYOUT_STATS, "reasons": {"list_layout": 1, "timeout": 1}},
+         {**_LEGACY_LAYOUT_STATS, "reasons": {"list_layout": 1, "timeout": 1}}, now, True),
+        ("mixed dominant layout", {**_LEGACY_LAYOUT_STATS, "list_layout": 5, "reasons": {"list_layout": 5, "timeout": 1}},
+         {**_LEGACY_LAYOUT_STATS, "list_layout": 5, "reasons": {"list_layout": 5, "timeout": 1}}, now, True),
+        ("reasons only", {"lists_scanned": 1, "reasons": {"list_layout": 1}},
+         {"lists_scanned": 1, "reasons": {"list_layout": 1}}, now, True),
+        ("counter only", {"list_layout": 1, "lists_scanned": 1},
+         {"list_layout": 1, "lists_scanned": 1}, now, True),
+        ("other reason", {"list_layout": 1, "lists_scanned": 1, "reasons": {"timeout": 1}},
+         {"list_layout": 1, "lists_scanned": 1, "reasons": {"timeout": 1}}, now, True),
+        ("other positive counter", {**_LEGACY_LAYOUT_STATS, "detail_structure_unknown": 1},
+         {**_LEGACY_LAYOUT_STATS, "detail_structure_unknown": 1}, now, True),
+        ("no last_run", dict(_LEGACY_LAYOUT_STATS), dict(_LEGACY_LAYOUT_STATS), None, False),
+    ]
+    sources_by_name = []
+    for idx, (name, row_stats, round_stats, round_at, add_round) in enumerate(cases):
+        source = _javdb_source(f"Legacy reject {idx} {name}")
+        _set_source_run(
+            source["id"], last_run=now if name != "no last_run" else None,
+            last_ok=None, last_new=None, last_count=0,
+            last_error=_LEGACY_LAYOUT_ERROR, last_stats=row_stats,
+        )
+        if add_round and round_stats is not None:
+            _add_round(source["id"], round_at if round_at is not None else now, False, round_stats)
+        sources_by_name.append((name, source["id"]))
+    body = _health_body()
+    for name, sid in sources_by_name:
+        item = _health_item(body, sid)
+        assert item["status"] == "auth", (name, item["status"], item["diagnosis_group"])
+        assert item["diagnosis_group"] == "permission_rate_limit", name
+        assert "登录" in (item["last_advice"] or ""), name
+
+
+def test_health_legacy_layout_preserves_explicit_stop_reason_pure_text_partial_metadata_gate(
+    health_clean, monkeypatch,
+) -> None:
+    now = int(time.time())
+    explicit = _javdb_source("Legacy explicit auth wins")
+    explicit_stats = {
+        "outcome": "blocked", "stop_reason": "auth_fail", "stop_stage": "list",
+        "reasons": {"list_layout": 1}, "list_layout": 1,
+    }
+    _set_source_run(
+        explicit["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats={k: v for k, v in explicit_stats.items() if k != "outcome"},
+    )
+    _add_round(explicit["id"], now, False, explicit_stats)
+
+    pure_text = _javbus_source("Legacy pure auth text")
+    _set_source_run(
+        pure_text["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error="401 Unauthorized 登录态失效", last_stats={},
+    )
+
+    partial = _javdb_source("Legacy partial keeps partial")
+    partial_stats = {**_LEGACY_LAYOUT_STATS, "partial_error": 1}
+    _set_source_run(
+        partial["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=partial_stats,
+    )
+    _add_round(partial["id"], now, False, dict(partial_stats))
+
+    metadata = _javdb_source("Legacy metadata only keeps metadata")
+    metadata_stats = {**_LEGACY_LAYOUT_STATS, "feed_metadata_only": 1}
+    _set_source_run(
+        metadata["id"], last_run=now, last_ok=now - 100, last_new=0, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=metadata_stats,
+    )
+    _add_round(metadata["id"], now, False, dict(metadata_stats))
+
+    gates = {
+        "rss": {
+            "kind": "rss", "reason": "rate_limited", "label": "被限流", "stage": "list",
+            "until": now + 60, "remaining": 60, "at": now,
+        },
+    }
+    monkeypatch.setattr(cr, "get_gate", lambda kind, now=None: gates.get(kind))
+    gated = sources.save_source(
+        {"name": "Legacy gated layout", "kind": "rss", "url": "https://example.invalid/legacy-gated"},
+        allow_formal=True,
+    )
+    _set_source_run(
+        gated["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=dict(_LEGACY_LAYOUT_STATS),
+    )
+    _add_round(gated["id"], now, False, dict(_LEGACY_LAYOUT_STATS))
+
+    body = _health_body()
+    explicit_item = _health_item(body, explicit["id"])
+    assert explicit_item["status"] == "auth"
+    assert explicit_item["outcome"] == "blocked"
+    assert explicit_item["stop_reason"] == "auth_fail"
+
+    pure_item = _health_item(body, pure_text["id"])
+    assert pure_item["status"] == "auth"
+    assert pure_item["diagnosis_group"] == "permission_rate_limit"
+    assert "登录" in (pure_item["last_advice"] or "")
+
+    partial_item = _health_item(body, partial["id"])
+    assert partial_item["status"] == "partial"
+    assert partial_item["last_result"] == "partial"
+    assert partial_item["result_kind"] == "partial"
+    assert partial_item["diagnosis_group"] == "structure_adaptation"
+
+    metadata_item = _health_item(body, metadata["id"])
+    assert metadata_item["status"] == "metadata_only"
+    assert metadata_item["result_kind"] == "metadata_only"
+
+    gated_item = _health_item(body, gated["id"])
+    assert gated_item["status"] == "failed"
+    assert gated_item["gate_reason"] == "rate_limited"
+    assert gated_item["diagnosis_group"] == "structure_adaptation"
+    assert "登录" not in (gated_item["last_advice"] or "")
+
+
+def test_health_legacy_layout_hot_cold_cache_asgi_contract_no_writes(health_clean) -> None:
+    now = int(time.time())
+    source = _javdb_source("Legacy layout cache contract")
+    _set_source_run(
+        source["id"], last_run=now, last_ok=None, last_new=None, last_count=0,
+        last_error=_LEGACY_LAYOUT_ERROR, last_stats=dict(_LEGACY_LAYOUT_STATS),
+    )
+    _add_round(source["id"], now, False, dict(_LEGACY_LAYOUT_STATS))
+    with db.session() as conn:
+        before = {
+            "source": dict(conn.execute("SELECT * FROM sources WHERE id=?", (source["id"],)).fetchone()),
+            "rounds": [dict(r) for r in conn.execute(
+                "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+                (source["id"],),
+            ).fetchall()],
+        }
+    cold = _health_body()
+    cold_item = _health_item(cold, source["id"])
+    assert cold["cache"]["hit"] is False
+    assert cold_item["status"] == "failed"
+    assert cold_item["diagnosis_group"] == "structure_adaptation"
+    assert "登录" not in (cold_item["last_advice"] or "")
+    assert cold_item["latest_round"]["outcome"] == "unknown"
+    assert cold_item["latest_round"]["stop_reason"] is None
+    assert cold_item["reasons"] == [{"code": "list_layout", "label": "列表结构无法解析", "count": 1}]
+    assert cold_item["last_attempt_recorded"] is True
+    json.dumps(cold, ensure_ascii=False)  # ASGI/frontend contract remains JSON serializable
+    hot = _health_body()
+    hot_item = _health_item(hot, source["id"])
+    assert hot["cache"]["hit"] is True
+    assert hot_item["status"] == "failed"
+    assert hot_item["diagnosis_group"] == "structure_adaptation"
+    assert "登录" not in (hot_item["last_advice"] or "")
+    assert hot_item["last_stats"] == cold_item["last_stats"]
+    with db.session() as conn:
+        after = {
+            "source": dict(conn.execute("SELECT * FROM sources WHERE id=?", (source["id"],)).fetchone()),
+            "rounds": [dict(r) for r in conn.execute(
+                "SELECT id,source_id,at,ok,stats FROM source_rounds WHERE source_id=? ORDER BY id",
+                (source["id"],),
+            ).fetchall()],
+        }
+    assert after == before

@@ -418,6 +418,26 @@ def _drop_oversize(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], i
     return kept, dropped
 
 
+def _failure_stage(kind: str, stats: dict[str, Any], exc: BaseException) -> str:
+    """Attribute a non-CollectorStop failure to its persisted phase.
+
+    JavDB detail work starts once a detail plan exists (or an attempt/request was
+    recorded); a multi-page list timeout can have lists_scanned > 0 with no
+    detail plan, so lists_scanned alone cannot identify the detail phase.
+    """
+    if isinstance(exc, cr.CollectorStop):
+        return exc.stage
+    if stats.get("items_returned"):
+        return "persist"
+    if kind == "javdb" and (
+        int(stats.get("details_planned") or 0) > 0
+        or int(stats.get("details_attempted") or 0) > 0
+        or int(stats.get("detail_requests") or 0) > 0
+    ):
+        return "detail"
+    return "list"
+
+
 async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
     global RUNNING_SOURCE_ID, RUNNING_SOURCE_NAME, RUNNING_SINCE
     url = source.get("url") or config.DEFAULT_RSS
@@ -744,8 +764,7 @@ async def refresh_source(source: dict[str, Any]) -> dict[str, Any]:
         from .redact import sanitize_error
 
         reason, retry_after = cr.classify_exception(exc)
-        stage = exc.stage if isinstance(exc, cr.CollectorStop) else (
-            "persist" if stats.get("items_returned") else "list")
+        stage = _failure_stage(kind, stats, exc)
         if isinstance(exc, cr.CollectorStop):
             retry_after = exc.retry_after or retry_after
         stats["stop_reason"] = reason
