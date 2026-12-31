@@ -174,6 +174,10 @@ class QbitClient:
                 raise QbitAuthError("qBittorrent 会话已失效（401/403）；写请求不会自动重试")
             await self.login()
             resp = await client.request(method, path.lstrip("/"), **kwargs)
+            if resp.status_code in (401, 403):
+                raise QbitAuthError(
+                    "qBittorrent 会话在重新登录后仍被拒绝（401/403）"
+                )
         if resp.status_code >= 400:
             raise QbitError(
                 f"qBittorrent {method} {path} -> {resp.status_code}: {resp.text[:200]}"

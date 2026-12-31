@@ -672,3 +672,107 @@ async def test_check_completed_notification_order_dedupe_and_counts(
         ("synthetic-b", infohash_b, 20),
     ]
     assert notify.DONE_COUNT == 2
+
+
+@pytest.mark.asyncio
+async def test_watcher_relogin_second_auth_and_transport_categories(
+    clean, monkeypatch, caplog
+) -> None:
+    base = "http://qb.invalid:8080"
+    raw = "SYNTHETIC_RELOGIN_ERROR_TEXT_5K"
+    ok = httpx.Response(200, text="Ok.")
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr(settings_store, "qbit_credentials", lambda: (base, "u", "p"))
+    monkeypatch.setattr(settings_store, "qbit_api_key", lambda: "")
+    cases = [
+        ([ok, ok], [httpx.Response(401, text=raw), httpx.Response(401, text=raw)],
+         "watcher info failed (qbit_auth)", 2, 2),
+        ([ok, ok], [httpx.Response(401, text=raw), httpx.Response(403, text=raw)],
+         "watcher info failed (qbit_auth)", 2, 2),
+        ([ok, ok], [httpx.Response(401, text=raw), httpx.ConnectError(raw)],
+         "watcher info failed (transport_error)", 2, 2),
+        ([ok, ok], [httpx.Response(401, text=raw), httpx.ReadTimeout(raw)],
+         "watcher info failed (timeout)", 2, 2),
+        ([ok, ok], [httpx.Response(401, text=raw), httpx.ConnectTimeout(raw)],
+         "watcher info failed (timeout)", 2, 2),
+        ([ok, ok], [httpx.ConnectError(raw)],
+         "watcher info failed (qbit_error)", 1, 1),
+        ([ok, ok], [httpx.ReadTimeout(raw)],
+         "watcher info failed (qbit_error)", 1, 1),
+        ([ok, httpx.Response(401, text=raw)], [httpx.Response(401, text=raw)],
+         "watcher info failed (qbit_auth)", 2, 1),
+        ([ok, httpx.ConnectError(raw)], [httpx.Response(401, text=raw)],
+         "watcher info failed (qbit_error)", 2, 1),
+        ([ok, httpx.Response(500, text=raw)], [httpx.Response(401, text=raw)],
+         "watcher info failed (qbit_error)", 2, 1),
+    ]
+    for login_effects, info_effects, expected, login_calls, info_calls in cases:
+        monkeypatch.setattr(notify, "LAST_ERROR", None)
+        caplog.clear()
+        with respx.mock(assert_all_called=False) as mock:
+            login = mock.post(f"{base}/api/v2/auth/login").mock(
+                side_effect=login_effects
+            )
+            info = mock.get(f"{base}/api/v2/torrents/info").mock(
+                side_effect=info_effects
+            )
+            with caplog.at_level("WARNING", logger="app.notify"):
+                assert await notify.check_completed() == 0
+        assert notify.status()["error"] == expected
+        assert _watcher_log_messages(caplog) == [expected]
+        assert login.call_count == login_calls
+        assert info.call_count == info_calls
+        assert raw not in notify.status()["error"]
+        assert all(raw not in message for message in _watcher_log_messages(caplog))
+
+
+@pytest.mark.asyncio
+async def test_watcher_relogin_second_untrusted_transport_error_not_stringified(
+    clean, monkeypatch, caplog
+) -> None:
+    base = "http://qb.invalid:8080"
+    sentinel = "SYNTHETIC_UNTRUSTED_TRANSPORT_7R"
+
+    class UntrustedTransportError(httpx.ConnectError):
+        def __init__(self, message: str) -> None:
+            super().__init__(message)
+            self.sentinel = message
+            self.str_calls = 0
+            self.repr_calls = 0
+            self.format_calls = 0
+
+        def __str__(self) -> str:
+            self.str_calls += 1
+            raise RuntimeError(self.sentinel)
+
+        def __repr__(self) -> str:
+            self.repr_calls += 1
+            raise RuntimeError(self.sentinel)
+
+        def __format__(self, spec: str) -> str:
+            self.format_calls += 1
+            raise RuntimeError(self.sentinel)
+
+    error = UntrustedTransportError(sentinel)
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr(settings_store, "qbit_credentials", lambda: (base, "u", "p"))
+    monkeypatch.setattr(settings_store, "qbit_api_key", lambda: "")
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{base}/api/v2/auth/login").mock(
+            side_effect=[httpx.Response(200, text="Ok."), httpx.Response(200, text="Ok.")]
+        )
+        info = mock.get(f"{base}/api/v2/torrents/info").mock(
+            side_effect=[httpx.Response(401, text="synthetic"), error]
+        )
+        with caplog.at_level("WARNING", logger="app.notify"):
+            assert await notify.check_completed() == 0
+
+    expected = "watcher info failed (transport_error)"
+    assert notify.status()["error"] == expected
+    assert _watcher_log_messages(caplog) == [expected]
+    assert login.call_count == 2
+    assert info.call_count == 2
+    assert (error.str_calls, error.repr_calls, error.format_calls) == (0, 0, 0)
+    assert sentinel not in notify.status()["error"]
+    assert sentinel not in " ".join(_watcher_log_messages(caplog))

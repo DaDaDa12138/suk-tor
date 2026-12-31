@@ -284,3 +284,144 @@ def test_unknown_control_method_fails_closed_before_network():
         run(go())
     assert "白名单" in str(exc.value)
     assert not delete.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_status", [401, 403])
+async def test_get_relogin_second_auth_rejection_is_auth_error(second_status) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=[
+                httpx.Response(401, text="synthetic"),
+                httpx.Response(second_status, text="synthetic"),
+            ]
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            with pytest.raises(QbitAuthError):
+                await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    assert login.call_count == 2
+    assert info.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout])
+async def test_get_relogin_second_transport_error_preserves_httpx_type(error_type) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=[
+                httpx.Response(401, text="synthetic"),
+                error_type("synthetic"),
+            ]
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            with pytest.raises(error_type) as excinfo:
+                await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    assert not isinstance(excinfo.value, QbitError)
+    assert login.call_count == 2
+    assert info.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ReadTimeout])
+async def test_first_get_transport_error_still_wrapped_as_qbit_error(error_type) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=error_type("synthetic")
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            with pytest.raises(QbitError):
+                await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    assert login.call_count == 1
+    assert info.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second_login",
+    [
+        httpx.Response(401, text="synthetic"),
+        httpx.Response(403, text="synthetic"),
+        httpx.Response(429, text="synthetic"),
+        httpx.Response(200, text="Fails."),
+        httpx.Response(200, text="synthetic-non-ok"),
+    ],
+)
+async def test_relogin_failure_auth_errors_stay_qbit_auth_error(second_login) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            side_effect=[httpx.Response(200, text="Ok."), second_login]
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=[httpx.Response(401, text="synthetic")]
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            with pytest.raises(QbitAuthError):
+                await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    assert login.call_count == 2
+    assert info.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second_login",
+    [httpx.Response(500, text="synthetic"), httpx.ConnectError("synthetic")],
+)
+async def test_relogin_failure_transport_and_http_errors_stay_qbit_error(second_login) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            side_effect=[httpx.Response(200, text="Ok."), second_login]
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=[httpx.Response(401, text="synthetic")]
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            with pytest.raises(QbitError):
+                await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    assert login.call_count == 2
+    assert info.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_get_relogin_success_still_returns_rows() -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        login = mock.post(f"{BASE}/api/v2/auth/login").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        info = mock.get(f"{BASE}/api/v2/torrents/info").mock(
+            side_effect=[
+                httpx.Response(401, text="synthetic"),
+                httpx.Response(200, json=[{"hash": HASH, "progress": 1.0}]),
+            ]
+        )
+        client = QbitClient(BASE, "admin", "secret")
+        try:
+            rows = await client.info(hashes=[HASH])
+        finally:
+            await client.close()
+    assert rows == [{"hash": HASH, "progress": 1.0}]
+    assert login.call_count == 2
+    assert info.call_count == 2
