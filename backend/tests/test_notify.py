@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 
 import httpx
@@ -7,6 +8,40 @@ import pytest
 import respx
 
 from app import db, notify, repo, settings_store
+
+
+class _UntrustedWatcherError(Exception):
+    """Synthetic exception whose text conversions must never be called."""
+
+    def __init__(self, sentinel: str, *, fail: bool = False) -> None:
+        super().__init__(sentinel)
+        self.untrusted_text = sentinel
+        self.fail = fail
+        self.str_calls = 0
+        self.repr_calls = 0
+        self.format_calls = 0
+
+    def __str__(self) -> str:
+        self.str_calls += 1
+        if self.fail:
+            raise RuntimeError(self.untrusted_text)
+        return self.untrusted_text
+
+    def __repr__(self) -> str:
+        self.repr_calls += 1
+        if self.fail:
+            raise RuntimeError(self.untrusted_text)
+        return self.untrusted_text
+
+    def __format__(self, spec: str) -> str:
+        self.format_calls += 1
+        if self.fail:
+            raise RuntimeError(self.untrusted_text)
+        return self.untrusted_text
+
+
+def _watcher_log_messages(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "app.notify"]
 
 
 @pytest.fixture()
@@ -150,3 +185,490 @@ async def test_completed_still_counts_as_downloaded(clean, monkeypatch) -> None:
     assert infohash in repo.downloaded_hashes()
     row = repo.get(infohash)
     assert row is not None and row["downloaded"] == 1
+
+
+class _RaisingClient:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.close_calls = 0
+
+    async def info(self, hashes=None, category=None):
+        raise self.error
+
+    async def close(self):
+        self.close_calls += 1
+
+
+@pytest.mark.asyncio
+async def test_watcher_failures_only_expose_fixed_stage_and_type_category(
+    clean, monkeypatch, caplog
+) -> None:
+    from app import qbit
+
+    secret = "SYNTHETIC_WATCHER_TYPE_SENTINEL_4K"
+    free_text = "SYNTHETIC_FREE_TEXT_SENTINEL_7Q9 no recognizable key words"
+    long_message = (
+        "SYNTHETIC_LONG_PREFIX_5R " + ("Z" * 400) + " SYNTHETIC_LONG_TAIL_9T"
+    )
+    object_error = _UntrustedWatcherError("SYNTHETIC_OBJECT_STR_SENTINEL_6M")
+    dynamic_type = type(
+        "SYNTHETIC_DYNAMIC_CLASS_NAME_2V",
+        (_UntrustedWatcherError,),
+        {},
+    )
+    dynamic_error = dynamic_type("SYNTHETIC_DYNAMIC_INSTANCE_TEXT_8W")
+
+    cases = [
+        (ValueError(secret), "value_error"),
+        (TimeoutError(secret), "timeout"),
+        (qbit.QbitAuthError(secret), "qbit_auth"),
+        (httpx.ConnectError(secret), "transport_error"),
+        (ConnectionError(secret), "connection_error"),
+        (RuntimeError(free_text), "unknown_failure"),
+        (RuntimeError(long_message), "unknown_failure"),
+        (object_error, "unknown_failure"),
+        (dynamic_error, "unknown_failure"),
+    ]
+    sentinels = [
+        secret,
+        free_text,
+        "SYNTHETIC_LONG_PREFIX_5R",
+        "SYNTHETIC_LONG_TAIL_9T",
+        "SYNTHETIC_OBJECT_STR_SENTINEL_6M",
+        "SYNTHETIC_DYNAMIC_CLASS_NAME_2V",
+        "SYNTHETIC_DYNAMIC_INSTANCE_TEXT_8W",
+    ]
+    clients: list[_RaisingClient] = []
+    current: dict[str, BaseException] = {}
+
+    def factory():
+        client = _RaisingClient(current["error"])
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr("app.qbit.client_from_settings", factory)
+
+    for error, category in cases:
+        current["error"] = error
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.notify"):
+            assert await notify.check_completed() == 0
+        expected = f"watcher info failed ({category})"
+        assert notify.status()["error"] == expected
+        assert _watcher_log_messages(caplog) == [expected]
+        assert clients[-1].close_calls == 1
+        assert all(s not in expected for s in sentinels)
+        assert all(s not in " ".join(_watcher_log_messages(caplog)) for s in sentinels)
+
+    assert set(notify.status()) == {"last_check", "completed", "error"}
+    assert (object_error.str_calls, object_error.repr_calls, object_error.format_calls) == (0, 0, 0)
+    assert (dynamic_error.str_calls, dynamic_error.repr_calls, dynamic_error.format_calls) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_watcher_broken_exception_str_is_safe_and_loop_continues(
+    clean, monkeypatch, caplog
+) -> None:
+    sentinel = "SYNTHETIC_STR_RAISES_SENTINEL_3P"
+    broken = _UntrustedWatcherError(sentinel, fail=True)
+    client = _RaisingClient(broken)
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr("app.qbit.client_from_settings", lambda: client)
+
+    with caplog.at_level("WARNING", logger="app.notify"):
+        assert await notify.check_completed() == 0
+    expected = "watcher info failed (unknown_failure)"
+    assert notify.status()["error"] == expected
+    assert _watcher_log_messages(caplog) == [expected]
+    assert client.close_calls == 1
+    assert (broken.str_calls, broken.repr_calls, broken.format_calls) == (0, 0, 0)
+    assert sentinel not in notify.status()["error"]
+
+    caplog.clear()
+    sleep_calls: list[int] = []
+    tick_error = _UntrustedWatcherError(sentinel, fail=True)
+
+    async def broken_check_completed():
+        raise tick_error
+
+    async def fake_sleep(interval: int) -> None:
+        sleep_calls.append(interval)
+        if len(sleep_calls) >= 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(notify, "check_completed", broken_check_completed)
+    monkeypatch.setattr(notify.asyncio, "sleep", fake_sleep)
+    with caplog.at_level("WARNING", logger="app.notify"):
+        with pytest.raises(asyncio.CancelledError):
+            await notify.watcher_loop(interval=7)
+
+    expected_tick = "watcher tick failed (unknown_failure)"
+    assert sleep_calls == [7, 7]
+    assert notify.status()["error"] == expected_tick
+    assert _watcher_log_messages(caplog) == [expected_tick, expected_tick]
+    assert (tick_error.str_calls, tick_error.repr_calls, tick_error.format_calls) == (0, 0, 0)
+    assert sentinel not in notify.status()["error"]
+
+
+@pytest.mark.asyncio
+async def test_watcher_client_init_failure_is_fixed_and_does_not_close(
+    clean, monkeypatch, caplog
+) -> None:
+    sentinel = "SYNTHETIC_INIT_URL_SENTINEL_1H"
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+
+    def fail_init():
+        raise ValueError(f"{sentinel} https://user:pass@proxy.example/qbt?token={sentinel}")
+
+    monkeypatch.setattr("app.qbit.client_from_settings", fail_init)
+    with caplog.at_level("WARNING", logger="app.notify"):
+        assert await notify.check_completed() == 0
+
+    expected = "watcher client_init failed (value_error)"
+    assert notify.status()["error"] == expected
+    assert _watcher_log_messages(caplog) == [expected]
+    assert sentinel not in notify.status()["error"]
+    assert sentinel not in " ".join(_watcher_log_messages(caplog))
+
+
+@pytest.mark.asyncio
+async def test_watcher_no_client_empty_tasks_sticky_failure_and_success_clear(
+    clean, monkeypatch, caplog
+) -> None:
+    sentinel = "SYNTHETIC_STALE_FREE_TEXT_SENTINEL_5N"
+    monkeypatch.setattr(notify, "LAST_ERROR", sentinel)
+    calls = {"factory": 0}
+
+    def unexpected_factory():
+        calls["factory"] += 1
+        raise AssertionError("empty task list must not build a client")
+
+    monkeypatch.setattr(notify, "_watch_list", lambda: [])
+    monkeypatch.setattr("app.qbit.client_from_settings", unexpected_factory)
+    assert await notify.check_completed() == 0
+    assert notify.status()["error"] is None
+    assert calls["factory"] == 0
+
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr("app.qbit.client_from_settings", lambda: None)
+    monkeypatch.setattr(notify, "LAST_ERROR", sentinel)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="app.notify"):
+        assert await notify.check_completed() == 0
+    expected_none = "watcher info failed (attribute_error)"
+    assert notify.status()["error"] == expected_none
+    assert _watcher_log_messages(caplog) == [expected_none]
+    assert sentinel not in notify.status()["error"]
+
+    failing_clients: list[_RaisingClient] = []
+
+    def failing_factory():
+        client = _RaisingClient(RuntimeError(sentinel))
+        failing_clients.append(client)
+        return client
+
+    monkeypatch.setattr("app.qbit.client_from_settings", failing_factory)
+    for _ in range(2):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.notify"):
+            assert await notify.check_completed() == 0
+        assert notify.status()["error"] == "watcher info failed (unknown_failure)"
+        assert _watcher_log_messages(caplog) == ["watcher info failed (unknown_failure)"]
+    assert [c.close_calls for c in failing_clients] == [1, 1]
+
+    class RecoveringClient:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def info(self, hashes=None, category=None):
+            return []
+
+        async def close(self):
+            self.close_calls += 1
+
+    recovered = RecoveringClient()
+    monkeypatch.setattr("app.qbit.client_from_settings", lambda: recovered)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="app.notify"):
+        assert await notify.check_completed() == 0
+    assert notify.status()["error"] is None
+    assert _watcher_log_messages(caplog) == []
+    assert recovered.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_watcher_close_failure_is_fixed_and_safe(clean, monkeypatch, caplog) -> None:
+    sentinel = "SYNTHETIC_CLOSE_BROKEN_STR_SENTINEL_8C"
+    close_error = _UntrustedWatcherError(sentinel, fail=True)
+
+    class CloseFailingClient:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def info(self, hashes=None, category=None):
+            return []
+
+        async def close(self):
+            self.close_calls += 1
+            raise close_error
+
+    client = CloseFailingClient()
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr("app.qbit.client_from_settings", lambda: client)
+    with caplog.at_level("WARNING", logger="app.notify"):
+        assert await notify.check_completed() == 0
+
+    expected = "watcher close failed (unknown_failure)"
+    assert notify.status()["error"] == expected
+    assert _watcher_log_messages(caplog) == [expected]
+    assert client.close_calls == 1
+    assert (close_error.str_calls, close_error.repr_calls, close_error.format_calls) == (0, 0, 0)
+    assert sentinel not in notify.status()["error"]
+
+
+@pytest.mark.asyncio
+async def test_watcher_tick_timeout_is_safe_and_cancellation_propagates(
+    clean, monkeypatch, caplog
+) -> None:
+    sentinel = "SYNTHETIC_TICK_TIMEOUT_SENTINEL_4T"
+    calls: list[int] = []
+    sleep_calls: list[int] = []
+
+    async def check():
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            raise TimeoutError(sentinel)
+        raise asyncio.CancelledError
+
+    async def fake_sleep(interval: int) -> None:
+        sleep_calls.append(interval)
+
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "check_completed", check)
+    monkeypatch.setattr(notify.asyncio, "sleep", fake_sleep)
+    with caplog.at_level("WARNING", logger="app.notify"):
+        with pytest.raises(asyncio.CancelledError):
+            await notify.watcher_loop(interval=4)
+
+    assert calls == [1, 2]
+    assert sleep_calls == [4]
+    assert notify.status()["error"] == "watcher tick failed (timeout)"
+    assert _watcher_log_messages(caplog) == ["watcher tick failed (timeout)"]
+    assert sentinel not in notify.status()["error"]
+
+
+@pytest.mark.asyncio
+async def test_watcher_concurrent_checks_keep_last_completion_error(clean, monkeypatch) -> None:
+    sentinel = "SYNTHETIC_CONCURRENT_FREE_TEXT_6D"
+
+    class ConcurrentClient:
+        def __init__(self, fail, started, release) -> None:
+            self.fail = fail
+            self.started = started
+            self.release = release
+            self.close_calls = 0
+
+        async def info(self, hashes=None, category=None):
+            self.started.set()
+            await self.release.wait()
+            if self.fail:
+                raise RuntimeError(sentinel)
+            return []
+
+        async def close(self):
+            self.close_calls += 1
+
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    for fail_first in (True, False):
+        monkeypatch.setattr(notify, "LAST_ERROR", "SYNTHETIC_PREVIOUS_ERROR")
+        fail_started, ok_started = asyncio.Event(), asyncio.Event()
+        allow_fail, allow_ok = asyncio.Event(), asyncio.Event()
+        clients: list[ConcurrentClient] = []
+
+        def factory():
+            if not clients:
+                client = ConcurrentClient(True, fail_started, allow_fail)
+            else:
+                client = ConcurrentClient(False, ok_started, allow_ok)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr("app.qbit.client_from_settings", factory)
+        fail_task = asyncio.create_task(notify.check_completed())
+        await fail_started.wait()
+        ok_task = asyncio.create_task(notify.check_completed())
+        await ok_started.wait()
+        if fail_first:
+            allow_fail.set()
+            assert await fail_task == 0
+            allow_ok.set()
+            assert await ok_task == 0
+        else:
+            allow_ok.set()
+            assert await ok_task == 0
+            allow_fail.set()
+            assert await fail_task == 0
+
+        assert [c.close_calls for c in clients] == [1, 1]
+        if fail_first:
+            assert notify.status()["error"] is None
+        else:
+            assert notify.status()["error"] == "watcher info failed (unknown_failure)"
+            assert sentinel not in notify.status()["error"]
+
+
+@pytest.mark.asyncio
+async def test_watcher_public_asgi_endpoints_only_expose_fixed_safe_error(
+    clean, monkeypatch, caplog
+) -> None:
+    sentinel = "SYNTHETIC_ASGI_FREE_TEXT_SENTINEL_9V"
+    client = _RaisingClient(RuntimeError(sentinel))
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "_watch_list", lambda: ["c" * 40])
+    monkeypatch.setattr("app.qbit.client_from_settings", lambda: client)
+    with caplog.at_level("WARNING", logger="app.notify"):
+        assert await notify.check_completed() == 0
+    expected = "watcher info failed (unknown_failure)"
+    assert notify.status()["error"] == expected
+    assert _watcher_log_messages(caplog) == [expected]
+
+    from app.main import app as fastapi_app
+
+    transport = httpx.ASGITransport(app=fastapi_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://fixture.invalid") as http:
+        notify_response = await http.get("/api/notify")
+        health_response = await http.get("/api/health")
+
+    assert notify_response.status_code == 200
+    assert health_response.status_code == 200
+    assert notify_response.json()["status"]["error"] == expected
+    assert health_response.json()["notify"]["error"] == expected
+    for response in (notify_response, health_response):
+        assert sentinel not in response.text
+        assert "Traceback" not in response.text
+        assert response.text.count(expected) >= 1
+
+
+@pytest.mark.asyncio
+async def test_notify_channel_order_dedupe_retry_and_failure_counts(clean, monkeypatch) -> None:
+    calls: list[str] = []
+    mode = {"fail": False}
+
+    async def fake_webhook(title, body, kind):
+        calls.append("webhook")
+        return (False, "synthetic failure") if mode["fail"] else (True, "200")
+
+    async def fake_telegram(title, body):
+        calls.append("telegram")
+        return (False, "synthetic failure") if mode["fail"] else (True, "200")
+
+    async def fake_bark(title, body):
+        calls.append("bark")
+        return (False, "synthetic failure") if mode["fail"] else (True, "200")
+
+    monkeypatch.setattr(
+        notify,
+        "CHANNELS",
+        (("webhook", fake_webhook), ("telegram", fake_telegram), ("bark", fake_bark)),
+    )
+    monkeypatch.setattr(notify, "_send_webhook", fake_webhook)
+
+    first = await notify.send("new", "t", "b", ref="order-ok")
+    assert first["ok"] is True
+    assert calls == ["webhook", "telegram", "bark"]
+    duplicate = await notify.send("new", "t", "b", ref="order-ok")
+    assert duplicate["skipped"] == "duplicate"
+    assert calls == ["webhook", "telegram", "bark"]
+    with db.session() as conn:
+        ok_rows = conn.execute(
+            "SELECT channel, ok FROM notify_log WHERE ref=? ORDER BY id", ("order-ok",)
+        ).fetchall()
+    assert [(row["channel"], row["ok"]) for row in ok_rows] == [
+        ("webhook", 1),
+        ("telegram", 1),
+        ("bark", 1),
+    ]
+
+    calls.clear()
+    mode["fail"] = True
+    failed = await notify.send("new", "t", "b", ref="order-fail")
+    assert failed["ok"] is False
+    assert calls == ["webhook", "telegram", "bark"]
+    failed_again = await notify.send("new", "t", "b", ref="order-fail")
+    assert failed_again["skipped"] == "duplicate"
+    assert calls == ["webhook", "telegram", "bark"]
+    with db.session() as conn:
+        fail_rows = conn.execute(
+            "SELECT channel, ok FROM notify_log WHERE ref=? ORDER BY id", ("order-fail",)
+        ).fetchall()
+    assert [(row["channel"], row["ok"]) for row in fail_rows] == [
+        ("webhook", 0),
+        ("telegram", 0),
+        ("bark", 0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_check_completed_notification_order_dedupe_and_counts(
+    clean, monkeypatch
+) -> None:
+    infohash_a, infohash_b = "a" * 40, "b" * 40
+    with db.session() as conn:
+        conn.execute(
+            "DELETE FROM download_log WHERE infohash IN (?,?)", (infohash_a, infohash_b)
+        )
+        for infohash in (infohash_a, infohash_b):
+            conn.execute(
+                """INSERT INTO download_log(infohash,qbit_hash,savepath,category,added_at,status)
+                   VALUES(?,?,?,?,?,?)""",
+                (infohash, None, "/d", "suk", int(time.time()), "added"),
+            )
+    real_watch_list = notify._watch_list
+    order: list[tuple[str, str, int]] = []
+
+    async def fake_notify_done(name: str, infohash: str, size: int = 0) -> None:
+        order.append((name, infohash, size))
+
+    class DoneClient:
+        async def info(self, hashes=None, category=None):
+            return [
+                {"hash": infohash_a, "progress": 1.0, "name": "synthetic-a", "size": 10},
+                {"hash": infohash_b, "progress": 1.0, "name": "synthetic-b", "size": 20},
+            ]
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(notify, "LAST_ERROR", None)
+    monkeypatch.setattr(notify, "DONE_COUNT", 0)
+    monkeypatch.setattr(notify, "notify_done", fake_notify_done)
+    monkeypatch.setattr("app.qbit.client_from_settings", lambda: DoneClient())
+    monkeypatch.setattr(notify, "_watch_list", lambda: [infohash_a, infohash_b])
+    assert await notify.check_completed() == 2
+    assert notify.DONE_COUNT == 2
+    assert order == [
+        ("synthetic-a", infohash_a, 10),
+        ("synthetic-b", infohash_b, 20),
+    ]
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT infohash, status FROM download_log WHERE infohash IN (?,?) ORDER BY infohash",
+            (infohash_a, infohash_b),
+        ).fetchall()
+    assert [(row["infohash"], row["status"]) for row in rows] == [
+        (infohash_a, "completed"),
+        (infohash_b, "completed"),
+    ]
+
+    monkeypatch.setattr(notify, "_watch_list", real_watch_list)
+    assert await notify.check_completed() == 0
+    assert order == [
+        ("synthetic-a", infohash_a, 10),
+        ("synthetic-b", infohash_b, 20),
+    ]
+    assert notify.DONE_COUNT == 2

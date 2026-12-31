@@ -183,26 +183,82 @@ def mark_completed_many(hashes: list[str]) -> int:
     return repo.complete_downloads(hashes)
 
 
+def _watcher_error_category(exc: BaseException) -> str:
+    """按真实异常类型给出固定安全类别；不读取异常文本、参数或动态类名。"""
+    try:
+        from . import qbit
+
+        exc_type = type(exc)
+        if issubclass(exc_type, qbit.QbitAuthError):
+            return "qbit_auth"
+        if issubclass(exc_type, qbit.QbitError):
+            return "qbit_error"
+        if issubclass(exc_type, (TimeoutError, asyncio.TimeoutError)):
+            return "timeout"
+        import httpx
+
+        if issubclass(exc_type, httpx.TimeoutException):
+            return "timeout"
+        if issubclass(exc_type, httpx.TransportError):
+            return "transport_error"
+        if issubclass(exc_type, httpx.HTTPError):
+            return "http_error"
+        if issubclass(exc_type, ConnectionError):
+            return "connection_error"
+        if issubclass(exc_type, OSError):
+            return "os_error"
+        if issubclass(exc_type, ValueError):
+            return "value_error"
+        if issubclass(exc_type, AttributeError):
+            return "attribute_error"
+        if issubclass(exc_type, TypeError):
+            return "type_error"
+    except Exception:  # noqa: BLE001
+        return "unknown_failure"
+    return "unknown_failure"
+
+
+def _watcher_error(stage: str, exc: BaseException) -> str:
+    """固定阶段 + 固定安全类别；绝不调用异常的 str/repr/format。"""
+    return f"watcher {stage} failed ({_watcher_error_category(exc)})"
+
+
 async def check_completed() -> int:
     """查一遍已添加的任务，progress>=1 的标完成并发通知。"""
     global LAST_CHECK, DONE_COUNT, LAST_ERROR
     LAST_CHECK = time.time()
     hashes = _watch_list()
     if not hashes:
+        LAST_ERROR = None
         return 0
 
     from . import qbit
 
-    client = qbit.client_from_settings()
+    client = None
+    failed: str | None = None
+    stage = "client_init"
     done: list[tuple[str, str, int]] = []
     try:
+        client = qbit.client_from_settings()
+        stage = "info"
         info = await client.info(hashes=hashes)
     except Exception as exc:  # noqa: BLE001
-        LAST_ERROR = str(exc)[:200]
-        logger.warning("download watcher failed: %s", exc)
-        return 0
+        failed = _watcher_error(stage, exc)
+        LAST_ERROR = failed
+        logger.warning("%s", failed)
     finally:
-        await client.close()
+        if client is not None:
+            try:
+                await client.close()
+            except Exception as exc:  # noqa: BLE001
+                close_error = _watcher_error("close", exc)
+                logger.warning("%s", close_error)
+                if failed is None:
+                    failed = close_error
+                    LAST_ERROR = close_error
+    if failed is not None:
+        return 0
+    LAST_ERROR = None
 
     by_hash = {(i.get("hash") or "").lower(): i for i in info}
     progress: list[tuple[str, float]] = []
@@ -242,11 +298,13 @@ def status() -> dict[str, Any]:
 
 
 async def watcher_loop(interval: int = 60) -> None:
+    global LAST_ERROR
     while True:
         try:
             await check_completed()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logger.warning("watcher tick failed: %s", exc)
+            LAST_ERROR = _watcher_error("tick", exc)
+            logger.warning("%s", LAST_ERROR)
         await asyncio.sleep(interval)
